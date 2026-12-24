@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trust · Rune</title>
+<meta name="description" content="What runs, what is sent and what is kept before you are asked, and how to turn it off.">
+<link rel="canonical" href="https://rune.heyaadi.com/docs/trust.html">
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
+    <nav>
+      <a href="index.html">documentation</a>
+      <a href="commands.html">commands</a>
+      <a href="configuration.html">configuration</a>
+      <a href="providers.html">providers</a>
+      <a href="keys.html">key bindings</a>
+      <a href="troubleshooting.html">troubleshooting</a>
+      <a href="embedding.html">embedding</a>
+      <a href="apps.html">apps and editors</a>
+      <a href="use-cases.html">use cases</a>
+      <a href="trust.html" aria-current="page">trust</a>
+      <a href="network.html">network</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
+<h1>What Rune does without asking you</h1>
+<p>What happens before you are asked, and how to turn it off. Each point below is held by tests that run with Rune&#39;s own; a point that stops being true fails them.</p>
+<h2>On your machine</h2>
+<ul>
+  <li>Rune reads files, and changes those of the project, without asking. It asks first, or in <code>auto</code> has the change reviewed, before it touches a private file such as those in <code>~/.ssh</code>, or a file that runs on its own later, such as a git hook or a CI workflow.</li>
+  <li>In <code>auto</code>, the default, three kinds of commands run at once: those that only read, test or build, those whose changes undo can take back, and, where a sandbox holds them, those that only add to the project.</li>
+  <li>Any other command is first read by a second model, at the provider you use. It can let the command run. What it does not clear is put to you, or refused where nobody can answer, as in <code>rune ask</code>.</li>
+  <li>A command that publishes something, or destroys what undo cannot bring back, is always put to you.</li>
+  <li>In <code>ask</code> mode every command is put to you, unless a rule you wrote allows it. <code>--permission-mode ask</code> starts in it, and Shift-Tab switches to it.</li>
+  <li>What a project brings to run by itself (tool servers, hooks, tools, rules that allow something) waits until you approve the project.</li>
+  <li>Rune installs no service and starts nothing at login. When you close a session, the commands it started are ended. Two things go on: a run you started with <code>rune ask --background</code>, and, on macOS and on Linux without a sandbox, a program that detaches itself from what started it.</li>
+  <li>Rune never installs an update by itself. It names a newer version once in a session, and <code>rune upgrade</code> installs it. <code>auto_upgrade = &quot;install&quot;</code> allows it to do so when a session ends.</li>
+  <li>&quot;Always allow in this project&quot; saves the first words of a command as a rule: the program and its subcommand, or the script it runs. What follows is not in the rule. It is in the saved session, like everything else in the conversation, in a file only you can read.</li>
+</ul>
+<h2>Over the network</h2>
+<ul>
+  <li>Your messages, and the files and output the model reads, go to the model provider in use. On the first start none is contacted before you pick one.</li>
+  <li>By itself Rune contacts two other places. A session in the terminal asks GitHub for the newest version, and not again for a day once it has an answer. <code>models.dev</code> is asked for prices and context windows when the saved list is missing or a day old. Both requests carry the version of Rune and nothing about you.</li>
+  <li><code>auto_upgrade = &quot;off&quot;</code> turns the first off, <code>model_catalog = false</code> the second, and <code>--offline</code> both.</li>
+  <li>When the model searches the web, the search service gets the words it searches for, without a question. Opening a page asks first, except for an address you wrote yourself and, in <code>auto</code>, one that the second model clears. <code>web_tools = false</code> turns both off.</li>
+  <li>Rune has no account and no telemetry. A tool server, a hook or a command you allow gets what it is given and can contact what it likes; that is not in Rune&#39;s hands.</li>
+  <li><a href="network.html">Network</a>: every address, and what is sent there.</li>
+</ul>
+<h2>What you can look at</h2>
+<ul>
+  <li>The second model is paid for like any other request. <code>/cost</code> shows it on a line of its own.</li>
+  <li><code>rune prompt --show</code> prints the instructions the model gets.</li>
+  <li><code>--trace DIR</code> writes every request to the provider and every answer into a folder, without your key.</li>
+</ul>
+</main>
+
+</body>
+</html>

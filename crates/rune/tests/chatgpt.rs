@@ -422,6 +422,91 @@ fn a_request_holds_what_the_documentation_allows() {
     assert_eq!(service.books().wrong, Vec::<String>::new());
 }
 
+/// The items of a request without the reasoning, which only the model that wrote
+/// it gets back.
+fn said(body: &Value) -> Vec<Value> {
+    let items = body["input"].as_array().expect("items");
+    let said = items.iter().filter(|item| item["type"] != "reasoning");
+    said.cloned().collect()
+}
+
+#[test]
+fn a_newer_model_reads_its_instructions_first_and_every_request_extends_the_last() {
+    let service = Service::start(|body, _| {
+        if has_result(body) {
+            says("Read it.")
+        } else {
+            calls("read_file", &json!({"path": "words.txt"}))
+        }
+    });
+    let home = Home::new(&service);
+    home.sign_in(&service);
+    std::fs::write(home.path("project/AGENTS.md"), "Always say PLEASE.\n").expect("file");
+    home.works(&["ask", "--model", "gpt-6.2-sol", "read words.txt"]);
+    let session = std::fs::read_dir(home.path("state/sessions"))
+        .expect("sessions")
+        .map(|entry| entry.expect("session").file_name())
+        .next()
+        .expect("a session");
+    let session = session.to_str().expect("utf8");
+    for (model, prompt) in [
+        ("gpt-6.2-sol", "again"),
+        ("gpt-6.3-astra", "newer"),
+        ("gpt-6.1-sol", "older"),
+        ("gpt-6.2-sol", "and back"),
+    ] {
+        home.works(&["ask", "--resume", session, "--model", model, prompt]);
+    }
+
+    let bodies = service.bodies();
+    let models: Vec<&str> = bodies
+        .iter()
+        .map(|body| body["model"].as_str().expect("model"))
+        .collect();
+    assert_eq!(
+        models,
+        [
+            "gpt-6.2-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+        ]
+    );
+    let first = &bodies[0]["input"][0];
+    assert_eq!(first["role"], "developer");
+    let instructions = &first["content"][0]["text"];
+    assert!(instructions.to_string().contains("Always say PLEASE."));
+    for body in &bodies {
+        assert_eq!(body["tools"], bodies[0]["tools"]);
+        if body["model"] == "gpt-6.1-sol" {
+            assert_eq!(&body["instructions"], instructions);
+            assert_eq!(body["input"][0]["role"], "user");
+        } else {
+            assert_eq!(body.get("instructions"), None);
+            assert_eq!(&body["input"][0], first);
+        }
+    }
+    // The same model gets back exactly what it was sent, and more. Another one
+    // the same without the reasoning, which it could not read.
+    for pair in bodies[..3].windows(2) {
+        let (before, after) = (&pair[0]["input"], &pair[1]["input"]);
+        let before = before.as_array().expect("items");
+        assert!(after.as_array().expect("items").starts_with(before));
+    }
+    let mut before = said(&bodies[2]);
+    for body in &bodies[3..] {
+        let mut now = said(body);
+        if body["model"] == "gpt-6.1-sol" {
+            now.insert(0, first.clone());
+        }
+        assert!(now.starts_with(&before), "{now:?}");
+        before = now;
+    }
+    assert_eq!(service.books().wrong, Vec::<String>::new());
+}
+
 #[test]
 fn a_base_url_does_not_take_the_token_elsewhere() {
     let service = Service::greeting();

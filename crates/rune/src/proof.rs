@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 
 use camino::Utf8Path;
-use rune_agent::turn::TurnOutcome;
+use rune_agent::turn::{GoalState, JudgeReport, TurnOutcome};
 use rune_agent::verify::{CheckSummary, Verification};
 use serde::Serialize;
 
@@ -137,6 +137,23 @@ pub fn line(verdict: Verification, facts: &VerificationFacts) -> Option<String> 
         }
     };
     Some(line)
+}
+
+/// What is said of a judged turn that ended by itself short of its goal, or
+/// `None` when the goal is met.
+pub fn goal_missed(judge: Option<&JudgeReport>) -> Option<String> {
+    let what = match judge.map_or(GoalState::Unknown, JudgeReport::goal) {
+        GoalState::Met => return None,
+        GoalState::NotMet => "the goal is not met",
+        GoalState::Blocked => "the goal cannot be reached",
+        GoalState::Unknown => "it is not known whether the goal is met",
+    };
+    let why = match judge.map(|judge| judge.last_reason.trim()) {
+        Some("") => String::new(),
+        Some(reason) => format!(": {reason}"),
+        None => ": the run ended before it was checked".to_owned(),
+    };
+    Some(format!("{what}{why}"))
 }
 
 #[cfg(test)]

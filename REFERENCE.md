@@ -108,7 +108,13 @@ irm https://rune.heyaadi.com/install.ps1 | iex
 
 The Windows script adds that folder to your `PATH`; `RUNE_NO_MODIFY_PATH=1` prints the
 command instead. To install another release than the latest, set `RUNE_VERSION` for it, or
-pass `--version` to the shell script.
+pass `--version` to the shell script. There is no build for Windows on ARM yet; Windows 11
+there gets the x64 one, which it runs in emulation.
+
+Other programs are called `rune` too. When the folder already holds one, both scripts stop
+before they replace it and say how to go on: another folder with `--dir` or
+`RUNE_INSTALL_DIR`, or `--force` (`RUNE_INSTALL_FORCE=1` in PowerShell). One in another
+folder of your `PATH` is left alone and named.
 
 Homebrew:
 
@@ -265,6 +271,9 @@ without one and shows a list of providers under the prompt:
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.
+- An API key typed or pasted there is not a message: it is taken out of the draft, and
+  is not shown, saved or sent. If only one provider issues keys of that kind, the list
+  offers it with the key, and Enter connects it. Escape forgets the key.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
 
@@ -308,12 +317,36 @@ list, for example because the key may not read it, the connection starts on the
 preset's default and says so. A server with no preset default, such as
 `chat_completions` or a local one, starts on its only model or asks which one.
 
+A key the provider refuses is not a connection. In a terminal Rune asks for another
+one; elsewhere `rune connect` says what to do and exits 1. Nothing is saved until a key
+was accepted. A key that is known and may not list the models is not a refusal.
+
 If nothing answers at the address, `rune connect` says so, saves nothing and
 exits 1. `rune --offline connect NAME` saves the connection without checking it. A
 name that is not a preset is refused with the closest ones suggested; use
 `chat_completions` for any other OpenAI-compatible service. With `--json` the
 report also carries `checked` (whether the endpoint answered) and, when there is
 something to say about the choice, `note`.
+
+An exported key is used before a stored one, until it is refused and you give another
+in its place, in `rune connect` or with `/connect NAME`. The stored key is then used for
+that provider while the variable is still set, in every session and run, and
+`rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable.
+`--key-env VARIABLE` names the variable to read the key from, and keeps it as
+`api_key_env`.
+
+`OPENAI_API_KEY` is exported for many programs, so Rune asks before it sends that key to
+an address you type that is not OpenAI's:
+
+```sh
+rune connect chat_completions --url https://gateway.example/v1
+rune connect chat_completions --url https://gateway.example/v1 --key-env OPENAI_API_KEY
+```
+
+The first asks, and remembers a yes for that host. After a no it asks for the service's
+own key and never uses the variable there. The second is the answer for a script, which
+is refused otherwise. An address in the configuration, in `RUNE_BASE_URL`, or one you
+connected before is used with the exported key as it is, without a question.
 
 ### Continue with ChatGPT
 
@@ -379,7 +412,8 @@ all of them:
   conversation there. Reasoning the earlier model wrote is not sent to it. When the
   conversation is longer than the new model can read, the earlier model summarizes it
   first, with your next message, and that request is counted at its own price.
-- `review_model`, `compaction_model` and `vision_model` are used where the provider is
+- `review_model`, `compaction_model`, `vision_model` and a `child_model` that names no
+  provider are used where the provider is
   known to serve them. After a move, one it did not list is set aside and named. So is
   one left over from an earlier provider when a session, an editor or `rune ask` starts.
 - The choice applies at once and is saved, per provider, for the next session.
@@ -408,7 +442,9 @@ configuration and the existing catalog cache. The check creates no conversation
 and sends no completion request.
 
 The report is about the selected model: the effort levels are the ones its family
-and version take, and `images` is false for a model Rune takes images out for. A
+and version take, and `images` is false for a model Rune takes images out for. Whether a
+model takes images is what the published list says of it, else what its vendor's
+documentation says of Claude, GPT, Gemini and DeepSeek models. A
 model Rune knows nothing about gets everything the dialect can say, and its server
 may still refuse some of it. Gemini reports complete tool calls in
 stream frames; the other dialects support incremental tool arguments. Use
@@ -421,7 +457,13 @@ content, and routing selections before sending them.
 For Ollama, `rune connect ollama` selects the local endpoint
 `http://127.0.0.1:11434/v1` and saves anonymous loopback mode without a key.
 The server has to be running, so that its models can be listed; add `--offline`
-to save the connection before starting it.
+to save the connection before starting it. When `OLLAMA_HOST` is set to a port or an address
+of this machine, that is where Rune looks; another machine is connected with `--url`.
+
+The list of providers begins with the servers that are running here: Ollama, LM Studio,
+llama.cpp, vLLM (port 8000), SGLang (30000) and Jan (1337). Something that listens there and
+does not list models is left out.
+
 To import another local endpoint, put `provider = "ollama"` and its `/v1`
 `base_url` in the user config before connecting. Select a model with
 `rune --model qwen3:latest` or set `models.ollama` in the config.
@@ -469,6 +511,15 @@ A model whose server does not separate its thinking sends it in the answer betwe
 `<think>` tags. Rune shows it as thinking and leaves it out of the answer, when the
 answer opens with the tag. Set `thinking_tags = false` under
 `[providers.<name>.compat]` to keep such text as it comes.
+
+A server whose tool-call parser does not match the model returns a call as text: a
+`<tool_call>` object or a `<function=...>` block. Rune runs such a call when the answer
+ends with it. It stays text, and nothing runs, when it is in a code block or a quotation,
+when anything follows it, or when the model was given the same call to read, in a file or
+in your message. When a colon or other text on its line introduces it, or when the server
+has parsed a call of this model before, Rune asks the model once whether it meant the call.
+The services in the provider table parse calls themselves, so from them such text is always
+part of the answer.
 
 ### A server elsewhere on your network
 
@@ -823,13 +874,13 @@ a size, and then for all of it. Where the catalog lists such prices, each reques
 priced by its own size: a turn of several short requests is never charged as a long
 one. A price you declare holds for prompts of every size.
 
-`rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching
-either stops it with the steps, usage and answer so far, and an error naming the
-limit; `--max-cost` checks the spend before each request, so the request that
-crosses the limit is the last. It needs prices, or a gateway that reports what it
-charged: when no price is known on this machine it downloads the catalog first, and
-fails before the first request if that does not have the model either. It is refused
-for `chatgpt`, whose requests have no price.
+`rune ask --timeout SECONDS` and `rune ask --max-cost USD` bound a run. Reaching either
+stops it with the steps, usage and answer so far, and an error naming the limit; what
+`--wait-for-limit` waits counts towards `--timeout`. `--max-cost` checks the spend
+before each request, so the request that crosses the limit is the last. It needs prices,
+or a gateway that reports what it charged: when no price is known on this machine it
+downloads the catalog first, and fails before the first request if that does not have
+the model either. It is refused for `chatgpt`, whose requests have no price.
 
 ### Providers
 
@@ -864,12 +915,22 @@ what the vendor charges as well. The settings `gateway_caching`, `billed_cost` a
 `cache_control` under `[providers.<name>.compat]` change this for one provider, and
 `rune models --explain` shows what applies.
 
+OpenAI is sent Rune's instructions, `AGENTS.md` among them, as the first message of the
+conversation when the model is GPT-6.2 or later or has a name without a version. Its
+[prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)
+says that the `instructions` field is placed after the conversation for these models and
+billed at the uncached rate on every request, and that a first message can be cached.
+Older models are sent the field. So is every model behind another `base_url`, unless
+`system_role = "developer"` is set under `[providers.openai.compat]`, which is for a proxy
+that passes requests on to OpenAI.
+
 Any other OpenAI-compatible service or self-hosted gateway is reached with
 `chat_completions` and its URL. To give one a name of its own, set `provider` and
 `base_url` in the user config, then run `rune connect` with that name. A
 credential is read from the provider's own variable when it is already exported
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`), and pasted
-otherwise.
+otherwise. For a server on this machine `localhost:11434` is enough of an address: it
+stands for `http://localhost:11434/v1`.
 
 `gemini` (alias `google`) uses the native
 [Generate Content API](https://ai.google.dev/api/generate-content) at
@@ -1101,7 +1162,10 @@ goes with the prompt.
 
 `rune -c` (or `rune --resume`) opens the latest session of this folder, `rune -c "..."`
 continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r` lists
-the sessions to choose from.
+the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune sessions`; `rune sessions prune` still removes it. In a folder without a session
+`rune -c` says so and opens a new one. A session that had a turn ends with
+`saved; rune -c goes on here`.
 
 ### Reviews
 
@@ -1143,9 +1207,12 @@ permission rules still apply to reads. The review exchange is saved in session s
 configured model and harness did. A task is a directory holding `task.json`,
 with a `prompt`, a `verify` command, the `protected` paths, and an optional
 `timeoutMs`, and a `repo/` to work in. Each run copies `repo/` to a fresh
-directory with one git commit, runs `rune ask --json` there with full access,
-restores the protected paths so tests cannot be edited into passing (a run that
-changed them is marked `tampered`), and passes only when `verify` exits zero.
+directory with one git commit, runs `rune ask --json` there with full access
+and then restores the protected paths, so tests cannot be edited into passing. A run passes
+when `verify` exits zero and it left the protected files as they were: one that changed or
+removed a line, or added or removed a file there, is marked `tampered` and fails. A test
+file that only gained lines is allowed and marked `tests extended`, and caches that running
+the tests writes do not count.
 It prints a row per run and a summary of the pass rate, median time, input
 tokens per run, cache share, and cost where the model's prices are known.
 `--only a,b` picks tasks, `--trials N` repeats each, `--jobs N` runs several at once,
@@ -1154,9 +1221,9 @@ run and the summary as one object. A task may name its `split`, `dev` or `heldou
 `--split` runs one of them. Runs use your configuration, and every
 global option given to `rune bench`, such as `--model` or `--agent`, applies to each of them,
 except `--permission-mode`. The exit status is 0
-only when every run passed. `bench/tasks/` holds six tasks in JavaScript, Python, Go
-and Rust, each with a `solution/` that `python3 bench/kit/run.py validate` uses to prove the task
-fails as shipped and passes once solved; see `bench/README.md`.
+only when every run passed. `bench/tasks/` holds 64 tasks in seven languages, each with a
+`solution/` that `python3 bench/kit/run.py validate` uses to prove the task fails as shipped
+and passes once solved; see `bench/README.md`.
 
 ### Screen readers, ASCII and colours
 
@@ -1242,7 +1309,8 @@ Use forward slashes in paths.
 spend a step reading them (at most 400 lines; the block says where the rest
 is). A line that starts with `!` runs a command in the workspace under the same
 policy as the model's commands and hands what it printed to the next prompt;
-`!!` runs it the same way and keeps the output on the screen only.
+`!!` runs it the same way and keeps the output on the screen only. Both print the last 40
+lines of what the command printed.
 
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
 newest first. Type any substring, ignoring case, and use Up/Down to choose a
@@ -1287,7 +1355,7 @@ with the keys.
 | `/agent [name]` | list agent profiles, or switch to one |
 | `/tasks` | list the commands still running, show their output or stop them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
-| `/goal [--budget <tokens>] [objective]` | set or show the objective |
+| `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
 | `/retry` | send the last failed or interrupted message again |
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
@@ -1369,7 +1437,7 @@ remain in force when the output limit is raised or set to `off`.
 What is piped in beside a prompt is sent with it, so
 `cargo test 2>&1 | rune ask "why does this fail?"` works; without a prompt, standard
 input is the prompt. If nothing arrives within a second the prompt goes without
-it, and standard error says so. In a shell loop that reads a list, give each run
+it, and standard error says so when something comes after all. In a shell loop that reads a list, give each run
 `< /dev/null`, or the first one reads the rest of the list.
 
 `rune ask --image screenshot.png "Describe this screenshot"` attaches a local
@@ -1407,6 +1475,8 @@ configuration replaces the first, for example for a slow local model.
 A stream that has started and then sends nothing, not even a keep-alive line,
 for `provider_idle_timeout_ms` is treated as cut: what arrived is kept and the
 attempt is retried, instead of waiting for the total deadline.
+While the network is down or the host name is not found, `rune ask` tries for up to 2
+minutes and a session for up to 10, whatever `provider_max_attempts` says.
 The same table takes headers added to every request to that provider; a value
 set there replaces a header the provider requires under the same name:
 
@@ -1415,6 +1485,28 @@ set there replaces a header the provider requires under the same name:
 "HTTP-Referer" = "https://example.com"
 "X-Title" = "my-tool"
 ```
+
+Behind OpenRouter and the Vercel AI Gateway stand many providers, and some of them keep what
+they are sent or train on it. `data_policy` limits every request of Rune to those that do
+not, including the ones for reviews, summaries, images and subagents:
+
+```toml
+[providers.openrouter]
+data_policy = "no-retention"
+```
+
+| Value | OpenRouter is sent | Vercel is sent |
+| --- | --- | --- |
+| `any` (default) | nothing | nothing |
+| `no-training` | `data_collection: "deny"` | `disallowPromptTraining` |
+| `no-retention` | that and `zdr: true` | that and `zeroDataRetention` |
+
+Rune asks; the gateway decides who qualifies, by what the providers told it. OpenRouter still
+counts providers that keep requests only to look for abuse, unless its own privacy settings
+say "ZDR only". Vercel wants a paid account for `no-retention`, and your own provider keys
+stored there follow your own contracts. A model that no such provider serves fails with the gateway's
+message. At a provider that serves its own models there is nothing to choose: its terms
+apply, and `data_policy` in its table is refused rather than ignored.
 
 Model requests go through the proxy in `HTTPS_PROXY`, `ALL_PROXY` or
 `HTTP_PROXY` (first set wins), except for hosts in `NO_PROXY`, loopback addresses
@@ -1440,6 +1532,7 @@ both are parts of `input_tokens`.
 A turn that changed a file and then stops with no command run since the last
 change is asked once to check it, by running a test, build or other command, or
 to say why it cannot. A plain read such as `cat` or `git diff` is not a check.
+Prose (`.md`, `.rst`, `.txt` that no tool reads) and lock files ask for none.
 The reminder costs one model step and no other request; set
 `verification_reminders = 0` in `[limits]` to turn it off. The turn's answer
 (`final_output`, and what `rune ask` prints) is then the one given before the
@@ -1452,7 +1545,8 @@ suite or say which tests it did not run. JSON reports `verification` as
 `verified` (a whole-suite check passed after the last change), `partial` (only
 a filtered check did), `checked` (another command succeeded), `failed`,
 `unverified`, `unknown` when a command may have changed files that were not
-seen, or `not_applicable` when nothing changed. `verification_facts`
+seen, or `not_applicable` when nothing changed that a check looks at.
+`verification_facts`
 says what the verdict rests on: `check` is the latest check after the last change
 (`command`, `exit_code`, `passed`, and `scope`, `full` or `filtered`), and
 `unchecked_files` lists the files changed after the latest check ran. A person reads
@@ -1563,7 +1657,8 @@ The exit code says how the run ended, and `stop_reason` in the `--json` result w
 request); 2 a `user_prompt` hook blocked the prompt; 3
 a limit ended it and the output is usable (`max_model_turns`,
 `max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`); 4 the
-answer does not match `--output-schema`; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
+answer does not match `--output-schema`; 5 with `--judge`, the model finished and the goal
+is not met; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
 help ask` lists the same table.
 
 The other fields of the `--json` result. One that does not apply is left out, except where
@@ -1576,6 +1671,7 @@ the table says otherwise:
 | `exit_code`, `model`, `effort`, `steps`, `session_id` | always there; `session_id` is empty for a run that was not saved |
 | `resolved_provider` | the provider behind a gateway, `null` when it did not say |
 | `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`; `helper_usage` has the part of each helper |
+| `subagent_usage` | the part of subagents: for each `provider` and `model` its `requests`, `usage` and `cost_usd`; absent without one |
 | `cost_usd` | the cost, as text; left out when any part of it is unknown |
 | `unpriced_requests`, `plan_requests` | requests without a known price, and those a ChatGPT plan covers |
 | `tool_calls` | every call, as above; `repaired_calls` counts those that ran after their arguments were repaired |
@@ -1583,12 +1679,17 @@ the table says otherwise:
 | `verification`, `verification_facts`, `changed_files`, `tests_modified` | what the run changed and checked |
 | `notes`, `counters`, `stall_notes` | what the harness did |
 | `context` | with `--context-report`: the last request's estimated tokens by part |
-| `judge` | with `--judge`: its rounds, last verdict, reason and tokens |
+| `goal` | with `--judge`: `met`, `not_met`, `blocked` when it cannot be reached, or `unknown` when it could not be checked |
+| `limit_wait_ms` | how long the run waited for limits to reset, with `--wait-for-limit` |
+| `judge` | with `--judge`: its requests, last verdict, reason and tokens |
 | `error`, `error_code`, `error_detail` | what went wrong |
 
 `--goal <objective>` adds an objective to the instructions of the run. With `--judge` a
 separate request checks the result against it before the run ends, and sends the model on
-while something is missing, at most 20 times. `--trace <dir>` writes every request to the
+while something is missing, at most 20 times. A run that ends by itself short of the goal
+exits 5 with `error_code` `goal_not_met`, says why on standard error and keeps its answer;
+`rune sessions` lists it as failed with the reason. A judge whose reply cannot be read is
+asked once more, and then the goal is `unknown`, never `met`. `--trace <dir>` writes every request to the
 provider and its response to files there, with keys removed.
 
 SIGINT, SIGTERM or SIGHUP stops a run the way its limits do: the turn is
@@ -1616,6 +1717,7 @@ not report is `null`.
 | `tool_call` | `step`, `id`, `name`, `arguments` (parsed JSON, or the raw string), `ts` |
 | `tool_result` | `step`, `id`, `ok`, `executed` (false for a refused or repeated call), `elapsed_ms`, `bytes`, `preview` (first 2 KiB), `ts` |
 | `retry` | `step`, `attempt`, `wait_ms`, `retry_at` (when the next attempt is sent), `kind` (such as `rate_limited`), `ts` |
+| `limit_wait` | `step`, `wait_ms`, `until` (when the run goes on), `ts`: the run waits for a limit to reset, as `--wait-for-limit` allows |
 | `notice` | `text`: a line about the run, such as a feature the provider refused |
 | `context_pruned` | `results` (old tool results replaced by receipts), `tokens_freed` (estimated) |
 | `compaction` | `before_tokens`, `after_tokens`, `ts` |
@@ -1650,6 +1752,7 @@ of every folder with the folder named:
 |---|---|
 | `waiting` | it asked you something; the line below says what |
 | `working` | a turn is running |
+| `waiting` | a turn waits for a limit to reset and goes on by itself; the line below says until when, and `--json` calls it `waiting_for_limit` |
 | `failed` | the last turn ended on an error; the line below says which |
 | `stopped` | the last turn was cancelled, or Rune was closed in the middle of it |
 | `done` | the last turn finished |
@@ -1663,7 +1766,33 @@ Rune is covered: a terminal, `rune ask`, `rune review` and an editor, except run
 the question. Whether a session is open is asked of the operating system, not read from
 a file, so a process that was killed never shows as working.
 
-`--json` gives each session `state`, `asks` or `reason`, `since`, `open_in`
+A session in a terminal also says it to what shows the terminal, so that a tab or a
+list of panes can name the one that waits for you:
+
+- the window title says `idle`, `working` or `waiting for you`; `terminal_title` turns
+  that off;
+- a terminal that knows the Program Status Protocol, OSC 7501 (kitty from 0.50, iTerm2,
+  tmux from 3.9 and Rex when this was written), is told idle, working, waiting for an
+  approval or for an answer, done, or failed. While a turn waits for a limit it is told
+  working, with the time it goes on, since nobody has to do anything. Rune asks when a
+  session starts and tells only a terminal that answers, which works over SSH as well.
+  tmux answers for itself and passes the state of the active pane on. No terminal on
+  Windows is known to take part, so none is asked there;
+- Windows Terminal, ConEmu, Ghostty, VS Code and iTerm2 get their progress sign, OSC 9;4:
+  running, paused while you are needed, and red after a failure;
+- in a pane of Herdr, which names itself with `HERDR_ENV`, Rune calls the program in
+  `HERDR_BIN_PATH` with idle, working or blocked, and with the command that brings the
+  session back. That command is left out when a `RUNE_*` variable is set or `rune` is not
+  found on `PATH`. A call gets 2 seconds and nothing waits for it.
+
+The title names the session; nothing else of what you or the model wrote is part of this.
+All of it is taken back when Rune ends, also by a signal or a crash, and while your editor
+or the shell has the terminal. Nothing is sent into a pipe, by `rune ask`, or with
+`--accessible`. `terminal_status = false` turns all but the title off, and `rune doctor`
+says what is used here and why.
+
+`--json` gives each session `state`, `asks` or `reason`, `since`, `until` (when a wait
+for a limit ends), `open_in`
 (`terminal`, `ask`, `review` or `editor`, null when nothing has it open), `pid`,
 `folder`, `turns`, `events`, `updated_at` and `title`.
 
@@ -1764,7 +1893,8 @@ was stopped, and for a request that broke off once the provider had said what it
 used. A record covers the requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
-does not rewrite or lock the ledger. `rune usage --json` remains a summary.
+does not rewrite or lock the ledger. `rune usage --json` remains a summary: `by_helper`,
+`by_model`, and `by_provider` with the models of each.
 
 `rune session fork <last|id> --at <seq>` creates an independent saved branch
 through the selected event, inclusive. Use sequence positions from `session
@@ -1789,7 +1919,20 @@ active objective. `/goal` shows it without changing the log. The exact objective
 restored on resume and included in subsequent model instructions, independently
 of conversation compaction. Ordinary prompts create no objective; `/new` starts
 a session without one, with the instruction files, skills and agent profile as they
-are then. Use `/goal --budget <positive tokens> <objective>` to
+are then. Setting an objective starts nothing by itself: the next message does.
+
+`/goal --judge <objective>` makes Rune keep working until the objective is met. When a
+turn is about to end, a separate request compares what was done with the objective, and
+the model is sent on with what is missing. That happens at most 20 times in one turn, and
+ends earlier when the same thing is missing three times in a row or the work is blocked.
+`/goal --judge` alone does it for the objective already set, and `/goal` shows
+`judge: on`. It is off again once the session was closed or an objective is set without
+`--judge`. A token budget goes before or after it: `/goal --budget 200000 --judge make
+the tests pass`. A turn that ends by itself short of the objective says so with the
+reason, as in "the goal is not met: ...". `rune ask --goal <objective> --judge` does the
+same for one run.
+
+Use `/goal --budget <positive tokens> <objective>` to
 set an explicit input plus output token budget. `/goal` also shows accounted
 usage and remaining tokens. Each conversation request, retry, delegated child
 request, and compaction summary charges the budget before another request can
@@ -1833,7 +1976,9 @@ When Rune asks before an action, it shows the whole of it and these keys:
 
 `a` and `p` are there only when the answer can be remembered. A command that
 changes things beyond undoing, such as a deletion or a push, cannot be
-and runs only after `y` and then Enter, so a held key never runs it. Up and Down select an
+and runs only after `y` and then Enter, so a held key never runs it. The folder is shown
+when it is not the project. A character that would be invisible is shown by its number, as
+in `<1b>`, and text that only looks like one as `<3c>1b>`. Up and Down select an
 answer and Enter gives it; Enter alone does nothing. Keys typed before the question
 appears and in its first 300 ms are ignored.
 
@@ -1848,7 +1993,8 @@ known is never counted as free: the status row and `/cost` say `cost unknown`, o
 `at least` when only a part of it is known, and the request is priced as soon as
 the catalog arrives. In JSON the amount is left out and `unpriced_requests` counts
 them. What a ChatGPT plan covers is said to be covered, and `plan_requests` counts it.
-`/budget <dollars>` sets a
+`/cost` counts turns and requests apart: a turn makes a request for each of its steps, and
+helpers make their own. `/budget <dollars>` sets a
 spend limit for the session, and `session_spend_cents` in `[limits]` sets one
 for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
@@ -1888,8 +2034,11 @@ the restarted command would run without it, nor in accessible mode. The token is
 sent, and commands, hooks, servers and your editor do not get it.
 
 Interactive resume replays the saved exchanges above the composer before you
-type. The footer and `/status` distinguish `provider-reported` counts from
-estimates. Fresh sessions and responses without complete token usage use a
+type, with the rows they had while they ran: each call with its outcome, the lines an
+edit, a patch or a new file changed, and the short notes of Rune. The status row shows how
+full the context window is, as `ctx 12%`, or the tokens used where the window is not
+known. `/context` and `/status` say how that is known: `/status` tells
+`provider-reported` counts from estimates. Fresh sessions and responses without complete token usage use a
 `request bytes` estimate that includes instructions and tool schemas. On resume,
 the initial estimate is labelled `saved usage` or `history bytes` until the next
 request. Prompts are remembered and recallable with
@@ -1932,6 +2081,12 @@ be the request's size is not used to decide this. `rune ask` counts the summary
 requests in its reported usage and cost.
 A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
+
+Your own messages are kept beside the summary, word for word, in up to 16 KiB, or less
+with a small window. The first and the newest are kept whole, so a long specification you
+began with stays in force; of the others the newest go first, and a line says how many were
+left out. A message that does not fit keeps its beginning and its end, and the model is told
+where to read the rest.
 
 `/btw <question>` asks something about the conversation without adding to it, such as
 what a function above does while the agent works on another. It is one request: the
@@ -2005,8 +2160,29 @@ does not help. The session says so, with the time the limit resets if the provid
 one. With another provider connected it opens the model list on that one's models, and
 after you pick one it asks whether to send the same request there; the conversation goes
 along. Enter on an empty prompt tries the provider in use again. A rate limit that
-passes soon is waited out as before; one of more than 15 minutes counts as such a limit
-when there is another provider to go to. `rune ask` has nobody to ask, so it fails and
+passes soon is waited out as before; one of more than 15 minutes counts as such a limit,
+in an editor only when there is another provider to go to.
+
+When the provider said when the limit resets, waiting for it is a choice as well: the row
+`go on at 06:34` above the models, or a question when no other provider is connected, with
+the day when that is not today. Rune then waits, with the time left above the prompt, and
+sends the same request again; nothing that ran before is run again. You can go on typing,
+Enter sends a correction along when the turn goes on, and Escape stops waiting. The time
+is rounded up to the minute. A computer that sleeps past it goes on when it wakes. If the
+limit is still in force then, Rune asks again after 1, 2, 4, 8 and 15 minutes and then
+gives up; another limit later is asked about anew. If Rune ends while it waits, resuming
+the session offers to continue the turn. Without a time from the provider nothing is
+offered: a ChatGPT plan, for one, does not give one that may be relied on.
+
+`rune ask --wait-for-limit <duration>`, such as `90m` or `8h`, does the same with nobody
+there, also with `--background`, and so does `rune review`. It is off by default. The
+duration is for all limits of the run together, and a wait that would not fit in what is
+left of it, or of `--timeout`, is not begun: the run fails at once and says until when it
+would have been. `rune sessions` shows such a run as `waiting until 06:34`,
+`limit_wait_ms` in the `--json` result says how long it waited, and `--continue-turn`
+goes on with one that was ended meanwhile.
+
+Without that flag `rune ask` has nobody to ask, so it fails and
 its hint has the command that goes on elsewhere, such as
 `rune ask --resume <id> --provider <name> --model <id> "go on"`. An editor session says
 the same in the conversation; choose the model in the editor's list. In JSON the
@@ -2046,8 +2222,8 @@ Updates replace the previous plan, and an empty array clears it. Changed
 snapshots emit versioned status events, including `plan_updated` records in
 `rune ask --jsonl`; identical retries retain the version and emit no update.
 Plans are bounded to 64 steps, 1024 bytes per description, and 4096 bytes per
-explanation. Plan state stays in memory across live turns and compaction,
-changes no workspace files, and resets for a new or reopened conversation.
+explanation. A plan lasts across turns, compaction and reopening the session, changes
+no workspace files, and starts empty in a new conversation.
 
 Models can call `syntax_diagnostics` with `{"path": "fixtures/example.rs"}`
 to check one Rust file using local `rustfmt` on PATH. Results include syntax
@@ -2306,13 +2482,15 @@ described nowhere else here:
 | `provider_order` | a list | upstream providers to prefer behind OpenRouter and Vercel AI Gateway, in order |
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
 | `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |
+| `child_model`, `child_effort` | the session's | the model and effort of [subagents](#children-on-another-model); `provider::model` names one of another provider |
 | `checkpoints` | `true`, `false` | record the project at each turn of a session, so that `/undo` covers commands too |
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
 | `session_titles` | `true`, `false` | name a session after its first prompt |
 | `banner` | `true`, `false` | open a session with the version and a tip |
-| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed`, `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
+| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed` (shown as `no sandbox`), `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
+| `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |
 | `reasoning` | `collapsed`, `tail`, `full` | how the model's reasoning is shown |
 | `collapse_tool_calls` | `true`, `false` | show a group of tool calls as one line |
@@ -2405,7 +2583,9 @@ it every tool is offered. An unknown key is reported and ignored. `rune --agent
 such as `--model` still wins over the profile's value. In a session, `/agent`
 lists the profiles and `/agent <name>` switches to one: the model, effort and
 permission mode change as their own commands would change them, the advertised
-tools narrow to the list, and the model is told of the switch in an update. The
+tools narrow to the list, and the model is told of the switch in an update. A `model`
+of another provider, `provider::model`, is for subagents: a session is started with such
+a profile only on that provider. The
 body goes after the instructions the session opened with, so choosing a profile
 leaves the cached front of the prompt as it was. A project profile cannot ask
 for `full-access` unless you approved it with `rune projects approve`, and in an approved
@@ -2435,6 +2615,53 @@ on. A child stopped by a limit or a failure returns what it has said so far and
 the calls it made, with the reason. Child messages and nested delegation are
 unavailable. The terminal, `rune ask` and editor sessions can start children; the
 SDK, the C library and the browser build do not offer the tool.
+
+#### Children on another model
+
+A child runs on the session's model until you choose another. An expensive model then
+need not read files itself:
+
+```toml
+child_model = "deepseek::deepseek-flash"    # or "deepseek-flash", on deepseek itself
+child_effort = "low"                        # optional
+```
+
+`RUNE_CHILD_MODEL` and `RUNE_CHILD_EFFORT`, or `--child-model` and `--child-effort`,
+do the same for one run. `provider::model` is how an editor's list of models writes it as
+well. The most specific choice wins: `model` and `effort` in the call, then those of the
+[agent profile](#agent-profiles), then these settings, then the session's own. An effort
+the model does not take becomes the nearest one it does.
+
+Setting it starts no child by itself. The agent is told in its tools which model children
+run on, that finding and reading are worth handing over, and that edits, short reads and
+judgment are not. Without the setting requests are what they were. A child costs
+requests of its own, and the agent waits for it. Measured on twelve tasks of about 60,000
+input tokens each (Sonnet 5.6 with readers on Haiku 5.5, two runs of each): with the setting
+alone no child was started; told in `AGENTS.md` to hand all reading over, the agent did, solved
+as many tasks within one, cost about the same (6% more, give or take 10) and took two and a half
+times as long. So expect a saving only where there is far more to read than that.
+
+- **The other provider's own.** The requests of a child there have that provider's key,
+  address, format, headers and `data_policy`, and keep to its window, prices, timeout and
+  prompt cache. `RUNE_CONTEXT_WINDOW`, `RUNE_MAX_OUTPUT_TOKENS` and fast mode are meant for
+  the session's model and do not reach it. What the child reads goes to that provider.
+- **Connected first.** The provider has to be connected with `rune connect`, or be a preset
+  whose key is exported. If it is not, Rune says so at the start. A child that cannot run
+  there, because of that, an unknown model or offline mode, is not started and sends
+  nothing: the agent is told why, and how to run it on the session's model instead. Rune
+  never does that by itself, since it costs more than you chose. A model Rune does not know
+  there is first looked up in that provider's list.
+- **Your choice alone.** `.rune.toml` cannot set it, and a profile of the project cannot name
+  another provider. A call that names a provider you have not chosen for the session or for
+  children asks you, in `auto` mode too; `rune ask` refuses it. A rule for `subagent` with
+  `match = "deepseek::*"` allows it, and so does `full-access`.
+- **Shown.** The list of children, their lines and the result name the model and provider.
+  `/cost` has a row such as `deepseek-flash on deepseek`, `rune usage` names the provider when
+  there is more than one, and `rune ask --json` has `subagent_usage`. A spending limit counts
+  the session and its children together.
+
+A child that is continued stays on the model and provider it started with, whatever is
+set by then. Background children and children that change files work the same way there.
 
 #### Children that change files
 
@@ -2486,7 +2713,8 @@ project changed since is taken over, a file both sides changed stays as the chil
 it, and the project's version of that file is put under `.git/rune-project/` in the
 copy for the child to work in. Its changes then come back like any others. The last
 eight children are kept, for as long as the process runs and the session is open.
-When the session moves to another provider they go along, on the model it moved to.
+When the session moves to another provider they go along, on the model it moved to; one
+that ran on a provider of its own stays there.
 
 #### Children in the background
 
@@ -2519,13 +2747,15 @@ instructions and a tool ceiling; they cannot configure executable hooks or polic
 
 An agent profile works as a role under the same name. Its body is the role's
 instructions, its `tools` list the ceiling (absent keeps every inherited tool),
-and its `model` and `effort` apply when the call names none; a child stays
+and its `model` and `effort` apply when the call names none; in a profile of your own the
+model may be one of [another provider](#children-on-another-model). A child stays
 read-only whatever its permission mode says. When `reviewer.md` and
 `reviewer.json` both exist, the profile is used and a notice names both files.
 
 While children run, the status row shows `N agents` and Ctrl-X (the rebindable
 `agents` key) opens a list of the turn's children with each one's name, state,
-elapsed time, tokens and task. Enter shows the chosen child's transcript, kept
+elapsed time, tokens, model when that is not the session's, and task. Enter shows the
+chosen child's transcript, kept
 current while it works; `k` stops that child alone, and the parent hears that
 it was stopped; `s` sends it one line of steering, read at its next step. An
 approval a child raises names it in the prompt. Accessible output has no chip
@@ -2697,7 +2927,8 @@ only lines those shells split as Rune does, so one with `$`, a parenthesis or a 
 after a backslash asks. A file edit still asks, in every mode but
 `full-access`, where the file is one a program later runs on its own: anything
 under `.git/`, `.github/workflows/`, `.husky/`, `.vscode/` or `.idea/`,
-`.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, and other coding agents'
+`.gitlab-ci.yml`, `.envrc`, `.mcp.json`, `.rune.toml`, what a shell or a login starts
+(`.zshrc`, `.bashrc`, `.gitconfig`, a PowerShell profile and so on), and other coding agents'
 settings folders, at the workspace root or below it. In `auto` mode the
 [safety reviewer](#safety-review) sees what would be written and may clear it; a rule such as `allow write_file
 ".github/workflows/*"` answers it for good. A user rule with
@@ -2734,6 +2965,28 @@ before Rune recorded its tools and profiles needs one more approval, which they 
 `rune projects reject` refuses the project and takes back everything an approval gave it;
 `rune projects reset` does the same and forgets the decision. A session that is open keeps
 what it started with. Approvals are kept in your state directory, so a clone carries none.
+
+### Programs a repository names
+
+Git starts programs that its settings name, for commands that only read as well: a file
+monitor, another diff program, a text converter, a filter, a signature check, a hook that
+runs when the index is refreshed. Settings in the repository itself come along with a
+folder that was unpacked, copied or shared. A clone brings none for itself, but a git
+directory can lie among its files.
+
+- Without a sandbox, no built-in rule covers a git command that would start such a program.
+  In `auto` mode it goes to the safety reviewer, which is told the setting and its value. It
+  counts wherever the command runs: after `cd`, in another folder of the project, and with
+  submodules. A rule you wrote yourself still allows it.
+- `rune review`, the `git_diff` tool and the other git commands of Rune itself start none of
+  them. A file that only such a filter can read shows up as it is on disk.
+- Your own settings (`~/.gitconfig`) and those of the machine count as yours. So do
+  `core.fsmonitor = true`, which is part of git, and the filters `git lfs install --local`
+  writes. A program for the network, such as `core.sshCommand`, counts only for a command that
+  uses it: `git ls-remote`, or any that looks at files in a partial clone.
+
+`rune permissions --explain shell:'git status'` says whether the repository you are in has
+one. Rune reads these settings and never writes them.
 
 ### Private files
 
@@ -2822,7 +3075,8 @@ and refuses instead.
 
 These run without a review, unless a rule you or the project wrote asks about
 them: loading a skill Rune discovered, stopping a command the session started,
-starting a subagent (each of its own actions is decided like any other), and
+starting a subagent (each of its own actions is decided like any other) unless the call
+names a provider [you did not choose](#children-on-another-model), and
 fetching an address exactly as you wrote it in your message. So do the commands below.
 
 #### What runs without a review
@@ -3006,7 +3260,10 @@ with the file it is defined in.
 An editor that speaks it sees the session's plan as it changes, the custom
 commands a prompt can start with (`/name`), the change an edit, write or patch
 would make in each permission request, and the modes `ask`, `auto`,
-`full_access` and `plan`; in `plan` only reads and plan updates run. A mode chosen while
+`full_access` and `plan`; in `plan` only reads and plan updates run. The mode is one of the
+session's options as well, beside the model and the effort, for clients that show options.
+A tool call names every file it is about, and an edit, write or patch shows its change. A
+file or folder the user mentions (`resource_link`) reaches the model as its address. A mode chosen while
 a turn runs holds from its next call, for its subagents too, and one that allows less
 forgets what was allowed for the session, as `/permissions` does in the terminal.
 
@@ -3015,8 +3272,11 @@ settings of that folder and the flags `rune acp` was started with, the tools,
 skills, subagents and MCP servers beside those the editor brings (one the editor brings
 replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
-lists the sessions of every way of running Rune there. The one tool missing is
-`ask_user_question`, because the protocol has no question to the user. In `auto` mode
+lists the sessions of every way of running Rune there. `session/delete` removes one, with
+the children its turns started; a session another process has open stays. A client that says
+it can show a form (`elicitation.form`) is asked what the model wants to know with
+`ask_user_question`, and waited for as for an approval; any other client's model is not
+offered that tool. In `auto` mode
 a call no rule decides is settled as in the terminal, and a permission request says
 what the reviewer held it for. Where the folder has a git repository and `checkpoints`
 is on, a prompt of `/undo` or `/redo`, with the same words after it, works between
@@ -3025,9 +3285,11 @@ in the terminal; `notification` hooks run when a request waits for approval and 
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`. So
 does one the provider refuses on policy grounds, after a message that says so and names
 the category if the provider did.
-Notices during a turn arrive as `agent_thought_chunk`, apart from the answer. What the
-session has to say when it opens, such as project rules that are not approved,
-arrives as a first message. Sessions of one connection run their turns at the same
+A client that knows notices (`session.notices`) gets what is no part of the answer as
+`notice` updates. For any other, notices during a turn arrive as `agent_thought_chunk`,
+and what the session has to say when it opens, such as project rules that are not
+approved, as a first message. The first prompt names the session, which the client is
+told with `session_info_update`. Sessions of one connection run their turns at the same
 time; prompts of one session wait for each other.
 
 The `model` option lists the models of every connected provider as they were last
@@ -3040,16 +3302,17 @@ your configuration.
 Started before any provider is connected, `rune acp` still answers: the
 handshake offers a login that an editor runs in a terminal (`rune acp
 --login`, which chooses a provider, saves its key and exits), and session
-requests are refused as needing authentication until then, so the editor can
-offer the login and reconnect.
+requests are refused as needing authentication until then. The first session request
+after the login is served on the same connection, so the editor can go on or reconnect.
 
-### Zed
+### T3 Code, Paseo and Zed
 
-Add Rune to Zed's `settings.json`:
+The [page on apps and editors](https://rune.heyaadi.com/docs/apps.html) has the steps for each
+and what they show. For Zed, add Rune to `settings.json`:
 
 ```json
 "agent_servers": {
-  "Rune": { "command": "rune", "args": ["acp"] }
+  "Rune": { "type": "custom", "command": "rune", "args": ["acp"] }
 }
 ```
 
@@ -3220,7 +3483,8 @@ ACP clients must send an `initialize` request with an integer `protocolVersion`.
 Rune supports version 1 and returns `protocolVersion: 1`, its `agentInfo`,
 `agentCapabilities`, and an `authMethods` list, which is empty once a provider is
 connected. It advertises session
-loading, listing, resuming, and closing; text and embedded context prompts;
+loading, listing, resuming, closing and deleting, and additional directories; text,
+linked and embedded context prompts;
 and MCP servers over stdio, HTTP and SSE. Image support follows the configured dialect's image
 capability. Chat Completions, Responses, Anthropic, and Gemini accept inline
 image blocks with `data` containing standard base64 and `mimeType` set to
@@ -3240,16 +3504,14 @@ Omitted client capabilities are treated as unsupported; Rune uses its own
 filesystem and shell tools.
 
 Following [ACP version negotiation](https://agentclientprotocol.com/protocol/v1/initialization),
-an unsupported client version still receives Rune's version 1 result. Session
-methods remain blocked until an `initialize` request explicitly selects version
-1. A client that supports it can retry with version 1; otherwise it should close
-the connection. Before compatibility is established, all implemented `session/*`
-requests return JSON-RPC `-32600` with `data.code: "not_initialized"` and
-`data.protocolVersion: 1`; session notifications are ignored and logged.
-Missing or malformed versions return `-32602` naming `protocolVersion`.
-An `initialize` notification cannot initialize the connection. After successful
-initialization, further initialization requests return `-32600` with
-`data.code: "already_initialized"`, leaving the established connection usable.
+a client that names another version, usually a later one, is answered with version 1 and
+the connection goes on with it. A client that cannot use version 1 should close the
+connection. Before `initialize`, all implemented `session/*` requests return JSON-RPC
+`-32600` with `data.code: "not_initialized"` and `data.protocolVersion: 1`; session
+notifications are ignored and logged. Missing or malformed versions return `-32602`
+naming `protocolVersion`. An `initialize` notification cannot initialize the connection.
+Further initialization requests return `-32600` with `data.code: "already_initialized"`,
+leaving the established connection usable.
 
 ACP session creation, loading, and resuming connect the client's requested
 `mcpServers`: a stdio server by its absolute `command`, `args`, and `env`
@@ -3261,11 +3523,22 @@ Connections belong to that session; clients supply them again when loading or
 resuming. Startup failures fail the request, and startup and calls use the
 configured MCP timeouts.
 
-ACP permission requests wait up to `acp_permission_timeout_ms` in `[limits]`
-(120000 ms by default). An unanswered request ends its prompt with a `timeout`
-error and leaves the tool unexecuted. The connection remains usable for later
-prompts, and late approval replies are ignored. Zero expires immediately;
-`off` still applies the limits system's hard ceiling of 67108864 ms.
+The answer to `session/prompt` has a `usage` with the tokens of that turn:
+`totalTokens`, `inputTokens`, `outputTokens`, and where the provider counts them
+`cachedReadTokens`, `cachedWriteTokens` and `thoughtTokens`, which are parts of the
+others. Subagents, summaries, the reviewer and image descriptions are in it, as in
+`rune usage`. A turn in which a provider did not say what a request used has none,
+because the rest would pass for the whole. A `usage_update` at the end of each turn, one
+that was stopped or failed too, has the filling of the context window and, while all of
+it is known, what the session has cost.
+
+A permission request waits for the person as long as the connection lives and the turn is
+not cancelled; `rune sessions` lists the session as waiting, with its question. When the
+connection closes, the call does not run and the turn counts as stopped. A client that
+takes the request away answers it with the outcome `cancelled`, which stops the turn.
+`acp_permission_timeout_ms` in `[limits]` sets a deadline: a request unanswered by then is
+refused, the model is told and goes on, and the client gets `$/cancel_request` for it. A
+later answer is ignored. Zero refuses at once.
 
 A Node binding lives in [`bindings/node`](bindings/node).
 
@@ -3292,7 +3565,8 @@ defend against, what they do not, and how to report a problem.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request:
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what helps.
+Before opening a pull request:
 
 ```sh
 cargo xtask check      # format, lint, and test
@@ -3324,6 +3598,31 @@ at most 64 tokens back. The task first states the most they can cost together, f
 the published prices, refuses to start above five cents, and sends nothing without
 `--yes`; `--only <provider>` narrows it. It exits 1 when a vendor refuses. It does not
 run in CI and never prints a key.
+
+The README and the site describe this tree, and people who read them install the latest
+release. `python3 scripts/front_page.py --latest` installs that release into a temporary
+folder and lists what the pages name and it does not do; CI runs it on every push. While
+there is any, both carry a line that says so (`--next VERSION` puts it in), and the
+documentation pages say that they are of the development version.
+
+To make a release:
+
+1. Raise the version where `git grep -F` finds the old one: `crates/rune/src/version.rs`,
+   `Cargo.toml`, the packages in `bindings` and `packaging/wasm`, and `rune.h`. Then
+   `cargo xtask web`.
+2. In CHANGELOG.md, put the version in place of `Unreleased` and leave a new, empty
+   `Unreleased` above it. Under the version, before its first `###`, stands what is new
+   in at most ten lines. The text of the release begins with them.
+3. `python3 scripts/front_page.py --release VERSION` takes the line out and lets the
+   examples of the GitHub action name this release; `cargo xtask site` writes the pages.
+4. `scripts/preflight.sh`, merge, and start the `release` workflow. It stops before it
+   builds when step 2 or 3 is missing. It leaves a draft with the archives, their
+   checksums and `package-manifests.tar.gz`: the files for Scoop, winget, npm and the
+   editors' agent list, for whoever hands them in.
+5. Read the draft and publish it. The Homebrew tap gets its pull request by itself.
+6. Measure the published archives with `bench/nomodel.py --archive` and write the README's
+   table with `scripts/readme-numbers.py`. `scripts/record-first-fix.py` records the
+   session of `examples/first-fix` with the released binary.
 
 `budget` reports raw process latency for `--version` and `--help`, including
 minimum-of-31, median and p95 (nearest rank, the 30th sorted sample). Each run

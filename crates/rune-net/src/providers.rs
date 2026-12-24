@@ -372,7 +372,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
     KnownProvider {
         name: "ollama",
-        summary: "Ollama running on this machine",
+        summary: "models on this machine, with Ollama",
         base_url: Some("http://127.0.0.1:11434/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
@@ -385,7 +385,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
     KnownProvider {
         name: "lmstudio",
-        summary: "LM Studio running on this machine",
+        summary: "models on this machine, with LM Studio",
         base_url: Some("http://127.0.0.1:1234/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
@@ -398,8 +398,47 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
     },
     KnownProvider {
         name: "llamacpp",
-        summary: "llama.cpp (llama-server) running on this machine",
+        summary: "models on this machine, with llama.cpp (llama-server)",
         base_url: Some("http://127.0.0.1:8080/v1"),
+        key_variable: None,
+        credential: CredentialKind::AnonymousLoopback,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: None,
+        models_dev_key: None,
+        group: ProviderGroup::Local,
+    },
+    KnownProvider {
+        name: "vllm",
+        summary: "models on this machine, with vLLM",
+        base_url: Some("http://127.0.0.1:8000/v1"),
+        key_variable: None,
+        credential: CredentialKind::AnonymousLoopback,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: None,
+        models_dev_key: None,
+        group: ProviderGroup::Local,
+    },
+    KnownProvider {
+        name: "sglang",
+        summary: "models on this machine, with SGLang",
+        base_url: Some("http://127.0.0.1:30000/v1"),
+        key_variable: None,
+        credential: CredentialKind::AnonymousLoopback,
+        implemented: true,
+        required_headers: &[],
+        review_model: None,
+        default_model: None,
+        models_dev_key: None,
+        group: ProviderGroup::Local,
+    },
+    KnownProvider {
+        name: "jan",
+        summary: "models on this machine, with Jan",
+        base_url: Some("http://127.0.0.1:1337/v1"),
         key_variable: None,
         credential: CredentialKind::AnonymousLoopback,
         implemented: true,
@@ -446,6 +485,21 @@ pub fn lookup(name: &str) -> Option<&'static KnownProvider> {
     KNOWN_PROVIDERS
         .iter()
         .find(|entry| entry.name == wanted || aliases(entry.name).contains(&wanted.as_str()))
+}
+
+/// Returns the provider that issues keys of a kind
+/// [`rune_core::secrets::token_kind`] names, where only one does.
+#[must_use]
+pub fn issuer(kind: &str) -> Option<&'static KnownProvider> {
+    lookup(match kind {
+        "Anthropic key" => "anthropic",
+        "OpenAI key" => "openai",
+        "OpenRouter key" => "openrouter",
+        "Google API key" => "gemini",
+        "Groq key" => "groq",
+        "xAI key" => "xai",
+        _ => return None,
+    })
 }
 
 /// Returns the other names a provider answers to.
@@ -500,7 +554,7 @@ pub fn similar(name: &str) -> Vec<&'static str> {
                 .map(|distance| (distance, entry.name))
         })
         .collect();
-    found.sort_by_key(|(distance, _)| *distance);
+    rune_core::sort::by_key(&mut found, |(distance, _)| *distance);
     found.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
@@ -508,6 +562,43 @@ pub fn similar(name: &str) -> Vec<&'static str> {
 #[must_use]
 pub fn base_url(name: &str) -> Option<&'static str> {
     lookup(name).and_then(|entry| entry.base_url)
+}
+
+/// The address Ollama was told to serve at, in the variable it reads itself, as
+/// an address of this machine: `OLLAMA_HOST` may name a port alone, or every
+/// address of the machine. Absent for another machine, which nobody chose here.
+#[must_use]
+pub fn ollama_address(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('/');
+    let (scheme, rest) = host.split_once("://").unwrap_or(("http", host));
+    let usual = |scheme: &str| match scheme {
+        "https" => 443,
+        // With a scheme and no port it is that of the scheme.
+        "http" if host.contains("://") => 80,
+        _ => 11434,
+    };
+    let (name, port) = match rest.rsplit_once(':') {
+        Some((name, port)) if !port.contains(']') => (name, port.parse::<u16>().ok()?),
+        _ => (rest, usual(scheme)),
+    };
+    let name = match name.trim_matches(['[', ']']) {
+        "" | "0.0.0.0" | "::" | "localhost" | "127.0.0.1" => "127.0.0.1",
+        "::1" => "[::1]",
+        _ => return None,
+    };
+    (scheme == "http").then(|| format!("http://{name}:{port}/v1"))
+}
+
+/// Whether an address is that of a vendor or a gateway in the table, and not of
+/// a server somebody set up themselves.
+#[must_use]
+pub fn is_hosted(url: &str) -> bool {
+    let host = crate::compat::host_from_url(url);
+    KNOWN_PROVIDERS
+        .iter()
+        .filter(|entry| entry.group != ProviderGroup::Local)
+        .filter_map(|entry| entry.base_url)
+        .any(|known| crate::compat::host_from_url(known) == host)
 }
 
 /// Returns the variable a credential for a provider is read from.
@@ -894,6 +985,9 @@ mod tests {
         );
         expect("lmstudio", "http://127.0.0.1:1234/v1", None);
         expect("llamacpp", "http://127.0.0.1:8080/v1", None);
+        expect("vllm", "http://127.0.0.1:8000/v1", None);
+        expect("sglang", "http://127.0.0.1:30000/v1", None);
+        expect("jan", "http://127.0.0.1:1337/v1", None);
         assert_eq!(
             crate::auth::default_variables("zai"),
             &["ZAI_API_KEY", "ZHIPU_API_KEY"]
@@ -954,9 +1048,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_service_of_the_table_is_hosted() {
+        for url in [
+            "https://api.openai.com/v1",
+            "https://eu.api.openai.com/v1",
+            "https://OPENROUTER.ai/api/v1/",
+            "https://api.deepseek.com/beta",
+        ] {
+            assert!(is_hosted(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:1234/v1",
+            "https://models.example.test/v1",
+            "http://127.0.0.1:8080/api.openai.com",
+        ] {
+            assert!(!is_hosted(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn ollama_is_found_where_it_was_told_to_serve() {
+        for (host, address) in [
+            ("0.0.0.0", Some("http://127.0.0.1:11434/v1")),
+            ("0.0.0.0:5000", Some("http://127.0.0.1:5000/v1")),
+            (":5000", Some("http://127.0.0.1:5000/v1")),
+            ("127.0.0.1", Some("http://127.0.0.1:11434/v1")),
+            ("localhost:11500", Some("http://127.0.0.1:11500/v1")),
+            ("http://localhost:11500/", Some("http://127.0.0.1:11500/v1")),
+            ("http://localhost", Some("http://127.0.0.1:80/v1")),
+            ("[::1]:5000", Some("http://[::1]:5000/v1")),
+            ("[::]:5000", Some("http://127.0.0.1:5000/v1")),
+            // Somebody else's machine, or nothing that can be used.
+            ("192.168.1.20:11434", None),
+            ("models.example.test", None),
+            ("https://localhost:11434", None),
+            ("localhost:port", None),
+        ] {
+            assert_eq!(ollama_address(host).as_deref(), address, "{host}");
+        }
+    }
+
+    #[test]
     fn choices_are_grouped_and_numbered() {
         let rendered = render_choices();
-        assert_eq!(KNOWN_PROVIDERS.len(), 19);
+        assert_eq!(KNOWN_PROVIDERS.len(), 22);
         let lines: Vec<&str> = rendered.lines().collect();
         let headings = [
             "Direct from the model vendor",
@@ -990,7 +1126,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("\n 17. ollama       Ollama running"),
+            rendered.contains("\n 17. ollama       models on this machine"),
             "{rendered}"
         );
         assert!(rendered.contains("\n 19. llamacpp "), "{rendered}");

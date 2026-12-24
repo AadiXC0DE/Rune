@@ -6,13 +6,14 @@
 //! handshake offers a login that runs in a terminal (`rune acp --login`, which
 //! connects a provider and exits) when the client can run one, and every
 //! session request is refused as needing authentication, so the client knows
-//! to offer that login and reconnect.
+//! to offer that login. The first session request after it is served: some
+//! clients connect again then, and others go on with the connection they have.
 
 use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 
-use crate::jsonrpc::{FrameError, Message, Reader, Response, RpcError, Writer};
+use crate::jsonrpc::{FrameError, Message, Reader, Request, Response, RpcError, Writer};
 
 /// The protocol's error code for a request that needs authentication first.
 pub const AUTH_REQUIRED: i64 = -32000;
@@ -23,7 +24,19 @@ pub const LOGIN_METHOD: &str = "rune-connect";
 /// The argument the client appends to its launch command for the login.
 pub const LOGIN_FLAG: &str = "--login";
 
-/// Answers the protocol until the client closes the connection.
+/// A connection that can be served now, with what was said on it so far.
+#[derive(Debug)]
+pub struct Connected<T> {
+    /// What `connected` returned.
+    pub with: T,
+    /// The parameters of the client's `initialize`.
+    pub handshake: Value,
+    /// The request that waits for an answer.
+    pub request: Request,
+}
+
+/// Answers the protocol until the client closes the connection, or asks for a
+/// session once `connected` returns something: the user has signed in meanwhile.
 ///
 /// `reason` says why no provider is usable; it goes in each refusal so the
 /// client can show it.
@@ -31,18 +44,20 @@ pub const LOGIN_FLAG: &str = "--login";
 /// # Errors
 ///
 /// Returns an error when writing to the client fails.
-pub fn serve<R: BufRead, W: Write>(
+pub fn serve<R: BufRead, W: Write, T>(
     input: R,
     output: W,
     reason: &str,
-) -> rune_core::error::Result<()> {
+    connected: impl Fn() -> Option<T>,
+) -> rune_core::error::Result<Option<Connected<T>>> {
     let mut reader = Reader::new(input);
     let mut writer = Writer::new(output);
+    let mut greeted = None;
     loop {
         let message = match reader.read_message() {
             Ok(Some(message)) => message,
-            Ok(None) => return Ok(()),
-            Err(FrameError::Io(_)) => return Ok(()),
+            Ok(None) => return Ok(None),
+            Err(FrameError::Io(_)) => return Ok(None),
             Err(error) => {
                 let response = Response::failed(None, error.to_rpc_error());
                 writer.write_message(&Message::Response(response))?;
@@ -54,8 +69,21 @@ pub fn serve<R: BufRead, W: Write>(
             continue;
         };
         let response = match request.method.as_str() {
-            "initialize" => Response::ok(request.id, handshake(&request.params)),
+            "initialize" => {
+                let answer = handshake(&request.params);
+                greeted = Some(request.params);
+                Response::ok(request.id, answer)
+            }
             method if method.starts_with("session/") || method == "authenticate" => {
+                if let Some(handshake) = &greeted
+                    && let Some(with) = connected()
+                {
+                    return Ok(Some(Connected {
+                        with,
+                        handshake: handshake.clone(),
+                        request,
+                    }));
+                }
                 Response::failed(Some(request.id), refusal(reason))
             }
             method => Response::failed(Some(request.id), RpcError::method_not_found(method)),
@@ -87,19 +115,9 @@ fn handshake(params: &Value) -> Value {
     } else {
         json!([])
     };
-    json!({
-        "protocolVersion": crate::server::PROTOCOL_VERSION,
-        "agentCapabilities": {
-            "loadSession": false,
-            "promptCapabilities": { "image": false, "audio": false, "embeddedContext": false },
-        },
-        "agentInfo": {
-            "name": "rune",
-            "version": env!("CARGO_PKG_VERSION"),
-            "title": "Rune",
-        },
-        "authMethods": methods,
-    })
+    // The same as with a provider, since the connection may be served later. All
+    // of them take images.
+    crate::server::welcome(true, &methods)
 }
 
 /// The refusal sent for every session request.
@@ -121,7 +139,13 @@ mod tests {
             input.push('\n');
         }
         let mut output = Vec::new();
-        serve(input.as_bytes(), &mut output, "no provider is connected").expect("served");
+        serve(
+            input.as_bytes(),
+            &mut output,
+            "no provider is connected",
+            || None::<()>,
+        )
+        .expect("served");
         String::from_utf8(output)
             .expect("utf-8")
             .lines()

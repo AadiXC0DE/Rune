@@ -8,7 +8,7 @@ mod support;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
 use support::conpty::ConPty;
@@ -334,7 +334,7 @@ fn an_approval_can_be_answered() {
     expect_screen(&mut console, "permission required");
     expect_screen(&mut console, "echo APPROVAL_RAN");
     expect_screen(&mut console, "y  run once");
-    // Keys in the first moments of a question are ignored.
+    // Keys in the first moments of a question do not answer it.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(fixture.provider.request_count(), 1, "ran before approval");
     console.write(b"y").expect("approve");
@@ -346,6 +346,53 @@ fn an_approval_can_be_answered() {
         "the command's output did not reach the model: {}",
         requests[1].body
     );
+}
+
+/// Somebody who writes the next message while a command asks for approval has
+/// letters like `a` and `y` in it, and pauses between words.
+#[test]
+fn a_message_being_typed_approves_nothing() {
+    let fixture = Fixture::new(vec![
+        Turn {
+            delay_ms: 1_500,
+            ..Turn::call(
+                "shell-1",
+                "shell",
+                r#"{"action":"run","command":"echo APPROVAL_RAN"}"#,
+            )
+        },
+        Turn::text("APPROVAL_DONE"),
+    ]);
+    let mut console = fixture.spawn(
+        &["--permission-mode", "ask", "--allow-unsandboxed"],
+        100,
+        30,
+    );
+    expect_screen(&mut console, "session ");
+    submit(&mut console, "run it");
+    let message = "also any other package may be fine, say why and pray";
+    let type_on = |console: &mut ConPty, text: &str| {
+        for letter in text.chars() {
+            console.write(letter.to_string().as_bytes()).expect("key");
+            std::thread::sleep(Duration::from_millis(70));
+            if letter == ',' {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    };
+    type_on(&mut console, message);
+    expect_screen(&mut console, "y  run once");
+    // A longer pause, and then on again: the first letter would answer.
+    std::thread::sleep(Duration::from_millis(1_500));
+    type_on(&mut console, " and always");
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(fixture.provider.request_count(), 1, "typing approved it");
+    console.write(b"y").expect("approve");
+    let screen = expect_screen(&mut console, "APPROVAL_DONE");
+    assert!(screen.contains("allowed once"), "{screen}");
+    // Every letter is in the message.
+    let whole = format!("{message} and always");
+    expect_screen(&mut console, &whole);
 }
 
 /// Leaving the sandbox is a question of its own, also where nothing else is
@@ -401,9 +448,67 @@ fn a_large_paste_becomes_a_chip() {
     assert_eq!(fixture.provider.request_count(), 0, "the paste was sent");
 }
 
+/// The console hands a paste over key by key, and to draw the prompt after each
+/// one took half a minute for a page of a log.
+#[test]
+fn a_page_of_text_is_pasted_at_once_and_whole() {
+    let fixture = Fixture::new(vec![Turn::text("PASTE_READ")]);
+    let mut console = fixture.spawn(&[], 100, 24);
+    expect_screen(&mut console, "session ");
+    let line = |n: usize| format!("{n:03} a line of a log, some words long");
+    let text = (1..=200).map(line).collect::<Vec<_>>().join("\r");
+    let begun = Instant::now();
+    console.write(text.as_bytes()).expect("paste");
+    let screen = expect_screen(&mut console, "[pasted #1:");
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert!(screen.contains("200 lines"), "{screen}");
+    assert!(!screen.contains("[pasted #2"), "{screen}");
+    std::thread::sleep(Duration::from_millis(300));
+    console.write(b"\r").expect("send");
+    expect_screen(&mut console, "PASTE_READ");
+    let sent = &fixture.provider.requests()[0].body;
+    for n in 1..=200 {
+        assert!(sent.contains(&line(n)), "line {n} is missing");
+    }
+}
+
+#[test]
+fn a_dropped_image_file_is_attached() {
+    let fixture = Fixture::new(Vec::new());
+    let picture = fixture.root.path().join("shot.png");
+    std::fs::write(&picture, [0x89, b'P', b'N', b'G', 13, 10, 26, 10]).expect("picture");
+    let mut console = fixture.spawn(&[], 100, 24);
+    expect_screen(&mut console, "session ");
+    let path = picture.to_str().expect("UTF-8");
+    console.write(path.as_bytes()).expect("drop");
+    expect_screen(&mut console, "[image #1: shot.png");
+}
+
+/// A Windows console tells of a key that is let go, which is no key.
+#[test]
+fn the_list_of_keys_stays_until_a_key_is_pressed() {
+    let fixture = Fixture::new(Vec::new());
+    let mut console = fixture.spawn(&[], 100, 40);
+    expect_screen(&mut console, "session ");
+    // The console's own form of a key: down, and then up.
+    console.write(b"\x1b[191;53;63;1;16;1_").expect("down");
+    expect_screen(&mut console, "type ? after other text to insert it");
+    console.write(b"\x1b[191;53;63;0;16;1_").expect("up");
+    std::thread::sleep(Duration::from_millis(700));
+    let screen = expect_screen(&mut console, "type ? after other text to insert it");
+    assert!(!screen.contains("> ?"), "{screen}");
+    console.write(b"x").expect("any key");
+    let gone = Instant::now();
+    while console.screen().contains("type ? after other text") {
+        assert!(gone.elapsed() < Duration::from_secs(10), "still open");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Waits until a draft that holds `text` is saved.
 fn saved_draft(fixture: &Fixture, text: &str) {
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     loop {
         let drafts = std::fs::read_dir(fixture.path("state").join("drafts"));
         let found = drafts.into_iter().flatten().flatten().any(|entry| {
@@ -574,7 +679,7 @@ fn an_accessible_turn_stops_on_slash_cancel() {
     // Accessible mode prints a call when it finishes, so the command is
     // known to be running once the model has asked for it and a moment has
     // passed for PowerShell to start.
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while fixture.provider.request_count() == 0 {
         assert!(
             started.elapsed() < WAIT,
@@ -622,7 +727,7 @@ fn slash_cancel_stops_a_request_still_waiting_for_its_response() {
     );
     expect_screen(&mut console, "/cancel stops a running turn; /exit quits");
     console.write(b"answer slowly\r").expect("prompt");
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     while fixture.provider.request_count() == 0 {
         assert!(
             started.elapsed() < WAIT,
@@ -631,7 +736,7 @@ fn slash_cancel_stops_a_request_still_waiting_for_its_response() {
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
-    let cancelled = std::time::Instant::now();
+    let cancelled = Instant::now();
     console.write(b"/cancel\r").expect("cancel");
     expect_screen(&mut console, "Notice: cancelling the turn");
     let screen = console
@@ -695,7 +800,7 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     expect_screen(&mut console, "steer child-1: one line");
     submit(&mut console, "look only at src");
     expect_screen(&mut console, "steering queued for child-1");
-    let stopped = std::time::Instant::now();
+    let stopped = Instant::now();
     console.write(b"k").expect("stop");
     // The stop ends the child at once, and the list closes with the turn.
     let screen = expect_screen(&mut console, "PARENT_DONE");

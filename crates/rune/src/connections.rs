@@ -34,6 +34,9 @@ pub struct Connections {
     /// Newest first.
     #[serde(default)]
     used: Vec<Used>,
+    /// Hosts besides OpenAI's that the user said may have its exported key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    key_hosts: Vec<String>,
 }
 
 impl Default for Connections {
@@ -42,6 +45,7 @@ impl Default for Connections {
             version: VERSION,
             providers: BTreeMap::new(),
             used: Vec::new(),
+            key_hosts: Vec::new(),
         }
     }
 }
@@ -116,6 +120,19 @@ impl Connections {
         &self.used
     }
 
+    /// Whether the user said that a host may have the exported key of OpenAI.
+    #[must_use]
+    pub fn may_have_key(&self, host: &str) -> bool {
+        self.key_hosts.iter().any(|known| known == host)
+    }
+
+    /// The address the user connected a provider at last.
+    #[must_use]
+    pub fn address(&self, provider: &str) -> Option<&str> {
+        let known = self.providers.get(provider)?;
+        known.base_url.as_deref().filter(|_| !known.for_one_run)
+    }
+
     /// Whether a provider was connected before.
     #[must_use]
     pub fn has(&self, provider: &str) -> bool {
@@ -161,40 +178,44 @@ impl Connections {
         let current = provider_key(&settings.provider);
         let mut names: Vec<String> = self.providers.keys().cloned().collect();
         names.extend(rune_net::auth::stored_providers(paths).unwrap_or_default());
-        names.sort();
+        names.sort_unstable();
         names.dedup();
         names
             .into_iter()
             .filter(|name| *name != current)
-            .filter_map(|name| {
-                let known = self
-                    .providers
-                    .get(&name)
-                    .filter(|known| !known.for_one_run)
-                    .cloned()
-                    .unwrap_or_default();
-                let base_url = known
-                    .base_url
-                    .or_else(|| rune_net::providers::base_url(&name).map(str::to_owned))?;
-                let mut target = crate::connect_flow::target_settings(settings, &name, &base_url);
-                target.api_key_env = known.api_key_env;
-                target.anonymous |= known.anonymous;
-                target.model = rune_core::config::configured_model(
-                    &target.configured_models,
-                    &target.provider,
-                )
+            .filter_map(|name| self.usable(settings, paths, &name))
+            .collect()
+    }
+
+    /// The settings of another provider, when its address is known and its key,
+    /// or the sign-in it takes instead, is there.
+    #[must_use]
+    pub fn usable(&self, settings: &Settings, paths: &Paths, name: &str) -> Option<Settings> {
+        let known = self
+            .providers
+            .get(name)
+            .filter(|known| !known.for_one_run)
+            .cloned()
+            .unwrap_or_default();
+        let base_url = known.base_url.or_else(|| {
+            let usual = rune_net::providers::base_url(name)?;
+            Some(crate::provider_setup::own_address(name, usual))
+        })?;
+        let mut target = crate::connect_flow::target_settings(settings, name, &base_url);
+        target.api_key_env = known.api_key_env;
+        target.anonymous |= known.anonymous;
+        target.model =
+            rune_core::config::configured_model(&target.configured_models, &target.provider)
                 .map(|model| model.id().to_owned())
                 .unwrap_or_default();
-                target.context_window = None;
-                if crate::chatgpt::signs_in(&name) {
-                    return crate::chatgpt::account::is_signed_in(paths).then_some(target);
-                }
-                let usable = target.anonymous
-                    || rune_net::auth::resolve(paths, &name, target.api_key_env.as_deref())
-                        .is_ok_and(|credential| credential.is_some());
-                usable.then_some(target)
-            })
-            .collect()
+        target.context_window = None;
+        if crate::chatgpt::signs_in(name) {
+            return crate::chatgpt::account::is_signed_in(paths).then_some(target);
+        }
+        let usable = target.anonymous
+            || rune_net::auth::resolve(paths, name, target.api_key_env.as_deref())
+                .is_ok_and(|credential| credential.is_some());
+        usable.then_some(target)
     }
 }
 
@@ -220,7 +241,9 @@ pub fn elsewhere(settings: &Settings, paths: &Paths) -> Vec<Other> {
             Other { provider, model }
         })
         .collect();
-    others.sort_by_key(|other| known.last_used(&other.provider).unwrap_or(usize::MAX));
+    rune_core::sort::by_key(&mut others, |other| {
+        known.last_used(&other.provider).unwrap_or(usize::MAX)
+    });
     others
 }
 
@@ -255,9 +278,9 @@ pub fn reach(settings: &mut Settings, paths: &Paths) {
     }
 }
 
-/// Takes the reviewer's, the summarizer's and the image model out of the settings
-/// when their provider does not serve them, and returns a line for each, to tell
-/// the user.
+/// Takes the reviewer's, the summarizer's, the image and the subagents' model out
+/// of the settings when their provider does not serve them, and returns a line for
+/// each, to tell the user.
 ///
 /// They are named once, for the provider in use then, and stay in the file when
 /// the user moves on: elsewhere each request to one would fail. After a move
@@ -272,7 +295,9 @@ pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) 
     let lists =
         |name: &str, model: &str| known.models(name).iter().any(|listed| listed.id == model);
     let foreign = |model: &str| {
-        !lists(&provider, model)
+        // One that names its provider stays with it.
+        rune_core::config::split_model(model).0.is_none()
+            && !lists(&provider, model)
             && (moved
                 || (!known.models(&provider).is_empty()
                     && known.providers.keys().any(|name| lists(name, model))))
@@ -293,6 +318,11 @@ pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) 
             "vision_model",
             &mut settings.vision_model,
             "images are not described",
+        ),
+        (
+            "child_model",
+            &mut settings.child_model,
+            "subagents run on the session's model",
         ),
     ] {
         if let Some(model) = value.take_if(|model| foreign(model)) {
@@ -344,6 +374,15 @@ pub fn remember(paths: &Paths, settings: &Settings) {
             connections.used.retain(|earlier| *earlier != used);
             connections.used.insert(0, used);
             connections.used.truncate(MAX_USED);
+        }
+    });
+}
+
+/// Remembers that a host may have the exported key of OpenAI.
+pub fn allow_key(paths: &Paths, host: &str) {
+    change(paths, |connections| {
+        if !connections.may_have_key(host) {
+            connections.key_hosts.push(host.to_owned());
         }
     });
 }

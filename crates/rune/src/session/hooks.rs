@@ -1,0 +1,260 @@
+//! Running the hooks of a session, saying what went wrong with them, and telling
+//! a user who is looking elsewhere.
+
+use std::io::Write as _;
+use std::sync::Arc;
+
+use camino::Utf8Path;
+use rune_agent::steering::Cancellation;
+use rune_agent::turn::Host;
+use rune_term::notify::Channel;
+use rune_term::probe::Tri;
+
+use super::SessionHost;
+
+impl SessionHost {
+    /// Returns the identifier of the session now running.
+    /// Runs `body` with what tool hooks need from this session.
+    pub(super) fn with_tool_hooks<T>(
+        &self,
+        body: impl FnOnce(&crate::hooks::ToolHooks<'_>) -> T,
+    ) -> T {
+        let session_id = self.session_id_name();
+        let turn = self.turn_number();
+        let warn = |message: &str| self.draw_notice(&format!("warning: {message}"));
+        let check = || self.context.check_cancelled();
+        let limits = Host::limits(self);
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
+        body(&crate::hooks::ToolHooks {
+            hooks: &self.hooks,
+            envelope: crate::hooks::Envelope {
+                session_id: &session_id,
+                cwd: &workspace,
+                turn,
+            },
+            cancellation: &self.cancellation,
+            check: &check,
+            warn: &warn,
+            credential: &self.credential(),
+            max_result_bytes: usize::try_from(
+                limits.get_bytes(rune_core::LimitName::MaxToolResultBytes),
+            )
+            .unwrap_or(usize::MAX),
+        })
+    }
+
+    /// Runs `body` with what event hooks need from this session.
+    pub(super) fn with_event_hooks<T>(
+        &self,
+        cancellation: &Cancellation,
+        body: impl FnOnce(&crate::hooks::EventHooks<'_>) -> T,
+    ) -> T {
+        let session_id = self.session_id_name();
+        let warn = |message: &str| self.draw_notice(&format!("warning: {message}"));
+        body(&crate::hooks::EventHooks {
+            hooks: &self.hooks,
+            envelope: crate::hooks::Envelope {
+                session_id: &session_id,
+                cwd: self.context.workspace(),
+                turn: self.turn_number(),
+            },
+            cancellation,
+            warn: &warn,
+            credential: &self.credential(),
+        })
+    }
+
+    /// Raises a desktop notification with `body` when the user is not looking
+    /// at the terminal. Written on its own, outside any frame.
+    pub(super) fn notify_unfocused(&self, focus: Tri, ran: std::time::Duration, body: &str) {
+        if self.notify_channel == Channel::None || !should_notify(focus, ran) {
+            return;
+        }
+        self.show(&rune_term::notify::sequence(
+            self.notify_channel,
+            "rune",
+            body,
+            self.caps.tmux,
+        ));
+    }
+
+    /// Notifies an unfocused user that the turn ended, `finished` or `failed`.
+    pub(super) fn notify_turn_end(&self, focus: Tri, ran: std::time::Duration, how: &str) {
+        let directory = Utf8Path::new(&self.workspace)
+            .file_name()
+            .unwrap_or_default();
+        self.notify_unfocused(focus, ran, &format!("{how} in {directory}"));
+    }
+
+    /// Runs `notification` hooks without waiting for them. A failure is shown
+    /// with the next turn.
+    pub(super) fn notify(&self, kind: &str, message: &str) {
+        let notices = Arc::clone(&self.hook_notices);
+        crate::hooks::Detached {
+            hooks: self.hooks.clone(),
+            session_id: self.session_id_name(),
+            cwd: self.context.workspace().to_owned(),
+            turn: self.turn_number(),
+            credential: self.credential(),
+        }
+        .notify(kind, message, move |message| {
+            notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("warning: {message}"));
+        });
+    }
+
+    /// Moves failures of detached hooks into the transcript.
+    pub(super) fn show_hook_notices(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .hook_notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for line in pending {
+            self.checkpoint_notice(line);
+        }
+    }
+
+    /// Runs `session_end` hooks, writing failures to standard error, since
+    /// the terminal region is gone by then.
+    fn end_session(&self, reason: &str) {
+        let session_id = self.session_id_name();
+        let warn = |message: &str| {
+            let _ = writeln!(std::io::stderr(), "warning: {message}");
+        };
+        // A fresh token: a session ended by cancelling still runs its hooks.
+        let cancellation = Cancellation::new();
+        crate::hooks::EventHooks {
+            hooks: &self.hooks,
+            envelope: crate::hooks::Envelope {
+                session_id: &session_id,
+                cwd: self.context.workspace(),
+                turn: self.turn_number(),
+            },
+            cancellation: &cancellation,
+            warn: &warn,
+            credential: &self.credential(),
+        }
+        .observe(
+            rune_core::config::HookEvent::SessionEnd,
+            &crate::hooks::payload("reason", reason),
+        );
+    }
+}
+
+/// Runs a session's `session_end` hooks when it is dropped.
+pub(super) struct SessionEnd<'a> {
+    pub(super) host: &'a SessionHost,
+    /// `None` when the session goes on after this.
+    pub(super) reason: Option<&'static str>,
+}
+
+impl Drop for SessionEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(reason) = self.reason {
+            crate::herdr::release();
+            self.host.end_session(reason);
+        }
+    }
+}
+
+/// How long a turn runs before an unknown focus counts as looking away.
+const NOTIFY_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Returns whether a notification is sent, given the terminal's focus and how
+/// long the turn has run. Without focus reports only a long turn notifies.
+fn should_notify(focus: Tri, ran: std::time::Duration) -> bool {
+    match focus {
+        Tri::No => true,
+        Tri::Unknown => ran > NOTIFY_AFTER,
+        Tri::Yes => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use rune_policy::approval::ApprovalOutcome;
+
+    use super::*;
+    use crate::session::approval::{ApprovalRequest, collect_approval};
+    use crate::session::questions::collect_questions;
+    use crate::session::test_support::{capture_output, fixture_question, test_host};
+
+    #[test]
+    fn should_notify_rules() {
+        let seconds = std::time::Duration::from_secs;
+        assert!(should_notify(Tri::No, seconds(0)));
+        assert!(should_notify(Tri::No, seconds(60)));
+        assert!(!should_notify(Tri::Yes, seconds(0)));
+        assert!(!should_notify(Tri::Yes, seconds(60)));
+        assert!(!should_notify(Tri::Unknown, seconds(5)));
+        assert!(!should_notify(Tri::Unknown, seconds(20)));
+        assert!(should_notify(Tri::Unknown, seconds(25)));
+    }
+
+    #[test]
+    fn waits_and_turn_ends_notify_only_when_the_user_is_away() {
+        let mut host = test_host();
+        host.notify_channel = Channel::Osc9;
+        let bytes = capture_output(&host);
+        let sent = || {
+            String::from_utf8_lossy(&std::mem::take(&mut *bytes.lock().expect("bytes")))
+                .into_owned()
+        };
+        let notices = |text: &str| text.matches("\u{1b}]9;").count();
+        // No focus report has arrived, so only a turn past 20 seconds notifies.
+        *host.turn_started.lock().expect("started") =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(30));
+        host.cancellation.cancel();
+        let (answer, _response) = mpsc::sync_channel(1);
+        let request = ApprovalRequest {
+            tool: "shell".to_owned(),
+            target: "printf SECRET_PROMPT".to_owned(),
+            reason: "no rule allows it".to_owned(),
+            rememberable: true,
+            project_pattern: None,
+            preview: Vec::new(),
+            header: None,
+            cwd: None,
+            answer,
+        };
+        let mut reader = rune_term::input::KeyReader::line_mode();
+        assert_eq!(
+            collect_approval(&request, &host, &mut reader).outcome,
+            ApprovalOutcome::Deny
+        );
+        let approval = sent();
+        assert!(
+            approval.contains("\u{1b}]9;rune: waiting for approval: shell\u{1b}\\"),
+            "{approval:?}"
+        );
+        assert_eq!(notices(&approval), 1);
+        assert!(
+            !approval[approval.find("\u{1b}]9;").expect("notice")..]
+                .split("\u{1b}\\")
+                .next()
+                .expect("body")
+                .contains("SECRET_PROMPT")
+        );
+        let _ = collect_questions(&[fixture_question()], &host, &mut reader);
+        let question = sent();
+        assert!(
+            question.contains("\u{1b}]9;rune: waiting for your answer\u{1b}\\"),
+            "{question:?}"
+        );
+        let seconds = std::time::Duration::from_secs;
+        host.notify_turn_end(Tri::Unknown, seconds(5), "finished");
+        host.notify_turn_end(Tri::Yes, seconds(60), "finished");
+        assert_eq!(sent(), "");
+        host.notify_turn_end(Tri::No, seconds(0), "failed");
+        assert_eq!(sent(), "\u{1b}]9;rune: failed in tmp\u{1b}\\");
+        host.notify_channel = Channel::None;
+        host.notify_turn_end(Tri::No, seconds(60), "finished");
+        assert_eq!(sent(), "");
+    }
+}

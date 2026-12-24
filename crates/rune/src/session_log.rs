@@ -69,6 +69,12 @@ pub fn user_messages(recorder: &Recorder) -> Result<Vec<UserMessage>> {
                 });
                 waiting = true;
             }
+            // What they typed, where a command stood for the message.
+            SessionEvent::Typed { text } => {
+                if let Some(message) = messages.last_mut() {
+                    message.text = text;
+                }
+            }
             SessionEvent::TurnStarted { turn } => {
                 if let Some(message) = messages.last_mut().filter(|_| waiting) {
                     message.turn = Some(turn);
@@ -86,6 +92,9 @@ pub fn user_messages(recorder: &Recorder) -> Result<Vec<UserMessage>> {
             _ => {}
         }
     }
+    // Logs of earlier versions hold notes of the loop among them, which keep
+    // their numbers.
+    messages.retain(|message| !rune_agent::turn::is_harness_note(&message.text));
     Ok(messages)
 }
 
@@ -449,12 +458,17 @@ impl Recorder {
         self.append(event)
     }
 
-    /// Starts an exchange before the provider can produce visible text.
     /// The number of the current or last turn, zero before the first.
     pub const fn turn_number(&self) -> u64 {
         self.turn
     }
 
+    /// Turns that have ended.
+    pub fn settled_turns(&self) -> u64 {
+        self.turn.saturating_sub(u64::from(self.active_turn))
+    }
+
+    /// Starts an exchange before the provider can produce visible text.
     pub fn begin_turn(&mut self) -> Result<()> {
         if !self.active_turn {
             let turn = self.turn.saturating_add(1);
@@ -818,7 +832,11 @@ pub fn search_page(
             .with_hint("pass a title or user-message fragment"));
     }
     let query = query.to_lowercase();
-    paginate(list_matching(paths, scope, Some(&query)), limit, cursor)
+    paginate(
+        list_matching(paths, scope, Some(&query), false),
+        limit,
+        cursor,
+    )
 }
 
 fn paginate(all: Vec<Summary>, limit: usize, cursor: Option<&str>) -> Result<Page> {
@@ -849,14 +867,28 @@ fn paginate(all: Vec<Summary>, limit: usize, cursor: Option<&str>) -> Result<Pag
 
 /// Lists stored sessions, optionally restricted to one workspace.
 ///
+/// One the user has said nothing in is left out, unless something runs in it:
+/// opening it would lead away from the work. It stays on disk, because an editor
+/// or another window may have it open and a client may know its identifier.
+///
 /// A session that recorded no workspace is excluded from a scoped listing rather
 /// than assumed to belong to it, because guessing would attribute a session to a
 /// repository it may never have touched.
 pub fn list_scoped(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
-    list_matching(paths, scope, None)
+    list_matching(paths, scope, None, false)
 }
 
-fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -> Vec<Summary> {
+/// Every stored session, those nothing was said in too, for what removes them.
+pub fn list_all(paths: &Paths) -> Vec<Summary> {
+    list_matching(paths, None, None, true)
+}
+
+fn list_matching(
+    paths: &Paths,
+    scope: Option<&Utf8Path>,
+    query: Option<&str>,
+    unused: bool,
+) -> Vec<Summary> {
     let wanted = scope.map(rune_policy::trust::canonical_workspace);
     let Ok(entries) = std::fs::read_dir(paths.sessions_dir()) else {
         return Vec::new();
@@ -881,6 +913,9 @@ fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -
         if state.parent.is_some() {
             continue;
         }
+        if !unused && !state.has_message() && !status.state.is_live() {
+            continue;
+        }
         if let Some(query) = query
             && !state
                 .title
@@ -898,7 +933,7 @@ fn list_matching(paths: &Paths, scope: Option<&Utf8Path>, query: Option<&str>) -
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
-    out.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
+    rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
     // One that is under way stays, however many were used after it.
     let mut at_rest = 0_usize;
     out.retain(|row| {
@@ -1141,9 +1176,12 @@ pub fn inspect(paths: &Paths, id: &SessionId) -> Result<SessionState> {
     load_read_only(&dir)
 }
 
-/// Returns the most recent session in a workspace, when there is one.
+/// Returns the most recent session in a workspace that the user said something
+/// in, when there is one.
 pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
-    list_scoped(paths, Some(workspace)).into_iter().next()
+    list_scoped(paths, Some(workspace))
+        .into_iter()
+        .find(|row| row.first_prompt.is_some())
 }
 
 /// Reads a stored session into a conversation.
@@ -1398,20 +1436,19 @@ pub fn resolve_target(
 ) -> Result<SessionId> {
     match target {
         crate::cli::ResumeTarget::Exact(raw) => raw.parse(),
-        crate::cli::ResumeTarget::Latest => latest_in(paths, workspace)
-            .ok_or_else(|| {
-                RuneError::new(ErrorCode::NotFound, "no session has been saved yet")
-                    .with_hint("run a session first, or start a new one")
-            })
-            .and_then(|row| row.id.parse()),
-        crate::cli::ResumeTarget::Picker => list_scoped(paths, Some(workspace))
-            .into_iter()
-            .next()
-            .map(|row| row.id)
-            .ok_or_else(|| RuneError::new(ErrorCode::NotFound, "no session has been saved yet"))
-            .and_then(|raw| raw.parse()),
+        crate::cli::ResumeTarget::Latest | crate::cli::ResumeTarget::Picker => {
+            latest_in(paths, workspace)
+                .ok_or_else(|| {
+                    RuneError::new(ErrorCode::NotFound, NONE_HERE)
+                        .with_hint("`rune sessions --all` lists those of every folder")
+                })
+                .and_then(|row| row.id.parse())
+        }
     }
 }
+
+/// Said when a folder has no session to go on with.
+pub const NONE_HERE: &str = "no session in this folder yet";
 
 #[cfg(test)]
 mod tests {
@@ -2867,7 +2904,11 @@ mod tests {
             full.first_prompt.as_deref(),
             Some("opening prompt\nsecond line")
         );
-        let empty = rows
+        // Nothing was said in the other, so only what removes sessions lists it.
+        assert_eq!(rows.len(), 1);
+        assert_eq!(latest_in(&paths, root), None);
+        let all = list_all(&paths);
+        let empty = all
             .iter()
             .find(|row| row.id == "sessionnnnnn")
             .expect("row");
@@ -2892,6 +2933,7 @@ mod tests {
         assert!(recorder.title_is_unset(), "a new session had a title");
         recorder.set_title("cache rewrite").expect("wrote");
         assert!(!recorder.title_is_unset());
+        recorder.user_message("speed it up").expect("wrote");
         drop(recorder);
 
         let rows = list_scoped(&paths, None);

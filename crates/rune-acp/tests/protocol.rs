@@ -764,7 +764,7 @@ fn a_long_prompt_turn_compacts() {
     assert!(body.contains("<conversation-checkpoint>"), "{body}");
     // The first prompt is carried into the checkpoint, cut, never whole.
     assert!(body.contains("<user-messages>"), "{body}");
-    assert!(body.contains("more characters]"), "{body}");
+    assert!(body.contains("characters left out; "), "{body}");
     assert!(!body.contains(padding.as_str()), "{body}");
     assert!(body.contains("third padding"), "{body}");
     // The image belongs to the prompt that survived the cut, at its new position.
@@ -1137,7 +1137,7 @@ fn invalid_or_failed_mcp_setup_does_not_create_a_session_or_leak_children() {
 }
 
 #[test]
-fn session_methods_require_compatible_initialization_before_any_work() {
+fn session_methods_require_initialization_before_any_work() {
     let methods = [
         "session/new",
         "session/load",
@@ -1149,55 +1149,68 @@ fn session_methods_require_compatible_initialization_before_any_work() {
         "session/cancel",
         "session/prompt",
     ];
-    for version in [None, Some(0), Some(2)] {
-        let mut harness = Harness::start(vec![], PermissionMode::Auto);
-        if let Some(version) = version {
-            let response =
-                harness
-                    .client()
-                    .call(1, "initialize", &json!({"protocolVersion": version}));
-            assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
-            assert!(response.get("error").is_none(), "{response}");
-        }
-        // Valid creation params include an MCP fixture, so a missing guard
-        // would create a persisted session and launch a child process.
-        let log = harness.root.path().join("uninitialized-mcp");
-        let workspace = harness.root.path().join("workspace");
-        let params = json!({
-            "cwd": workspace,
-            "mcpServers": [stdio_server(&log, "must not start")],
-            "sessionId": "aaaaaaaaaaaa",
-            "configId": "model",
-            "value": "test/model",
-            "modeId": "default",
-            "prompt": [{"type": "text", "text": "must not run"}],
-        });
-        for (id, method) in (10..).zip(methods) {
-            let response = harness.client().call(id, method, &params);
-            assert_eq!(response["error"]["code"], -32600, "{method}: {response}");
-            assert_eq!(response["error"]["data"]["code"], "not_initialized");
-            assert_eq!(
-                response["error"]["data"]["protocolVersion"],
-                PROTOCOL_VERSION
-            );
-        }
-        harness.client().notify("session/new", &params);
-        harness.client().notify("session/prompt", &params);
-        let response = harness.client().call(
-            3,
-            "initialize",
-            &json!({"protocolVersion": PROTOCOL_VERSION}),
+    let mut harness = Harness::start(vec![], PermissionMode::Auto);
+    // Valid creation params include an MCP fixture, so a missing guard
+    // would create a persisted session and launch a child process.
+    let log = harness.root.path().join("uninitialized-mcp");
+    let workspace = harness.root.path().join("workspace");
+    let params = json!({
+        "cwd": workspace,
+        "mcpServers": [stdio_server(&log, "must not start")],
+        "sessionId": "aaaaaaaaaaaa",
+        "configId": "model",
+        "value": "test/model",
+        "modeId": "default",
+        "prompt": [{"type": "text", "text": "must not run"}],
+    });
+    for (id, method) in (10..).zip(methods) {
+        let response = harness.client().call(id, method, &params);
+        assert_eq!(response["error"]["code"], -32600, "{method}: {response}");
+        assert_eq!(response["error"]["data"]["code"], "not_initialized");
+        assert_eq!(
+            response["error"]["data"]["protocolVersion"],
+            PROTOCOL_VERSION
         );
-        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
-        let listed = harness.client().call(4, "session/list", &json!({}));
-        assert_eq!(listed["result"]["sessions"], json!([]));
-        assert!(!log.exists(), "MCP started before initialization");
-        assert!(!harness.root.path().join("state/sessions").exists());
-        assert_eq!(harness.mock.request_count(), 0);
+    }
+    harness.client().notify("session/new", &params);
+    harness.client().notify("session/prompt", &params);
+    harness.initialize(3);
+    let listed = harness.client().call(4, "session/list", &json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]));
+    assert!(!log.exists(), "MCP started before initialization");
+    assert!(!harness.root.path().join("state/sessions").exists());
+    assert_eq!(harness.mock.request_count(), 0);
+    let response = harness
+        .client()
+        .call(5, "session/new", &json!({"cwd": workspace}));
+    assert!(response["result"]["sessionId"].is_string(), "{response}");
+}
+
+/// A client that knows a later version names that one, is answered with ours and
+/// goes on with it, without asking again.
+#[test]
+fn a_client_of_any_version_goes_on_with_the_one_it_is_answered() {
+    for version in [0, 1, 2, 99] {
+        let mut harness = Harness::start(vec![Script::text("hello")], PermissionMode::Auto);
         let response = harness
             .client()
-            .call(5, "session/new", &json!({"cwd": workspace}));
-        assert!(response["result"]["sessionId"].is_string(), "{response}");
+            .call(1, "initialize", &json!({"protocolVersion": version}));
+        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let workspace = harness.root.path().join("workspace");
+        let created = harness.client().call(
+            2,
+            "session/new",
+            &json!({"cwd": workspace, "mcpServers": []}),
+        );
+        let session = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("version {version}: {created}"))
+            .to_owned();
+        let answered = harness
+            .client()
+            .call(3, "session/prompt", &prompt(&session, "hi"));
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{version}");
+        assert_eq!(harness.mock.request_count(), 1);
     }
 }
 
@@ -1689,7 +1702,7 @@ fn the_prompt_queue_is_bounded() {
 }
 
 #[test]
-fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_access() {
+fn an_approval_past_its_deadline_is_refused_and_the_turn_goes_on() {
     let mut limits = BudgetSet::new();
     limits
         .set(
@@ -1734,31 +1747,29 @@ fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_ac
         .client()
         .request(3, "session/prompt", &prompt(&session, "write it"));
     let expired = harness.client().await_permission_request();
-    harness
-        .client()
-        .request(4, "session/prompt", &prompt(&session, "queued prompt"));
 
-    let timed_out = harness.client().response(3);
-    assert_eq!(timed_out["error"]["data"]["code"], "timeout");
-    assert!(
-        timed_out["error"]["message"]
-            .as_str()
-            .expect("deadline message")
-            .contains("1000 ms (`acp_permission_timeout_ms`)")
-    );
+    let ended = harness.client().response(3);
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
     assert!(started.elapsed() >= Duration::from_millis(1000));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let told = harness.mock.last_body().expect("request").to_string();
+    assert!(
+        told.contains("nobody answered the approval for write_file within 1000 ms"),
+        "{told}"
+    );
+    let withdrawn = harness
+        .client()
+        .notifications
+        .iter()
+        .find(|frame| frame["method"] == "$/cancel_request")
+        .cloned()
+        .expect("the client is told to stop asking");
+    assert_eq!(withdrawn["params"]["requestId"], expired["id"]);
     assert_eq!(
         std::fs::read_to_string(harness.root.path().join("workspace/notes.txt"))
             .expect("unchanged file"),
         ""
     );
     assert!(harness.client().updates("tool_call").is_empty());
-    assert_eq!(
-        harness.client().response(4)["result"]["stopReason"],
-        "end_turn",
-        "the queued prompt runs after the expired permission"
-    );
     assert_eq!(harness.mock.request_count(), 2);
 
     // A late session grant must not authorize this tool in the following turn.
@@ -1788,7 +1799,39 @@ fn unanswered_permissions_time_out_without_blocking_later_prompts_or_granting_ac
         "approved"
     );
     assert_eq!(harness.mock.request_count(), 4);
-    assert_eq!(harness.client().errors.len(), 1);
+    assert!(harness.client().errors.is_empty());
+}
+
+/// A client that takes a question away answers it as cancelled, which is how it
+/// says that the user stopped the turn.
+#[test]
+fn a_question_answered_as_cancelled_stops_the_turn() {
+    let mut harness = Harness::start_with(
+        vec![
+            Script::tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"notes.txt","content":"unapproved"}"#,
+            ),
+            Script::text("must not be asked for"),
+        ],
+        PermissionMode::Ask,
+        BudgetSet::new(),
+        vec![("notes.txt", "")],
+    );
+    harness.client().approval = Approval::Ignore;
+    let session = harness.open_session();
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "write it"));
+    let asked = harness.client().await_permission_request();
+    harness.client().send(&json!({
+        "jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "cancelled"}},
+    }));
+    let ended = harness.client().response(3);
+    assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    assert_eq!(harness.mock.request_count(), 1);
 }
 
 #[test]
@@ -2038,7 +2081,7 @@ fn files_a_tool_changed_are_asked_about_as_in_every_host() {
         ],
         PermissionMode::Ask,
     );
-    let written = harness.root.path().join("workspace").join("ticket.txt");
+    let written = harness.root.path().join("workspace").join("ticket.dat");
     let opened = open_with_tools(&mut harness, &host_tool_list());
     let session = opened["result"]["sessionId"]
         .as_str()

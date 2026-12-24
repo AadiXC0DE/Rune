@@ -1663,6 +1663,7 @@ impl rune_agent::turn::Host for SdkHost<'_> {
         step_cost,
         check_spending,
         other_providers,
+        limit_wait,
         observed_overflow,
         // The tools and the instructions are the program's, so there is no child, no
         // command, no file to follow and nobody to ask here.
@@ -1970,6 +1971,7 @@ impl rune_net::fetch::Fetch for SdkFetch {
             content_type: "text/event-stream".to_owned(),
             retry_after,
             retry_after_ms: None,
+            date: None,
             should_retry: None,
             location: None,
             body: Box::new(StoppingBody {

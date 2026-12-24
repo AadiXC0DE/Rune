@@ -3,6 +3,12 @@
 
 Forwards requests unchanged, streams responses through, and appends one JSON row per request
 (tokens, cache use, latency, status, list-price cost) to a log file.
+
+It never guesses. A model without a price is refused before it costs anything. A reply whose
+usage is missing, cut off or priced in a way the table does not know gets no cost and says why
+in `usage_problem`, never $0. With `--token` it holds the provider's key itself: the program
+behind it gets the token, which opens nothing but this meter, and may send only what a run
+needs, for the models of that run at no more than one effort.
 """
 
 import argparse
@@ -38,9 +44,17 @@ USAGE_KEYS = (
     "input_tokens",
     "cached_tokens",
     "cache_write_tokens",
+    # The part of the writes kept for longer than the shortest time, at a higher price.
+    "cache_write_long_tokens",
     "output_tokens",
     "reasoning_tokens",
 )
+# Requests that cost money, by the end of their path.
+PAID_PATHS = ("/chat/completions", "/messages", "/responses")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# Tools the provider runs itself. They reach the network past any wall around the agent, where
+# the solutions of the tasks can be read, and some cost extra.
+PROVIDER_TOOLS = ("web_search", "web_fetch", "code_execution", "code_interpreter", "file_search")
 
 
 def dialect_of(path):
@@ -60,8 +74,19 @@ def _num(obj, *keys):
     return obj if isinstance(obj, (int, float)) and not isinstance(obj, bool) else 0
 
 
+def is_paid(method, path):
+    return method == "POST" and path.split("?", 1)[0].endswith(PAID_PATHS)
+
+
+def is_listing(method, path):
+    """The free requests a run may make: the list of models and counting tokens."""
+    clean = path.split("?", 1)[0].rstrip("/")
+    return (method == "GET" and "/models" in clean) or (
+        method == "POST" and clean.endswith("/messages/count_tokens"))
+
+
 def extract_usage(dialect, usage):
-    """Normalise one usage object to the five counters."""
+    """Normalise one usage object to the counters."""
     if dialect == "anthropic":
         read = _num(usage, "cache_read_input_tokens")
         write = _num(usage, "cache_creation_input_tokens")
@@ -69,14 +94,17 @@ def extract_usage(dialect, usage):
             "input_tokens": _num(usage, "input_tokens") + read + write,
             "cached_tokens": read,
             "cache_write_tokens": write,
+            "cache_write_long_tokens": _num(usage, "cache_creation", "ephemeral_1h_input_tokens"),
             "output_tokens": _num(usage, "output_tokens"),
             "reasoning_tokens": 0,
         }
     if dialect == "responses":
+        details = usage.get("input_tokens_details")
         return {
             "input_tokens": _num(usage, "input_tokens"),
-            "cached_tokens": _num(usage, "input_tokens_details", "cached_tokens"),
-            "cache_write_tokens": 0,
+            "cached_tokens": _num(details, "cached_tokens"),
+            "cache_write_tokens": _num(details, "cache_write_tokens"),
+            "cache_write_long_tokens": _num(details, "cache_write_tokens_details", "ttl_12h_tokens"),
             "output_tokens": _num(usage, "output_tokens"),
             "reasoning_tokens": _num(usage, "output_tokens_details", "reasoning_tokens"),
         }
@@ -87,6 +115,7 @@ def extract_usage(dialect, usage):
         "input_tokens": _num(usage, "prompt_tokens"),
         "cached_tokens": cached,
         "cache_write_tokens": _num(usage, "prompt_tokens_details", "cache_write_tokens"),
+        "cache_write_long_tokens": 0,
         "output_tokens": _num(usage, "completion_tokens"),
         "reasoning_tokens": _num(usage, "completion_tokens_details", "reasoning_tokens"),
     }
@@ -101,37 +130,91 @@ def _find_usage(obj):
     return None
 
 
-def parse_usage(dialect, content_type, body):
-    """Return (counters, usage_found) from a kept response body."""
-    totals = dict.fromkeys(USAGE_KEYS, 0)
-    found = False
-    docs = []
+def _is_last(dialect, doc):
+    """Whether a streamed event closes the reply, so that the usage up to it is final."""
+    if dialect == "anthropic":
+        return doc.get("type") == "message_stop"
+    if dialect == "responses":
+        return doc.get("type") in ("response.completed", "response.incomplete", "response.failed")
+    return any(isinstance(c, dict) and c.get("finish_reason") for c in doc.get("choices") or [])
+
+
+def read_usage(dialect, content_type, body):
+    """(usage, whole) of a kept response body: the usage object with everything the reply said
+    about it, None without any, and whether the reply came to its end. A stream reports the
+    input first and the output last, each count standing for the whole reply so far."""
     text = body.decode("utf-8", "replace")
+    docs, whole = [], False
     if "text/event-stream" in content_type:
         for line in text.splitlines():
             if not line.startswith("data:"):
                 continue
             payload = line[5:].strip()
-            if not payload or payload == "[DONE]":
+            if payload == "[DONE]":
+                whole = True
                 continue
             try:
-                docs.append(json.loads(payload))
+                doc = json.loads(payload)
             except ValueError:
                 continue
+            if isinstance(doc, dict):
+                docs.append(doc)
+                whole = whole or _is_last(dialect, doc)
     else:
         try:
-            docs.append(json.loads(text))
+            docs, whole = [json.loads(text)], True
         except ValueError:
             pass
+    usage = None
     for doc in docs:
-        usage = _find_usage(doc)
-        if usage is None:
-            continue
-        found = True
-        got = extract_usage(dialect, usage)
-        for key in USAGE_KEYS:
-            totals[key] = max(totals[key], got[key])
-    return totals, found
+        for key, value in (_find_usage(doc) or {}).items():
+            usage = usage or {}
+            if value is not None:
+                usage[key] = value
+    return usage, whole
+
+
+def _has(usage, *keys):
+    for key in keys:
+        if not isinstance(usage, dict) or usage.get(key) is None:
+            return False
+        usage = usage[key]
+    return True
+
+
+def _long_cache_asked(request):
+    return '"ttl":"1h"' in json.dumps(request, separators=(",", ":"))
+
+
+def usage_problem(dialect, usage, whole, request, table):
+    """Why a reply cannot be priced to the token, or None. `table` holds the model's prices."""
+    if not usage:
+        return "the reply had no usage"
+    if not whole:
+        return "the reply was cut off before its final usage"
+    if dialect == "anthropic":
+        if not (_has(usage, "cache_read_input_tokens") and _has(usage, "cache_creation_input_tokens")):
+            return "the usage does not say what was read from and written to the cache"
+        if usage["cache_creation_input_tokens"] and not _has(usage, "cache_creation") \
+                and _long_cache_asked(request):
+            return "the usage does not say how long the cache writes are kept"
+        if usage.get("inference_geo") == "us":
+            return "the reply was priced for one region"
+    else:
+        split = "input_tokens_details" if dialect == "responses" else "prompt_tokens_details"
+        if not (_has(usage, split, "cached_tokens") or _has(usage, "prompt_cache_hit_tokens")):
+            return "the usage does not say what was read from the cache"
+        if table["cache_write"] != table["input"] and not _has(usage, split, "cache_write_tokens"):
+            return "the usage does not say what was written to the cache"
+    if extract_usage(dialect, usage)["cache_write_long_tokens"] and "cache_write_long" not in table:
+        return "there is no price for long cache writes"
+    if usage.get("speed") not in (None, "standard"):
+        return "the reply was priced at the speed %s" % usage["speed"]
+    if usage.get("service_tier") not in (None, "standard", "default", "auto"):
+        return "the reply was priced at the tier %s" % usage["service_tier"]
+    if any(_num(usage, "server_tool_use", key) for key in usage.get("server_tool_use") or {}):
+        return "the provider ran tools of its own, which cost extra"
+    return None
 
 
 def load_prices(path):
@@ -161,28 +244,64 @@ def lookup_model(prices, model):
     return models.get(model.rsplit("/", 1)[-1])
 
 
-def compute_cost(prices, model, ts_utc, counters):
-    """Return (cost_usd or None, price_window or None)."""
+def price_table(entry, ts_utc, input_tokens):
+    """The prices one request pays, and the name of the price window where the time matters."""
+    window = None
+    if "off_peak" in entry:
+        when = datetime.datetime.strptime(ts_utc[:19], "%Y-%m-%dT%H:%M:%S")
+        window = "peak" if in_peak(entry, when) else "off_peak"
+        if window == "off_peak":
+            entry = entry["off_peak"]
+    # A long prompt pays the higher prices for all of its tokens, the cached ones included.
+    if "above" in entry and input_tokens > entry["above"]["input_tokens"]:
+        entry = entry["above"]
+    return entry, window
+
+
+def compute_cost(prices, model, ts_utc, counters, cold=False):
+    """(cost in USD, price window), both None for a model without a price. `cold` prices what was
+    read from the cache as if this request had written it: what it costs when nobody was there
+    before."""
     entry = lookup_model(prices, model)
     if entry is None:
         return None, None
-    table, window = entry, None
-    if "off_peak" in entry:
-        when = datetime.datetime.strptime(ts_utc[:19], "%Y-%m-%dT%H:%M:%S")
-        if in_peak(entry, when):
-            window = "peak"
-        else:
-            table, window = entry["off_peak"], "off_peak"
-    uncached = max(
-        counters["input_tokens"] - counters["cached_tokens"] - counters["cache_write_tokens"], 0
-    )
+    table, window = price_table(entry, ts_utc, counters["input_tokens"])
+    written, long = counters["cache_write_tokens"], counters.get("cache_write_long_tokens", 0)
+    uncached = max(counters["input_tokens"] - counters["cached_tokens"] - written, 0)
+    read_price = table["cached_input"]
+    if cold:
+        read_price = table["cache_write_long" if long else "cache_write"]
     cost = (
         uncached * table["input"]
-        + counters["cached_tokens"] * table["cached_input"]
-        + counters["cache_write_tokens"] * table["cache_write"]
+        + counters["cached_tokens"] * read_price
+        + (written - long) * table["cache_write"]
+        + long * table.get("cache_write_long", 0.0)
         + counters["output_tokens"] * table["output"]
     ) / 1e6
     return round(cost, 8), window
+
+
+def effort_of(dialect, request):
+    """The reasoning effort a request asks for: a word, `none` when it turns reasoning off, or
+    None when it leaves the choice to the provider."""
+    if not isinstance(request, dict):
+        return None
+    if dialect == "anthropic":
+        found = (request.get("output_config") or {}).get("effort")
+        off = (request.get("thinking") or {}).get("type") == "disabled"
+        return found or ("none" if off else None)
+    if dialect == "responses":
+        return (request.get("reasoning") or {}).get("effort")
+    return request.get("reasoning_effort")
+
+
+def provider_tool(request):
+    """The name of a tool in the request that the provider would run itself, or None."""
+    for tool in request.get("tools") or [] if isinstance(request, dict) else []:
+        kind = str(tool.get("type") or "") if isinstance(tool, dict) else ""
+        if kind.startswith(PROVIDER_TOOLS):
+            return kind
+    return "web_search_options" if isinstance(request, dict) and request.get("web_search_options") else None
 
 
 def _count_in(value, canary):
@@ -271,7 +390,7 @@ def tls_context():
 
 class State:
     def __init__(self, args, prices):
-        self.upstream = urllib.parse.urlsplit(args.upstream)
+        self.upstream = urllib.parse.urlsplit(args.upstream) if args.upstream else None
         self.anthropic = (
             urllib.parse.urlsplit(args.upstream_anthropic) if args.upstream_anthropic else None
         )
@@ -281,6 +400,11 @@ class State:
         self.redact = Redactor(args.key_value)
         self.record_dir = Path(args.record) if args.record else None
         self.canary = getattr(args, "canary", None) or ""
+        self.key, self.token = args.key_value, args.token
+        self.model, self.effort = args.model, args.effort
+        self.models = {args.model, *(getattr(args, "also_model", None) or [])}
+        # What each request still open would be logged as, by its number.
+        self.open = {}
         self.lock = threading.Lock()
         self.spent = 0.0
         self.counter = 0
@@ -292,6 +416,53 @@ class State:
             if not sep or not name.strip():
                 raise SystemExit("meter: --set-header takes NAME=VALUE, not %r" % entry)
             self.set_headers.append((name.strip().lower(), value))
+
+    def refusal(self, method, path, headers, model, request):
+        """(status, reason, message) for a request that must not be sent on, or None."""
+        dialect, paid = dialect_of(path), is_paid(method, path)
+        if self.token is not None:
+            bearer = headers.get("authorization", "").rpartition(" ")[2]
+            if self.token not in (headers.get("x-api-key"), bearer):
+                return 401, "token", "the meter does not know this key"
+            if not paid and not is_listing(method, path):
+                return 404, "path", "the meter does not pass on %s %s" % (method, path.split("?", 1)[0])
+        if not paid:
+            return None
+        if self.model is not None and model not in self.models:
+            return 403, "model", "this run may use %s only, not %s" % (self.model, model)
+        if lookup_model(self.prices, model) is None:
+            return 403, "price", "there is no price for the model %s" % model
+        if self.effort is not None:
+            asked = effort_of(dialect, request)
+            if asked not in EFFORTS or EFFORTS.index(asked) > EFFORTS.index(self.effort):
+                return 403, "effort", "this run may use the effort %s at most, not %s" % (
+                    self.effort, asked or "the provider's default")
+        tool = provider_tool(request)
+        if tool:
+            return 403, "provider tool", "the tool %s runs at the provider, past the wall" % tool
+        if self.cap_reached():
+            return 429, "cap", "the meter's spend cap of $%.2f is reached" % self.max_cost
+        return None
+
+    def authorize(self, headers, dialect):
+        """Puts the provider's key where the program sent its token."""
+        if self.token is None or not self.key:
+            return
+        for name in [k for k in headers if k.lower() in ("authorization", "x-api-key")]:
+            del headers[name]
+        if dialect == "anthropic":
+            headers["x-api-key"] = self.key
+        else:
+            headers["authorization"] = "Bearer " + self.key
+
+    def drain(self, seconds):
+        """Waits for the requests still open, then logs the rest as they stand. The program that
+        sent them may be gone, but the provider charges for them all the same."""
+        until = time.monotonic() + seconds
+        while self.open and time.monotonic() < until:
+            time.sleep(0.02)
+        for log_now in list(self.open.values()):
+            log_now()
 
     def cap_reached(self):
         with self.lock:
@@ -364,10 +535,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.wfile.flush()
 
-    def answer(self, row_state, status, obj, finish, cost=None):
+    def answer(self, row_state, status, obj, finish, refused=None):
         body = json.dumps(obj, separators=(",", ":")).encode()
         row_state.update(status=status, kept=body, response_bytes=len(body), ctype="application/json")
-        finish(cost)
+        finish(refused)
         try:
             self.send_plain(status, body)
         except (BrokenPipeError, ConnectionResetError):
@@ -410,22 +581,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "status": 0,
             "first_byte_ms": None,
             "response_bytes": 0,
-            "kept": b"",
+            "kept": bytearray(),
             "ctype": "",
             "error": None,
+            # The request went out and no answer came: nobody knows what is charged for it.
+            "unanswered": False,
         }
 
-        def finish(cost_override=None):
-            counters, found = parse_usage(
-                dialect_of(path), row_state["ctype"], row_state["kept"]
-            )
-            if cost_override is None:
+        dialect, paid = dialect_of(path), is_paid(self.command, path)
+        done = threading.Lock()
+
+        def finish(refused=None):
+            if not done.acquire(blocking=False):
+                return
+            st.open.pop(index, None)
+            usage, whole = None, True
+            if paid and not refused:
+                usage, whole = read_usage(dialect, row_state["ctype"], bytes(row_state["kept"]))
+            counters = extract_usage(dialect, usage or {})
+            cost = cold = 0.0
+            window = problem = None
+            # A refused or failed request is free. Any other one has to say what it used.
+            free = refused or (row_state["status"] >= 400 and not row_state["unanswered"])
+            if paid and not free:
                 cost, window = compute_cost(st.prices, model, ts, counters)
-            else:
-                cost, window = cost_override, None
+                cold, _ = compute_cost(st.prices, model, ts, counters, cold=True)
+                table, _ = price_table(lookup_model(st.prices, model), ts, counters["input_tokens"])
+                problem = usage_problem(dialect, usage, whole, req_json, table)
+                if row_state["unanswered"]:
+                    problem = "the request was sent and never answered"
+                if problem:
+                    cost = cold = None
             error = row_state["error"]
             if error is None and row_state["status"] >= 400:
-                error = row_state["kept"][:4096].decode("utf-8", "replace")
+                error = bytes(row_state["kept"][:4096]).decode("utf-8", "replace")
             if error is not None:
                 error = st.redact(error)[:300]
             row = {
@@ -440,45 +629,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "response_bytes": row_state["response_bytes"],
             }
             row.update(counters)
-            row["usage_found"] = found
+            row["usage_found"] = usage is not None
+            row["usage_problem"] = problem
             row["cost_usd"] = cost
+            row["cost_cold_usd"] = cold
+            row["paid"] = paid and not refused
+            row["refused"] = refused
+            row["effort"] = effort_of(dialect, req_json) if paid else None
             row["price_window"] = window
             row["mutated"] = mutated
             row["error"] = error
             if st.canary:
-                found = canary_counts(dialect_of(path), req_json, st.canary)
+                found = canary_counts(dialect, req_json, st.canary)
                 for key in ("context", "tool_args", "text"):
                     row["canary_" + key] = found[key]
             for key, value in st.labels:
                 row[key] = value
             st.write_row(row)
-            st.record(index, body, row_state["kept"])
+            st.record(index, body, bytes(row_state["kept"]))
 
-        if st.cap_reached():
-            msg = {
-                "error": {
-                    "type": "meter_cost_cap",
-                    "message": "the meter's spend cap of $%.2f is reached" % st.max_cost,
-                }
-            }
-            self.answer(row_state, 429, msg, finish, 0.0)
+        no = st.refusal(self.command, path, self.headers, model, req_json)
+        if no is not None:
+            status, reason, message = no
+            msg = {"type": "error", "error": {"type": "meter_" + reason.replace(" ", "_"), "message": message}}
+            self.answer(row_state, status, msg, finish, reason)
             return
+        st.open[index] = finish
 
         if clean_path.startswith("/anthropic/"):
-            target = st.anthropic
+            target, kind = st.anthropic, "Anthropic"
             path_out = path[len("/anthropic"):]
-            if target is None:
-                msg = {
-                    "error": {
-                        "type": "meter",
-                        "message": "no Anthropic upstream is configured for the meter",
-                    }
-                }
-                self.answer(row_state, 502, msg, finish)
-                return
         else:
-            target = st.upstream
+            target, kind = st.upstream, "chat"
             path_out = path
+        if target is None:
+            msg = {
+                "error": {
+                    "type": "meter",
+                    "message": "no %s upstream is configured for the meter" % kind,
+                }
+            }
+            self.answer(row_state, 502, msg, finish)
+            return
         path_out = target.path.rstrip("/") + path_out
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_REQUEST_HEADERS}
@@ -486,6 +678,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for existing in [k for k in headers if k.lower() == name]:
                 del headers[existing]
             headers[name] = value
+        st.authorize(headers, dialect)
         headers["host"] = target.netloc
         headers["accept-encoding"] = "identity"
         if body or self.command in ("POST", "PUT", "PATCH"):
@@ -501,6 +694,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
             else:
                 conn = http.client.HTTPConnection(target.hostname, target.port, timeout=600)
+            conn.connect()
+            row_state["unanswered"] = True
             conn.request(self.command, path_out, body=body or None, headers=headers)
             resp = conn.getresponse()
         except Exception as exc:  # any connection failure becomes a 502
@@ -514,11 +709,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(row_state, 502, msg, finish)
             return
 
+        row_state["unanswered"] = False
         row_state["status"] = resp.status
         row_state["ctype"] = resp.getheader("content-type") or ""
         length = resp.getheader("content-length")
-        kept = bytearray()
-        logged = False
+        kept = row_state["kept"]
+        gone = False
+
+        def pass_on(data):
+            """Writes to the program. One that has gone away does not stop the reading: the
+            provider charges for the whole reply, and only its end says how much."""
+            nonlocal gone
+            if gone:
+                return
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError:
+                gone = True
+                row_state["error"] = "client disconnected"
+
         try:
             self.send_response(resp.status, resp.reason)
             for key, value in resp.getheaders():
@@ -529,8 +739,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self.send_header("transfer-encoding", "chunked")
             self.send_header("connection", "close")
-            self.end_headers()
-            self.wfile.flush()
+            try:
+                self.end_headers()
+            except OSError:
+                gone = True
             total = int(length) if length is not None and length.isdigit() else None
             while True:
                 piece = resp.read1(65536)
@@ -542,43 +754,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if len(kept) < KEEP_LIMIT:
                     kept += piece[: KEEP_LIMIT - len(kept)]
                 if total is not None:
+                    # Logged before the last byte goes out: a program may read the log then.
                     if row_state["response_bytes"] >= total:
-                        row_state["kept"] = bytes(kept)
                         finish()
-                        logged = True
-                    self.wfile.write(piece)
+                    pass_on(piece)
                 else:
-                    self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
-                self.wfile.flush()
-            if length is None:
-                row_state["kept"] = bytes(kept)
+                    pass_on(b"%x\r\n" % len(piece) + piece + b"\r\n")
+            if total is None:
                 finish()
-                logged = True
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            row_state["error"] = "client disconnected"
+                pass_on(b"0\r\n\r\n")
         except (http.client.HTTPException, OSError) as exc:
             row_state["error"] = "upstream read failed: %s" % exc
         finally:
             conn.close()
-        if not logged:
-            row_state["kept"] = bytes(kept)
-            finish()
+        finish()
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = handle_any
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Metering proxy for model traffic.")
-    parser.add_argument("--upstream", required=True)
+    parser.add_argument("--upstream")
     parser.add_argument("--upstream-anthropic")
     parser.add_argument("--log", required=True)
     parser.add_argument("--prices", default=str(Path(__file__).resolve().parent / "prices.json"))
     parser.add_argument("--max-cost", type=float)
     parser.add_argument("--record")
     parser.add_argument("--label", action="append", default=[])
-    parser.add_argument("--key-env")
+    parser.add_argument("--key-env", help="variable with the provider's key")
+    # A process shows its environment to every other one of the same user; this it does not.
+    parser.add_argument("--key-stdin", action="store_true", help="read the key from the first line of stdin")
+    parser.add_argument("--token", help="what the program sends instead of the key; the meter then "
+                                        "sends the key itself and refuses every other caller")
+    parser.add_argument("--model", help="the only model a request may name")
+    parser.add_argument("--also-model", action="append", default=[],
+                        help="with --model: another one, for a run whose subagents have their own. Repeatable")
+    parser.add_argument("--effort", choices=EFFORTS, help="the highest reasoning effort a request may ask for")
+    parser.add_argument("--drain-s", type=float, default=180.0,
+                        help="how long to wait for open requests when stopped")
     # A header set on every forwarded request, replacing any the client sent,
     # so every harness reaches the upstream the same way (OpenCode Go routes
     # and caches by `x-opencode-session`, and refuses a request without it).
@@ -599,6 +812,8 @@ def main(argv=None):
         labels.append((key, value))
     args.labels = labels
     args.key_value = os.environ.get(args.key_env, "") if args.key_env else ""
+    if args.key_stdin:
+        args.key_value = sys.stdin.readline().strip()
 
     state = State(args, load_prices(args.prices))
     Handler.state = state
@@ -615,6 +830,7 @@ def main(argv=None):
         server.serve_forever(poll_interval=0.02)
     finally:
         server.server_close()
+        state.drain(args.drain_s)
         state.close()
     return 0
 

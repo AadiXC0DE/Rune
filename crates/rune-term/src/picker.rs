@@ -167,9 +167,12 @@ impl Picker {
                 }
             }
         }
-        scattered.sort_by(|(left, left_index), (right, right_index)| {
-            right.cmp(left).then(left_index.cmp(right_index))
-        });
+        rune_core::sort::by(
+            &mut scattered,
+            |(left, left_index), (right, right_index)| {
+                right.cmp(left).then(left_index.cmp(right_index))
+            },
+        );
         found.extend(scattered.into_iter().map(|(_, index)| index));
         found
     }

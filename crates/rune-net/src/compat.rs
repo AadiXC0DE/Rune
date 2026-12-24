@@ -285,6 +285,10 @@ pub struct EndpointCompat {
     /// Whether an answer's schema is sent as `response_format`. Many servers
     /// cannot enforce one beside tools: they refuse it, or never call a tool.
     pub output_schema: bool,
+    /// Which upstream providers the user allows, by what they do with a request.
+    pub data_policy: DataPolicy,
+    /// How the endpoint is told so.
+    pub data_switch: DataSwitch,
 }
 
 impl Default for EndpointCompat {
@@ -312,8 +316,37 @@ impl Default for EndpointCompat {
             gateway_caching: GatewayCaching::None,
             billed_cost: false,
             output_schema: false,
+            data_policy: DataPolicy::Any,
+            data_switch: DataSwitch::None,
         }
     }
+}
+
+named_enum! {
+    /// What a gateway is asked to keep a request away from: upstream providers
+    /// that do more with it than answer.
+    DataPolicy {
+        /// Any upstream the gateway would choose.
+        Any => "any",
+        /// None that may train on it.
+        NoTraining => "no-training",
+        /// None that keeps it, nor any that may train on it.
+        NoRetention => "no-retention",
+    }
+}
+
+/// How a gateway is told a [`DataPolicy`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataSwitch {
+    /// There is no way to tell it, or nobody behind it to choose from.
+    None,
+    /// In OpenRouter's `provider` object
+    /// (<https://openrouter.ai/docs/guides/routing/provider-selection>).
+    OpenRouter,
+    /// In Vercel's gateway options
+    /// (<https://vercel.com/docs/ai-gateway/security-and-compliance/zdr>).
+    Vercel,
 }
 
 /// The names of the endpoint settings, in declaration order.
@@ -586,6 +619,9 @@ impl Key {
     }
 }
 
+/// Where OpenAI serves its API.
+const OPENAI_HOST: &str = "api.openai.com";
+
 fn openai(compat: &mut EndpointCompat) {
     compat.system_role = SystemRole::Developer;
     compat.max_tokens_field = MaxTokensField::MaxCompletionTokens;
@@ -607,6 +643,7 @@ fn openrouter(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
     compat.billed_cost = true;
     compat.output_schema = true;
+    compat.data_switch = DataSwitch::OpenRouter;
 }
 
 fn opencode(compat: &mut EndpointCompat) {
@@ -618,6 +655,7 @@ fn opencode(compat: &mut EndpointCompat) {
 fn vercel(compat: &mut EndpointCompat) {
     compat.gateway_caching = GatewayCaching::Vercel;
     compat.output_schema = true;
+    compat.data_switch = DataSwitch::Vercel;
 }
 
 fn anthropic_markers(compat: &mut EndpointCompat) {
@@ -714,7 +752,8 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Family(Family::Kimi), replay_reasoning_always),
     on(Key::Family(Family::Glm), replay_reasoning_content),
     on(Key::Family(Family::MiniMax), replay_as_observed),
-    on(Key::Host("api.openai.com"), openai),
+    on(Key::Host(OPENAI_HOST), openai),
+    on(Key::Preset(crate::chatgpt::NAME), openai),
     on(Key::Preset("deepseek"), deepseek),
     on(Key::Host("api.deepseek.com"), deepseek),
     on(Key::Preset("openrouter"), openrouter),
@@ -919,18 +958,14 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
             {
                 traits.edit_tool = EditTool::Patch;
             }
-            traits.images = Images::Yes;
         }
-        Family::Claude => traits.images = Images::Yes,
         Family::Gemini => {
-            traits.images = Images::Yes;
             traits.sampling = Sampling {
                 temperature: Some(1.0),
                 top_p: Some(0.95),
                 top_k: Some(64),
             };
         }
-        Family::DeepSeek => traits.images = Images::No,
         Family::Qwen => traits.sampling.temperature = Some(0.55),
         Family::Glm => {
             if ["glm-4.6", "glm-4.7", "glm-5"]
@@ -944,8 +979,15 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
             traits.sampling.temperature = Some(1.0);
             traits.sampling.top_p = Some(0.95);
         }
-        Family::Kimi | Family::Grok | Family::Mistral | Family::Llama | Family::Other => {}
+        Family::Claude
+        | Family::DeepSeek
+        | Family::Kimi
+        | Family::Grok
+        | Family::Mistral
+        | Family::Llama
+        | Family::Other => {}
     }
+    traits.images = images_of(family, &id);
     record(
         &mut applied,
         &traits.fields(),
@@ -956,6 +998,45 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
         record(&mut applied, &traits.fields(), &rule);
     }
     (traits, applied)
+}
+
+/// Whether a model reads images, where its vendor's documentation says so (read
+/// 2026-12-24). A name the vendor does not use says nothing, whatever family it
+/// is taken for.
+fn images_of(family: Family, id: &str) -> Images {
+    let name = id.rsplit('/').next().unwrap_or(id);
+    let said = match family {
+        // "All current models support text and image input", of versions 4 and up:
+        // <https://platform.claude.com/docs/en/about-claude/models/overview>.
+        Family::Claude => {
+            name.starts_with("claude-")
+                && claude_version(name).is_none_or(|(_, major, _)| major >= 4)
+        }
+        // "All latest OpenAI models support text and image input", with the older
+        // ones in the table of image costs:
+        // <https://developers.openai.com/api/docs/models> and `/guides/images-vision`.
+        Family::Gpt => {
+            name.starts_with("gpt-4o")
+                || name == "o1"
+                || name == "o3"
+                || name.starts_with("o4-mini")
+                || name.starts_with("gpt-")
+                    && version_after(name, "gpt-").is_some_and(|version| version >= (4, 1))
+        }
+        // "Gemini models are built to be multimodal from the ground up":
+        // <https://ai.google.dev/gemini-api/docs/image-understanding>.
+        Family::Gemini => name.starts_with("gemini-"),
+        // `deepseek-flash` does and `deepseek-v4-pro` does not. The earlier names
+        // of the first are also those of models without it, so they stay open:
+        // <https://api-docs.deepseek.com/quick_start/pricing/>.
+        Family::DeepSeek => match name {
+            "deepseek-flash" => true,
+            "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => return Images::Unknown,
+            _ => return Images::No,
+        },
+        _ => false,
+    };
+    if said { Images::Yes } else { Images::Unknown }
 }
 
 /// The tier of a Claude model.
@@ -1356,6 +1437,27 @@ fn gemini_efforts(id: &str) -> &'static [Effort] {
     }
 }
 
+/// Whether OpenAI places the `instructions` of a request to this model behind
+/// the conversation, where no prompt cache reaches them and each request pays
+/// for them in full. What holds for the whole conversation is then to be sent
+/// as its first message.
+///
+/// The vendor says so of "models starting with GPT-6.2"
+/// (<https://developers.openai.com/api/docs/guides/prompt-caching>, read
+/// 2026-12-24). A name without a version is taken for a newer one: the models
+/// before that take a first message as well, so nothing is lost if it is not.
+pub(crate) fn instructions_come_last(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    version_after(&id, "gpt-").map_or_else(
+        || {
+            !["o1", "o3", "o4", "codex-mini", "gpt-oss"]
+                .iter()
+                .any(|older| id.starts_with(older))
+        },
+        |version| version >= (6, 2),
+    )
+}
+
 /// The efforts a model accepts when the Gemini dialect carries it.
 pub(crate) fn gemini_dialect_efforts(model: &str) -> &'static [Effort] {
     gemini_efforts(&model.to_ascii_lowercase())
@@ -1413,12 +1515,19 @@ fn claude_controls(id: &str, traits: &mut ModelTraits) -> String {
 }
 
 /// Returns the host of a base URL, lower-cased.
-fn host_from_url(base_url: &str) -> String {
+///
+/// OpenAI serves a project whose data stays in a region at the same API with the
+/// region in front, as in `eu.api.openai.com`, so that is the same host here.
+pub(crate) fn host_from_url(base_url: &str) -> String {
     let lower = base_url.trim().to_ascii_lowercase();
     let rest = lower
         .split_once("://")
         .map_or(lower.as_str(), |(_, rest)| rest);
-    crate::transport::host_of(rest).to_owned()
+    let host = crate::transport::host_of(rest);
+    match host.split_once('.') {
+        Some((_, OPENAI_HOST)) => OPENAI_HOST.to_owned(),
+        _ => host.to_owned(),
+    }
 }
 
 /// Resolves the settings for a provider, endpoint and model, naming the rule
@@ -1629,6 +1738,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instructions_come_last_from_gpt_6_2_on() {
+        for (model, last) in [
+            ("gpt-4.1", false),
+            ("gpt-5-2025-08-07", false),
+            ("gpt-5.6-astra", false),
+            ("gpt-6-luna", false),
+            ("gpt-6.1-sol", false),
+            ("ft:gpt-6.1-sol:acme::x1", false),
+            ("o4-mini", false),
+            ("codex-mini-latest", false),
+            ("gpt-6.2-sol", true),
+            ("GPT-6.2-Astra-2026-11-01", true),
+            ("ft:gpt-6.2-sol:acme::x1", true),
+            ("gpt-6.3-astra", true),
+            ("gpt-6.10", true),
+            ("gpt-7", true),
+            // Names nobody knows yet.
+            ("gpt-nova", true),
+            ("astra-latest", true),
+        ] {
+            assert_eq!(instructions_come_last(model), last, "{model}");
+        }
+    }
+
+    #[test]
     fn call_id_shapes_are_stable_and_distinct() {
         assert_eq!(shape_call_id("call:1/x", CallIdShape::Any), "call:1/x");
         assert_eq!(
@@ -1705,6 +1839,11 @@ mod tests {
         ("chat_completions", OPENAI, "gpt-5", "max_tokens_field", "max_completion_tokens"),
         ("chat_completions", OPENAI, "gpt-5", "tool_call_id", "max40"),
         ("chat_completions", OPENAI, "gpt-5", "prompt_cache_key", "true"),
+        // The same API on a plan, and for a project whose data stays in a region.
+        ("chatgpt", None, "gpt-6.2-sol", "system_role", "developer"),
+        ("openai", Some("https://eu.api.openai.com/v1"), "gpt-6.2-sol", "system_role", "developer"),
+        ("openai", Some("https://notapi.openai.com/v1"), "gpt-6.2-sol", "system_role", "system"),
+        ("openai", Some("https://api.openai.com.example.test/v1"), "gpt-6.2-sol", "system_role", "system"),
         ("deepseek", None, "deepseek-flash", "thinking_format", "deepseek"),
         ("deepseek", None, "deepseek-flash", "reasoning_replay", "reasoning_content"),
         ("chat_completions", Some("https://api.deepseek.com"), "deepseek-flash", "reasoning_always", "true"),
@@ -1773,7 +1912,15 @@ mod tests {
         ("chat_completions", GENERIC, "gemini-3.5-pro", "family", "gemini"),
         ("chat_completions", GENERIC, "gemini-3.5-pro", "sampling", "temperature=1.0 top_p=0.95 top_k=64"),
         ("chat_completions", GENERIC, "deepseek-flash", "family", "deepseek"),
-        ("chat_completions", GENERIC, "deepseek-flash", "images", "no"),
+        ("chat_completions", GENERIC, "openai/gpt-6.3-astra", "images", "yes"),
+        ("chat_completions", GENERIC, "gpt-oss-120b", "images", "unknown"),
+        ("chat_completions", GENERIC, "gpt-3.5-turbo", "images", "unknown"),
+        ("chat_completions", GENERIC, "o3-mini", "images", "unknown"),
+        ("chat_completions", GENERIC, "claude-opus-5-6", "images", "yes"),
+        ("chat_completions", GENERIC, "qwen3-claude-distill", "images", "unknown"),
+        ("chat_completions", GENERIC, "deepseek/deepseek-flash", "images", "yes"),
+        ("chat_completions", GENERIC, "deepseek-v4-pro", "images", "no"),
+        ("chat_completions", GENERIC, "deepseek-v4-flash", "images", "unknown"),
         ("chat_completions", GENERIC, "moonshot-v1-8k", "family", "kimi"),
         ("chat_completions", GENERIC, "kimi-k3", "sampling", "none"),
         ("chat_completions", GENERIC, "glm-4.7", "family", "glm"),

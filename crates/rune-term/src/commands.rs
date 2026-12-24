@@ -179,8 +179,8 @@ pub const BUILTINS: &[Builtin] = &[
     },
     Builtin {
         name: "goal",
-        arguments: "[--budget <tokens>] [objective]",
-        summary: "set or show the active objective and optional token budget",
+        arguments: "[--judge] [--budget <tokens>] [objective]",
+        summary: "set or show the objective; --judge keeps working until it is met",
     },
     Builtin {
         name: "history",
@@ -219,41 +219,162 @@ pub const BUILTINS: &[Builtin] = &[
     },
 ];
 
+/// Names people look for that no command has here, and what does it instead.
+const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
+    (&["clear", "reset"], "/new starts a fresh conversation"),
+    (
+        &["config", "preferences"],
+        "/settings shows the settings in use, and `rune config set` in a shell changes them",
+    ),
+    (
+        &["usage", "stats"],
+        "/cost shows what this session has spent",
+    ),
+    (&["review"], "`rune review` in a shell reviews your changes"),
+    (&["doctor"], "`rune doctor` in a shell checks this setup"),
+    (
+        &["upgrade", "update"],
+        "`rune upgrade` in a shell installs a newer version",
+    ),
+    (
+        &["logout", "signout"],
+        "`rune auth logout <provider>` in a shell removes a stored key",
+    ),
+    (
+        &["auth", "key", "keys", "provider", "providers"],
+        "/connect connects a provider or replaces its key",
+    ),
+    (&["memory", "remember"], "# <note> adds a note to AGENTS.md"),
+    (&["agents", "subagents"], "/agent lists the agent profiles"),
+    (
+        &["skills"],
+        "`rune skills list` in a shell lists the skills found here",
+    ),
+    (
+        &["mode", "approvals", "allowed-tools", "sandbox"],
+        "/permissions shows the mode and the saved rules",
+    ),
+    (
+        &["sessions", "continue"],
+        "/resume switches to a saved session",
+    ),
+    (
+        &["compress", "summarize"],
+        "/compact summarizes older turns",
+    ),
+    (&["checkpoint", "restore"], "/rewind goes back to a message"),
+    (&["branch"], "/fork branches this conversation"),
+    (&["title"], "/rename names this session"),
+    (
+        &["bashes", "jobs", "ps"],
+        "/tasks lists the running commands",
+    ),
+    (&["think", "thinking"], "/effort sets the reasoning effort"),
+    (
+        &["add", "attach", "file"],
+        "@ mentions a file, and /image attaches a picture",
+    ),
+    (&["commands"], "/help lists the commands"),
+    (&["q", "bye"], "/quit leaves the session"),
+];
+
+/// Says what to type instead of a command there is not: what does the same
+/// here, or the commands whose names are nearest. `custom` are the names of the
+/// commands the user added.
+#[must_use]
+pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String {
+    let wanted = name.to_ascii_lowercase();
+    if let Some((_, instead)) = KNOWN_ELSEWHERE
+        .iter()
+        .find(|(names, _)| names.contains(&wanted.as_str()))
+    {
+        return format!("there is no `/{name}` here; {instead}");
+    }
+    let mut near: Vec<(usize, &str)> = BUILTINS
+        .iter()
+        .map(|entry| entry.name)
+        // These work and are not listed.
+        .chain(["exit", "settings", "login"])
+        .chain(custom)
+        .filter_map(|known| {
+            // Two edits turn a short name into any other, so two thirds of it
+            // have to be left.
+            let distance = rune_core::config::typo_distance(&wanted, known)?;
+            (distance.saturating_mul(3) <= known.len()).then_some((distance, known))
+        })
+        .collect();
+    rune_core::sort::by_key(&mut near, |(distance, _)| *distance);
+    let nearest = near.first().map_or(0, |(distance, _)| *distance);
+    let names: Vec<String> = near
+        .iter()
+        .take_while(|(distance, _)| *distance == nearest)
+        .take(3)
+        .map(|(_, known)| format!("/{known}"))
+        .collect();
+    if names.is_empty() {
+        format!("unknown command `/{name}`; try /help")
+    } else {
+        format!(
+            "unknown command `/{name}`; did you mean {}?",
+            names.join(" or ")
+        )
+    }
+}
+
 /// Returns the command with this name, when there is one.
 #[must_use]
 pub fn find(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|entry| entry.name == name)
 }
 
-/// Renders the table as the help text.
-///
-/// The name column is padded to the longest name so the descriptions line up,
-/// and the two commands that take no argument are still shown with their
-/// argument column empty rather than misaligned.
+/// The column the descriptions start at in the help text.
+const HELP_COLUMN: usize = 24;
+
+/// One row of the help text: what to type, then what it does. A long left part
+/// has its description on the next row, at the same column.
+fn help_row(left: &str, summary: &str) -> String {
+    if left.len().saturating_add(2) > HELP_COLUMN {
+        format!("{left}\n{:HELP_COLUMN$}{summary}", "")
+    } else {
+        format!("{left:<HELP_COLUMN$}{summary}")
+    }
+}
+
+/// Renders what somebody new needs, in six rows. `keys` says that keys are read
+/// one at a time, and `mode_key` how the key that changes the mode is written.
+#[must_use]
+pub fn render_first_steps(keys: bool, mode_key: &str) -> String {
+    let (stop, mode) = if keys {
+        ("esc", mode_key)
+    } else {
+        ("/cancel", "/permissions")
+    };
+    [
+        ("any text", "ask a question, or say what to change"),
+        (stop, "stop what is running now"),
+        ("/undo", "take back what the last turn did to your files"),
+        ("/model", "use another model, or another provider"),
+        (mode, "ask you before each change, work alone, or only plan"),
+        (
+            "/quit",
+            "leave; the conversation is kept, and `rune -c` goes on",
+        ),
+    ]
+    .map(|(left, summary)| help_row(left, summary))
+    .join("\n")
+}
+
+/// Renders the table as the help text, every description at the same column.
 #[must_use]
 pub fn render_help() -> String {
-    use std::fmt::Write as _;
-
-    let width = BUILTINS
+    BUILTINS
         .iter()
-        .map(|entry| entry.name.len().saturating_add(entry.arguments.len()))
-        .max()
-        .unwrap_or(0);
-    let mut out = String::new();
-    for entry in BUILTINS {
-        let left = if entry.arguments.is_empty() {
-            format!("/{}", entry.name)
-        } else {
-            format!("/{} {}", entry.name, entry.arguments)
-        };
-        let _ = writeln!(
-            out,
-            "{left:<width$}  {}",
-            entry.summary,
-            width = width.saturating_add(3)
-        );
-    }
-    out.trim_end().to_owned()
+        .map(|entry| {
+            let left = format!("/{} {}", entry.name, entry.arguments);
+            help_row(left.trim_end(), entry.summary)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Returns the indexes of `names` that match `word`, best first.
@@ -318,6 +439,51 @@ mod tests {
                 "`{}` is not a command name",
                 entry.name
             );
+        }
+    }
+
+    #[test]
+    fn an_unknown_command_names_what_does_it_here() {
+        for (typed, said) in [
+            ("undoo", "unknown command `/undoo`; did you mean /undo?"),
+            ("modle", "unknown command `/modle`; did you mean /model?"),
+            ("exti", "unknown command `/exti`; did you mean /exit?"),
+            ("deplyo", "unknown command `/deplyo`; did you mean /deploy?"),
+            ("nope", "unknown command `/nope`; try /help"),
+            (
+                "clear",
+                "there is no `/clear` here; /new starts a fresh conversation",
+            ),
+            (
+                "usage",
+                "there is no `/usage` here; /cost shows what this session has spent",
+            ),
+            (
+                "review",
+                "there is no `/review` here; `rune review` in a shell reviews your changes",
+            ),
+        ] {
+            assert_eq!(unknown(typed, ["deploy"].into_iter()), said);
+        }
+    }
+
+    #[test]
+    fn what_is_named_instead_is_there_and_the_name_is_not() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (names, instead) in KNOWN_ELSEWHERE {
+            for name in *names {
+                assert_eq!(find(name), None, "`/{name}` is a command");
+                assert!(seen.insert(name), "`/{name}` is named twice");
+            }
+            for word in instead.split([' ', ',', ';']) {
+                if let Some(command) = word.strip_prefix('/') {
+                    // Handled, and not listed because it is for looking only.
+                    assert!(
+                        command == "settings" || find(command).is_some(),
+                        "`/{command}` does not exist"
+                    );
+                }
+            }
         }
     }
 
@@ -387,42 +553,31 @@ mod tests {
     #[test]
     fn the_help_text_lines_up_its_columns() {
         // Every description starts at the same column, so the list reads as a
-        // table rather than a ragged block. The column is found from the first
-        // line and checked against every other.
+        // table rather than a ragged block.
         let help = render_help();
-        let lines: Vec<&str> = help.lines().collect();
-        assert!(lines.len() > 1, "{help}");
-        // The name column is at most this wide, so the description starts after
-        // the padded name field.
-        let expected = BUILTINS
-            .iter()
-            .map(|e| {
-                if e.arguments.is_empty() {
-                    e.name.len().saturating_add(1)
-                } else {
-                    e.name
-                        .len()
-                        .saturating_add(1)
-                        .saturating_add(e.arguments.len())
-                        .saturating_add(1)
-                }
-            })
-            .max()
-            .unwrap_or(0)
-            .saturating_add(3);
         for entry in BUILTINS {
-            let line = lines
-                .iter()
-                .find(|line| {
-                    line.strip_prefix('/')
-                        .and_then(|rest| rest.strip_prefix(entry.name))
-                        .is_some_and(|rest| rest.starts_with(' '))
-                })
-                .unwrap_or_else(|| panic!("{} is missing", entry.name));
-            let at = line
-                .find(entry.summary)
-                .unwrap_or_else(|| panic!("no summary on {line:?}"));
-            assert_eq!(at, expected, "ragged on {line:?}");
+            let line = help
+                .lines()
+                .find(|line| line.ends_with(entry.summary))
+                .unwrap_or_else(|| panic!("{} has no line", entry.name));
+            assert_eq!(line.find(entry.summary), Some(HELP_COLUMN), "{line:?}");
+        }
+        let widest = help.lines().map(str::len).max().unwrap_or_default();
+        assert!(widest <= 100, "a row of {widest}");
+    }
+
+    #[test]
+    fn the_first_steps_are_six_rows_that_name_real_commands() {
+        for keys in [true, false] {
+            let steps = render_first_steps(keys, "shift-tab");
+            assert_eq!(steps.lines().count(), 6, "{steps}");
+            for line in steps.lines() {
+                let typed = line.split("  ").next().unwrap_or_default();
+                if let Some(name) = typed.strip_prefix('/') {
+                    // `/cancel` is read by a session of lines while a turn runs.
+                    assert!(name == "cancel" || find(name).is_some(), "{line}");
+                }
+            }
         }
     }
 }

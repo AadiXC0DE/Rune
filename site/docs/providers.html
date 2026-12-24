@@ -20,15 +20,17 @@
       <a href="providers.html" aria-current="page">providers</a>
       <a href="keys.html">key bindings</a>
       <a href="troubleshooting.html">troubleshooting</a>
-      <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html">embedding</a>
+      <a href="apps.html">apps and editors</a>
       <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
       <a href="network.html">network</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Providers</h1>
 <p>Each preset names an endpoint and the variable its key is read from. <code>rune connect &lt;name&gt;</code> connects one; <code>rune connect</code> alone chooses from a list. The configuration shown is the smallest file that selects the preset.</p>
 <h2>anthropic</h2>
@@ -223,7 +225,7 @@ base_url = &quot;&lt;endpoint&gt;&quot;
 [models]
 chat_completions = &quot;&lt;model id&gt;&quot;</pre>
 <h2>ollama</h2>
-<p>You need Ollama running on this machine. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<p>You need models on this machine, with Ollama. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect ollama</pre>
 <ul>
   <li>Endpoint: <code>http://127.0.0.1:11434/v1</code>.</li>
@@ -235,7 +237,7 @@ anonymous = true
 [models]
 ollama = &quot;&lt;model id&gt;&quot;</pre>
 <h2>lmstudio</h2>
-<p>You need LM Studio running on this machine. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<p>You need models on this machine, with LM Studio. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect lmstudio</pre>
 <ul>
   <li>Endpoint: <code>http://127.0.0.1:1234/v1</code>.</li>
@@ -247,7 +249,7 @@ anonymous = true
 [models]
 lmstudio = &quot;&lt;model id&gt;&quot;</pre>
 <h2>llamacpp</h2>
-<p>You need llama.cpp (llama-server) running on this machine. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<p>You need models on this machine, with llama.cpp (llama-server). Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect llamacpp</pre>
 <ul>
   <li>Endpoint: <code>http://127.0.0.1:8080/v1</code>.</li>
@@ -258,6 +260,42 @@ anonymous = true
 
 [models]
 llamacpp = &quot;&lt;model id&gt;&quot;</pre>
+<h2>vllm</h2>
+<p>You need models on this machine, with vLLM. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<pre>rune connect vllm</pre>
+<ul>
+  <li>Endpoint: <code>http://127.0.0.1:8000/v1</code>.</li>
+  <li>No key: the server is reached on this machine only.</li>
+</ul>
+<pre>provider = &quot;vllm&quot;
+anonymous = true
+
+[models]
+vllm = &quot;&lt;model id&gt;&quot;</pre>
+<h2>sglang</h2>
+<p>You need models on this machine, with SGLang. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<pre>rune connect sglang</pre>
+<ul>
+  <li>Endpoint: <code>http://127.0.0.1:30000/v1</code>.</li>
+  <li>No key: the server is reached on this machine only.</li>
+</ul>
+<pre>provider = &quot;sglang&quot;
+anonymous = true
+
+[models]
+sglang = &quot;&lt;model id&gt;&quot;</pre>
+<h2>jan</h2>
+<p>You need models on this machine, with Jan. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
+<pre>rune connect jan</pre>
+<ul>
+  <li>Endpoint: <code>http://127.0.0.1:1337/v1</code>.</li>
+  <li>No key: the server is reached on this machine only.</li>
+</ul>
+<pre>provider = &quot;jan&quot;
+anonymous = true
+
+[models]
+jan = &quot;&lt;model id&gt;&quot;</pre>
 </main>
 
 </body>

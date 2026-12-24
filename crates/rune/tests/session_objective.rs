@@ -3,6 +3,7 @@
 
 mod support;
 use support::CommandExt as _;
+use support::terminal::Place;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -11,6 +12,7 @@ use camino::Utf8PathBuf;
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_session::{EVENTS_FILE, SessionEvent, SessionStore};
+use rune_testkit::scripted::Turn;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -218,5 +220,52 @@ fn an_explicit_budget_is_persisted_displayed_and_enforced_by_the_cli() {
     assert!(
         replaced.contains("Notice: objective tokens: 0/20; 20 remaining"),
         "{replaced}"
+    );
+}
+
+#[test]
+fn a_turn_short_of_its_goal_says_so_in_the_words_of_a_run() {
+    let verdict = r#"{"status":"blocked","reason":"the server\n is not reachable.","next":""}"#;
+    let turns = || vec![Turn::text("I tried."), Turn::text(verdict)];
+    let place = Place::new(turns());
+    let output = place.run(
+        &["--accessible"],
+        "/goal --budget 90000 --judge make it start\ngo on\n/quit\n",
+    );
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        shown.contains("active objective: make it start\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("judge: on"), "{shown}");
+    let words = "the goal cannot be reached: the server is not reachable.";
+    assert!(shown.contains(&format!("Warning: {words}\n")), "{shown}");
+    assert!(!shown.contains("Hint: /goal --judge"), "{shown}");
+
+    let place = Place::new(turns());
+    let output = place.run(&["ask", "--goal", "make it start", "--judge", "go on"], "");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        said.contains("the goal cannot be reached: the server"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_goal_without_a_judge_names_it_once() {
+    let place = Place::new(Vec::new());
+    let output = place.run(
+        &["--accessible"],
+        "/goal\n/goal make it start\n/goal make it stop\n/quit\n",
+    );
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(shown.matches("Hint: /goal --judge").count(), 1, "{shown}");
+    // Right under what it is about.
+    let mut after = shown
+        .lines()
+        .skip_while(|line| !line.contains("active objective: make it start"));
+    assert!(
+        after.nth(1).is_some_and(|line| line.starts_with("Hint: ")),
+        "{shown}"
     );
 }

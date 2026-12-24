@@ -1,0 +1,1022 @@
+//! The rows of tool calls: running, finished, held back to be told as one, and
+//! the lines a file change touched.
+
+use std::sync::{Arc, Mutex};
+
+use camino::Utf8Path;
+use rune_agent::turn::{self, Event};
+use rune_term::theme::{ColorDepth, Slot};
+use rune_term::transcript;
+use rune_tools::contract::ToolOutput;
+
+use super::screen::RowKind;
+use super::text::{error_line, format_elapsed, plural, shorten, shorten_middle};
+use super::turn_report::retry_row;
+use super::{SessionHost, lock_value};
+
+/// The tool calls whose rows can still change.
+pub(super) struct Calls {
+    /// Whether the spinner is replaced by a static glyph and ticks slowly.
+    reduced_motion: bool,
+    /// Calls still running in the current step, by call id, with the row that
+    /// stands for each in the live region.
+    pub(super) running: Mutex<Vec<Running>>,
+    /// Finished exploration calls not yet committed, drawn dim in the live
+    /// region until they commit as one row or one each.
+    pub(super) held: Mutex<Vec<HeldRow>>,
+    /// Whether bursts of exploration calls fold into one row.
+    collapse: bool,
+    /// The newest output lines of a running command, filled by the shell tool.
+    pub(super) live_tail: Arc<Mutex<Vec<String>>>,
+    /// When the live region was last redrawn by the turn's idle tick.
+    last_tick: Mutex<Option<std::time::Instant>>,
+}
+
+impl Calls {
+    /// No calls yet. With `collapse`, a burst of lookups becomes one row.
+    pub(super) fn new(
+        collapse: bool,
+        live_tail: Arc<Mutex<Vec<String>>>,
+        reduced_motion: bool,
+    ) -> Self {
+        Self {
+            running: Mutex::default(),
+            held: Mutex::default(),
+            collapse,
+            live_tail,
+            last_tick: Mutex::new(None),
+            reduced_motion,
+        }
+    }
+}
+
+impl SessionHost {
+    /// Shows a call as running.
+    pub(super) fn call_started(&self, call: &turn::PreparedCall, activity: rune_tools::Activity) {
+        // What the model said before calling a tool is finished, so it
+        // moves into scrollback ahead of the call it led to.
+        let lines = self.narration_rows();
+        lock_value(&self.calls.live_tail).clear();
+        if let Ok(mut running) = self.calls.running.lock() {
+            running.push(Running {
+                id: call.id.clone(),
+                label: self.running_label(call, activity),
+                started: std::time::Instant::now(),
+                tail: call.name == "shell",
+            });
+        }
+        if lines.is_empty() {
+            self.draw_stream();
+        } else {
+            self.commit_lines(&lines);
+        }
+    }
+
+    /// Shows what became of a call, or holds its row back to be told with others.
+    pub(super) fn call_finished(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) {
+        self.touch_tool_paths(call);
+        if let Ok(mut running) = self.calls.running.lock() {
+            running.retain(|running| running.id != call.id);
+        }
+        // A plan change is reported by its own event.
+        if call.name == "update_plan" && !output.is_error {
+            self.request_frame();
+        } else if let Some(row) = self.held_row(call, output, elapsed) {
+            lock_value(&self.calls.held).push(row);
+            // Drawn at once, as a committed row would be.
+            self.draw_stream();
+        } else {
+            self.commit_finished(call, output, elapsed);
+        }
+    }
+
+    /// Draws a finished call's row: the status glyph in the success or error
+    /// colour, the tool and target as text, and the details after them dimmed.
+    pub(super) fn styled_tool_rows(&self, row: &ToolRow, failed: bool) -> Vec<String> {
+        let theme = self.theme();
+        let style = RowStyle {
+            status: theme.sgr(if failed { Slot::Error } else { Slot::Success }, self.depth),
+            dim: theme.sgr(Slot::Dim, self.depth),
+            ascii: self.ascii,
+            links: self.hyperlinks,
+        };
+        render_tool_row(row, usize::from(self.width()), &style)
+    }
+
+    /// Returns the activity a finished call is held under, or `None` when it
+    /// commits at once: grouping is off, it failed, it repeated an earlier
+    /// call, or it is not an exploration call.
+    fn held_activity(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+    ) -> Option<rune_tools::Activity> {
+        if !self.calls.collapse || self.accessible || output.is_error {
+            return None;
+        }
+        if output.text.starts_with(turn::REPEAT_MARKER) {
+            return None;
+        }
+        self.registry
+            .activity(&call.name)
+            .filter(|activity| groupable(*activity))
+    }
+
+    /// The row of a finished call that is held back, to be told with others.
+    pub(super) fn held_row(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) -> Option<HeldRow> {
+        Some(HeldRow {
+            activity: self.held_activity(call, output)?,
+            row: self.finished_row(call, output, elapsed),
+            elapsed,
+        })
+    }
+
+    /// Returns true when an event leaves held exploration calls held: another
+    /// exploration call starting, or one finishing that is held too.
+    pub(super) fn keeps_hold(&self, event: &Event) -> bool {
+        match event {
+            Event::ToolStarted { activity, .. } => groupable(*activity),
+            Event::ToolFinished { call, output, .. } => self.held_activity(call, output).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Commits held exploration calls: three or more as one row, fewer as a
+    /// row each.
+    pub(super) fn flush_held(&self) {
+        let held = std::mem::take(&mut *lock_value(&self.calls.held));
+        if held.is_empty() {
+            return;
+        }
+        let lines = held_lines(self, &held);
+        self.commit_as(RowKind::Tool, &lines);
+    }
+
+    /// Returns how this session marks a finished call.
+    const fn glyphs(&self) -> RowGlyphs {
+        if self.accessible {
+            RowGlyphs::Words
+        } else if self.ascii {
+            RowGlyphs::Ascii
+        } else {
+            RowGlyphs::Unicode
+        }
+    }
+
+    /// The lines a write or an edit changed, one labelled line each without
+    /// line numbers, at most [`EDIT_PREVIEW_LINES`], then how many more there
+    /// were.
+    pub(super) fn accessible_changes(
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+    ) -> Vec<String> {
+        use rune_term::diff::Op;
+        with_change_hunks(call, output, |hunks, _| {
+            let changed: Vec<String> = hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .filter_map(|line| {
+                    let sign = match line.op {
+                        Op::Added => '+',
+                        Op::Removed => '-',
+                        Op::Context => return None,
+                    };
+                    Some(format!("Tool: {sign} {}", transcript::sanitize(line.text)))
+                })
+                .collect();
+            let more = changed.len().saturating_sub(EDIT_PREVIEW_LINES);
+            let mut lines: Vec<String> = changed.into_iter().take(EDIT_PREVIEW_LINES).collect();
+            if more > 0 {
+                lines.push(format!("Tool: {more} more changed lines"));
+            }
+            lines
+        })
+        .unwrap_or_default()
+    }
+
+    /// Draws the lines a write or an edit removed and added, cut to a few,
+    /// under its row.
+    pub(super) fn change_preview(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+    ) -> Vec<String> {
+        use rune_term::diff::Op;
+        with_change_hunks(call, output, |hunks, cut| {
+            let style = self.diff_style();
+            let changed = hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .filter(|line| line.op != Op::Context)
+                .count();
+            let mut shown = rune_term::diff::render(
+                hunks,
+                &style,
+                Some(EDIT_PREVIEW_LINES),
+                usize::from(self.width()),
+                self.ascii,
+            );
+            // The tool cut its preview; say so unless the view already does.
+            if cut && changed <= EDIT_PREVIEW_LINES {
+                let ellipsis = if self.ascii { "..." } else { "\u{2026}" };
+                shown.push(format!("    {}{ellipsis}{}", style.dim, style.reset));
+            }
+            shown
+        })
+        .unwrap_or_default()
+    }
+
+    /// The diff colours of this session's theme: tinted rows where the terminal
+    /// has 256 colours or more, else coloured signs and bold changed words.
+    pub(super) fn diff_style(&self) -> rune_term::diff::DiffStyle {
+        let sgr = |slot| self.theme().sgr(slot, self.depth);
+        let tinted = matches!(self.depth, ColorDepth::TrueColor | ColorDepth::Ansi256);
+        let tint = |slot| if tinted { sgr(slot) } else { String::new() };
+        rune_term::diff::DiffStyle {
+            number: sgr(Slot::Dim),
+            added_sign: sgr(Slot::Success),
+            removed_sign: sgr(Slot::Error),
+            added_bg: tint(Slot::DiffAddedBg),
+            removed_bg: tint(Slot::DiffRemovedBg),
+            added_word: tint(Slot::DiffAddedWord),
+            removed_word: tint(Slot::DiffRemovedWord),
+            emphasis: if tinted {
+                String::new()
+            } else {
+                "\u{1b}[1m".to_owned()
+            },
+            dim: sgr(Slot::Dim),
+            reset: rune_term::engine::Style::RESET.to_owned(),
+        }
+    }
+
+    /// Returns what a running call is doing, such as `Reading src/app.js`.
+    fn running_label(&self, call: &turn::PreparedCall, activity: rune_tools::Activity) -> String {
+        let target = self.call_target(call);
+        let subject = if target.is_empty() {
+            &call.name
+        } else {
+            &target
+        };
+        format!("{} {subject}", activity.running_label())
+    }
+
+    /// Returns the rows that show work in progress: each running call, or,
+    /// while the model has said nothing yet, that it is working.
+    ///
+    /// Each row carries a turning glyph and the time spent so far, so a long
+    /// call or a slow first token is visibly alive rather than a frozen screen.
+    pub(super) fn live_rows(&self) -> Vec<String> {
+        let dim = self.theme().sgr(Slot::Dim, self.depth);
+        let reset = rune_term::engine::Style::RESET;
+        let row = |label: &str, started: std::time::Instant| {
+            let elapsed = started.elapsed();
+            let frame = spinner_frame(elapsed, self.ascii, self.calls.reduced_motion);
+            format!("{dim}  {frame} {label} {}{reset}", format_elapsed(elapsed))
+        };
+        let width = usize::from(self.width());
+        let tail = self.tail_rows(width, &dim);
+        let mut rows = Vec::new();
+        if let Ok(running) = self.calls.running.lock() {
+            let mut tail = Some(tail);
+            for call in running.iter() {
+                rows.push(row(&call.label, call.started));
+                if call.tail
+                    && let Some(tail) = tail.take()
+                {
+                    rows.extend(tail);
+                }
+            }
+        }
+        let waiting = (*lock_value(&self.provider_retry)).filter(|retry| retry.delay.is_some());
+        if rows.is_empty()
+            && let Some(retry) = waiting
+        {
+            let since = self
+                .turn_started
+                .lock()
+                .ok()
+                .and_then(|started| *started)
+                .unwrap_or_else(std::time::Instant::now);
+            let still = self.calls.reduced_motion || retry.kind == rune_term::footer::LIMIT;
+            let frame = spinner_frame(since.elapsed(), self.ascii, still);
+            let text = retry_row(
+                &retry,
+                &lock_value(&self.endpoint).base_url,
+                crate::when::now(),
+            );
+            rows.push(format!("{dim}  {frame} {text}{reset}"));
+        } else if rows.is_empty() {
+            rows.extend(self.thinking_rows(&row, width, &dim));
+        }
+        let style = RowStyle {
+            status: String::new(),
+            dim: String::new(),
+            ascii: self.ascii,
+            links: false,
+        };
+        for held in lock_value(&self.calls.held).iter() {
+            for line in render_tool_row(&held.row, width, &style) {
+                rows.push(format!("{dim}{line}{reset}"));
+            }
+        }
+        rows
+    }
+
+    /// Returns the newest output lines of a running command as dim rows,
+    /// indented under its row: each line's text after its last carriage
+    /// return, sanitized, with tabs expanded and cut to fit.
+    fn tail_rows(&self, width: usize, dim: &str) -> Vec<String> {
+        let reset = rune_term::engine::Style::RESET;
+        lock_value(&self.calls.live_tail)
+            .iter()
+            .filter_map(|line| {
+                let line = line.trim_end_matches('\r');
+                let line = line.rsplit('\r').next().unwrap_or_default();
+                let text = rune_term::width::expand_tabs(&transcript::sanitize(line));
+                let text = text.trim_end();
+                (!text.trim().is_empty()).then(|| {
+                    let cut = shorten(text, width.saturating_sub(4), self.ascii);
+                    format!("{dim}    {cut}{reset}")
+                })
+            })
+            .take(TAIL_ROWS)
+            .collect()
+    }
+
+    /// Redraws the live region while a turn is quiet, at most four times a
+    /// second, so the spinner and the elapsed time move. The pause between
+    /// redraws is long enough that a reader waiting for a quiet terminal,
+    /// such as a PTY harness, still sees one while a turn is held.
+    pub(super) fn tick(&self) {
+        let interval = tick_interval(self.calls.reduced_motion);
+        if self.accessible {
+            return;
+        }
+        let live = self
+            .turn_started
+            .lock()
+            .is_ok_and(|started| started.is_some());
+        if !live {
+            return;
+        }
+        let Ok(mut last) = self.calls.last_tick.lock() else {
+            return;
+        };
+        if last.is_some_and(|last| last.elapsed() < interval) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        drop(last);
+        self.request_frame();
+    }
+
+    /// Returns the scrollback row for a call that has finished.
+    pub(super) fn finished_row(
+        &self,
+        call: &turn::PreparedCall,
+        output: &ToolOutput,
+        elapsed: std::time::Duration,
+    ) -> ToolRow {
+        let mut row = tool_row(
+            &call.name,
+            &self.call_target(call),
+            output,
+            elapsed,
+            self.glyphs(),
+        );
+        row.link = self.target_link(call);
+        row
+    }
+
+    /// Returns the `file://` URI a call's target links to: the absolute path
+    /// a read, list, search, edit or write call names.
+    fn target_link(&self, call: &turn::PreparedCall) -> Option<String> {
+        use rune_tools::Activity;
+        let activity = self.registry.activity(&call.name)?;
+        if !matches!(
+            activity,
+            Activity::Read | Activity::List | Activity::Search | Activity::Edit | Activity::Write
+        ) {
+            return None;
+        }
+        let arguments: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+        let path = arguments.get("path")?.as_str()?;
+        if path.is_empty() || path.contains('\n') {
+            return None;
+        }
+        let path = Utf8Path::new(path);
+        let absolute = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            self.context.workspace().join(path)
+        };
+        Some(rune_term::width::file_uri(absolute.as_str()))
+    }
+
+    /// Returns what a call acts on, such as a path or a command, cut to fit.
+    fn call_target(&self, call: &turn::PreparedCall) -> String {
+        let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let target =
+            turn::permission_target_for(&self.registry, &call.name, &arguments).unwrap_or_default();
+        let width = usize::from(self.width()).saturating_sub(40).clamp(16, 72);
+        shorten_middle(target.lines().next().unwrap_or_default(), width, self.ascii)
+    }
+
+    /// Clears retry state when a request advances or the turn is finalized.
+    pub(super) fn clear_provider_retry(&self) -> bool {
+        self.provider_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+
+    /// Drops the events of the turn that just finished.
+    pub(super) fn clear_events(&self) {
+        if let Ok(mut events) = self.events.lock() {
+            events.clear();
+        }
+        if let Ok(mut running) = self.calls.running.lock() {
+            running.clear();
+        }
+        lock_value(&self.calls.held).clear();
+        if let Ok(mut started) = self.turn_started.lock() {
+            *started = None;
+        }
+    }
+}
+
+/// The rows of held exploration calls: three or more as one, fewer as a row each.
+pub(super) fn held_lines(host: &SessionHost, held: &[HeldRow]) -> Vec<String> {
+    if held.len() >= GROUP_MIN {
+        return host.styled_tool_rows(&group_row(held, host.glyphs()), false);
+    }
+    held.iter()
+        .flat_map(|held| host.styled_tool_rows(&held.row, false))
+        .collect()
+}
+
+/// A call that is running, as the live region shows it.
+#[derive(Clone, Debug)]
+pub(super) struct Running {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) started: std::time::Instant,
+    /// Whether the call's newest output lines are drawn under it.
+    pub(super) tail: bool,
+}
+
+/// Builds the hunks a write or an edit changed and hands them to `render`,
+/// with whether the tool cut its own preview. An edit is read from its
+/// arguments, numbered from the line its result names; another write from the
+/// tool's preview. `None` for a call that changed no file.
+fn with_change_hunks<R>(
+    call: &turn::PreparedCall,
+    output: &ToolOutput,
+    render: impl FnOnce(&[rune_term::diff::Hunk<'_>], bool) -> R,
+) -> Option<R> {
+    use rune_term::diff::{DiffLine, Hunk, Op};
+    if call.name == "edit_file" {
+        let arguments: serde_json::Value =
+            serde_json::from_str(&call.arguments).unwrap_or_default();
+        let pairs = rune_tools::preview::edit_pairs(&arguments);
+        let hunks = edit_hunks(&pairs, first_changed_line(&output.text));
+        return Some(render(&hunks, false));
+    }
+    let diff = output.diff.as_ref()?;
+    let mut cut = false;
+    let lines = diff
+        .lines()
+        .filter_map(|line| {
+            if line == "..." {
+                cut = true;
+            }
+            let (mark, text) = line.split_at_checked(2)?;
+            let op = match mark {
+                "- " => Op::Removed,
+                "+ " => Op::Added,
+                _ => return None,
+            };
+            Some(DiffLine {
+                op,
+                old: None,
+                new: None,
+                text,
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(render(&[Hunk { lines }], cut))
+}
+
+/// A finished call's row, before it is drawn.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct ToolRow {
+    /// The status mark.
+    glyph: &'static str,
+    /// The tool, or what a group of calls did.
+    label: String,
+    /// What the call acted on, already cut to fit.
+    target: String,
+    /// What the call produced; empty for a failure.
+    result: String,
+    /// How long it ran; empty when too short to matter.
+    elapsed: String,
+    /// The first line of a failed call's error.
+    failure: Option<String>,
+    /// The `file://` URI the target links to, when it is a file.
+    link: Option<String>,
+}
+
+impl ToolRow {
+    /// Returns the row as one line, as accessible output reads it, with the
+    /// details after ` - ` and joined by `, ` when `ascii` is set.
+    pub(super) fn plain(&self, ascii: bool) -> String {
+        let mut row = format!("{} {}", self.glyph, self.label);
+        if !self.target.is_empty() {
+            row.push(' ');
+            row.push_str(&self.target);
+        }
+        let failure = self
+            .failure
+            .as_deref()
+            .filter(|failure| !failure.is_empty())
+            .map(|failure| shorten(failure, 96, ascii));
+        let details: Vec<String> = failure
+            .into_iter()
+            .chain([self.result.clone(), self.elapsed.clone()])
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !details.is_empty() {
+            row.push_str(if ascii { " - " } else { " \u{b7} " });
+            row.push_str(&details.join(if ascii { ", " } else { " \u{b7} " }));
+        }
+        row
+    }
+}
+
+/// How a tool row is drawn.
+struct RowStyle {
+    /// Escape for the status glyph.
+    status: String,
+    /// Escape for the result and the elapsed time.
+    dim: String,
+    /// Whether only ASCII is drawn.
+    ascii: bool,
+    /// Whether a file target is written as a hyperlink.
+    links: bool,
+}
+
+/// Widest a tool row is laid out for, so results stay near the call on a
+/// wide terminal.
+const TOOL_ROW_MAX_WIDTH: usize = 100;
+
+/// Draws a tool row: `  {glyph} {label} {target}`, then its result and time.
+///
+/// The result and time end one column short of the row's width when they fit
+/// with three spaces to spare, and follow the call after a separator
+/// otherwise. A failure's first error line is the row below.
+fn render_tool_row(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String> {
+    let reset = rune_term::engine::Style::RESET;
+    let separator = if style.ascii { " - " } else { " \u{b7} " };
+    let mut left = format!("  {} {}", row.glyph, row.label);
+    let mut styled = format!("  {}{}{reset} {}", style.status, row.glyph, row.label);
+    if !row.target.is_empty() {
+        left.push(' ');
+        left.push_str(&row.target);
+        styled.push(' ');
+        match row.link.as_deref() {
+            Some(uri) if style.links => styled.push_str(&rune_term::width::hyperlink(
+                uri,
+                &row.target,
+                &rune_term::width::link_id(),
+            )),
+            _ => styled.push_str(&row.target),
+        }
+    }
+    let right = [row.result.as_str(), row.elapsed.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(separator);
+    let mut rows = Vec::with_capacity(2);
+    if right.is_empty() {
+        rows.push(styled);
+    } else {
+        let limit = width.min(TOOL_ROW_MAX_WIDTH).saturating_sub(1);
+        let (left_width, right_width) = (
+            rune_term::width::str_width(&left),
+            rune_term::width::str_width(&right),
+        );
+        let gap = if left_width.saturating_add(3).saturating_add(right_width) <= limit {
+            " ".repeat(limit.saturating_sub(left_width).saturating_sub(right_width))
+        } else {
+            separator.to_owned()
+        };
+        rows.push(format!("{styled}{}{gap}{right}{reset}", style.dim));
+    }
+    if let Some(failure) = row.failure.as_deref().filter(|failure| !failure.is_empty()) {
+        let cut = shorten(failure, width.saturating_sub(4), style.ascii);
+        rows.push(format!("{}    {cut}{reset}", style.dim));
+    }
+    rows
+}
+
+/// Builds the row for a finished call: status, tool, target, and what it
+/// produced, or for a failure the first line of its error.
+///
+/// The body is what the model asked for and already has, so only its outcome
+/// reaches the conversation; printing it again would bury the answer under the
+/// material it was drawn from.
+fn tool_row(
+    name: &str,
+    target: &str,
+    output: &ToolOutput,
+    elapsed: std::time::Duration,
+    glyphs: RowGlyphs,
+) -> ToolRow {
+    let ascii = glyphs != RowGlyphs::Unicode;
+    // A search that ends with 1 and prints nothing has worked.
+    let nothing_found = name == "shell"
+        && output.is_error
+        && output.check.as_ref().and_then(|check| check.exit_code) == Some(1)
+        && printed_lines(&output.text).is_empty()
+        && is_search(target);
+    let failed = output.is_error && !nothing_found;
+    ToolRow {
+        glyph: row_glyph(!failed, glyphs),
+        label: transcript::sanitize(name),
+        target: transcript::sanitize(target),
+        result: if nothing_found {
+            "no match".to_owned()
+        } else if failed {
+            String::new()
+        } else {
+            transcript::sanitize(&result_summary(name, output, ascii))
+        },
+        elapsed: shown_elapsed(elapsed),
+        failure: failed.then(|| match (name, printed_lines(&output.text).last()) {
+            // What went wrong is at the end of what a command prints.
+            ("shell", Some(last)) => transcript::sanitize(last.trim()),
+            _ => error_line(&output.text),
+        }),
+        link: None,
+    }
+}
+
+/// What a command printed, line by line: its result without the command at the
+/// top and what Rune says about it in brackets. Empty for a result that is not
+/// one of a command that ran.
+pub(super) fn printed_lines(text: &str) -> Vec<&str> {
+    let Some((_, printed)) = text.strip_prefix("$ ").and_then(|it| it.split_once('\n')) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<&str> = printed.lines().collect();
+    while let Some(last) = lines.last()
+        && (last.trim().is_empty() || last.starts_with('[') && last.ends_with(']'))
+    {
+        lines.pop();
+    }
+    lines
+}
+
+/// Whether the last program of a line only looks for text, which says with 1
+/// that there is none.
+fn is_search(line: &str) -> bool {
+    let last = line.rsplit(['|', ';', '&']).next().unwrap_or_default();
+    let mut words = last.split_whitespace();
+    match words.next() {
+        Some("grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "findstr") => true,
+        Some("git") => words.next() == Some("grep"),
+        _ => false,
+    }
+}
+
+/// Returns the status mark of a finished row.
+const fn row_glyph(succeeded: bool, glyphs: RowGlyphs) -> &'static str {
+    match (succeeded, glyphs) {
+        (true, RowGlyphs::Unicode) => "\u{2713}",
+        (false, RowGlyphs::Unicode) => "\u{2717}",
+        (true, RowGlyphs::Ascii) => "+",
+        (false, RowGlyphs::Ascii) => "x",
+        (true, RowGlyphs::Words) => "done",
+        (false, RowGlyphs::Words) => "failed",
+    }
+}
+
+/// Returns a call's time as a row shows it, empty under a tenth of a second.
+fn shown_elapsed(elapsed: std::time::Duration) -> String {
+    if elapsed >= std::time::Duration::from_millis(100) {
+        format_elapsed(elapsed)
+    } else {
+        String::new()
+    }
+}
+
+/// A successful exploration call held to be folded into one row with others.
+#[derive(Clone, Debug)]
+pub(super) struct HeldRow {
+    pub(super) activity: rune_tools::Activity,
+    pub(super) row: ToolRow,
+    pub(super) elapsed: std::time::Duration,
+}
+
+/// Returns true for the calls a burst of exploration is folded from.
+const fn groupable(activity: rune_tools::Activity) -> bool {
+    matches!(
+        activity,
+        rune_tools::Activity::Read | rune_tools::Activity::List | rune_tools::Activity::Search
+    )
+}
+
+/// Held calls at or above which they commit as one row.
+const GROUP_MIN: usize = 3;
+
+/// Returns the one row that stands for a group of held calls, such as
+/// `read 3 files, searched 1 pattern`.
+fn group_row(held: &[HeldRow], glyphs: RowGlyphs) -> ToolRow {
+    let count = |activity| held.iter().filter(|row| row.activity == activity).count();
+    let parts: Vec<String> = [
+        (rune_tools::Activity::Read, "read", "file"),
+        (rune_tools::Activity::List, "listed", "path"),
+        (rune_tools::Activity::Search, "searched", "pattern"),
+    ]
+    .into_iter()
+    .filter_map(|(activity, verb, noun)| {
+        let n = count(activity);
+        (n > 0).then(|| format!("{verb} {}", plural(n, noun)))
+    })
+    .collect();
+    let elapsed = held.iter().fold(std::time::Duration::ZERO, |sum, row| {
+        sum.saturating_add(row.elapsed)
+    });
+    ToolRow {
+        glyph: row_glyph(true, glyphs),
+        label: parts.join(", "),
+        target: String::new(),
+        result: String::new(),
+        elapsed: shown_elapsed(elapsed),
+        failure: None,
+        link: None,
+    }
+}
+
+/// Most output lines drawn under a running command.
+const TAIL_ROWS: usize = 3;
+
+/// Cuts a live answer row wider than `width` to end in an ellipsis. Rows in
+/// scrollback are written whole; only the region that is repainted must fit.
+pub(super) fn fit_live_row(row: String, width: usize, ascii: bool) -> String {
+    if rune_term::width::str_width(&row) <= width {
+        return row;
+    }
+    let (kept, _) = rune_term::width::truncate_to_width(&row, width.saturating_sub(1));
+    let reset = if kept.contains('\u{1b}') {
+        rune_term::engine::Style::RESET
+    } else {
+        ""
+    };
+    let ellipsis = if ascii { ">" } else { "\u{2026}" };
+    format!("{kept}{reset}{ellipsis}")
+}
+
+/// Returns whether file targets are written as hyperlinks.
+///
+/// `auto` leaves them out where a terminal is known to show the escape as
+/// text or to corrupt the screen with it: a dumb terminal, accessible output,
+/// screen, Emacs, tmux, and VTE before 0.50.
+pub(super) fn hyperlinks_enabled(
+    setting: &str,
+    caps: &rune_term::probe::TerminalCaps,
+    depth: ColorDepth,
+    accessible: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
+    match setting {
+        "on" => return true,
+        "off" => return false,
+        _ => {}
+    }
+    let term = caps.env.term.as_deref().unwrap_or_default();
+    let old_vte = caps
+        .env
+        .vte_version
+        .as_deref()
+        .and_then(|version| version.trim().parse::<u32>().ok())
+        .is_some_and(|version| version < 5000);
+    !((depth == ColorDepth::None && term == "dumb")
+        || accessible
+        || (term.starts_with("screen") && caps.env.tmux.is_none())
+        || term.starts_with("eterm")
+        || lookup("INSIDE_EMACS").is_some_and(|value| !value.is_empty())
+        || caps.tmux
+        || old_vte)
+}
+
+/// How a finished call's status is marked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RowGlyphs {
+    /// A check or a cross.
+    Unicode,
+    /// Plain characters, for a terminal limited to ASCII.
+    Ascii,
+    /// Words, for a screen reader, which reads a symbol by its name.
+    Words,
+}
+
+/// Summarizes what a call produced in a few words.
+/// Shortest pause between redraws of a running turn's live region.
+const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(125);
+
+/// How often the live region redraws with reduced motion.
+const REDUCED_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// The spinner, one frame per [`TICK_INTERVAL`].
+const SPINNER: [&str; 10] = [
+    "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}",
+    "\u{2807}", "\u{280f}",
+];
+
+/// The spinner in ASCII.
+const ASCII_SPINNER: [&str; 4] = ["-", "\\", "|", "/"];
+
+/// Returns how often the live region redraws while a turn is quiet.
+const fn tick_interval(reduced: bool) -> std::time::Duration {
+    if reduced {
+        REDUCED_TICK_INTERVAL
+    } else {
+        TICK_INTERVAL
+    }
+}
+
+/// Returns the spinner glyph for a row that has run for `elapsed`.
+fn spinner_frame(elapsed: std::time::Duration, ascii: bool, reduced: bool) -> &'static str {
+    if reduced {
+        return if ascii { "..." } else { "\u{2026}" };
+    }
+    let frames: &[&str] = if ascii { &ASCII_SPINNER } else { &SPINNER };
+    let step = elapsed
+        .as_millis()
+        .checked_div(TICK_INTERVAL.as_millis())
+        .unwrap_or(0);
+    let index = usize::try_from(step)
+        .unwrap_or(0)
+        .checked_rem(frames.len())
+        .unwrap_or(0);
+    frames.get(index).copied().unwrap_or_default()
+}
+
+/// Changed lines drawn under an edit's tool row before the rest is counted.
+const EDIT_PREVIEW_LINES: usize = 12;
+
+/// The hunks of each replacement an edit asks for, numbered from
+/// `first_line` when one replacement's place in the file is known; otherwise
+/// the numbers are left blank, since they would count from the snippet.
+pub(super) fn edit_hunks(
+    pairs: &[(String, String)],
+    first_line: Option<usize>,
+) -> Vec<rune_term::diff::Hunk<'_>> {
+    let first_line = first_line.filter(|_| pairs.len() == 1);
+    pairs
+        .iter()
+        .flat_map(|(old, new)| {
+            let mut hunks = rune_term::diff::hunks(old, new, first_line.unwrap_or(1));
+            if first_line.is_none() {
+                for line in hunks.iter_mut().flat_map(|hunk| hunk.lines.iter_mut()) {
+                    line.old = None;
+                    line.new = None;
+                }
+            }
+            hunks
+        })
+        .collect()
+}
+
+/// The first line of the `line N` or `lines A-B` detail of an edit's result.
+fn first_changed_line(text: &str) -> Option<usize> {
+    let rest = text
+        .split_once("lines ")
+        .or_else(|| text.split_once("line "))
+        .map(|(_, rest)| rest)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|line| *line > 0)
+}
+
+fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
+    let lines = || {
+        output
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let headline = lines().next().unwrap_or_default();
+    if output.is_error {
+        return shorten(headline, 96, ascii);
+    }
+    if output.text.starts_with(turn::REPEAT_MARKER) {
+        return "unchanged, not re-run".to_owned();
+    }
+    match name {
+        "shell" => {
+            let state = output
+                .text
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| line.starts_with('[') && line.ends_with(']'))
+                .map(|state| {
+                    let state = &state[1..state.len().saturating_sub(1)];
+                    state
+                        .strip_prefix("exited with status ")
+                        .map_or_else(|| shorten(state, 48, ascii), |code| format!("exit {code}"))
+                })
+                .unwrap_or_default();
+            let tests = output
+                .text
+                .lines()
+                .find_map(|line| line.strip_prefix("[tests: ")?.strip_suffix(']'));
+            match tests {
+                Some(tests) if !state.is_empty() => {
+                    format!("{state}{}{tests}", if ascii { ", " } else { " \u{b7} " })
+                }
+                Some(tests) => tests.to_owned(),
+                None => state,
+            }
+        }
+        "read_file" => {
+            let count = output
+                .text
+                .lines()
+                .filter(|line| {
+                    line.split_once('\t').is_some_and(|(number, _)| {
+                        !number.trim().is_empty()
+                            && number.trim().bytes().all(|b| b.is_ascii_digit())
+                    })
+                })
+                .count();
+            plural(count, "line")
+        }
+        "grep_files" | "glob_files" => {
+            let count = lines().filter(|line| !line.starts_with('[')).count();
+            if count == 0 {
+                shorten(headline, 48, ascii)
+            } else {
+                plural(count, if name == "grep_files" { "line" } else { "path" })
+            }
+        }
+        "apply_patch" => shorten(headline.trim_end_matches(':'), 64, ascii),
+        // The detail reads like `1 replacement, +3 -1, lines 4-6`; the line
+        // counts are the part a reader scans for.
+        "edit_file" | "write_file" => headline
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .map_or_else(
+                || shorten(headline, 64, ascii),
+                |detail| {
+                    let parts: Vec<&str> = detail.split(", ").collect();
+                    parts
+                        .iter()
+                        .position(|part| part.starts_with("new file"))
+                        .map(|at| {
+                            parts[at..]
+                                .iter()
+                                .take(2)
+                                .copied()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .or_else(|| {
+                            parts
+                                .iter()
+                                .find(|part| part.starts_with('+'))
+                                .map(|part| (*part).to_owned())
+                        })
+                        .unwrap_or_else(|| detail.to_owned())
+                },
+            ),
+        // What a child changed comes before what it says.
+        "subagent" if output.changes.is_some() => {
+            let files = output.changes.as_ref().map_or(0, |done| done.files.len());
+            format!(
+                "{} changed, {}",
+                plural(files, "file"),
+                shorten(headline, 48, ascii)
+            )
+        }
+        _ => shorten(headline, 64, ascii),
+    }
+}
+
+#[cfg(test)]
+mod tests;

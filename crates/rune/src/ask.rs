@@ -36,6 +36,7 @@ use crate::auto_review::{AutoReview, OpenCall, Verdict, held_reason};
 use crate::output_schema::OutputSchema;
 use crate::parts::{self, Parts, Place};
 use crate::proof::{VerificationFacts, workspace_relative};
+use crate::when;
 
 /// Exit code for a successful run.
 pub const EXIT_OK: u8 = 0;
@@ -52,6 +53,9 @@ pub const EXIT_LIMIT: u8 = 3;
 /// Exit status when the answer does not match the schema asked for.
 pub const EXIT_MISMATCH: u8 = 4;
 
+/// Exit status when the run ended by itself and its goal is not met.
+pub const EXIT_GOAL: u8 = 5;
+
 /// Exit status when SIGINT stopped the run.
 pub const EXIT_SIGINT: u8 = 130;
 
@@ -61,7 +65,8 @@ pub const EXIT_SIGTERM: u8 = 143;
 /// The exit code for a finished run.
 ///
 /// A script reads the outcome from it alone: 0 finished, 1 failed, 3 a limit
-/// ended the run with a usable result, 130 and 143 a signal stopped it.
+/// ended the run with a usable result, 130 and 143 a signal stopped it. A run
+/// that finished is held to its schema and its goal after this.
 #[must_use]
 pub fn exit_code(stop: StopReason, error: Option<&RuneError>, signal: Option<i32>) -> u8 {
     if let Some(signal) = signal {
@@ -115,6 +120,8 @@ pub struct Options {
     pub max_steps: Option<u64>,
     /// Wall-clock limit for the whole run.
     pub timeout: Option<std::time::Duration>,
+    /// How long the run may wait in all for limits to reset.
+    pub wait_for_limit: Option<std::time::Duration>,
     /// Spending limit from `--max-cost`, in cents.
     pub max_cost_cents: Option<u64>,
     /// Id to save the run under, chosen before the run so the JSONL `start`
@@ -439,6 +446,12 @@ enum JsonlEvent<'a> {
         preview: &'a str,
         ts: String,
     },
+    LimitWait {
+        step: u32,
+        wait_ms: u64,
+        until: String,
+        ts: String,
+    },
     Retry {
         step: u32,
         attempt: usize,
@@ -465,6 +478,28 @@ enum JsonlEvent<'a> {
     Final {
         result: &'a JsonResult,
     },
+}
+
+/// Characters of an action that a line about it shows.
+const BRIEF_ACTION: usize = 120;
+
+/// An action as a part of one line: a command can be a script of many.
+fn in_brief(action: &str) -> String {
+    let lines = action.lines().count();
+    let first = action.lines().next().unwrap_or_default();
+    // Many commands begin by going to the project, by its whole path.
+    let first = match first.split_once(" && ") {
+        Some((start, rest)) if start.starts_with("cd ") && !rest.is_empty() => rest,
+        _ => first,
+    };
+    let mut brief: String = first.chars().take(BRIEF_ACTION).collect();
+    if lines > 1 {
+        return format!("{brief} ... ({lines} lines)");
+    }
+    if brief.len() < first.len() {
+        brief.push_str(" ...");
+    }
+    brief
 }
 
 /// What a run's helper requests used, kept apart from its own steps.
@@ -768,11 +803,18 @@ pub struct JsonResult {
     pub session_id: String,
     /// Model steps taken.
     pub steps: u32,
+    /// How long the run waited for limits to reset. Absent when it did not.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub limit_wait_ms: u64,
     /// Token counts. A count the provider did not report is absent.
     pub usage: UsageReport,
     /// The part of `usage` each helper accounts for, by name. Absent when none ran.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub helper_usage: std::collections::BTreeMap<String, UsageReport>,
+    /// The part of `usage` the run's subagents account for, by the model they ran
+    /// on. Absent when none made a request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subagent_usage: Vec<ChildReport>,
     /// Tool calls requested by the provider, in order.
     pub tool_calls: Vec<ToolCallReport>,
     /// Tool calls that ran after their name or arguments were repaired.
@@ -833,6 +875,10 @@ pub struct JsonResult {
     /// The goal judge's rounds, last verdict and token use, when a judge was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeJson>,
+    /// Where the goal stands, when it was to be checked: `met`, `not_met`,
+    /// `blocked` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal: Option<&'static str>,
     /// Failure detail, present only when the run failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -842,6 +888,57 @@ pub struct JsonResult {
     /// Structured failure context, present only when nonempty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<ErrorDetail>,
+}
+
+/// What the subagents on one model used.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChildReport {
+    /// The provider that served it.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Requests made.
+    pub requests: u64,
+    /// Token counts, as in the run's `usage`.
+    pub usage: UsageReport,
+    /// As the run's `cost_usd`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<String>,
+}
+
+/// Sums what the subagents on one model used.
+#[derive(Default)]
+struct ChildSpend {
+    requests: u64,
+    usage: Usage,
+    spent: Tally,
+}
+
+impl ChildSpend {
+    fn add(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: &Usage,
+        prices: &crate::spend::PriceBook,
+    ) {
+        self.requests = self.requests.saturating_add(1);
+        self.usage = self.usage.merge_sum(*usage);
+        let cost = prices.cost_now(provider, model, usage);
+        self.spent.add(provider, model, usage, cost);
+    }
+
+    fn report(&self, provider: &str, model: &str, prices: &crate::spend::PriceBook) -> ChildReport {
+        let mut spent = self.spent.clone();
+        spent.settle(|provider, model, usage, at| prices.cost(provider, model, usage, at));
+        ChildReport {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            requests: self.requests,
+            usage: UsageReport::from(&self.usage),
+            cost_usd: spent.cost().whole().map(rune_net::models_dev::dollars),
+        }
+    }
 }
 
 /// Counts of what the harness did during a run.
@@ -923,7 +1020,8 @@ fn is_zero_u64(value: &u64) -> bool {
 pub struct JudgeJson {
     /// Judge requests made.
     pub rounds: u32,
-    /// The last verdict: `done`, `continue` or `blocked`.
+    /// The last verdict: `done`, `continue` or `blocked`, or `failed` when there
+    /// was none.
     pub status: String,
     /// The reason given with the last verdict.
     pub reason: String,
@@ -979,8 +1077,10 @@ impl JsonResult {
             resolved_provider: None,
             session_id: String::new(),
             steps: 0,
+            limit_wait_ms: 0,
             usage: UsageReport::default(),
             helper_usage: std::collections::BTreeMap::new(),
+            subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
             narration: Vec::new(),
@@ -998,6 +1098,7 @@ impl JsonResult {
             counters: RunCounters::default(),
             stall_notes: 0,
             judge: None,
+            goal: None,
             error: Some(error.message().to_owned()),
             error_code: Some(error.code()),
             error_detail: (!error.detail().is_empty()).then(|| error.detail().clone()),
@@ -1014,7 +1115,7 @@ impl JsonResult {
             }
             Err(problems) => {
                 self.final_output.clear();
-                if [EXIT_OK, EXIT_LIMIT]
+                if [EXIT_OK, EXIT_LIMIT, EXIT_GOAL]
                     .map(i32::from)
                     .contains(&self.exit_code)
                 {
@@ -1091,7 +1192,14 @@ pub fn read_piped_input() -> Result<Option<String>> {
         let mut input = std::io::stdin().lock();
         let mut buffer = vec![0; 1];
         let read = input.read(&mut buffer);
-        let _ = started.send(());
+        let late = started.send(()).is_err();
+        if late && matches!(read, Ok(1)) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "rune: what arrived on standard input came after the prompt had gone and was not read; to wait for a slow program, let it write to a file first"
+            );
+            return Ok(Vec::new());
+        }
         // A process started without a usable standard input has none to read.
         if !matches!(read, Ok(1)) {
             return Ok(Vec::new());
@@ -1101,10 +1209,9 @@ pub fn read_piped_input() -> Result<Option<String>> {
             .read_to_end(&mut buffer)?;
         Ok(buffer)
     });
+    // Most programs that leave it open never write to it, so nothing is said
+    // unless something does come.
     if first.recv_timeout(PIPED_START).is_err() {
-        eprintln!(
-            "rune: nothing arrived on standard input, so the prompt goes without it; to wait for a slow program, let it write to a file first"
-        );
         return Ok(None);
     }
     let buffer = reader.join().map_err(|_| {
@@ -1190,6 +1297,8 @@ struct AskHost<'a> {
     /// Tokens of the run's children and of requests that broke off, reported
     /// with the run's own.
     beside: std::sync::Mutex<Usage>,
+    /// What the run's children used, by the provider and the model.
+    children: std::sync::Mutex<std::collections::BTreeMap<(String, String), ChildSpend>>,
     /// The run's step limit, when it is bounded.
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
@@ -1221,6 +1330,10 @@ struct AskHost<'a> {
     checkpoint_waited: std::sync::atomic::AtomicBool,
     /// The first failure to write the session, which stops the run.
     log_error: std::sync::Mutex<Option<RuneError>>,
+    /// How long the run waits for a limit to reset.
+    limit: rune_agent::limit::LimitWait,
+    /// Whether the run was stopped while it waited for one.
+    limit_cut: std::sync::atomic::AtomicBool,
     /// When `--timeout` ends the run, so a retry never waits past it.
     deadline: Option<std::time::Instant>,
     /// The objective in the instructions.
@@ -1578,14 +1691,20 @@ impl AskHost<'_> {
     /// Writes what the main model used so far to the ledger.
     fn record_main_usage(&self) {
         let (usage, requests) = self.main_usage.take();
-        self.record_in_ledger(&self.settings.model, &usage, requests);
+        let settings = self.settings;
+        self.record_in_ledger(&settings.provider, &settings.model, &usage, requests);
     }
 
     /// Writes requests made for the user to the ledger, priced like the run.
     ///
     /// A ledger write must not end a run, so a failure is only reported.
-    fn record_in_ledger(&self, model: &str, usage: &Usage, requests: u64) {
-        let provider = &self.settings.provider;
+    fn record_in_ledger(
+        &self,
+        provider: &rune_core::config::Provider,
+        model: &str,
+        usage: &Usage,
+        requests: u64,
+    ) {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             self.paths,
@@ -1602,18 +1721,22 @@ impl AskHost<'_> {
 
     /// Adds one request's estimated cost to the run's spend and returns it.
     fn add_spend(&self, model: &str, usage: &Usage) -> Option<u64> {
-        let provider = self.settings.provider.as_str();
+        self.add_spend_at(self.settings.provider.as_str(), model, usage)
+    }
+
+    /// [`Self::add_spend`], for a request `provider` served.
+    fn add_spend_at(&self, provider: &str, model: &str, usage: &Usage) -> Option<u64> {
         let cost = self.prices.cost_now(provider, model, usage);
         lock(&self.spent).add(provider, model, usage, cost);
         cost
     }
 
     /// Counts a request that is not among those of the turn's outcome.
-    fn count_beside(&self, model: &str, usage: &Usage) {
+    fn count_beside(&self, provider: &rune_core::config::Provider, model: &str, usage: &Usage) {
         let mut total = lock(&self.beside);
         *total = total.merge_sum(*usage);
         drop(total);
-        self.add_spend(model, usage);
+        self.add_spend_at(provider.as_str(), model, usage);
         self.log(|log| log.usage(usage));
     }
 
@@ -1823,14 +1946,22 @@ impl Host for AskHost<'_> {
         self.step_cap.map(|cap| cap.saturating_sub(taken))
     }
 
-    fn record_child_usage(&self, model: &str, usage: &Usage) {
-        self.record_in_ledger(model, usage, 1);
-        self.count_beside(model, usage);
+    fn record_child_usage(&self, provider: Option<&str>, model: &str, usage: &Usage) {
+        let provider = provider.map_or_else(
+            || self.settings.provider.clone(),
+            rune_core::config::parse_provider,
+        );
+        self.record_in_ledger(&provider, model, usage, 1);
+        lock(&self.children)
+            .entry((provider.to_string(), model.to_owned()))
+            .or_default()
+            .add(provider.as_str(), model, usage, &self.prices);
+        self.count_beside(&provider, model, usage);
     }
 
     fn request_cut(&self, usage: &Usage) {
         self.main_usage.add(*usage);
-        self.count_beside(&self.settings.model, usage);
+        self.count_beside(&self.settings.provider, &self.settings.model, usage);
     }
 
     fn check_spending(&self) -> Result<()> {
@@ -1875,6 +2006,10 @@ impl Host for AskHost<'_> {
         let mut notes = lock(&self.notes);
         let count = notes.entry(kind).or_default();
         *count = count.saturating_add(1);
+    }
+
+    fn limit_wait(&self) -> Option<&rune_agent::limit::LimitWait> {
+        Some(&self.limit)
     }
 
     fn other_providers(&self) -> Vec<String> {
@@ -2027,11 +2162,17 @@ impl Host for AskHost<'_> {
             && !self.jsonl
         {
             eprintln!(
-                "rune: provider request failed ({}); retrying in {:.1} s (attempt {next_attempt} of {max_attempts})",
-                kind.replace('_', " "),
-                delay.as_secs_f64()
+                "rune: {}",
+                rune_net::error::retry_words(
+                    kind,
+                    &self.endpoint.base_url,
+                    "retrying",
+                    *delay,
+                    (*next_attempt, *max_attempts),
+                )
             );
         }
+        self.follow_limit(&event);
         if let Event::ToolFinished { call, elapsed, .. } = &event {
             lock(&self.durations)
                 .entry(call.id.clone())
@@ -2107,6 +2248,17 @@ impl Host for AskHost<'_> {
                     },
                 )
             }
+            Event::LimitWait { until, .. } => write_jsonl(
+                out,
+                &JsonlEvent::LimitWait {
+                    step,
+                    wait_ms: until.duration_since(when::now()).map_or(0, |wait| {
+                        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
+                    }),
+                    until: rfc3339(*until),
+                    ts: jsonl_timestamp(),
+                },
+            ),
             Event::ProviderRetry {
                 step,
                 next_attempt,
@@ -2259,7 +2411,7 @@ impl Host for AskHost<'_> {
             Verdict::Routine(why) => (Outcome::Allow, why),
             Verdict::Cleared => {
                 self.emit(Event::Notice {
-                    text: format!("review cleared `{action}`"),
+                    text: format!("review cleared `{}`", in_brief(action)),
                 });
                 (Outcome::Allow, format!("{reason}; cleared by review"))
             }
@@ -2277,7 +2429,7 @@ impl Host for AskHost<'_> {
             }
             Verdict::Held(why) => {
                 self.emit(Event::Notice {
-                    text: format!("review held `{action}`: {why}"),
+                    text: format!("review held `{}`: {why}", in_brief(action)),
                 });
                 (Outcome::Deny, held_reason(&why))
             }
@@ -2310,6 +2462,38 @@ impl Host for AskHost<'_> {
             .deadline
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
         RetryPolicy::headless(max_attempts, remaining)
+    }
+}
+
+impl AskHost<'_> {
+    /// Says that the run waits for a limit, and that it goes on. A run that says
+    /// nothing for hours looks hung.
+    fn follow_limit(&self, event: &Event) {
+        let begins = match event {
+            Event::LimitWait { until, .. } => Some(*until),
+            Event::LimitWaitEnded { .. } => None,
+            _ => return,
+        };
+        // Several subagents can wait at the same time.
+        let others = self.limit.until();
+        let until = begins.max(others);
+        if let Some(log) = &self.log {
+            lock(&log.store)
+                .activity()
+                .waits_until(until.map(when::millis));
+        }
+        if let Some(until) = begins {
+            if !self.jsonl && others.is_none() {
+                eprintln!(
+                    "rune: the limit of the provider is reached; waiting until {} ({}), then the run goes on",
+                    when::clock(until),
+                    when::left_until(until)
+                );
+            }
+        } else if self.cancellation.is_cancelled() {
+            self.limit_cut
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -2525,7 +2709,7 @@ pub fn run(
         })
         .collect();
     let prompt_tools: Vec<String> = offered.iter().map(|name| (*name).to_owned()).collect();
-    let mut opening = crate::live_prompt::LivePrompt::new(
+    let opening = crate::live_prompt::LivePrompt::new(
         settings,
         paths,
         &workspace,
@@ -2642,6 +2826,9 @@ pub fn run(
         };
         Some(std::sync::Arc::new(log))
     };
+    let deadline = options
+        .timeout
+        .and_then(|limit| std::time::Instant::now().checked_add(limit));
     let host = AskHost {
         enforced_schema: options
             .output_schema
@@ -2696,6 +2883,7 @@ pub fn run(
         main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
         beside: std::sync::Mutex::new(Usage::default()),
+        children: std::sync::Mutex::default(),
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
         prices,
@@ -2714,9 +2902,13 @@ pub fn run(
         checkpoint_waited: std::sync::atomic::AtomicBool::new(false),
         log,
         log_error: std::sync::Mutex::new(None),
-        deadline: options
-            .timeout
-            .and_then(|limit| std::time::Instant::now().checked_add(limit)),
+        limit: rune_agent::limit::LimitWait::new(
+            options.wait_for_limit.unwrap_or_default(),
+            deadline,
+            when::now,
+        ),
+        limit_cut: std::sync::atomic::AtomicBool::new(false),
+        deadline,
     };
     if let Some(log) = &host.log
         && let Some(notice) = crate::session::attach_results(&mut history, paths, &log.id)
@@ -2852,7 +3044,11 @@ pub fn run(
         (_, outcome) => outcome,
     };
     let saved = host.log.as_ref().map(|log| &log.id);
-    let outcome = crate::limit_reached::explain(outcome, settings, paths, saved);
+    let waits = crate::limit_reached::Waits {
+        limit: &host.limit,
+        allowed: options.wait_for_limit,
+    };
+    let outcome = crate::limit_reached::explain(outcome, settings, paths, saved, &waits);
     host.absorb_helper_usage();
     // Before anything below can return: a run that fails has spent all the same.
     host.record_main_usage();
@@ -2895,7 +3091,21 @@ pub fn run(
     } else {
         None
     };
-    let exit_code = exit_code(outcome.stop_reason, error.as_ref(), signalled);
+    let mut exit_code = exit_code(outcome.stop_reason, error.as_ref(), signalled);
+    let goal = options.judge.then(|| {
+        outcome
+            .judge
+            .as_ref()
+            .map_or(turn::GoalState::Unknown, turn::JudgeReport::goal)
+    });
+    // The answer and the facts stand; only the run did not get where it should.
+    let missed = goal
+        .filter(|_| exit_code == EXIT_OK)
+        .and_then(|_| crate::proof::goal_missed(outcome.judge.as_ref()))
+        .map(|words| RuneError::new(ErrorCode::GoalNotMet, words));
+    if missed.is_some() {
+        exit_code = EXIT_GOAL;
+    }
     let tool_calls = outcome
         .calls
         .iter()
@@ -2925,7 +3135,14 @@ pub fn run(
         .collect();
     let session_id = match &host.log {
         Some(log) => {
-            log.finish(error.as_ref()).map_err(failed)?;
+            // A signal that came while the run waited stopped nothing that was
+            // under way, so the turn stays one that can be continued.
+            if signal.is_some() && host.limit_cut.load(std::sync::atomic::Ordering::Relaxed) {
+                lock(&log.store).sync().map_err(failed)?;
+            } else {
+                log.finish(error.as_ref().or(missed.as_ref()))
+                    .map_err(failed)?;
+            }
             if let Some(checkpoints) = host.checkpoints() {
                 checkpoints.turn_finished(turn_number);
             }
@@ -2935,13 +3152,17 @@ pub fn run(
     };
 
     session_end.reason = "exit";
+    let reported = error.as_ref().or(missed.as_ref());
     let mut result = JsonResult {
         structured_output: None,
         schema_errors: Vec::new(),
         // A run stopped by one of its bounds has a usable partial answer.
         // The answer is usable when the run finished, a limit ended it, or a
         // signal stopped it; after a failure it is only the raw `output`.
-        final_output: if matches!(exit_code, EXIT_OK | EXIT_LIMIT | EXIT_SIGINT | EXIT_SIGTERM) {
+        final_output: if matches!(
+            exit_code,
+            EXIT_OK | EXIT_LIMIT | EXIT_GOAL | EXIT_SIGINT | EXIT_SIGTERM
+        ) {
             outcome.answer.clone()
         } else {
             String::new()
@@ -2954,8 +3175,13 @@ pub fn run(
         resolved_provider: None,
         session_id,
         steps: outcome.steps,
+        limit_wait_ms: u64::try_from(host.limit.waited().as_millis()).unwrap_or(u64::MAX),
         usage: UsageReport::from(&usage),
         helper_usage: helpers.report(),
+        subagent_usage: lock(&host.children)
+            .iter()
+            .map(|((provider, model), spend)| spend.report(provider, model, &host.prices))
+            .collect(),
         tool_calls,
         repaired_calls: outcome.repaired_calls,
         narration,
@@ -3009,10 +3235,10 @@ pub fn run(
             input_tokens: report.usage.input_tokens.unwrap_or(0),
             output_tokens: report.usage.output_tokens.unwrap_or(0),
         }),
-        error: error.as_ref().map(|error| error.message().to_owned()),
-        error_code: error.as_ref().map(RuneError::code),
-        error_detail: error
-            .as_ref()
+        goal: goal.map(turn::GoalState::as_str),
+        error: reported.map(|error| error.message().to_owned()),
+        error_code: reported.map(RuneError::code),
+        error_detail: reported
             .filter(|error| !error.detail().is_empty())
             .map(|error| error.detail().clone()),
     };
@@ -3761,8 +3987,10 @@ mod tests {
             resolved_provider: None,
             session_id: String::new(),
             steps: 1,
+            limit_wait_ms: 0,
             usage: UsageReport::default(),
             helper_usage: std::collections::BTreeMap::new(),
+            subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
             narration: Vec::new(),
@@ -3780,6 +4008,7 @@ mod tests {
             counters: RunCounters::default(),
             stall_notes: 0,
             judge: None,
+            goal: None,
             error: None,
             error_code: None,
             error_detail: None,

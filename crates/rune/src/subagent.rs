@@ -3,6 +3,7 @@
 
 mod background;
 mod copy;
+mod model;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,10 +29,12 @@ use rune_term::transcript::{Entry, Speaker};
 use rune_tools::{Activity, ExecutionContext, Registry, Tool, ToolOutput};
 
 use crate::agent_board::{AgentState, Board};
+use crate::other_provider::Connection;
 
 use background::Background;
 pub use copy::InCopy;
 use copy::{ChildCopy, Settled, WRITERS};
+pub use model::problem as model_problem;
 
 /// Settings and paths a child resolves its limits from when it runs another model.
 pub type LimitInputs = (rune_core::config::Settings, rune_core::paths::Paths);
@@ -136,6 +139,8 @@ pub struct Bridge {
     /// those at work.
     known: Mutex<Known>,
     background: Background,
+    /// The models the user was told children run on.
+    told: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// The children of a session as [`Bridge`] remembers them.
@@ -153,6 +158,13 @@ struct Child {
     /// The model it runs on. None after its session moved to another provider,
     /// which may not have it: it then goes on with its parent's.
     model: Option<String>,
+    /// The way to its model, when another provider than the parent's serves it.
+    elsewhere: Option<Arc<Connection>>,
+    /// Its model and provider as a person reads them, when they are not the
+    /// parent's.
+    runs_on: Option<String>,
+    /// Whether the agent is told of them, as [`model::Choice::set`] says.
+    set: bool,
     effort: Effort,
     /// Its instructions, without what is said of its copy.
     instructions: String,
@@ -164,6 +176,13 @@ struct Child {
     copy: Option<ChildCopy>,
     /// Where its copies are.
     place: Option<String>,
+}
+
+impl Child {
+    /// What it runs on, when that is worth telling the agent.
+    fn told_model(&self) -> Option<&str> {
+        self.runs_on.as_deref().filter(|_| self.set)
+    }
 }
 
 /// A child with a task to do, ready to run on any thread.
@@ -197,6 +216,7 @@ impl Bridge {
             returning: Mutex::new(()),
             known: Mutex::default(),
             background: Background::default(),
+            told: Mutex::default(),
         })
     }
 
@@ -213,8 +233,10 @@ impl Bridge {
         self.children
             .fetch_max(before.children.load(Ordering::Relaxed), Ordering::Relaxed);
         let mut kept = std::mem::take(&mut before.known().kept);
-        for child in &mut kept {
+        // One on a provider of its own does not depend on the session's.
+        for child in kept.iter_mut().filter(|child| child.elsewhere.is_none()) {
             child.model = None;
+            child.runs_on = None;
         }
         self.known().kept = kept;
         self.background.go_on_from(&before.background);
@@ -235,7 +257,14 @@ impl Bridge {
     }
 
     pub fn registered(self: &Arc<Self>) -> Box<dyn Tool> {
-        Box::new(Registered(Arc::clone(self)))
+        let advice = self
+            .limit_inputs
+            .as_ref()
+            .and_then(|(settings, _)| model::advice(settings));
+        Box::new(Registered {
+            bridge: Arc::clone(self),
+            description: joined(DESCRIPTION, " ", &advice.unwrap_or_default()),
+        })
     }
 
     pub fn call(
@@ -259,21 +288,32 @@ impl Bridge {
     }
 }
 
-struct Registered(Arc<Bridge>);
+struct Registered {
+    bridge: Arc<Bridge>,
+    description: String,
+}
+
+/// Says what the fields mean as well: once here takes less of the first request
+/// than a description beside each.
+const DESCRIPTION: &str = "Run a child task and return its result. It only reads; write: edit \
+     files in a copy, brought back when done. continue: earlier child, e.g. child-1. background: \
+     return now, the result follows. agent: profile or role.";
 
 impl Tool for Registered {
     fn name(&self) -> &'static str {
         "subagent"
     }
-    /// Says what the fields mean as well: once here takes less of the first
-    /// request than a description beside each.
-    fn description(&self) -> &'static str {
-        "Run a child task and return its result. It only reads; write: edit files in a copy, \
-         brought back when done. continue: earlier child, e.g. child-1. background: return now, \
-         the result follows. agent: profile or role."
+    fn description(&self) -> &str {
+        &self.description
+    }
+    /// A call names a target only when it would send work to a provider the user
+    /// has not chosen: the rest is decided by what the child then does.
+    fn permission_target(&self, arguments: &serde_json::Value) -> Option<String> {
+        let (settings, _) = self.bridge.limit_inputs.as_ref()?;
+        model::asked_about(settings, arguments)
     }
     fn input_schema(&self) -> serde_json::Value {
-        let mut schema = self.0.tool.input_schema();
+        let mut schema = self.bridge.tool.input_schema();
         schema["properties"]["action"]["enum"] = serde_json::json!(["run"]);
         if let Some(properties) = schema["properties"].as_object_mut() {
             properties.remove("message");
@@ -294,7 +334,7 @@ impl Tool for Registered {
         arguments: &serde_json::Value,
         context: &ExecutionContext,
     ) -> Result<ToolOutput> {
-        self.0.tool.call(arguments, context)
+        self.bridge.tool.call(arguments, context)
     }
 }
 
@@ -342,6 +382,9 @@ pub struct Role {
     pub model: Option<String>,
     /// Effort the child runs with unless the request names one.
     pub effort: Option<Effort>,
+    /// Whether a file of the project says all this, which may not send work to
+    /// another provider.
+    pub of_the_project: bool,
 }
 
 impl From<SubagentRole> for Role {
@@ -351,6 +394,7 @@ impl From<SubagentRole> for Role {
             tools: Some(role.tools),
             model: None,
             effort: None,
+            of_the_project: true,
         }
     }
 }
@@ -362,6 +406,7 @@ impl From<rune_core::agent_profile::AgentProfile> for Role {
             tools: profile.tools,
             model: profile.model,
             effort: profile.effort,
+            of_the_project: profile.origin == rune_core::agent_profile::Origin::Project,
         }
     }
 }
@@ -481,6 +526,9 @@ impl Runner<'_> {
             }
             None => None,
         };
+        // Before it is counted as started: a model that cannot be used starts none.
+        let choice = self.choose(request, role.as_ref())?;
+        let effort = self.effort_for(request, role.as_ref(), &choice);
         let cap = self
             .parent
             .limits()
@@ -514,15 +562,11 @@ impl Runner<'_> {
                 .agent
                 .as_deref()
                 .map_or_else(|| format!("child-{seq}"), |role| format!("{role}-{seq}")),
-            model: request
-                .model
-                .clone()
-                .or_else(|| role.as_ref().and_then(|role| role.model.clone()))
-                .or_else(|| Some(self.parent.model())),
-            effort: request
-                .effort
-                .or_else(|| role.as_ref().and_then(|role| role.effort))
-                .unwrap_or_else(|| self.parent.effort()),
+            model: Some(choice.model.unwrap_or_else(|| self.parent.model())),
+            elsewhere: choice.elsewhere,
+            runs_on: choice.name,
+            set: choice.set,
+            effort,
             role,
             instructions,
             writes,
@@ -589,11 +633,10 @@ impl Runner<'_> {
                     cancellation.clone(),
                     Arc::clone(&steering),
                 );
-                if board.announces() {
-                    self.parent.emit(Event::Notice {
-                        text: crate::agent_board::started_notice(&child.name, &task),
-                    });
+                if let Some(runs_on) = &child.runs_on {
+                    board.set_runs_on(child.seq, runs_on);
                 }
+                self.tell_start(&child, &task);
                 Ok(Job {
                     child,
                     tools,
@@ -609,6 +652,32 @@ impl Runner<'_> {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Tells the user that a child starts, where that is said in lines, and what
+    /// it runs on when that is new to them.
+    fn tell_start(&self, child: &Child, task: &str) {
+        let runs_on = child.told_model();
+        if self.bridge.board.announces() {
+            let named = match runs_on {
+                Some(runs_on) => format!("{} ({runs_on})", child.name),
+                None => child.name.clone(),
+            };
+            self.parent.emit(Event::Notice {
+                text: crate::agent_board::started_notice(&named, task),
+            });
+        } else if let Some(runs_on) = runs_on
+            && self
+                .bridge
+                .told
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(runs_on.to_owned())
+        {
+            self.parent.emit(Event::Notice {
+                text: format!("agent {} runs on {runs_on}", child.name),
+            });
         }
     }
 
@@ -658,7 +727,10 @@ impl Runner<'_> {
             .model
             .get_or_insert_with(|| self.parent.model())
             .clone();
-        let (context_window, max_output) = child_limits(self.parent, &model, limit_inputs);
+        let (context_window, max_output) = match &child.elsewhere {
+            Some(there) => (there.limits.context_window, there.limits.max_output),
+            None => child_limits(self.parent, &model, limit_inputs),
+        };
         let copy = child.copy.as_ref().filter(|_| child.writes);
         let instructions = match copy {
             Some(copy) => joined(&child.instructions, "\n\n", &copy.brief()),
@@ -671,9 +743,11 @@ impl Runner<'_> {
             copy,
             tools,
             model,
+            elsewhere: child.elsewhere.as_deref(),
             context_window,
             max_output,
             limit_inputs,
+            cache_key: std::sync::OnceLock::new(),
             effort: child.effort,
             instructions,
             context: self.parent.context().also_cancelled_by(cancellation.flag()),
@@ -723,6 +797,7 @@ impl Runner<'_> {
             Settled::default()
         };
         let (seq, name) = (child.seq, child.name.clone());
+        let runs_on = child.told_model().map(str::to_owned);
         self.release(child);
         // Stopping one child is the user's choice, not a failure of the work:
         // the parent hears that it was stopped, and its own turn goes on.
@@ -732,18 +807,26 @@ impl Runner<'_> {
                 joined(&format!("the user stopped {name}"), ". ", &settled.note),
             ));
         }
+        // An error of another provider would read as one of the agent's own.
+        let whose = |why: &str| match &runs_on {
+            Some(runs_on) => format!("{runs_on}: {why}"),
+            None => why.to_owned(),
+        };
         let (outcome, short) = finished.map_err(|error| {
-            if settled.note.is_empty() {
+            if settled.note.is_empty() && runs_on.is_none() {
                 error
             } else {
-                RuneError::new(error.code(), joined(error.message(), ". ", &settled.note))
+                RuneError::new(
+                    error.code(),
+                    joined(&whose(error.message()), ". ", &settled.note),
+                )
             }
         })?;
         let summary = match short {
             None => outcome.answer,
             Some(Stop::Steps) => partial_findings("at its step limit", &outcome.answer),
             Some(Stop::Early(why)) => {
-                partial_findings(&format!("early: {why}"), &work_so_far(&outcome))
+                partial_findings(&format!("early: {}", whose(&why)), &work_so_far(&outcome))
             }
         };
         let id = rune_agent::ChildId {
@@ -752,7 +835,7 @@ impl Runner<'_> {
         };
         Ok(ChildOutcome {
             id,
-            label: format!("child-{seq}"),
+            label: labelled(seq, runs_on.as_deref()),
             // A role is reusable; it is not the name of a persistent child.
             name: None,
             summary: joined(&summary, "\n\n", &settled.note),
@@ -793,6 +876,7 @@ impl Delegate for Runner<'_> {
             return self.settle(self.run(job));
         }
         let seq = job.child.seq;
+        let label = labelled(seq, job.child.told_model());
         // The model hears the name that `continue` and the result go by.
         self.bridge.background.start(job)?;
         Ok(ChildOutcome {
@@ -800,7 +884,7 @@ impl Delegate for Runner<'_> {
                 session: SessionId::generate(),
                 seq,
             },
-            label: format!("child-{seq}"),
+            label,
             name: None,
             summary: "started in the background. Go on with other work; its result comes to you \
                       by itself, so do not wait for it or ask."
@@ -809,6 +893,15 @@ impl Delegate for Runner<'_> {
             diff: None,
             failed: false,
         })
+    }
+}
+
+/// How the agent hears of a child: the name it goes by, and what it ran on when
+/// that was chosen for it.
+fn labelled(seq: u64, runs_on: Option<&str>) -> String {
+    match runs_on {
+        Some(runs_on) => format!("child-{seq} ({runs_on})"),
+        None => format!("child-{seq}"),
     }
 }
 
@@ -915,10 +1008,15 @@ struct ChildHost<'a> {
     copy: Option<&'a ChildCopy>,
     tools: Vec<ToolSpec>,
     model: String,
+    /// The way to its model, when that is not its parent's way: everything of a
+    /// request that depends on the provider then comes from here.
+    elsewhere: Option<&'a Connection>,
     context_window: Option<u64>,
     max_output: Option<u64>,
     /// The settings the child's model is looked up in.
     limit_inputs: Option<&'a LimitInputs>,
+    /// Its own prompt cache key, on a provider of its own.
+    cache_key: std::sync::OnceLock<String>,
     effort: Effort,
     instructions: String,
     context: ExecutionContext,
@@ -952,6 +1050,20 @@ impl ChildHost<'_> {
         })
     }
 
+    /// The settings that describe the provider it sends to.
+    fn settings(&self) -> Option<(&rune_core::config::Settings, &rune_core::paths::Paths)> {
+        let (settings, paths) = self.limit_inputs?;
+        Some((
+            self.elsewhere.map_or(settings, |there| &there.settings),
+            paths,
+        ))
+    }
+
+    /// The provider it sends to, when that is not its parent's.
+    fn provider(&self) -> Option<&str> {
+        self.elsewhere.map(|there| there.settings.provider.as_str())
+    }
+
     /// The child's ordinal on the board.
     fn seq(&self) -> Option<u64> {
         self.board.map(|(_, seq)| seq)
@@ -959,7 +1071,8 @@ impl ChildHost<'_> {
 
     /// Counts one request of the child, whatever it was for.
     fn count(&self, usage: &rune_net::stream::Usage) {
-        self.parent.record_child_usage(&self.model, usage);
+        self.parent
+            .record_child_usage(self.provider(), &self.model, usage);
         if let Some((board, seq)) = self.board {
             board.tokens(
                 seq,
@@ -1030,10 +1143,14 @@ impl Host for ChildHost<'_> {
     );
 
     fn dialect(&self) -> &dyn Provider {
-        self.parent.dialect()
+        self.elsewhere
+            .map_or_else(|| self.parent.dialect(), |there| there.dialect.as_ref())
     }
     fn endpoint(&self) -> std::borrow::Cow<'_, Endpoint> {
-        self.parent.endpoint()
+        self.elsewhere.map_or_else(
+            || self.parent.endpoint(),
+            |there| std::borrow::Cow::Borrowed(&there.endpoint),
+        )
     }
     fn fetch(&self) -> Box<dyn rune_net::fetch::Fetch> {
         self.parent.fetch()
@@ -1064,10 +1181,21 @@ impl Host for ChildHost<'_> {
         model: &str,
         usage: &rune_net::stream::Usage,
     ) -> Option<u64> {
-        self.parent.step_cost(provider, model, usage)
+        self.parent
+            .step_cost(provider.or(self.provider()), model, usage)
     }
     fn other_providers(&self) -> Vec<String> {
-        self.parent.other_providers()
+        match (self.elsewhere, self.settings()) {
+            // Its parent's is always one of them.
+            (Some(_), Some((settings, paths))) => {
+                let others = crate::connections::elsewhere(settings, paths);
+                others.into_iter().map(|other| other.provider).collect()
+            }
+            _ => self.parent.other_providers(),
+        }
+    }
+    fn limit_wait(&self) -> Option<&rune_agent::limit::LimitWait> {
+        self.parent.limit_wait()
     }
     fn model(&self) -> String {
         self.model.clone()
@@ -1082,13 +1210,29 @@ impl Host for ChildHost<'_> {
         self.context_window
     }
     fn compaction_model(&self) -> Option<String> {
-        self.parent.compaction_model()
+        self.elsewhere.map_or_else(
+            || self.parent.compaction_model(),
+            |there| there.settings.compaction_model.clone(),
+        )
     }
     fn compaction_window(&self) -> Option<u64> {
-        self.parent.compaction_window()
+        if self.elsewhere.is_none() {
+            return self.parent.compaction_window();
+        }
+        let (settings, paths) = self.settings()?;
+        let model = self.compaction_model()?;
+        crate::model_limits::resolve(settings, paths, &model, None).context_window
     }
     fn observed_overflow(&self, model: &str, tokens: u64) {
-        self.parent.observed_overflow(model, tokens);
+        match (self.elsewhere, self.settings()) {
+            (Some(_), Some((settings, paths))) => crate::model_limits::record_observed(
+                paths,
+                &rune_core::config::provider_key(&settings.provider),
+                model,
+                tokens,
+            ),
+            _ => self.parent.observed_overflow(model, tokens),
+        }
     }
     /// Stops at the parent's spending limit, and keeps the child inside its
     /// window.
@@ -1101,7 +1245,7 @@ impl Host for ChildHost<'_> {
         self.images.hydrate(plan);
         // Before compacting, whose summary request costs money too.
         self.parent.check_spending()?;
-        let served = self.limit_inputs.and_then(|(settings, paths)| {
+        let served = self.settings().and_then(|(settings, paths)| {
             crate::served_window::before_request(self, settings, paths, client, plan)
         });
         let window = served.as_ref().map_or_else(
@@ -1128,7 +1272,10 @@ impl Host for ChildHost<'_> {
         turn::lowest_accepted_effort(self)
     }
     fn provider_head_timeout_ms(&self) -> Option<u64> {
-        self.parent.provider_head_timeout_ms()
+        self.elsewhere.map_or_else(
+            || self.parent.provider_head_timeout_ms(),
+            |there| crate::provider_setup::provider_head_timeout_ms(&there.settings),
+        )
     }
     fn retry_policy(&self, max_attempts: usize) -> rune_agent::retry::RetryPolicy {
         self.parent.retry_policy(max_attempts)
@@ -1141,6 +1288,16 @@ impl Host for ChildHost<'_> {
         (self.allowed(name) && self.parent.concurrent_tool_host(name).is_some()).then_some(self)
     }
     fn accepts_images(&self) -> bool {
+        if let Some(there) = self.elsewhere {
+            return there.dialect.capabilities().images
+                && there
+                    .vision
+                    .or_else(|| {
+                        let (settings, paths) = self.settings()?;
+                        crate::provider_setup::cached_vision(settings, paths)
+                    })
+                    .unwrap_or(false);
+        }
         if self.model == self.parent.model() {
             return self.parent.accepts_images();
         }
@@ -1181,10 +1338,17 @@ impl Host for ChildHost<'_> {
         self.tools.clone()
     }
     fn fast_mode(&self) -> bool {
-        self.parent.fast_mode()
+        self.elsewhere
+            .map_or_else(|| self.parent.fast_mode(), |there| there.settings.fast_mode)
     }
     fn cache_key(&self) -> Option<String> {
-        self.parent.cache_key()
+        if self.elsewhere.is_none() {
+            return self.parent.cache_key();
+        }
+        let key = self
+            .cache_key
+            .get_or_init(|| rune_net::provider::prefix_cache_key(&self.instructions, &self.tools));
+        Some(key.clone())
     }
     /// A child sends its own instructions and history, so it is a conversation
     /// of its own.
@@ -1199,10 +1363,16 @@ impl Host for ChildHost<'_> {
         self.parent.temperature()
     }
     fn provider_order(&self) -> Vec<String> {
-        self.parent.provider_order()
+        self.elsewhere.map_or_else(
+            || self.parent.provider_order(),
+            |there| there.settings.provider_order.clone(),
+        )
     }
     fn provider_strict(&self) -> bool {
-        self.parent.provider_strict()
+        self.elsewhere.map_or_else(
+            || self.parent.provider_strict(),
+            |there| there.settings.provider_strict,
+        )
     }
     fn compat(
         &self,
@@ -1211,13 +1381,23 @@ impl Host for ChildHost<'_> {
         rune_net::compat::EndpointCompat,
         rune_net::compat::ModelTraits,
     ) {
-        self.parent.compat(model)
+        self.elsewhere.map_or_else(
+            || self.parent.compat(model),
+            |there| there.compat.resolve(model),
+        )
     }
     // Child deltas and finish events belong to the child, not the parent's
     // transcript or recorder: they go to the child's own lines on the board,
     // and the parent displays and records the returned tool result.
     fn emit(&self, event: Event) {
         self.record(&event);
+        // While a child waits for a limit, the run it belongs to does.
+        if matches!(
+            event,
+            Event::LimitWait { .. } | Event::LimitWaitEnded { .. }
+        ) {
+            self.parent.emit(event);
+        }
     }
     fn tool_activity(&self, name: &str) -> Option<Activity> {
         self.parent.tool_activity(name)
@@ -1322,12 +1502,20 @@ impl Host for ChildHost<'_> {
         }
     }
     fn context(&self) -> ExecutionContext {
-        match self.copy {
+        let context = match self.copy {
             // Asked again each time, so a network the user allowed meanwhile
             // is there for the child's next command as for the parent's.
             Some(copy) => copy.context(self.parent.context(), self.cancellation.flag()),
             None => self.context.fork(),
-        }
+        };
+        let Some(there) = self.elsewhere else {
+            return context;
+        };
+        // Its commands see neither the key it uses nor its parent's.
+        let mut environment = (*context.environment).clone();
+        let own = crate::provider_setup::command_environment(&there.settings);
+        environment.withheld.extend_from_slice(&own.withheld);
+        context.with_environment(Arc::new(environment))
     }
     fn objective_tokens_remaining(&self) -> Option<u64> {
         self.parent.objective_tokens_remaining()
@@ -1393,6 +1581,7 @@ mod tests {
             check_spending,
             step_cost,
             other_providers,
+            limit_wait,
             pre_tool_outcome,
             post_tool_effect,
             retry_policy,
@@ -1644,6 +1833,8 @@ mod tests {
             copy: None,
             tools: parent.tools(),
             model: parent.model(),
+            elsewhere: None,
+            cache_key: std::sync::OnceLock::new(),
             context_window: None,
             limit_inputs: None,
             max_output: None,
@@ -1687,6 +1878,8 @@ mod tests {
             copy: None,
             tools: parent.tools(),
             model: parent.model(),
+            elsewhere: None,
+            cache_key: std::sync::OnceLock::new(),
             context_window: None,
             limit_inputs: None,
             max_output: None,
@@ -1839,6 +2032,8 @@ mod tests {
             copy: None,
             tools,
             model: parent.model(),
+            elsewhere: None,
+            cache_key: std::sync::OnceLock::new(),
             context_window: None,
             limit_inputs: None,
             max_output: None,

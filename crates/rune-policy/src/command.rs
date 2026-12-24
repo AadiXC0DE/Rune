@@ -13,7 +13,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command_line::Command;
+use crate::command_line::{Command, Word};
 use crate::text_tools;
 
 /// What a command can do to the machine.
@@ -82,8 +82,10 @@ const REASON_READ_ONLY_PROGRAM: &str = "the program only reads";
 const REASON_READ_ONLY_GIT: &str = "the git subcommand only reads";
 const REASON_WRITING_FLAG: &str = "a flag makes the program write";
 const REASON_OUTPUT_OPERAND: &str = "a second operand names a file the program writes";
-const REASON_DESTRUCTIVE_PROGRAM: &str = "the program destroys data or the machine";
-const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
+/// The reason for a program that destroys data or changes the machine.
+pub const REASON_DESTRUCTIVE_PROGRAM: &str = "the program destroys data or the machine";
+/// The reason for a subcommand that destroys something or publishes it.
+pub const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
     "the subcommand destroys state or publishes an artifact";
 const REASON_FILESYSTEM_ROOT: &str = "an argument names a filesystem root";
 const REASON_SHELL_SCRIPT: &str = "the shell script names a destructive program";
@@ -897,6 +899,40 @@ fn git_branch_verdict(arguments: &[String]) -> Result<Classification, &'static s
         CommandKind::ReadOnly,
         REASON_READ_ONLY_GIT,
     ))
+}
+
+/// A git command taken apart.
+pub(crate) struct GitWords {
+    /// The directories it is told to go to first, one after the other.
+    pub(crate) enters: Vec<Word>,
+    pub(crate) subcommand: String,
+    /// What follows the subcommand.
+    pub(crate) rest: Vec<Word>,
+}
+
+/// Takes the words after `git` apart, or returns `None` without a subcommand.
+/// A git directory named by an option counts as one it goes to.
+pub(crate) fn git_words(words: &[Word]) -> Option<GitWords> {
+    let texts: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
+    let (subcommand, rest) = git_subcommand(&texts)?;
+    let rest = words.get(words.len().saturating_sub(rest.len())..)?;
+    let options = words.get(..words.len().saturating_sub(rest.len()))?;
+    let mut enters = Vec::new();
+    for (at, word) in options.iter().enumerate() {
+        if word.text == "-C" || word.text == "--git-dir" {
+            enters.push(options.get(at.saturating_add(1))?.clone());
+        } else if let Some(path) = word.text.strip_prefix("--git-dir=") {
+            enters.push(Word {
+                text: path.to_owned(),
+                shape: word.shape,
+            });
+        }
+    }
+    Some(GitWords {
+        enters,
+        subcommand: subcommand.to_owned(),
+        rest: rest.to_vec(),
+    })
 }
 
 /// Returns the git subcommand and the arguments after it.

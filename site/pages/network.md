@@ -49,12 +49,16 @@ hosts:
 | `vercel` | `ai-gateway.vercel.sh` |
 | `opencode`, `opencode-go` | `opencode.ai` |
 | `chat_completions` | The `base_url` you set |
-| `ollama`, `lmstudio`, `llamacpp` | `127.0.0.1` on the server's usual port |
+| `ollama`, `lmstudio`, `llamacpp`, `vllm`, `sglang`, `jan` | `127.0.0.1` on the server's usual port, for `ollama` the one in `OLLAMA_HOST` |
 
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional
 hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`,
 `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never
 contacts them otherwise.
+
+Behind `openrouter` and `vercel` stand many providers. `data_policy = "no-retention"` or
+`"no-training"` under `[providers.openrouter]` or `[providers.vercel]` asks the gateway to use only
+those that do not keep, or do not train on, what they are sent.
 
 What the provider receives: the system prompt, the conversation, every tool result the model reads
 (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read,

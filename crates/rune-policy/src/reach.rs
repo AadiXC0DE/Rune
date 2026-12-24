@@ -187,7 +187,8 @@ impl Reach {
 }
 
 /// `/c/Users` as `C:/Users`, which is how bash on Windows writes a drive.
-fn from_bash(path: &str) -> String {
+#[must_use]
+pub fn from_bash(path: &str) -> String {
     let bytes = path.as_bytes();
     if cfg!(windows)
         && let [b'/', drive, rest @ ..] = bytes

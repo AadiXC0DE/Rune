@@ -163,6 +163,10 @@ pub struct Launch {
     pub provider: Option<String>,
     /// Reasoning effort override.
     pub effort: Option<String>,
+    /// Model of subagents for this process.
+    pub child_model: Option<String>,
+    /// Reasoning effort of subagents for this process.
+    pub child_effort: Option<String>,
     /// Fast mode override.
     pub fast_mode: Option<bool>,
     /// Permission mode override.
@@ -282,6 +286,8 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         model: None,
         provider: None,
         effort: None,
+        child_model: None,
+        child_effort: None,
         fast_mode: None,
         permission_mode: None,
         agent: None,
@@ -564,6 +570,8 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
         "--model"
             | "--provider"
             | "--effort"
+            | "--child-model"
+            | "--child-effort"
             | "--permission-mode"
             | "--agent"
             | "--limit"
@@ -584,7 +592,8 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
     match canonical {
         "--model" => launch.model = Some(value),
         "--provider" => launch.provider = Some(value),
-        "--effort" => {
+        "--child-model" => launch.child_model = Some(value),
+        "--effort" | "--child-effort" => {
             if parse_effort(&value).is_none() {
                 return Err(RuneError::invalid_field(
                     canonical,
@@ -593,7 +602,11 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
                     ),
                 ));
             }
-            launch.effort = Some(value);
+            if canonical == "--effort" {
+                launch.effort = Some(value);
+            } else {
+                launch.child_effort = Some(value);
+            }
         }
         "--permission-mode" => {
             if rune_core::config::PermissionMode::from_name(&value).is_none() {
@@ -856,6 +869,14 @@ pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Sett
     if let Some(effort) = launch.effort.as_deref().and_then(parse_effort) {
         settings.effort = effort;
         settings.sources.record("effort", layer);
+    }
+    if let Some(model) = &launch.child_model {
+        settings.child_model = Some(model.clone());
+        settings.sources.record("child_model", layer);
+    }
+    if let Some(effort) = launch.child_effort.as_deref().and_then(parse_effort) {
+        settings.child_effort = Some(effort);
+        settings.sources.record("child_effort", layer);
     }
     if let Some(fast) = launch.fast_mode {
         settings.fast_mode = fast;
@@ -1394,7 +1415,7 @@ mod tests {
             if flag.value.is_some() {
                 list.push(match flag.name {
                     "--limit" => "list_entries=5",
-                    "--effort" => "high",
+                    "--effort" | "--child-effort" => "high",
                     "--permission-mode" => "ask",
                     _ => "value",
                 });

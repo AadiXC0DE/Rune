@@ -34,7 +34,7 @@ fn project(root: &Path, name: &str) -> PathBuf {
     std::fs::create_dir_all(&folder).expect("folder");
     git(&folder, &["init", "-q"]);
     std::fs::write(folder.join(".gitignore"), "target/\n").expect("file");
-    std::fs::write(folder.join("one.txt"), "one\n").expect("file");
+    std::fs::write(folder.join("one.dat"), "one\n").expect("file");
     git(&folder, &["add", "-A"]);
     git(&folder, &["commit", "-qm", "init"]);
     folder
@@ -59,7 +59,7 @@ fn child(key: &str, turn: Turn) -> Turn {
 }
 
 fn edits(old: &str, new: &str) -> Turn {
-    let edit = json!({"path": "one.txt", "old_string": old, "new_string": new});
+    let edit = json!({"path": "one.dat", "old_string": old, "new_string": new});
     Turn::call("c", "edit_file", &edit.to_string())
 }
 
@@ -108,7 +108,7 @@ fn an_editor_is_asked_for_a_child_by_name_and_undo_takes_its_changes_back() {
         Turn::text("done"),
         Turn::text("nothing checks it"),
     ]);
-    let rules = "[[permission.rules]]\ntool = \"edit_file\"\nmatch = \"one.txt\"\n\
+    let rules = "[[permission.rules]]\ntool = \"edit_file\"\nmatch = \"one.dat\"\n\
                  decision = \"ask\"\n";
     let args = ["--permission-mode", "ask", "acp"];
     let mut editor = Editor::start_args(root.path(), &provider, rules, &[], &args);
@@ -116,10 +116,10 @@ fn an_editor_is_asked_for_a_child_by_name_and_undo_takes_its_changes_back() {
     let answer = editor.say(3, &session, "go");
     let told = result(&provider, "start");
     assert!(
-        told.contains("in the project now. 1 file: one.txt."),
+        told.contains("in the project now. 1 file: one.dat."),
         "{told}"
     );
-    assert_eq!(read(&folder, "one.txt").as_deref(), Some("by the child\n"));
+    assert_eq!(read(&folder, "one.dat").as_deref(), Some("by the child\n"));
 
     let edit = editor
         .permissions
@@ -140,12 +140,12 @@ fn an_editor_is_asked_for_a_child_by_name_and_undo_takes_its_changes_back() {
     assert_eq!(facts["verification"], "unverified", "{answer}");
     assert_eq!(
         facts["verification_facts"]["unchecked_files"],
-        json!(["one.txt"]),
+        json!(["one.dat"]),
         "{answer}"
     );
 
     editor.say(4, &session, "/undo");
-    assert_eq!(read(&folder, "one.txt").as_deref(), Some("one\n"));
+    assert_eq!(read(&folder, "one.dat").as_deref(), Some("one\n"));
 }
 
 #[test]
@@ -207,12 +207,12 @@ fn a_background_result_reaches_its_own_session_while_another_goes_on() {
     // The other session answers while the first waits for its child.
     let answer = editor.say(11, &two, "SECOND-PROMPT");
     assert_eq!(answer["stopReason"], "end_turn", "{answer}");
-    assert_eq!(read(&first, "one.txt").as_deref(), Some("one\n"));
+    assert_eq!(read(&first, "one.dat").as_deref(), Some("one\n"));
     std::fs::write(copy.join("target/go"), "").expect("go");
     let answer = editor.answer_of(10);
     assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
-    assert_eq!(read(&first, "one.txt").as_deref(), Some("by the child\n"));
-    assert_eq!(read(&second, "one.txt").as_deref(), Some("one\n"));
+    assert_eq!(read(&first, "one.dat").as_deref(), Some("by the child\n"));
+    assert_eq!(read(&second, "one.dat").as_deref(), Some("one\n"));
     for body in bodies(&provider) {
         let text = body.to_string();
         assert!(

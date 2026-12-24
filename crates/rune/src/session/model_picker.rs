@@ -8,14 +8,27 @@
 //! A model of the provider in use is chosen as before. One of another provider
 //! moves the session there through [`super::reconnect`].
 
-use rune_core::config::provider_key;
-use rune_net::catalog::ModelMetadata;
-use rune_term::input::Side;
-use rune_term::picker::Picker;
+use std::fmt::Write as _;
+use std::sync::{Arc, mpsc};
 
+use rune_core::config::{Effort, Settings, provider_key};
+use rune_core::error::Result;
+use rune_core::paths::Paths;
+use rune_net::catalog::ModelMetadata;
+use rune_term::input::{KeyAction, Side};
+use rune_term::picker::Picker;
+use rune_term::theme::Slot;
+use rune_term::{footer, transcript};
+
+use super::composer::{draw_prompt, next_key, suspend_session};
+use super::models::{MODEL_PICKER_TIMEOUT, known_vision, report_model_choice, set_effort};
+use super::pickers::picker_menu;
 use super::reconnect::{After, move_to};
+use super::screen::{LiveSink, LockedSink, flush_lines};
 use super::setup::fitted;
-use super::*;
+use super::text::styled;
+use super::viewer::view_transcript;
+use super::{SessionHost, Standing, lock_value};
 use crate::connections::{Connections, Used};
 use crate::provider_setup::{self, CompatSource};
 
@@ -106,6 +119,8 @@ impl Source {
 /// One row of the list.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Row {
+    /// Stay with the provider in use and wait until its limit resets.
+    Wait,
     /// A model, by the position of its provider.
     Model {
         source: usize,
@@ -124,6 +139,8 @@ struct Models {
     current: String,
     /// Whether the models of the other providers are shown first.
     elsewhere: bool,
+    /// What the row that waits says, when waiting is a choice.
+    wait: Option<String>,
     /// Its window and prices as the session has them.
     current_window: Option<u64>,
     current_prices: Option<rune_net::models_dev::Prices>,
@@ -154,14 +171,13 @@ impl Models {
                 source.offer_default(&config.paths);
             }
         }
-        let window = host
-            .context_limit
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let window = host.meter.limit.load(std::sync::atomic::Ordering::Relaxed);
         Self {
             sources,
             used: connections.used().to_vec(),
             current: host.model_name(),
             elsewhere: false,
+            wait: None,
             current_window: (window > 0).then_some(window),
             current_prices: host.prices.prices(host.provider_name(), &host.model_name()),
         }
@@ -225,10 +241,13 @@ impl Models {
         }
         if self.elsewhere {
             // The sort keeps the order within both halves.
-            rows.sort_by_key(|row| matches!(row, Row::Model { source: 0, .. }));
+            rune_core::sort::by_key(&mut rows, |row| matches!(row, Row::Model { source: 0, .. }));
         }
         if nothing {
             rows.insert(0, Row::Empty);
+        }
+        if self.wait.is_some() {
+            rows.insert(0, Row::Wait);
         }
         rows.push(Row::Add);
         rows
@@ -239,6 +258,7 @@ impl Models {
     /// fit whole.
     fn text(&self, row: &Row, id_width: usize, name_width: usize, width: usize) -> String {
         let (source, id) = match row {
+            Row::Wait => return self.wait.clone().unwrap_or_default(),
             Row::Empty => return "type a model id".to_owned(),
             Row::Add => return ADD.to_owned(),
             Row::Model { source, id } => (*source, id),
@@ -348,11 +368,15 @@ impl Models {
                     // Found by its own words and never by a few letters of
                     // them, which could be the start of an id.
                     Row::Add if ADD.contains(&sought) => ADD.to_owned(),
-                    Row::Add | Row::Empty => String::new(),
+                    Row::Add | Row::Empty | Row::Wait => String::new(),
                 })
                 .collect(),
         );
         picker.set_query(query);
+        // Waiting is above the highlight: it is the other thing to do.
+        if self.wait.is_some() && query.is_empty() {
+            picker.to(1);
+        }
         picker
     }
 }
@@ -424,21 +448,26 @@ pub(super) enum Picked {
     Add,
     /// A model of another provider.
     Elsewhere(After),
+    /// The provider in use, once its limit has reset.
+    Wait,
 }
 
 /// Lets the user pick a model from every connected provider.
 ///
 /// A choice is applied to this session and written to the configuration, so the
-/// next one starts on it. With `elsewhere` the other providers come first.
+/// next one starts on it. With `elsewhere` the other providers come first, and
+/// `wait` is the text of a row that waits instead.
 pub(super) fn choose(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     config: &Standing,
     elsewhere: bool,
+    wait: Option<String>,
 ) -> Result<Picked> {
     let mut models = Models::known(host, config);
     models.elsewhere = elsewhere;
+    models.wait = wait;
     let (send, answers) = mpsc::channel();
     for (at, source) in models.sources.iter_mut().enumerate() {
         if source.state != State::Asked {
@@ -469,6 +498,7 @@ pub(super) fn choose(
         return Ok(Picked::Nothing);
     };
     let (source, id) = match chosen.row {
+        Row::Wait => return Ok(Picked::Wait),
         Row::Add => return Ok(Picked::Add),
         Row::Empty => return Ok(Picked::Nothing),
         Row::Model { source, id } => (source, id),
@@ -496,7 +526,7 @@ pub(super) fn choose(
         config,
         &target.settings,
         &id,
-        entry,
+        entry.as_ref(),
         chosen.effort,
     )))
 }
@@ -734,7 +764,7 @@ fn switch_note(host: &SessionHost, models: &Models, highlighted: Option<&Row>) -
 
 /// How much a model that has not seen the conversation has to read.
 fn conversation_size(host: &SessionHost) -> String {
-    let used = host.context_used.load(std::sync::atomic::Ordering::Relaxed);
+    let used = host.meter.used.load(std::sync::atomic::Ordering::Relaxed);
     format!("about {} tokens", footer::format_tokens(used))
 }
 
@@ -775,7 +805,7 @@ fn go_elsewhere(
     config: &Standing,
     target: &Settings,
     id: &str,
-    entry: Option<ModelMetadata>,
+    entry: Option<&ModelMetadata>,
     effort: Option<Effort>,
 ) -> After {
     let selection = crate::connect_flow::selection(target, Some(id.to_owned()));
@@ -845,7 +875,7 @@ pub(super) fn named_elsewhere(host: &SessionHost, config: &Standing, model: &str
         config,
         &target,
         model,
-        Some(entry),
+        Some(&entry),
         None,
     ))
 }
@@ -910,6 +940,7 @@ mod tests {
             current_window: None,
             current_prices: None,
             elsewhere: false,
+            wait: None,
         }
     }
 
@@ -921,6 +952,7 @@ mod tests {
                 Row::Model { source, id } => format!("{}/{id}", models.sources[*source].name),
                 Row::Empty => "empty".to_owned(),
                 Row::Add => "add".to_owned(),
+                Row::Wait => "wait".to_owned(),
             })
             .collect()
     }

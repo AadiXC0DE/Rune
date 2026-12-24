@@ -20,7 +20,7 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_net::catalog::Catalog;
 use rune_net::compat::{EndpointCompat, ModelTraits};
@@ -45,22 +46,25 @@ use rune_policy::decision::Outcome;
 use rune_policy::rules::RuleSet;
 use rune_session::event::SessionEvent;
 use rune_session::usage::HelperKind;
-use rune_tools::Registry;
+use rune_tools::ask_user::AskUserQuestion;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::hosts::{HostAnswer, Hosts};
 use rune_tools::workspace::FileLimits;
+use rune_tools::{Registry, Tool as _};
 use serde_json::{Value, json};
 
 use crate::extras::{
-    AskedCall, Extras, ModelChoice, Record, SessionSetup, Settled, Submitted, TurnScope,
+    Abilities, AskedCall, Extras, ModelChoice, QUESTION_TOOL, Record, SessionSetup, Settled,
+    Submitted, TurnScope,
 };
-use crate::jsonrpc::{FrameError, Id, Message, Request, Response, RpcError, Writer};
+use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, RpcError, Writer};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
-    Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_options,
-    current_mode_update, kind_for_name, message_chunk, modes, plan_update, split_model, text_block,
-    tool_call, tool_call_update, tool_title, usage_update,
+    Defaults, HostTool, SessionConfig, Sessions, available_commands_update, config_option_update,
+    config_options, content_chunk, current_mode_update, kind_for_name, message_chunk, modes,
+    notice, plan_update, split_model, text_block, title_update, tool_call, tool_call_update,
+    tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -68,9 +72,14 @@ pub const PROTOCOL_VERSION: i64 = 1;
 
 /// How long a blocking wait sleeps before rechecking cancellation.
 ///
-/// A cancel has to take effect within an interactive pause, and a client that
-/// never answers a permission request must not hang the turn for good.
+/// A cancel has to take effect within an interactive pause.
 const POLL: Duration = Duration::from_millis(25);
+
+/// The same once a wait has lasted for [`LONG_WAIT`].
+const SLOW_POLL: Duration = Duration::from_millis(250);
+
+/// How long a wait looks for a cancellation that often.
+const LONG_WAIT: Duration = Duration::from_secs(60);
 
 /// Longest wait for the client to run one of its own tools.
 const HOST_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -85,6 +94,14 @@ enum ClientAnswer {
     TimedOut,
     /// The turn was cancelled, or the connection went away, first.
     Cancelled,
+}
+
+/// Why a question to the user has no answer.
+pub(crate) enum NoAnswer {
+    /// The deadline the user configured has passed.
+    TimedOut(u64),
+    /// The turn was cancelled, or the client has no answer to give.
+    None,
 }
 
 /// Time an in-flight turn is given to stop once input ends.
@@ -448,8 +465,8 @@ pub struct Server<W: Write + Send + 'static> {
     writer: Mutex<Writer<W>>,
     /// A failed frame makes this connection unusable for any further work.
     output_failed: AtomicBool,
-    /// True only after an initialize request agreed on our protocol version.
-    initialized: AtomicBool,
+    /// What the client can show, once an initialize request was answered.
+    client: OnceLock<Abilities>,
     sessions: Mutex<Sessions>,
     /// Requests this server issued, by identifier, awaiting a client answer.
     pending: Mutex<BTreeMap<i64, std::sync::mpsc::Sender<Response>>>,
@@ -498,7 +515,7 @@ impl<W: Write + Send + 'static> Server<W> {
             setups: Mutex::default(),
             writer: Mutex::new(Writer::new(output)),
             output_failed: AtomicBool::new(false),
-            initialized: AtomicBool::new(false),
+            client: OnceLock::new(),
             sessions: Mutex::new(sessions),
             pending: Mutex::new(BTreeMap::new()),
             next_request: AtomicI64::new(1),
@@ -533,6 +550,13 @@ impl<W: Write + Send + 'static> Server<W> {
         }
         self.shutdown();
         Ok(())
+    }
+
+    /// Goes on with a connection that was answered before a provider was there: with
+    /// what its client said of itself, and its request that has no answer yet.
+    pub fn take_over(self: &Arc<Self>, handshake: &Value, request: Request) {
+        let _ = self.client.set(Abilities::of(handshake));
+        self.dispatch(Message::Request(request));
     }
 
     /// Reports a frame the reader could not accept.
@@ -623,34 +647,27 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
-    /// Issues a request to the client and waits for its answer.
-    fn ask(
+    /// Puts something to the person at the client and waits for the answer.
+    ///
+    /// People answer after lunch, or from a phone, so this waits as long as the
+    /// turn and the connection live, unless the user set a deadline.
+    pub(crate) fn ask(
         &self,
         method: &str,
         params: Value,
         cancellation: &Cancellation,
-    ) -> Result<Option<Value>> {
-        let started = Instant::now();
-        let timeout = Duration::from_millis(
-            self.config
-                .limits
-                .get_bytes(LimitName::AcpPermissionTimeoutMs),
-        );
-        let id = self.next_request.fetch_add(1, Ordering::SeqCst);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.insert(id, sender);
+    ) -> std::result::Result<Value, NoAnswer> {
+        let limit = self
+            .config
+            .limits
+            .get(LimitName::AcpPermissionTimeoutMs)
+            .value();
+        let timeout = limit.map(Duration::from_millis);
+        match self.call_client(method, params, cancellation, timeout) {
+            ClientAnswer::Result(answer) => Ok(answer),
+            ClientAnswer::TimedOut => Err(NoAnswer::TimedOut(limit.unwrap_or_default())),
+            ClientAnswer::Error(_) | ClientAnswer::Cancelled => Err(NoAnswer::None),
         }
-        self.send(&Message::Request(Request::new(
-            Id::Number(id),
-            method,
-            params,
-        )));
-        let answer = wait_for(&receiver, cancellation, started, timeout);
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.remove(&id);
-        }
-        answer
     }
 
     /// Routes one incoming message.
@@ -718,6 +735,7 @@ impl<W: Write + Send + 'static> Server<W> {
             | "session/load"
             | "session/resume"
             | "session/close"
+            | "session/delete"
             | "session/list"
             | "session/set_config_option"
             | "session/set_mode"
@@ -726,20 +744,23 @@ impl<W: Write + Send + 'static> Server<W> {
             | "_rune/session/steer"
             | "_rune/session/state"
             | "_rune/session/fork"
-                if !self.initialized.load(Ordering::SeqCst) =>
+                if self.client.get().is_none() =>
             {
-                Err(RpcError::invalid_request(
-                    "initialize with a compatible protocolVersion before calling session methods",
+                Err(
+                    RpcError::invalid_request("send initialize before calling session methods")
+                        .with_data(json!({
+                            "code": "not_initialized",
+                            "protocolVersion": PROTOCOL_VERSION,
+                        })),
                 )
-                .with_data(json!({
-                    "code": "not_initialized",
-                    "protocolVersion": PROTOCOL_VERSION,
-                })))
             }
+            // Whoever gets here has a provider.
+            "authenticate" => Ok(Some(json!({}))),
             "session/new" => self.new_session(params).map(Some),
             "session/load" => self.load_session(params).map(Some),
             "session/resume" => self.resume_session(params).map(Some),
             "session/close" => self.close_session(params).map(Some),
+            "session/delete" => self.delete_session(params).map(Some),
             "session/list" => self.list_sessions(params).map(Some),
             "session/set_config_option" => self.set_config_option(params).map(Some),
             "session/set_mode" => self.set_mode(params).map(Some),
@@ -752,68 +773,37 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
-    /// Answers `initialize`, establishing compatibility only on a version match.
+    /// Answers `initialize` with the version this server speaks.
     ///
-    /// ACP requires returning our latest version even on a mismatch. The client
-    /// can close the connection or retry with that version if it supports it.
+    /// A client names the latest version it knows. The answer to one we do not
+    /// speak is the latest we do, and with it the connection speaks ours: a client
+    /// that cannot closes it, and any other goes on without a second handshake.
     fn initialize(&self, params: &Value) -> std::result::Result<Value, RpcError> {
-        if self.initialized.load(Ordering::SeqCst) {
+        if self.client.get().is_some() {
             return Err(
                 RpcError::invalid_request("connection is already initialized")
                     .with_data(json!({"code": "already_initialized"})),
             );
         }
-        let version = params
+        if params
             .get("protocolVersion")
             .and_then(Value::as_u64)
-            .ok_or_else(|| {
+            .is_none()
+        {
+            return Err(
                 RpcError::invalid_params("protocolVersion must be a nonnegative integer")
-                    .with_data(json!({"code": "invalid_field", "field": "protocolVersion"}))
-            })?;
-        self.initialized.store(
-            Some(version) == u64::try_from(PROTOCOL_VERSION).ok(),
-            Ordering::SeqCst,
-        );
+                    .with_data(json!({"code": "invalid_field", "field": "protocolVersion"})),
+            );
+        }
+        let _ = self.client.set(Abilities::of(params));
         let client = params
             .get("clientInfo")
             .and_then(|info| info.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
         self.note(format_args!("client `{client}` opened a connection"));
-        Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "agentCapabilities": {
-                "loadSession": true,
-                "promptCapabilities": {
-                    "image": self.config.dialect.provider().capabilities().images,
-                    "audio": false,
-                    "embeddedContext": true,
-                },
-                "mcpCapabilities": { "http": true, "sse": true },
-                "sessionCapabilities": {
-                    "close": {},
-                    "list": {},
-                    "resume": {},
-                },
-            },
-            "agentInfo": {
-                "name": "rune",
-                "version": env!("CARGO_PKG_VERSION"),
-                "title": "Rune",
-            },
-            "authMethods": [],
-            // Extensions beyond ACP, named under the leading underscore the
-            // protocol reserves for them.
-            "_meta": {
-                "rune": {
-                    "tools": true,
-                    "toolCallMethod": crate::host_tools::CALL_METHOD,
-                    "steer": true,
-                    "state": true,
-                    "fork": true,
-                },
-            },
-        }))
+        let images = self.config.dialect.provider().capabilities().images;
+        Ok(welcome(images, &json!([])))
     }
 
     /// Answers `session/new`.
@@ -907,7 +897,7 @@ impl<W: Write + Send + 'static> Server<W> {
         provider: Option<&str>,
     ) -> std::result::Result<Arc<Setup>, RpcError> {
         match &self.config.session_setup {
-            Some(build) => build(workspace, provider)
+            Some(build) => build(workspace, provider, self.abilities())
                 .map(|config| Arc::new(Setup::new(config)))
                 .map_err(|err| RpcError::from_rune(&err)),
             None => Ok(Arc::clone(&self.config)),
@@ -979,13 +969,14 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Issues a request to the client and waits up to `timeout` for its answer,
-    /// keeping an error answer rather than discarding it.
+    /// keeping an error answer rather than discarding it. A request given up is
+    /// withdrawn, so the client does not go on showing it.
     fn call_client(
         &self,
         method: &str,
         params: Value,
         cancellation: &Cancellation,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> ClientAnswer {
         let started = Instant::now();
         let id = self.next_request.fetch_add(1, Ordering::SeqCst);
@@ -1002,11 +993,17 @@ impl<W: Write + Send + 'static> Server<W> {
             if cancellation.is_cancelled() {
                 break ClientAnswer::Cancelled;
             }
-            let remaining = timeout.saturating_sub(started.elapsed());
+            // Somebody who has not answered within a minute may take hours.
+            let poll = if started.elapsed() < LONG_WAIT {
+                POLL
+            } else {
+                SLOW_POLL
+            };
+            let remaining = timeout.map_or(poll, |limit| limit.saturating_sub(started.elapsed()));
             if remaining.is_zero() {
                 break ClientAnswer::TimedOut;
             }
-            match receiver.recv_timeout(POLL.min(remaining)) {
+            match receiver.recv_timeout(poll.min(remaining)) {
                 Ok(response) => {
                     break match response.into_outcome() {
                         Some(Ok(value)) => ClientAnswer::Result(value),
@@ -1022,6 +1019,12 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         if let Ok(mut guard) = self.pending.lock() {
             guard.remove(&id);
+        }
+        if matches!(answer, ClientAnswer::TimedOut) {
+            self.send(&Message::Notification(Notification::new(
+                "$/cancel_request",
+                json!({ "requestId": id }),
+            )));
         }
         answer
     }
@@ -1056,6 +1059,34 @@ impl<W: Write + Send + 'static> Server<W> {
         Ok(json!({}))
     }
 
+    /// Answers `session/delete`, for an open session as for a stored one. A client
+    /// that opens a session only to read the models removes it this way.
+    fn delete_session(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let id = string_field(params, "sessionId")?;
+        let key = id
+            .parse::<SessionId>()
+            .map_err(|err| RpcError::from_rune(&err))?;
+        self.cancel_session(&id);
+        // Its log is written until the turn has ended.
+        let ended = self.active.lock().is_ok_and(|turns| {
+            self.settled
+                .wait_timeout_while(turns, SHUTDOWN_GRACE, |turns| turns.contains_key(&id))
+                .is_ok_and(|(turns, _)| !turns.contains_key(&id))
+        });
+        if !ended {
+            return Err(RpcError::invalid_request(format!(
+                "session `{id}` has a turn that does not stop"
+            ))
+            .with_data(json!({"code": "turn_running"})));
+        }
+        if self.lock_sessions()?.get(&id).is_ok() {
+            self.close_session(params)?;
+        }
+        rune_session::store::delete(&self.config.paths, &key)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        Ok(json!({}))
+    }
+
     /// Answers `session/list`, for the folder it names or the one the server
     /// was started in.
     fn list_sessions(&self, params: &Value) -> std::result::Result<Value, RpcError> {
@@ -1082,6 +1113,9 @@ impl<W: Write + Send + 'static> Server<W> {
         let id = string_field(params, "sessionId")?;
         let option = string_field(params, "configId")?;
         let mut value = string_field(params, "value")?;
+        if option == "mode" {
+            return Ok(json!({ "configOptions": self.change_mode(&id, &value)? }));
+        }
         let setup = self.setup(&id);
         if option == "model" {
             let choices = setup.choices();
@@ -1148,20 +1182,32 @@ impl<W: Write + Send + 'static> Server<W> {
             .map_err(|err| RpcError::from_rune(&err))
     }
 
-    /// Answers `session/set_mode`, and announces the mode now in force.
+    /// Answers `session/set_mode`. A client that shows the options is told that one
+    /// of them changed.
     fn set_mode(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
-        let mode = string_field(params, "modeId")?;
-        let update = {
+        let options = self.change_mode(&id, &string_field(params, "modeId")?)?;
+        self.send(&Message::Notification(config_option_update(&id, &options)));
+        Ok(json!({}))
+    }
+
+    /// Changes a session's mode, announces the one now in force and returns the
+    /// options with it.
+    fn change_mode(&self, id: &str, mode: &str) -> std::result::Result<Value, RpcError> {
+        let setup = self.setup(id);
+        let (update, options) = {
             let mut sessions = self.lock_sessions()?;
             sessions
-                .set_mode(&id, &mode)
+                .set_mode(id, mode)
                 .map_err(|err| RpcError::from_rune(&err))?;
-            let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-            current_mode_update(&id, session.config())
+            let session = sessions.get(id).map_err(|err| RpcError::from_rune(&err))?;
+            (
+                current_mode_update(id, session.config()),
+                setup.options(session.config()),
+            )
         };
         self.send(&Message::Notification(update));
-        Ok(json!({}))
+        Ok(options)
     }
 
     /// Returns the custom commands a session's prompts can start with.
@@ -1195,6 +1241,17 @@ impl<W: Write + Send + 'static> Server<W> {
         )));
     }
 
+    /// Shows the client that a prompt was taken up, block by block as it sent them.
+    fn show_prompt(&self, session: &str, blocks: &[Value]) {
+        for block in blocks {
+            self.send(&Message::Notification(content_chunk(
+                session,
+                "user_message_chunk",
+                block,
+            )));
+        }
+    }
+
     /// Tells the user what the session's setup has to say.
     fn say_notices(&self, session: &str) {
         let Some(extras) = &self.setup(session).extras else {
@@ -1202,12 +1259,23 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         for notice in extras.notices() {
             self.note(format_args!("warning: {notice}"));
-            self.send(&Message::Notification(message_chunk(
-                session,
-                "agent_message_chunk",
-                &format!("{notice}\n\n"),
-            )));
+            self.tell(session, "agent_message_chunk", &notice);
         }
+    }
+
+    /// What the client said it can show.
+    fn abilities(&self) -> Abilities {
+        self.client.get().copied().unwrap_or_default()
+    }
+
+    /// Tells the user something that is no part of the answer: as a notice where
+    /// the client knows them, else among the chunks of this kind.
+    fn tell(&self, session: &str, kind: &str, text: &str) {
+        self.send(&Message::Notification(if self.abilities().notices {
+            notice(session, text)
+        } else {
+            message_chunk(session, kind, &format!("{text}\n\n"))
+        }));
     }
 
     /// Stops the active turn.
@@ -1438,36 +1506,44 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 }
 
-/// Waits for a response until cancellation or the permission deadline.
-fn wait_for(
-    receiver: &Receiver<Response>,
-    cancellation: &Cancellation,
-    started: Instant,
-    timeout: Duration,
-) -> Result<Option<Value>> {
-    loop {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(RuneError::new(
-                ErrorCode::Timeout,
-                format!(
-                    "the client did not answer the permission request within {} ms \
-                     (`acp_permission_timeout_ms`)",
-                    timeout.as_millis()
-                ),
-            ));
-        }
-        match receiver.recv_timeout(POLL.min(remaining)) {
-            Ok(response) => {
-                return Ok(response.into_outcome().and_then(std::result::Result::ok));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
-        }
-    }
+/// What the server says of itself in answer to `initialize`.
+pub(crate) fn welcome(images: bool, auth_methods: &Value) -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {
+                "image": images,
+                "audio": false,
+                "embeddedContext": true,
+            },
+            "mcpCapabilities": { "http": true, "sse": true },
+            "sessionCapabilities": {
+                "additionalDirectories": {},
+                "close": {},
+                "delete": {},
+                "list": {},
+                "resume": {},
+            },
+        },
+        "agentInfo": {
+            "name": "rune",
+            "version": env!("CARGO_PKG_VERSION"),
+            "title": "Rune",
+        },
+        "authMethods": auth_methods,
+        // Extensions beyond ACP, named under the leading underscore the
+        // protocol reserves for them.
+        "_meta": {
+            "rune": {
+                "tools": true,
+                "toolCallMethod": crate::host_tools::CALL_METHOD,
+                "steer": true,
+                "state": true,
+                "fork": true,
+            },
+        },
+    })
 }
 
 /// Runs one turn, then every prompt that was queued behind it.
@@ -1541,19 +1617,19 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         .strip_prefix('/')
         .and_then(|text| setup.extras.as_ref()?.command(text));
     if let Some(answer) = own {
-        for (kind, text) in [
-            ("user_message_chunk", &queued.prompt.text),
-            ("agent_message_chunk", &answer),
-        ] {
-            server.send(&Message::Notification(message_chunk(&session, kind, text)));
-        }
+        server.show_prompt(&session, &queued.prompt.shown);
+        server.send(&Message::Notification(message_chunk(
+            &session,
+            "agent_message_chunk",
+            &answer,
+        )));
         return Message::Response(Response::ok(queued.id, json!({ "stopReason": "end_turn" })));
     }
 
     // A custom command is recorded as its expansion, which is what the model
     // reads, so a loaded session continues from the same conversation.
     let (expanded, typed) = expand_command(server, snapshot.context.workspace(), &queued.prompt);
-    let shown = queued.prompt.text.clone();
+    let shown = std::mem::take(&mut queued.prompt.shown);
     let cancellation = {
         // The tool handle is registered here, because this is the point a tool
         // can first be running.
@@ -1629,8 +1705,8 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         host_tools: snapshot.host_tools,
         answer: Mutex::default(),
         thought: Mutex::default(),
-        permission_timeout: OnceLock::new(),
         proposed: Mutex::default(),
+        changing: Mutex::default(),
         deciding: Mutex::default(),
         asking: Mutex::default(),
         saved: Mutex::default(),
@@ -1725,15 +1801,12 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         .filter(|_| history.is_empty())
         .and_then(|extras| extras.title(&prompt_text));
     if let Some(title) = title {
+        server.send(&Message::Notification(title_update(&session, &title)));
         server.record(&session, SessionEvent::TitleSet { title });
     }
     history.push_user_parts(parts);
     host.saved().turn = server.begin_turn(&session);
-    server.send(&Message::Notification(message_chunk(
-        &session,
-        "user_message_chunk",
-        &shown,
-    )));
+    server.show_prompt(&session, &shown);
 
     if let Some(extras) = &host.setup.extras {
         extras.turn_begins(&host.scope(), &typed);
@@ -1747,11 +1820,20 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     let outcome = outcome
         .unwrap_or_else(|| Err(RuneError::new(ErrorCode::Internal, "the turn did not run")))
         .and_then(turn::TurnOutcome::into_strict);
-    host.count_used();
-    // The host cancels work when an approval expires. Preserve the deadline
-    // error so the prompt reports a timeout rather than a user cancellation.
-    let permission_timeout = host.permission_timeout.get();
-    let outcome = permission_timeout.map_or(outcome, |err| Err(err.clone()));
+    let last = host.count_used();
+    // A finished turn has said this. One that was stopped or failed cost money too.
+    if outcome.is_err()
+        && let Some(last) = last
+    {
+        host.report_context(last);
+    }
+    let used = host.spent().take_tokens();
+    let answered = |id: Id, mut answer: Value| {
+        if let Some(usage) = used.as_ref().and_then(turn_usage) {
+            answer["usage"] = usage;
+        }
+        Message::Response(Response::ok(id, answer))
+    };
     if let Some(extras) = &host.setup.extras {
         extras.turn_ended(
             &host.scope(),
@@ -1783,20 +1865,14 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
                 host.tell(&proof.line);
                 answer["_meta"] = json!({ "rune": proof.facts });
             }
-            Message::Response(Response::ok(queued.id, answer))
+            answered(queued.id, answer)
         }
-        Err(err)
-            if permission_timeout.is_none()
-                && (cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled) =>
-        {
+        Err(err) if cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled => {
             let turn = host.saved_turn();
             server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history);
             server.retire_tools(&session);
-            Message::Response(Response::ok(
-                queued.id,
-                json!({ "stopReason": "cancelled" }),
-            ))
+            answered(queued.id, json!({ "stopReason": "cancelled" }))
         }
         Err(err) => {
             server.record(
@@ -1814,10 +1890,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
                 // Declined before an answer began, which ends a prompt the same
                 // way as declining in the answer.
                 host.say(err.hint().unwrap_or(err.message()));
-                return Message::Response(Response::ok(
-                    queued.id,
-                    json!({ "stopReason": "refusal" }),
-                ));
+                return answered(queued.id, json!({ "stopReason": "refusal" }));
             }
             if rune_net::error::is_limit(&err) {
                 host.say(&limit_words(&err, &host.other_providers()));
@@ -2104,11 +2177,12 @@ struct TurnHost<W: Write + Send + 'static> {
     answer: Mutex<StreamedStep>,
     /// Reasoning of the running step, as the client has been sent it.
     thought: Mutex<StreamedStep>,
-    /// Deadline failure retained while cancellation stops the tool batch.
-    permission_timeout: OnceLock<RuneError>,
-    /// What the call awaiting a decision would change, for its permission
-    /// request.
-    proposed: Mutex<Vec<rune_tools::preview::ProposedChange>>,
+    /// The arguments of the call awaiting a decision and the diffs of what it
+    /// would change, for its permission request.
+    proposed: Mutex<(Value, Vec<Value>)>,
+    /// The diffs of the changes that run now, by call: what they replace is gone
+    /// once they have run.
+    changing: Mutex<BTreeMap<String, Vec<Value>>>,
     /// The call being decided, which a permission request is about.
     deciding: Mutex<Option<String>>,
     /// Held while a call is decided: what a request shows is kept above, which
@@ -2116,8 +2190,9 @@ struct TurnHost<W: Write + Send + 'static> {
     asking: Mutex<()>,
     /// What this turn has written to the session's log.
     saved: Mutex<SavedTurn>,
-    /// What the turn's requests used so far, and how many there were.
-    used: Mutex<(Usage, u64)>,
+    /// What the turn's requests used so far, how many there were, and what the
+    /// last one used.
+    used: Mutex<(Usage, u64, Usage)>,
     /// What the session has cost, this turn's requests included.
     spent: Arc<Mutex<Tally>>,
 }
@@ -2192,14 +2267,20 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
         let rules = self.rules_in(mode);
         // The client defined the tool and runs it, so its definition is its
-        // approval unless it asked to approve each call. A refusal the user
-        // wrote still holds.
-        if host_tool.is_some_and(|tool| !tool.requires_approval) {
+        // approval unless it asked to approve each call. A question is one to the
+        // user already. A refusal the user wrote still holds.
+        let question = self.asks_the_user(name);
+        if question || host_tool.is_some_and(|tool| !tool.requires_approval) {
             let decision = rules.evaluate(name, target.unwrap_or(""), Outcome::Allow);
             return if decision.is_written_refusal() {
                 (Outcome::Deny, decision.explain())
             } else {
-                (Outcome::Allow, "a tool the client defined".to_owned())
+                let why = if question {
+                    "a question to the user"
+                } else {
+                    "a tool the client defined"
+                };
+                (Outcome::Allow, why.to_owned())
             };
         }
         if let Some(extras) = &self.setup.extras {
@@ -2243,11 +2324,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Tells the user something that is no part of the answer.
     fn tell(&self, text: &str) {
-        self.server.send(&Message::Notification(message_chunk(
-            &self.session,
-            "agent_thought_chunk",
-            &format!("{text}\n\n"),
-        )));
+        self.server.tell(&self.session, "agent_thought_chunk", text);
     }
 
     /// Tells the user something the turn ends on, apart from what the model said.
@@ -2271,9 +2348,10 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Counts what the turn's requests used, however it ended.
-    fn count_used(&self) {
-        let (usage, requests) = self
+    /// Counts what the turn's requests used, however it ended, and returns what the
+    /// last one did, when there was one.
+    fn count_used(&self) -> Option<Usage> {
+        let (usage, requests, last) = self
             .used
             .lock()
             .map(|mut used| std::mem::take(&mut *used))
@@ -2282,6 +2360,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             models.used(HelperKind::Main, None, &self.config.model, &usage, requests);
         }
         drop(self.spent());
+        (requests > 0).then_some(last)
     }
 
     /// Counts one request of the turn's own steps.
@@ -2289,10 +2368,35 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         if let Ok(mut used) = self.used.lock() {
             used.0 = used.0.merge_sum(*usage);
             used.1 = used.1.saturating_add(1);
+            used.2 = *usage;
         }
-        if let Some(models) = &self.setup.models {
-            models.charge(&mut self.spent(), None, &self.config.model, usage);
+        self.charge(None, &self.config.model, usage);
+    }
+
+    /// Adds a request to what the session has cost and the turn has used.
+    fn charge(&self, provider: Option<&str>, model: &str, usage: &Usage) {
+        match &self.setup.models {
+            Some(models) => models.charge(&mut self.spent(), provider, model, usage),
+            None => self.spent().add("", model, usage, None),
         }
+    }
+
+    /// Reports how full the context window is, which is the size of the request
+    /// `last` and its answer, and what the session has cost.
+    fn report_context(&self, last: Usage) {
+        drop(self.spent());
+        let cost = self
+            .server
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(&self.session).ok()?.cost());
+        self.server.send(&Message::Notification(usage_update(
+            &self.session,
+            reported_tokens(last),
+            self.window(),
+            cost,
+        )));
     }
 
     /// Writes what a request used as it ends, so that it counts however the turn
@@ -2305,8 +2409,8 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Counts a finished request that is none of the turn's own steps.
     fn count(&self, kind: HelperKind, provider: Option<&str>, model: &str, usage: &Usage) {
+        self.charge(provider, model, usage);
         if let Some(models) = &self.setup.models {
-            models.charge(&mut self.spent(), provider, model, usage);
             models.used(kind, provider, model, usage, 1);
         }
     }
@@ -2391,14 +2495,28 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     fn announce(&self, call: &turn::PreparedCall) {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         let target = turn::permission_target_for(&self.setup.registry, &call.name, &arguments);
+        let diffs = self.diffs(&call.name, &arguments);
         self.server.send(&Message::Notification(tool_call(
             &self.session,
             &call.id,
             &call.name,
             target.as_deref(),
-            "in_progress",
             &arguments,
+            self.context.workspace(),
+            &diffs,
         )));
+        if !diffs.is_empty()
+            && let Ok(mut changing) = self.changing.lock()
+        {
+            changing.insert(call.id.clone(), diffs);
+        }
+    }
+
+    /// The diffs of what a call would change, as long as it has not run.
+    fn diffs(&self, name: &str, arguments: &Value) -> Vec<Value> {
+        let workspace = rune_agent::acting::workspace(self.context.workspace());
+        let changes = rune_tools::preview::proposed_changes(name, arguments, &workspace);
+        crate::session::diffs(&changes, &workspace)
     }
 
     /// Asks the client to resolve a call the rules left open.
@@ -2442,6 +2560,33 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
     }
 
+    /// Whether a call is a question the client can show.
+    fn asks_the_user(&self, name: &str) -> bool {
+        name == QUESTION_TOOL && self.server.abilities().questions
+    }
+
+    /// Shows the session as waiting for the user, until the guard is dropped.
+    fn waiting(&self, question: &str) -> Option<rune_session::live::Waiting> {
+        let sessions = self.server.sessions.lock().ok()?;
+        let activity = sessions.activity(&self.session)?;
+        drop(sessions);
+        Some(activity.waiting(question, &self.secrets()))
+    }
+
+    /// Puts the model's questions to the user.
+    fn ask_questions(&self, arguments: &Value, context: &ExecutionContext) -> Result<ToolOutput> {
+        let first = arguments
+            .pointer("/questions/0/question")
+            .and_then(Value::as_str);
+        let _waiting = self.waiting(first.unwrap_or_default());
+        AskUserQuestion::new(Arc::new(crate::questions::Form {
+            server: Arc::clone(&self.server),
+            session: self.session.clone(),
+            cancellation: self.cancellation.clone(),
+        }))
+        .call(arguments, context)
+    }
+
     /// Runs a call that was decided.
     fn run_call(
         &self,
@@ -2456,7 +2601,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 crate::host_tools::CALL_METHOD,
                 params,
                 &self.cancellation,
-                HOST_TOOL_TIMEOUT,
+                Some(HOST_TOOL_TIMEOUT),
             ) {
                 ClientAnswer::Result(answer) => crate::host_tools::output(&answer),
                 ClientAnswer::Error(error) => ToolOutput::failure(format!(
@@ -2474,6 +2619,9 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             };
             self.context.check_cancelled()?;
             return Ok(output);
+        }
+        if self.asks_the_user(name) {
+            return self.ask_questions(arguments, context);
         }
         if let Some(client) = &self.mcp
             && client.tools().iter().any(|tool| tool.name == name)
@@ -2545,21 +2693,15 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 format!("call-{reference}")
             });
         let workspace = rune_agent::acting::workspace(self.context.workspace());
-        let mut content: Vec<Value> = self
+        let (mut arguments, mut content) = self
             .proposed
             .lock()
             .map(|proposed| proposed.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|change| {
-                json!({
-                    "type": "diff",
-                    "path": workspace.join(&change.path),
-                    "oldText": change.old_text,
-                    "newText": change.new_text,
-                })
-            })
-            .collect();
+            .unwrap_or_default();
+        if arguments.is_null() && name == "shell" {
+            // A question about a command of the call that is running already.
+            arguments = json!({ "command": target });
+        }
         if let Some(why) = why {
             content.push(json!({"type": "content", "content": text_block(why)}));
         }
@@ -2575,6 +2717,14 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         });
         if !content.is_empty() {
             tool_call["content"] = Value::Array(content);
+        }
+        // What a client decides by itself, it decides by these.
+        let locations = crate::session::locations(name, &arguments, &workspace);
+        if !locations.is_empty() {
+            tool_call["locations"] = locations.into();
+        }
+        if !arguments.is_null() {
+            tool_call["rawInput"] = arguments;
         }
         let mut options =
             vec![json!({"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"})];
@@ -2596,36 +2746,31 @@ impl<W: Write + Send + 'static> TurnHost<W> {
                 &format!("approve {name}: {}", target.unwrap_or(name)),
             );
         }
-        let activity = self
-            .server
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|sessions| sessions.activity(&self.session));
-        let _asking = activity.map(|activity| {
-            let question = rune_session::live::approval_question(name, target.unwrap_or_default());
-            activity.waiting(&question, &self.secrets())
-        });
+        let question = rune_session::live::approval_question(name, target.unwrap_or_default());
+        let _waiting = self.waiting(&question);
         let answer = match self
             .server
             .ask("session/request_permission", params, &self.cancellation)
         {
-            Ok(Some(answer)) => answer,
-            Ok(None) => return Err(format!("the approval for {name} was not answered")),
-            Err(err) => {
-                let reason = err.message().to_owned();
-                let _ = self.permission_timeout.set(err);
-                self.cancellation.cancel();
-                self.context.cancellation().cancel();
-                return Err(reason);
+            Ok(answer) => answer,
+            Err(NoAnswer::None) => return Err(format!("the approval for {name} was not answered")),
+            Err(NoAnswer::TimedOut(limit)) => {
+                return Err(format!(
+                    "nobody answered the approval for {name} within {limit} ms \
+                     (`acp_permission_timeout_ms`), so it did not run"
+                ));
             }
         };
-        Ok(answer
-            .get("outcome")
-            .and_then(|outcome| outcome.get("optionId"))
-            .and_then(Value::as_str)
-            .unwrap_or("reject_once")
-            .to_owned())
+        let outcome = answer.get("outcome");
+        let said = |field: &str| outcome?.get(field)?.as_str();
+        // The answer to a question that is taken away because the user stops the
+        // turn. The client says so in a message of its own too, which may be late.
+        if said("outcome") == Some("cancelled") {
+            self.cancellation.cancel();
+            self.context.cancellation().cancel();
+            return Err("the user stopped the turn".to_owned());
+        }
+        Ok(said("optionId").unwrap_or("reject_once").to_owned())
     }
 }
 
@@ -2652,7 +2797,7 @@ impl<W: Write + Send + 'static> turn::LateWork for TurnHost<W> {
 }
 
 impl<W: Write + Send + 'static> Host for TurnHost<W> {
-    rune_agent::host_without!(answer_note);
+    rune_agent::host_without!(answer_note, limit_wait);
 
     fn host_refused(&self, host: &str, arguments: &Value) -> HostAnswer {
         self.ask_about_host(host, arguments)
@@ -2672,8 +2817,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         rune_agent::retry::RetryPolicy::interactive(max_attempts)
     }
 
-    fn record_child_usage(&self, model: &str, usage: &Usage) {
-        self.count(HelperKind::Main, None, model, usage);
+    fn record_child_usage(&self, provider: Option<&str>, model: &str, usage: &Usage) {
+        self.count(HelperKind::Main, provider, model, usage);
         self.log_usage(usage);
     }
 
@@ -3070,7 +3215,15 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             }
             Event::ToolStarted { call, .. } => self.announce(&call),
             Event::ToolFinished { call, output, .. } => {
+                let mut content = self
+                    .changing
+                    .lock()
+                    .ok()
+                    .and_then(|mut changing| changing.remove(&call.id))
+                    .unwrap_or_default();
                 let status = if output.is_error {
+                    // It says what went wrong, and nothing was changed.
+                    content.clear();
                     "failed"
                 } else {
                     "completed"
@@ -3082,7 +3235,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     &self.session,
                     &call.id,
                     status,
-                    Some(&output.text),
+                    content,
+                    &output.text,
                 )));
             }
             Event::ToolDenied { call, reason } => {
@@ -3090,26 +3244,11 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     &self.session,
                     &call.id,
                     "failed",
-                    Some(&reason),
+                    Vec::new(),
+                    &reason,
                 )));
             }
-            // The update reports how full the context window is, which is the
-            // last request's size rather than the turn's billed total.
-            Event::Finished { last_request, .. } => {
-                drop(self.spent());
-                let cost = self
-                    .server
-                    .sessions
-                    .lock()
-                    .ok()
-                    .and_then(|sessions| sessions.get(&self.session).ok()?.cost());
-                self.server.send(&Message::Notification(usage_update(
-                    &self.session,
-                    reported_tokens(last_request),
-                    self.window(),
-                    cost,
-                )));
-            }
+            Event::Finished { last_request, .. } => self.report_context(last_request),
             Event::PlanUpdated { update } => {
                 self.server
                     .send(&Message::Notification(plan_update(&self.session, &update)));
@@ -3118,6 +3257,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             | Event::ToolRewritten { .. }
             | Event::ContextPruned { .. }
             | Event::ContextCompacted { .. }
+            | Event::LimitWait { .. }
+            | Event::LimitWaitEnded { .. }
             | Event::ProviderRetryFinished { .. } => {}
             Event::Notice { text } => self.tell(&text),
             // The answer goes on after a question the client does not see.
@@ -3133,11 +3274,19 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 delay,
                 kind,
                 ..
-            } => self.tell(&format!(
-                "The provider request failed ({}); trying again in {:.1} s (attempt {next_attempt} of {max_attempts}).",
-                kind.replace('_', " "),
-                delay.as_secs_f64()
-            )),
+            } => {
+                let why = rune_net::error::retry_words(
+                    kind,
+                    &self.setup.endpoint.base_url,
+                    "trying again",
+                    delay,
+                    (next_attempt, max_attempts),
+                );
+                self.tell(&match why.strip_prefix("cannot ") {
+                    Some(rest) => format!("Cannot {rest}."),
+                    None => format!("The {why}."),
+                });
+            }
         }
     }
 
@@ -3166,14 +3315,13 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         arguments: &Value,
     ) -> (Outcome, String) {
         let _one = self.one_decision();
-        let workspace = rune_agent::acting::workspace(self.context.workspace());
-        let proposed = rune_tools::preview::proposed_changes(name, arguments, &workspace);
+        let proposed = (arguments.clone(), self.diffs(name, arguments));
         if let Ok(mut slot) = self.proposed.lock() {
             *slot = proposed;
         }
         let decision = self.settle(name, target, arguments);
         if let Ok(mut slot) = self.proposed.lock() {
-            slot.clear();
+            *slot = Default::default();
         }
         decision
     }
@@ -3330,6 +3478,28 @@ impl StreamedStep {
     }
 }
 
+/// Returns what a turn used, children and helpers included, in the protocol's
+/// words. A client may take the first three for given, so without both parts
+/// there is none.
+fn turn_usage(usage: &Usage) -> Option<Value> {
+    let (input, output) = (usage.input_tokens?, usage.output_tokens?);
+    let mut said = json!({
+        "totalTokens": input.saturating_add(output),
+        "inputTokens": input,
+        "outputTokens": output,
+    });
+    for (name, count) in [
+        ("cachedReadTokens", usage.cache_read_tokens),
+        ("cachedWriteTokens", usage.cache_write_tokens),
+        ("thoughtTokens", usage.reasoning_tokens),
+    ] {
+        if let Some(count) = count {
+            said[name] = count.into();
+        }
+    }
+    Some(said)
+}
+
 /// Returns the token count reported in a usage update.
 fn reported_tokens(usage: Usage) -> u64 {
     usage
@@ -3464,9 +3634,7 @@ mod tests {
         ending.join().expect("ended");
     }
 
-    #[test]
-    fn an_expired_permission_is_removed_from_pending_requests() {
-        let root = tempfile::tempdir().expect("tempdir");
+    fn server(root: &tempfile::TempDir, deadline: Option<u64>) -> Server<Vec<u8>> {
         let path = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("UTF-8 path");
         let mut config = ServerConfig::new(
             Paths {
@@ -3479,51 +3647,71 @@ mod tests {
             "test/model",
         )
         .expect("config");
-        config
-            .limits
-            .set(
-                LimitName::AcpPermissionTimeoutMs,
-                rune_core::budget::Budget::Bounded(0),
-                rune_core::config::Layer::User,
-            )
-            .expect("immediate deadline");
-        let server = Server::new(config, Vec::new()).expect("server");
-        let error = server
-            .ask(
-                "session/request_permission",
-                json!({}),
-                &Cancellation::new(),
-            )
-            .expect_err("deadline exceeded");
-        assert_eq!(error.code(), ErrorCode::Timeout);
-        assert!(server.pending.lock().expect("pending").is_empty());
-        server.resolve(Response::ok(Id::Number(1), json!({})));
-        assert!(server.pending.lock().expect("pending").is_empty());
+        if let Some(deadline) = deadline {
+            config
+                .limits
+                .set(
+                    LimitName::AcpPermissionTimeoutMs,
+                    rune_core::budget::Budget::Bounded(deadline),
+                    rune_core::config::Layer::User,
+                )
+                .expect("deadline");
+        }
+        Server::new(config, Vec::new()).expect("server")
     }
 
     #[test]
-    fn permission_wait_preserves_answers_cancellation_and_disconnection() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let cancellation = Cancellation::new();
-        sender
-            .send(Response::ok(Id::Number(1), json!({"approved": true})))
-            .expect("answer");
-        assert_eq!(
-            wait_for(&receiver, &cancellation, Instant::now(), POLL).expect("answer"),
-            Some(json!({"approved": true}))
+    fn a_question_past_its_deadline_is_forgotten_and_withdrawn() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = server(&root, Some(0));
+        let answer = server.ask(
+            "session/request_permission",
+            json!({}),
+            &Cancellation::new(),
         );
+        assert!(matches!(answer, Err(NoAnswer::TimedOut(0))));
+        assert!(server.pending.lock().expect("pending").is_empty());
+        server.resolve(Response::ok(Id::Number(1), json!({})));
+        let writer = server.writer.into_inner().expect("writer");
+        let written = String::from_utf8(writer.into_inner()).expect("text");
+        let withdrawn = written.lines().last().expect("a frame");
+        assert!(withdrawn.contains("$/cancel_request"), "{written}");
+        assert!(withdrawn.contains(r#""requestId":1"#), "{written}");
+    }
 
-        // Cancellation wins even when the deadline has already elapsed.
-        cancellation.cancel();
-        assert_eq!(
-            wait_for(&receiver, &cancellation, Instant::now(), Duration::ZERO).expect("cancelled"),
-            None
-        );
-        drop(sender);
-        assert_eq!(
-            wait_for(&receiver, &Cancellation::new(), Instant::now(), POLL).expect("disconnected"),
-            None
-        );
+    #[test]
+    fn without_a_deadline_only_an_answer_or_the_end_of_the_turn_ends_a_question() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = server(&root, None);
+        let limit = server.config.limits.get(LimitName::AcpPermissionTimeoutMs);
+        assert_eq!(limit.value(), None, "the shipped default waits");
+        let ask = |answer: &dyn Fn(&Cancellation)| {
+            let cancellation = Cancellation::new();
+            answer(&cancellation);
+            server.ask("session/request_permission", json!({}), &cancellation)
+        };
+        std::thread::scope(|scope| {
+            let answering = scope.spawn(|| {
+                loop {
+                    let asked = server
+                        .pending
+                        .lock()
+                        .expect("pending")
+                        .keys()
+                        .next()
+                        .copied();
+                    if let Some(id) = asked {
+                        server.resolve(Response::ok(Id::Number(id), json!({"yes": true})));
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let answer = ask(&|_| {});
+            assert!(matches!(answer, Ok(value) if value["yes"] == true));
+            answering.join().expect("answered");
+        });
+        assert!(matches!(ask(&Cancellation::cancel), Err(NoAnswer::None)));
     }
 
     #[test]

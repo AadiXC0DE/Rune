@@ -301,7 +301,7 @@ fn tiers_of(listed: Option<&serde_json::Value>) -> [Option<Tier>; MAX_TIERS] {
             })
         })
         .collect();
-    read.sort_by_key(|tier| tier.over);
+    rune_core::sort::by_key(&mut read, |tier| tier.over);
     let mut tiers = [None; MAX_TIERS];
     for (kept, tier) in tiers.iter_mut().zip(read) {
         *kept = Some(tier);

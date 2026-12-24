@@ -1,8 +1,9 @@
 //! Asking about a host a command was refused.
 
+use rune_policy::decision::Outcome;
 use rune_tools::hosts::HostAnswer;
 
-use super::*;
+use super::SessionHost;
 
 /// The name the question goes by in the approval prompt.
 pub(super) const TOOL: &str = "network_host";
@@ -24,6 +25,7 @@ impl SessionHost {
             Some("let the command reach this host?"),
         );
         let lasting = self
+            .approvals
             .grants
             .lock()
             .is_ok_and(|grants| grants.allows(TOOL, host));

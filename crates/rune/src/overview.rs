@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::paths::Paths;
-use rune_session::live::{Glance, State};
+use rune_session::live::{Glance, State, Status};
 use rune_session::store::load_read_only;
 use rune_term::width::{str_width, truncate_to_width};
 
@@ -25,14 +25,14 @@ const TITLE_ROOM: usize = 16;
 /// Puts the sessions that wait for the user first and the working ones next,
 /// leaving the rest, and each group, in the order they came.
 pub fn waiting_first(rows: &mut [Summary]) {
-    rows.sort_by_key(|row| rank(row.status.state));
+    rune_core::sort::by_key(rows, |row| rank(row.status.state));
 }
 
 /// Where a state stands in a list: only what is under way is moved up.
 pub const fn rank(state: State) -> u8 {
     match state {
         State::Waiting => 0,
-        State::Working => 1,
+        State::Working | State::WaitingForLimit => 1,
         State::Failed | State::Stopped | State::Done | State::New => 2,
     }
 }
@@ -81,8 +81,18 @@ fn age(now_ms: u64, then_ms: u64) -> String {
 /// than its state.
 #[must_use]
 pub fn note_of(summary: &Summary) -> Option<String> {
-    let note = rune_term::transcript::sanitize(summary.status.note.as_deref()?);
-    Some(match summary.status.state {
+    note_of_status(&summary.status)
+}
+
+/// [`note_of`] for a session whose status is all that is known.
+#[must_use]
+pub fn note_of_status(status: &Status) -> Option<String> {
+    if let Some(until) = status.until_ms {
+        let until = crate::when::clock(crate::when::from_millis(until));
+        return Some(format!("waiting until {until} for a limit to reset"));
+    }
+    let note = rune_term::transcript::sanitize(status.note.as_deref()?);
+    Some(match status.state {
         State::Waiting => format!("asks: {note}"),
         _ => note,
     })
@@ -184,6 +194,7 @@ pub fn json(row: &Summary) -> serde_json::Value {
         "asks": note(waiting),
         "reason": note(!waiting),
         "since": row.status.since_ms.and_then(crate::session_log::timestamp),
+        "until": row.status.until_ms.and_then(crate::session_log::timestamp),
         "open_in": row.glance.place(),
         "pid": row.glance.pid(),
         "folder": row.workspace.as_deref().map(rune_core::paths::display_path),
@@ -296,6 +307,9 @@ mod tests {
                 },
                 SessionEvent::TitleSet {
                     title: title.to_owned(),
+                },
+                SessionEvent::UserMessage {
+                    text: title.to_owned(),
                 },
                 SessionEvent::TurnStarted { turn: 1 },
             ])

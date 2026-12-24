@@ -1,0 +1,643 @@
+//! Sessions on disk: opening one, going over to another, and what its log shows
+//! of the turns before.
+
+use std::sync::{Arc, Mutex};
+
+use rune_agent::history::History;
+use rune_agent::turn::Event;
+use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::id::SessionId;
+use rune_core::paths::Paths;
+use rune_term::footer::UiState;
+use rune_term::theme::Slot;
+use rune_term::transcript::{self, Display, Entry};
+
+use super::costs::Totals;
+use super::line::{Conversation, Keys};
+use super::past::{self, Past};
+use super::screen::{LockedSink, flush_lines};
+use super::text::error_note;
+use super::turn_report::Recovery;
+use super::undo::load_preimages;
+use super::{SessionHost, lock_value};
+use crate::session_log::{self, Recorder};
+
+impl SessionHost {
+    /// Goes on under the id of another session, with its checkpoints.
+    pub(super) fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
+        self.set_session_id(id.as_str());
+        self.review.begin_conversation();
+        if let Some(checkpoints) = &self.undo.checkpoints {
+            checkpoints.follow_log(paths, id, same_files);
+            // Its turns are counted anew, so the next one is waited for again.
+            self.undo
+                .waited
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        // What the session left behind changed is no longer this one's to undo.
+        let loaded = lock_value(&self.undo.preimage_dir)
+            .as_mut()
+            .map(|dir| {
+                *dir = paths.session_dir(id).join("preimages");
+                load_preimages(dir)
+            })
+            .unwrap_or_default();
+        for notice in loaded.notices {
+            self.checkpoint_notice(notice);
+        }
+        *lock_value(&self.undo.before) = loaded.undo;
+        self.undo
+            .preimage_count
+            .store(loaded.count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Captures new turns before compaction can remove them from model context.
+    pub(super) fn capture_history(&self, history: &History) {
+        let start = self
+            .transcript_history_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(history.len());
+        self.transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(history_entries(&history.turns()[start..]));
+        self.transcript_history_len
+            .store(history.len(), std::sync::atomic::Ordering::Relaxed);
+        *lock_value(&self.results) = Some(history.result_store().clone());
+    }
+
+    pub(super) fn session_id_name(&self) -> String {
+        self.session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Points the status line at a new session.
+    fn set_session_id(&self, id: &str) {
+        self.had_turn
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // Children belong to the conversation that started them.
+        if let Some(bridge) = &self.subagent {
+            bridge.forget();
+        }
+        let mut slot = self
+            .session_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        id.clone_into(&mut slot);
+    }
+}
+
+impl Conversation<'_> {
+    /// `/new`: starts another conversation in a session of its own.
+    pub(super) fn start_new(&mut self, note: &mut dyn FnMut(String)) -> Result<()> {
+        let (host, config, recorder) = (self.host, self.config, self.recorder);
+        // Starting a fresh conversation means replacing the recorder and
+        // the history together.
+        let id = SessionId::generate();
+        let fresh = Recorder::create(&config.paths, &id)?;
+        fresh.set_workspace(&config.workspace)?;
+        host.settle_checkpoints();
+        host.absorb_helper_usage();
+        lock_value(&host.costs.spending).begin(
+            &host.session_id_name(),
+            lock_value(recorder).turn_number(),
+            &std::mem::take(&mut *lock_value(&host.costs.totals)),
+        );
+        *recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+        *self.history = History::new();
+        if let Some(notice) = attach_results(self.history, &config.paths, &id) {
+            note(notice);
+        }
+        host.transcript_history_len
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        host.transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *lock_value(&host.results) = None;
+        host.follow_session(&config.paths, &id, true);
+        lock_value(&host.continue_offer).take();
+        lock_value(&host.last_failed).take();
+        // It opens with the project and the goal as they are
+        // now; the same bytes when nothing changed.
+        host.leave_conversation(false);
+        host.rebuild_prefix();
+        // Approvals were given for the conversation that ended.
+        if let Ok(mut grants) = host.approvals.grants.lock() {
+            grants.clear();
+        }
+        // The context reading belongs to the conversation that
+        // just ended, so it is cleared rather than carried into
+        // a session that has sent nothing.
+        host.forget_context();
+        host.estimate_context(self.history)?;
+        *self.is_first_prompt = config.settings.session_titles;
+        note(format!("started session {id}"));
+        Ok(())
+    }
+
+    /// `/fork`: goes on in a copy of this session.
+    pub(super) fn fork(&mut self, note: &mut dyn FnMut(String)) {
+        let (host, config, recorder) = (self.host, self.config, self.recorder);
+        // The copy has the same history, so only the recorder
+        // changes: the turns that follow are saved to the copy,
+        // and the earlier session stays as it was.
+        host.settle_checkpoints();
+        let mut current = recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source = current.id();
+        let forked = current.fork(&config.paths).and_then(|id| {
+            let opened = Recorder::open(&config.paths, &id)?;
+            opened.set_workspace(&config.workspace)?;
+            Ok((id, opened))
+        });
+        match forked {
+            Ok((id, opened)) => {
+                let turns = opened.turn_number();
+                *current = opened;
+                drop(current);
+                lock_value(&host.costs.spending).open(
+                    (source.as_str(), turns),
+                    &lock_value(&host.costs.totals),
+                    (id.as_str(), turns),
+                    true,
+                );
+                host.follow_session(&config.paths, &id, true);
+                if let Some(notice) = attach_results(self.history, &config.paths, &id) {
+                    note(format!("{notice}\n"));
+                }
+                *lock_value(&host.results) = Some(self.history.result_store().clone());
+                note(format!(
+                    "forked into session {id}; session {source} is unchanged"
+                ));
+            }
+            Err(err) => {
+                drop(current);
+                note(format!("could not fork: {err}"));
+            }
+        }
+    }
+
+    /// `/resume`: goes over to another session, picked from a list when none is
+    /// named.
+    pub(super) fn resume(
+        &mut self,
+        requested: Option<String>,
+        sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
+        note: &mut dyn FnMut(String),
+    ) -> Result<()> {
+        let (host, config, recorder) = (self.host, self.config, self.recorder);
+        let chosen = match requested {
+            Some(id) => Some(id),
+            None if !keys.reader.is_active() => {
+                let mut rows = session_log::list_scoped(&config.paths, Some(&config.workspace));
+                crate::overview::waiting_first(&mut rows);
+                let now = crate::overview::now_ms();
+                note(crate::overview::render(&rows, false, None, now));
+                note(format!("\n{RESUME_USAGE}"));
+                None
+            }
+            None => {
+                let stream = Arc::clone(&sink.stream);
+                let mut draw = |rows: &[String], caret: (u16, u16)| -> Result<()> {
+                    let painted = host.paint_in(
+                        Some(UiState::Menu),
+                        &[],
+                        None,
+                        rows,
+                        &[],
+                        &[],
+                        caret,
+                        false,
+                    )?;
+                    if !painted.is_empty() {
+                        let mut out = stream.lock().map_err(|_| {
+                            RuneError::new(ErrorCode::Internal, "the output lock was poisoned")
+                        })?;
+                        out.write_all(&painted)?;
+                        out.flush()?;
+                    }
+                    Ok(())
+                };
+                match crate::resume_picker::pick_styled(
+                    keys.reader,
+                    &mut draw,
+                    &config.paths,
+                    &config.workspace,
+                    &host.theme(),
+                    host.depth,
+                ) {
+                    Ok(chosen) => chosen,
+                    Err(err) => {
+                        note(error_note(&err));
+                        None
+                    }
+                }
+            }
+        };
+        let previous = host.session_id_name();
+        match chosen {
+            None => {}
+            Some(id) if id == previous => note(format!("already in session {id}")),
+            Some(id) => match open_saved(&config.paths, &id) {
+                Err(err) => note(err),
+                Ok((key, loaded, resumed, state)) => {
+                    let (past, results) = adopt_session(
+                        host,
+                        recorder,
+                        self.history,
+                        &config.paths,
+                        &key,
+                        loaded,
+                        resumed,
+                        &state,
+                        false,
+                    )?;
+                    // A resumed session keeps the title it was given.
+                    *self.is_first_prompt = false;
+                    // Replayed only where the opening of a resumed
+                    // session would replay it.
+                    if keys.reader.is_active() || host.accessible {
+                        let rows = host.past_rows(&past);
+                        if host.accessible {
+                            // Each line names its speaker already.
+                            host.commit_lines(&rows);
+                        } else {
+                            flush_lines(host, sink, &rows)?;
+                        }
+                    }
+                    if let Some(notice) = results {
+                        note(format!("{notice}\n"));
+                    }
+                    note(format!(
+                        "resumed session {key} ({}); /resume {previous} returns",
+                        state.title.as_deref().unwrap_or("untitled")
+                    ));
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+/// Keeps a session's retained tool results in its directory, so a resumed
+/// session can still read them. Returns the notice to show when that fails.
+pub(crate) fn attach_results(
+    history: &mut History,
+    paths: &Paths,
+    id: &SessionId,
+) -> Option<String> {
+    history
+        .attach_result_directory(paths.session_dir(id).join(rune_session::fork::RESULTS_DIR))
+        .err()
+        .map(|err| format!("stored tool results will not survive a restart: {err}"))
+}
+
+/// What a resumed session is shown with: what happened in it, then what can be
+/// done about a last turn that never finished.
+pub(super) fn replayed(history: &History, state: &rune_session::store::SessionState) -> Vec<Past> {
+    let mut past = past::read(state);
+    let offer = if let Some(stop) = unfinished_stop(state, history) {
+        crate::continue_turn::offer(stop)
+    } else if interrupted_prompt(state).is_some() {
+        INTERRUPTED_LAST_TURN.to_owned()
+    } else {
+        return past;
+    };
+    past.push(Past::Said(Entry::notice(offer)));
+    past
+}
+
+/// Where the session's last turn stopped, when it can be continued.
+pub(super) fn unfinished_stop(
+    state: &rune_session::store::SessionState,
+    history: &History,
+) -> Option<crate::continue_turn::StopPoint> {
+    crate::continue_turn::classify(state, history)
+        .ok()
+        .map(|unfinished| unfinished.stop)
+}
+
+/// Said when Enter continues a resumed turn that stopped part way.
+pub(super) const CONTINUING_TURN: &str = "continuing the turn that stopped";
+
+/// Said on resume when the session's last turn never finished.
+const INTERRUPTED_LAST_TURN: &str =
+    "the last turn was interrupted before it finished; /retry runs it again";
+
+/// The prompt of the session's last turn when that turn was interrupted
+/// rather than finished, cancelled or failed: what `/retry` sends again.
+pub(super) fn interrupted_prompt(state: &rune_session::store::SessionState) -> Option<String> {
+    use rune_session::event::SessionEvent;
+    let mut prompt = None;
+    let mut interrupted = false;
+    for frame in rune_session::replay::replay_events(&state.events) {
+        match &frame.event {
+            SessionEvent::UserMessage { text } => prompt = Some(text.clone()),
+            SessionEvent::TurnInterrupted { .. } => interrupted = true,
+            SessionEvent::TurnFinished { .. }
+            | SessionEvent::TurnCancelled { .. }
+            | SessionEvent::TurnFailed { .. }
+            | SessionEvent::TurnStarted { .. } => interrupted = false,
+            _ => {}
+        }
+    }
+    prompt.filter(|_| interrupted)
+}
+
+/// Stands in the transcript for a note to the model that was sent in silence.
+const NOTED: &str = "Rune told the model how to go on";
+
+/// Projects recorded messages in order, keeping tool arguments and result bodies.
+pub(super) fn history_entries(turns: &[rune_agent::history::Turn]) -> Vec<Entry> {
+    use rune_net::message::{ContentPart, Role};
+    turns
+        .iter()
+        .flat_map(|turn| {
+            turn.parts.iter().map(|part| match part {
+                ContentPart::Text { text } => match turn.role {
+                    // Not the user's words, whatever the model takes them for.
+                    Role::User if rune_agent::turn::is_harness_note(text) => {
+                        Entry::notice(rune_agent::turn::note_shown(text).unwrap_or(NOTED))
+                    }
+                    Role::User => Entry::user(text.clone()),
+                    Role::Assistant => Entry::assistant(text.clone()),
+                    Role::Tool => Entry::tool(text.clone()),
+                    Role::System => Entry::notice(text.clone()),
+                },
+                ContentPart::Reasoning { text } => Entry::reasoning(text.clone()),
+                ContentPart::ToolCall {
+                    name, arguments, ..
+                } => Entry::tool(format!("{name} {arguments}")),
+                ContentPart::ToolResult {
+                    name,
+                    content,
+                    is_error,
+                    ..
+                } => Entry::tool(format!(
+                    "{name}{}:\n{content}",
+                    if *is_error { " (error)" } else { "" }
+                )),
+                ContentPart::Image { image } => {
+                    Entry::notice(format!("image {} ({})", image.id, image.media_type))
+                }
+            })
+        })
+        .collect()
+}
+
+/// Shown when `/resume` has no terminal to draw a picker on.
+const RESUME_USAGE: &str =
+    "use /resume <id> to open one; `rune sessions --all` lists those of every folder";
+
+/// Reads a saved session for `/resume`, naming an unknown id plainly.
+pub(super) fn open_saved(
+    paths: &Paths,
+    raw: &str,
+) -> std::result::Result<
+    (
+        SessionId,
+        Recorder,
+        History,
+        rune_session::store::SessionState,
+    ),
+    String,
+> {
+    let unknown = || format!("no session `{raw}`");
+    let id: SessionId = raw.parse().map_err(|_| unknown())?;
+    if !paths.session_dir(&id).exists() {
+        return Err(unknown());
+    }
+    let (recorder, history) = session_log::load(paths, &id)
+        .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
+    let state = session_log::inspect(paths, &id)
+        .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
+    Ok((id, recorder, history, state))
+}
+
+/// Makes a saved session the live one: the recorder, history, transcript,
+/// totals, id and context reading all come from it, and approvals given for
+/// the conversation left behind are dropped. `same_files` says that it goes on
+/// from the files as they are. Returns what happened in it
+/// and the notice about stored results that could not be attached.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn adopt_session(
+    host: &SessionHost,
+    recorder: &Mutex<Recorder>,
+    history: &mut History,
+    paths: &Paths,
+    key: &SessionId,
+    loaded: Recorder,
+    mut resumed: History,
+    state: &rune_session::store::SessionState,
+    same_files: bool,
+) -> Result<(Vec<Past>, Option<String>)> {
+    host.settle_checkpoints();
+    host.absorb_helper_usage();
+    let next = (key.as_str(), loaded.turn_number());
+    let left = std::mem::replace(&mut *lock_value(recorder), loaded).turn_number();
+    let known = lock_value(&host.costs.spending).open(
+        (&host.session_id_name(), left),
+        &lock_value(&host.costs.totals),
+        next,
+        same_files,
+    );
+    resumed.freeze_pins();
+    let results = attach_results(&mut resumed, paths, key);
+    *history = resumed;
+    let past = replayed(history, state);
+    *lock_value(&host.last_failed) = interrupted_prompt(state).map(|text| (text, Recovery::None));
+    *lock_value(&host.continue_offer) = unfinished_stop(state, history);
+    *lock_value(&host.results) = Some(history.result_store().clone());
+    host.transcript_history_len
+        .store(history.len(), std::sync::atomic::Ordering::Relaxed);
+    *lock_value(&host.transcript) = past::entries(&past);
+    *lock_value(&host.costs.totals) = known.unwrap_or_else(|| Totals::from_saved(state));
+    host.follow_session(paths, key, same_files);
+    host.leave_conversation(same_files);
+    host.reopen_prefix(paths, key);
+    if let Ok(mut grants) = host.approvals.grants.lock() {
+        grants.clear();
+    }
+    let (used, source) = lock_value(recorder).resumed_context();
+    host.forget_context();
+    if source.is_some() {
+        host.meter
+            .used
+            .store(used, std::sync::atomic::Ordering::Relaxed);
+        *lock_value(&host.meter.source) = source;
+    } else {
+        host.estimate_context(history)?;
+    }
+    Ok((past, results))
+}
+
+/// Returns the transcript entries for the events the running turn reported.
+pub(super) fn event_entries(host: &SessionHost) -> Vec<Entry> {
+    let events = host
+        .events
+        .lock()
+        .map(|events| events.clone())
+        .unwrap_or_default();
+
+    // Model and tool output both reach a terminal, so every entry is rendered
+    // through the transcript, which strips the control sequences a terminal
+    // would act on.
+    let mut entries = Vec::new();
+    // Calls and refusals reach scrollback as they happen; what is left for
+    // the end of the turn is a summary of what was applied between steps.
+    for event in &events {
+        if let Event::SteeringApplied { count, .. } = event {
+            entries.push(Entry::notice(format!("applied {count} queued message(s)")));
+        }
+    }
+    entries
+}
+
+/// Renders transcript entries into terminal lines.
+pub(super) fn render_entries(entries: &[Entry], host: &SessionHost) -> Vec<String> {
+    if host.accessible {
+        return transcript::accessible_lines(entries);
+    }
+    // Measured against the terminal rather than a fixed width, so a line is
+    // wrapped where the reader's own window wraps it instead of mid-word at a
+    // column that has nothing to do with this terminal.
+    let display = Display {
+        width: usize::from(host.width()),
+        ascii: host.ascii,
+        ..Display::default()
+    };
+    let theme = host.theme();
+    let lanes = transcript::Lanes {
+        reasoning: host.reasoning_style(),
+        reset: rune_term::engine::Style::RESET.to_owned(),
+        markdown: host.markdown_style(),
+        user_rail: theme.sgr(Slot::UserRail, host.depth),
+        dim: theme.sgr(Slot::Dim, host.depth),
+        warning: theme.sgr(Slot::Warning, host.depth),
+        error: theme.sgr(Slot::Error, host.depth),
+    };
+    let rendered = transcript::render_lanes(entries, display, &lanes);
+    let rows: Vec<String> = rendered.lines().map(str::to_owned).collect();
+    debug_assert!(
+        rows.iter().all(|row| !row.ends_with(' ')),
+        "a rendered row ends with a space: {rows:?}"
+    );
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use camino::Utf8Path;
+
+    use super::*;
+    use crate::session::commands::{Handled, handle_command};
+    use crate::session::test_support::{empty_commands, test_host, test_info};
+
+    #[test]
+    fn a_bare_rename_asks_for_a_title() {
+        // A rename with no title would set the session title to nothing, which
+        // is not something the user can undo from the interface.
+        let mut output = Vec::new();
+        let action = handle_command(
+            "rename",
+            "  ",
+            &empty_commands(),
+            None,
+            Utf8Path::new("/w"),
+            &test_info(),
+            &mut output,
+        )
+        .expect("handled");
+        assert_eq!(action, Handled::Continue);
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("/rename <title>"), "{text}");
+    }
+
+    #[test]
+    fn resuming_takes_an_optional_session_id() {
+        for (arguments, expected) in [
+            ("", Handled::Resume(None)),
+            ("  ", Handled::Resume(None)),
+            (
+                " AbCdEf123456 ",
+                Handled::Resume(Some("AbCdEf123456".to_owned())),
+            ),
+        ] {
+            let mut output = Vec::new();
+            let action = handle_command(
+                "resume",
+                arguments,
+                &empty_commands(),
+                None,
+                Utf8Path::new("/w"),
+                &test_info(),
+                &mut output,
+            )
+            .expect("handled");
+            assert_eq!(action, expected, "{arguments:?}");
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_unknown_session_is_named_and_not_opened() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = Paths {
+            state_root: root.join("state"),
+            config_root: root.join("config"),
+            data_root: root.join("data"),
+        };
+        for raw in ["AbCdEf123456", "not an id"] {
+            let Err(message) = open_saved(&paths, raw) else {
+                panic!("{raw} opened");
+            };
+            assert_eq!(message, format!("no session `{raw}`"));
+        }
+    }
+
+    #[test]
+    fn renaming_a_session_asks_for_a_new_title() {
+        let mut output = Vec::new();
+        let action = handle_command(
+            "rename",
+            "fix the parser",
+            &empty_commands(),
+            None,
+            Utf8Path::new("/w"),
+            &test_info(),
+            &mut output,
+        )
+        .expect("handled");
+        assert_eq!(action, Handled::Rename("fix the parser".to_owned()));
+    }
+
+    #[test]
+    fn starting_a_new_session_repoints_the_status_line() {
+        let host = test_host();
+        assert_eq!(host.session_id_name(), "sessiontest1");
+        host.set_session_id("another0session");
+        assert_eq!(host.session_id_name(), "another0session");
+        let info = host.info("p", "e");
+        assert_eq!(info.session_id, "another0session");
+    }
+
+    #[test]
+    fn starting_a_new_session_forgets_the_old_context_reading() {
+        let host = test_host();
+        host.record_context_size(4_000);
+        let info = host.info("p", "e");
+        assert_eq!(info.context_used, 4_000);
+        host.forget_context();
+        let info = host.info("p", "e");
+        assert_eq!(info.context_used, 0);
+    }
+}

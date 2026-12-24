@@ -2,6 +2,7 @@
 """Compare Rune variants on the suite and decide whether each candidate is adopted.
 
   ab.py --variants control,CANDIDATE [--control] ... --out DIR
+  ab.py --variants control --control ... --out DIR     (only how much equal runs differ)
   ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS] [--json [PATH]]
 
 Each variant is a file in variants/: environment, extra global flags and files
@@ -30,9 +31,9 @@ import run  # noqa: E402
 import stats  # noqa: E402
 
 VARIANTS = HERE / "variants"
-RERUN = ".rerun"
+RERUN = run.RERUN
 AB_SCHEMA = "rune-kit-ab/1"
-VARIANT_KEYS = {"description", "env", "flags", "files"}
+VARIANT_KEYS = {"description", "env", "flags", "files", "models"}
 LOG_HEADER = (
     "| date (UTC) | control | candidate | split | trials | model | pass@1 c -> k | CI "
     "| input change | cost change | decision |\n"
@@ -66,7 +67,10 @@ def load_variant(name, directory=VARIANTS):
         raise VariantError("error: variant %s: flags must be a list of strings" % name)
     if not (isinstance(files, dict) and all(isinstance(v, str) for v in files.values())):
         raise VariantError("error: variant %s: files must map paths to strings" % name)
-    return {"description": data.get("description", ""), "env": env, "flags": flags, "files": files}
+    models = data.get("models", [])
+    if not (isinstance(models, list) and all(isinstance(m, str) for m in models)):
+        raise VariantError("error: variant %s: models must be a list of strings" % name)
+    return {"description": data.get("description", ""), "env": env, "flags": flags, "files": files, "models": models}
 
 
 def merge(prepared, variant, home):
@@ -92,13 +96,19 @@ def variant_adapter(name, variant, base, rune_bin):
     """An adapter module for one variant, built on the Rune adapter."""
     module = types.SimpleNamespace(
         NAME="rune@" + name,
+        # Two variants that change the same things send the same requests, such as the control
+        # and its rerun: the runner keeps their runs of one task apart.
+        SAME_AS="rune " + json.dumps([variant[k] for k in ("env", "flags", "files")], sort_keys=True),
         BIN=base.BIN,
         VERSION_CMD=base.VERSION_CMD,
         HELP_CMD=getattr(base, "HELP_CMD", ["--help"]),
         HELP_EXTRA_CMDS=getattr(base, "HELP_EXTRA_CMDS", []),
         HELP_FLAGS=base.HELP_FLAGS,
         DIALECTS=base.DIALECTS,
+        SETS_EFFORT=base.SETS_EFFORT,
+        WALL=base.WALL,
         VERIFIED=getattr(base, "VERIFIED", True),
+        ALSO_MODELS=variant.get("models", []),
     )
     binary = os.path.abspath(rune_bin)
 
@@ -221,7 +231,9 @@ def _cache_share(row):
 # percentage points; an amount's margin is a fraction of the control mean.
 METRICS = [
     ("pass_rate", "pass rate", stats.HIGHER, "share", lambda r: 1.0 if r["passed"] else 0.0),
-    ("cost", "cost", stats.LOWER, "usd", lambda r: r.get("cost_usd")),
+    # From a cold start, so that it does not matter which arm came first. Older results have
+    # only the cost as it was charged.
+    ("cost", "cost", stats.LOWER, "usd", lambda r: report.cold_cost(r)),
     ("input_tokens", "input tokens", stats.LOWER, "count", lambda r: r.get("input_tokens")),
     ("output_tokens", "output tokens", stats.LOWER, "count", lambda r: r.get("output_tokens")),
     ("steps", "steps", stats.LOWER, "steps", lambda r: r.get("requests")),
@@ -451,16 +463,23 @@ def build_parser():
     p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--model")
+    p.add_argument("--effort", choices=run.meter.EFFORTS)
     p.add_argument("--upstream")
+    p.add_argument("--upstream-anthropic")
     p.add_argument("--key-env")
     p.add_argument("--session-header")
     p.add_argument("--out")
     p.add_argument("--only")
     p.add_argument("--max-cost", type=float)
+    p.add_argument("--max-run-cost", type=float)
     p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--order-seed", type=int, default=run.ORDER_SEED)
+    p.add_argument("--gap-s", type=float)
     p.add_argument("--rune-bin", default=str(HERE.parent.parent / "target" / "release" / "rune"))
     p.add_argument("--resume", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-wall", action="store_true")
+    p.add_argument("--skip-missing", action="store_true")
     p.add_argument("--log")
     p.add_argument("--control", action="store_true",
                    help="also run the control a second time, as rune@<control>%s, to measure "
@@ -477,8 +496,8 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     names = run.split_names(args.variants)
-    if len(names) < 2:
-        print("ab.py: give at least two variants, the control first", file=sys.stderr)
+    if len(names) + args.control < 2:
+        print("ab.py: give at least two variants, the control first, or one with --control", file=sys.stderr)
         return 2
     if len(set(names)) != len(names):
         print("ab.py: variant names must be unique", file=sys.stderr)
@@ -498,8 +517,10 @@ def main(argv=None):
         return 2
 
     run_args = run.build_parser().parse_args(["--tasks", args.tasks])
-    for key in ("split", "group", "trials", "model", "upstream", "key_env", "session_header", "out",
-                "only", "max_cost", "jobs", "rune_bin", "resume", "dry_run"):
+    for key in ("split", "group", "trials", "model", "effort", "upstream", "upstream_anthropic", "key_env",
+                "session_header", "out",
+                "only", "max_cost", "max_run_cost", "jobs", "order_seed", "gap_s", "rune_bin", "resume",
+                "dry_run", "no_wall", "skip_missing"):
         setattr(run_args, key, getattr(args, key))
     adapters = run.Adapters([])
     base = adapters.load("rune")

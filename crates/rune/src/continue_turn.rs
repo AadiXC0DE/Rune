@@ -68,6 +68,12 @@ the session was resumed. A call whose result says it was interrupted may not hav
 check its effects before running it again. Calls with other results finished; do not run them \
 again. Continue the task from where it stopped.</harness_check>";
 
+/// Whether a note is the one a continued turn starts with.
+#[must_use]
+pub fn is_note(text: &str) -> bool {
+    [MID_STREAM_NOTE, BETWEEN_STEPS_NOTE, MID_TOOL_NOTE].contains(&text)
+}
+
 /// Kind the resumed note is counted under.
 pub const NOTE_KIND: &str = "resumed";
 

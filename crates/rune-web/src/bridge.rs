@@ -110,6 +110,7 @@ impl Fetch for BridgeFetch {
             },
             retry_after: head.retry_after,
             retry_after_ms: None,
+            date: None,
             should_retry: None,
             // The page's fetch follows redirects itself, so none reaches here.
             location: None,

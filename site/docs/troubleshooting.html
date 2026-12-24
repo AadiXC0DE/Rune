@@ -20,15 +20,17 @@
       <a href="providers.html">providers</a>
       <a href="keys.html">key bindings</a>
       <a href="troubleshooting.html" aria-current="page">troubleshooting</a>
-      <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html">embedding</a>
+      <a href="apps.html">apps and editors</a>
       <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
       <a href="network.html">network</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Troubleshooting</h1>
 <p><code>rune doctor</code> runs these checks in this order and prints <code>ok</code>, <code>warning</code>, <code>problem</code> or <code>skipped</code> for each, with a fix for anything wrong.</p>
 <div class="table"><table>
@@ -40,6 +42,7 @@
 <tr><td>legacy state</td><td>an older state layout</td><td>move what you need into the state root</td></tr>
 <tr><td>update</td><td>whether a newer release exists</td><td>run rune upgrade</td></tr>
 <tr><td>terminal</td><td>colours, keys and clipboard of this terminal</td><td>use a terminal with the missing feature</td></tr>
+<tr><td>session state</td><td>who is told whether a session works, waits or is done</td><td>set terminal_status, or use a terminal that knows OSC 7501</td></tr>
 <tr><td>configuration</td><td>every configuration layer</td><td>fix or remove the named key</td></tr>
 <tr><td>provider</td><td>the endpoint, the key and the model</td><td>run rune connect</td></tr>
 <tr><td>limits</td><td>limits changed from their defaults</td><td>run rune limits to see each source</td></tr>

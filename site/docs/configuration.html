@@ -20,15 +20,17 @@
       <a href="providers.html">providers</a>
       <a href="keys.html">key bindings</a>
       <a href="troubleshooting.html">troubleshooting</a>
-      <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html">embedding</a>
+      <a href="apps.html">apps and editors</a>
       <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
       <a href="network.html">network</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Configuration</h1>
 <p>Settings are read from the user configuration file, the project&#39;s file, the environment and the command line. <code>rune config --explain</code> shows the value in force and where it came from, and <code>rune config set &lt;key&gt; &lt;value&gt;</code> writes one.</p>
 <h2>Settings</h2>
@@ -53,6 +55,7 @@
 <tr><td><code>hyperlinks</code></td><td>one of auto, on, off</td><td>auto</td><td>none</td><td>Link file targets in tool rows: auto, on or off.</td></tr>
 <tr><td><code>notify</code></td><td>one of auto, bell, off</td><td>auto</td><td>none</td><td>Notify when a turn ends or input is needed while the terminal is unfocused: auto, bell or off.</td></tr>
 <tr><td><code>terminal_title</code></td><td>boolean</td><td>true</td><td>none</td><td>Show the session and whether it is idle, working or waiting in the window title.</td></tr>
+<tr><td><code>terminal_status</code></td><td>boolean</td><td>true</td><td>none</td><td>Tell a terminal that shows it, and Herdr around it, whether a session works, waits for you or is done.</td></tr>
 <tr><td><code>statusline</code></td><td>list of strings</td><td>model,mode,unsandboxed,context,queued,agents,effort,net,branch,mcp,cost,tasks,workspace,session</td><td>none</td><td>Status row fields to show, highest priority first.</td></tr>
 <tr><td><code>ascii</code></td><td>boolean</td><td>false</td><td><code>RUNE_ASCII</code></td><td>Draw terminal decorations with ASCII only.</td></tr>
 <tr><td><code>web_tools</code></td><td>boolean</td><td>true</td><td><code>RUNE_WEB_TOOLS</code></td><td>Let the web fetch and search tools reach the network.</td></tr>
@@ -74,6 +77,8 @@
 <tr><td><code>vision_model</code></td><td>string</td><td>unavailable</td><td>none</td><td>Model that describes images on the active provider.</td></tr>
 <tr><td><code>review_model</code></td><td>string</td><td>default</td><td><code>RUNE_REVIEW_MODEL</code></td><td>Model that reviews tool calls in auto permission mode.</td></tr>
 <tr><td><code>compaction_model</code></td><td>string</td><td>default</td><td><code>RUNE_COMPACTION_MODEL</code></td><td>Model that summarizes a conversation too large for its own.</td></tr>
+<tr><td><code>child_model</code></td><td>string</td><td>default</td><td><code>RUNE_CHILD_MODEL</code></td><td>Model subagents run on; provider::model for another provider.</td></tr>
+<tr><td><code>child_effort</code></td><td>one of auto, none, minimal, low, medium, high, xhigh, max</td><td>default</td><td><code>RUNE_CHILD_EFFORT</code></td><td>Reasoning effort of subagents.</td></tr>
 <tr><td><code>auto_upgrade</code></td><td>one of notify, off, install</td><td>notify</td><td><code>RUNE_AUTO_UPGRADE</code></td><td>Check for a newer release automatically.</td></tr>
 <tr><td><code>collapse_tool_calls</code></td><td>boolean</td><td>true</td><td>none</td><td>Collapse groups of tool calls in the transcript.</td></tr>
 <tr><td><code>banner</code></td><td>boolean</td><td>true</td><td>none</td><td>Open a session with the version line and a tip.</td></tr>
@@ -123,7 +128,7 @@
 <tr><td><code>provider_idle_timeout_ms</code></td><td>300000</td><td>ms</td><td>1000 to 3600000</td><td>Silence allowed once a model response has started streaming.</td></tr>
 <tr><td><code>provider_request_timeout_ms</code></td><td>600000</td><td>ms</td><td>1000 to 7200000</td><td>Total time allowed for one model request attempt.</td></tr>
 <tr><td><code>provider_max_attempts</code></td><td>10</td><td>items</td><td>1 to 20</td><td>Provider attempts before the turn fails.</td></tr>
-<tr><td><code>acp_permission_timeout_ms</code></td><td>120000</td><td>ms</td><td>0 to unbounded</td><td>Time allowed for a client to answer an ACP permission request.</td></tr>
+<tr><td><code>acp_permission_timeout_ms</code></td><td>off</td><td>ms</td><td>0 to unbounded</td><td>Time an approval or a question in an editor waits for an answer, after which it is refused.</td></tr>
 <tr><td><code>mcp_operation_timeout_ms</code></td><td>60000</td><td>ms</td><td>0 to unbounded</td><td>Time allowed for one MCP operation.</td></tr>
 <tr><td><code>mcp_startup_timeout_ms</code></td><td>30000</td><td>ms</td><td>0 to unbounded</td><td>Time allowed for an MCP server to start and be discovered.</td></tr>
 <tr><td><code>mcp_restart_limit</code></td><td>1</td><td>items</td><td>0 to 10</td><td>Automatic restarts permitted for a local MCP server.</td></tr>

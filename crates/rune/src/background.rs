@@ -23,7 +23,7 @@ use rune_core::paths::{self, Paths};
 use rune_session::event::SessionEvent;
 use rune_session::live::{Glance, State};
 
-use crate::overview::log_size;
+use crate::overview::{log_size, note_of_status};
 use crate::session_log::{Summary, inspect};
 
 /// First argument of the process that is the run; the session's id follows.
@@ -236,7 +236,7 @@ pub fn output(paths: &Paths, id: &SessionId, json: bool) -> Result<ExitCode> {
     if json {
         let value = serde_json::json!({
             "session_id": id.as_str(),
-            "state": status.map(|status| status.state),
+            "state": status.as_ref().map(|status| status.state),
             "output": said,
         });
         println!("{value}");
@@ -248,6 +248,10 @@ pub fn output(paths: &Paths, id: &SessionId, json: bool) -> Result<ExitCode> {
     // Beside the output, so a program that reads it gets nothing else.
     let mut beside = std::io::stderr();
     let _ = match status {
+        Some(status) if status.until_ms.is_some() => {
+            let note = note_of_status(&status).unwrap_or_default();
+            writeln!(beside, "rune: {note}")
+        }
         Some(status) if status.state != State::Done => match status.note {
             Some(note) => writeln!(beside, "rune: {}: {note}", status.state.label()),
             None => writeln!(beside, "rune: {}", status.state.label()),

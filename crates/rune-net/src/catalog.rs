@@ -295,7 +295,7 @@ impl Catalog {
                     .map(|model| model.id.clone())
                     .take(10)
                     .collect();
-                ids.sort();
+                ids.sort_unstable();
                 ModelChoice::Ambiguous(ids)
             }
         }

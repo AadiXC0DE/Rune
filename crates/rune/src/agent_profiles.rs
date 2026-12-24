@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::agent_profile::{self, AgentProfile, Approval};
-use rune_core::config::{Layer, Settings};
-use rune_core::error::Result;
+use rune_core::config::{Layer, Settings, provider_key};
+use rune_core::error::{Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::message::ToolSpec;
 use serde::Serialize;
@@ -68,20 +68,49 @@ pub fn apply_launch(
     if let Some(notice) = profile.unknown_notice() {
         eprintln!("warning: {notice}");
     }
-    apply(&profile, launch, settings);
-    Ok(())
+    apply(&profile, launch, settings)
+}
+
+/// The model a profile names for a whole session, without its provider. One of
+/// another provider than `settings` use is refused: only a subagent can run there
+/// while the session stays where it is.
+pub fn session_model<'a>(
+    profile: &'a AgentProfile,
+    settings: &Settings,
+) -> Result<Option<&'a str>> {
+    let Some(written) = profile.model.as_deref() else {
+        return Ok(None);
+    };
+    let (provider, model) = rune_core::config::split_model(written);
+    if let Some(provider) = provider
+        && crate::other_provider::key(provider) != provider_key(&settings.provider)
+    {
+        return Err(RuneError::invalid_field(
+            "model",
+            format!(
+                "agent profile `{}` runs on {provider}, which this session does not use",
+                profile.name
+            ),
+        )
+        .with_hint(format!(
+            "start with `--provider {provider}`, name a model with `--model`, or let a subagent use the profile"
+        )));
+    }
+    Ok(Some(model))
 }
 
 /// Copies a profile's model, effort and permission mode into the settings,
 /// leaving the ones a flag named, and keeps the profile for the host.
-fn apply(profile: &AgentProfile, launch: &Launch, settings: &mut Settings) {
+fn apply(profile: &AgentProfile, launch: &Launch, settings: &mut Settings) -> Result<()> {
     let layer = Layer::CommandLine;
-    if let Some(model) = profile.model.as_ref().filter(|_| launch.model.is_none()) {
-        if settings.model != *model {
+    if launch.model.is_none()
+        && let Some(model) = session_model(profile, settings)?
+    {
+        if settings.model != model {
             settings.context_window = None;
             settings.sources.sources.remove("context_window");
         }
-        settings.model.clone_from(model);
+        model.clone_into(&mut settings.model);
         settings.sources.record("model", layer);
     }
     if let Some(effort) = profile.effort.filter(|_| launch.effort.is_none()) {
@@ -96,6 +125,7 @@ fn apply(profile: &AgentProfile, launch: &Launch, settings: &mut Settings) {
         settings.sources.record("permission_mode", layer);
     }
     settings.agent = Some(profile.clone());
+    Ok(())
 }
 
 /// Keeps only the tools a profile allows, in their advertised order. A profile
@@ -140,6 +170,9 @@ struct Row {
     kind: &'static str,
     origin: &'static str,
     description: Option<String>,
+    /// The model the profile names, as it writes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     source: Utf8PathBuf,
     /// For a JSON role, the profile that is used in its place.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,7 +195,7 @@ fn json_roles(workspace: &Utf8Path) -> Vec<(String, Utf8PathBuf)> {
             Some((name, path))
         })
         .collect();
-    roles.sort();
+    roles.sort_unstable();
     roles
 }
 
@@ -178,6 +211,7 @@ pub fn run_list(paths: &Paths, workspace: &Utf8Path, json: bool) -> Result<Strin
             kind: "profile",
             origin: profile.origin.as_str(),
             description: Some(profile.description.clone()),
+            model: profile.model.clone(),
             source: profile.source.clone(),
             shadowed_by: None,
         })
@@ -195,6 +229,7 @@ pub fn run_list(paths: &Paths, workspace: &Utf8Path, json: bool) -> Result<Strin
             kind: "role",
             origin: "project",
             description: None,
+            model: None,
             source,
             shadowed_by,
         });
@@ -227,10 +262,12 @@ pub fn run_list(paths: &Paths, workspace: &Utf8Path, json: bool) -> Result<Strin
             _ => format!("{} role", row.origin),
         };
         let description = row.description.as_deref().unwrap_or("JSON subagent role");
+        let model = row.model.as_ref();
         let _ = writeln!(
             out,
-            "{:width$}  {what:12}  {description}  ({})",
+            "{:width$}  {what:12}  {description}{}  ({})",
             row.name,
+            model.map_or(String::new(), |model| format!("  on {model}")),
             rune_core::paths::display_path(row.source.as_str()),
         );
     }
@@ -293,7 +330,7 @@ mod tests {
             model: "chosen".to_owned(),
             ..Settings::default()
         };
-        apply(&profile, &launch, &mut settings);
+        apply(&profile, &launch, &mut settings).expect("applied");
         assert_eq!(settings.model, "chosen");
         assert_eq!(settings.effort, rune_core::config::Effort::Low);
         assert_eq!(
@@ -308,8 +345,27 @@ mod tests {
 
         let launch = crate::cli::parse(Vec::new(), false).expect("launch");
         let mut settings = Settings::default();
-        apply(&profile, &launch, &mut settings);
+        apply(&profile, &launch, &mut settings).expect("applied");
         assert_eq!(settings.model, "small");
+    }
+
+    #[test]
+    fn a_session_takes_the_model_of_a_profile_only_from_its_own_provider() {
+        let profile = profile(
+            "---
+description: Reads
+model: second::small
+---
+",
+        );
+        let on = |provider: &str| Settings {
+            provider: rune_core::config::parse_provider(provider),
+            ..Settings::default()
+        };
+        let here = session_model(&profile, &on("second")).expect("its provider");
+        assert_eq!(here, Some("small"));
+        let refused = session_model(&profile, &on("first")).expect_err("another provider");
+        assert!(refused.to_string().contains("second"), "{refused}");
     }
 
     #[test]

@@ -7,6 +7,8 @@ BIN = sys.executable
 VERSION_CMD = ["--version"]
 HELP_FLAGS = []
 VERIFIED = True
+# Part of the kit: it needs no wall.
+WALL = "never"
 
 
 def prepare(ctx):

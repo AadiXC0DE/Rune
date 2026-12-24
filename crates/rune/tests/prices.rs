@@ -243,7 +243,7 @@ fn earlier_requests_are_priced_once_the_list_arrives() {
     let home = Home::new(UNLISTED, None, vec![Turn::text("First answer.")]);
     let mut session = Session::start(&home);
     session.say("hello", "First answer.");
-    session.say("/cost", "cost unknown this session (1 requests");
+    session.say("/cost", "cost unknown this session (1 turn, 1 request");
     assert!(home.usage().get("total_cost").is_none());
     assert_eq!(home.usage()["unpriced_requests"], 1);
 

@@ -5,12 +5,13 @@ mod support;
 use support::CommandExt as _;
 
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use camino::Utf8PathBuf;
 use rune_core::error::ErrorCode;
 use rune_core::paths::Paths;
 use rune_session::{EVENTS_FILE, SessionEvent, SessionStore};
+use rune_testkit::scripted::{ScriptedProvider, Turn};
 
 fn saved_cost(events: Vec<SessionEvent>, selector: &str, expected: &str) {
     let dir = tempfile::tempdir().expect("workspace");
@@ -102,7 +103,7 @@ fn resumed_three_turn_session_reports_saved_requests_and_tokens() {
     saved_cost(
         three_turns(false),
         "last",
-        "cost unknown this session (3 requests, 600 in, 60 out)",
+        "cost unknown this session (3 turns, 3 requests, 600 in, 60 out)",
     );
 }
 
@@ -116,7 +117,7 @@ fn legacy_usage_survives_resume_and_compaction_without_finish_markers() {
     saved_cost(
         events,
         "savedcost001",
-        "cost unknown this session (3 requests, 600 in, 60 out)",
+        "cost unknown this session (3 turns, 3 requests, 600 in, 60 out)",
     );
 }
 
@@ -161,7 +162,7 @@ fn completed_requests_without_usage_count_but_failed_attempts_do_not() {
     saved_cost(
         events,
         "last",
-        "cost unknown this session (5 requests, 600 in, 60 out)",
+        "cost unknown this session (8 turns, 5 requests, 600 in, 60 out)",
     );
 }
 
@@ -169,7 +170,7 @@ fn completed_requests_without_usage_count_but_failed_attempts_do_not() {
 fn empty_resumed_session_still_reports_no_requests() {
     saved_cost(
         Vec::new(),
-        "last",
+        "savedcost001",
         "no requests have been made in this session yet",
     );
 }
@@ -183,6 +184,126 @@ fn legacy_completed_requests_without_usage_still_count() {
     saved_cost(
         events,
         "last",
-        "cost unknown this session (3 requests, 0 in, 0 out)",
+        "cost unknown this session (3 turns, 3 requests, 0 in, 0 out)",
+    );
+}
+
+/// Runs the binary in `root` against `provider`, with `input` typed.
+fn rune(
+    root: &std::path::Path,
+    provider: &ScriptedProvider,
+    arguments: &[&str],
+    input: &str,
+) -> Output {
+    let child = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .isolated_env()
+        .env("HOME", root)
+        .env("RUNE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .env("RUNE_CONFIG", root.join("config.toml"))
+        .env("RUNE_PROVIDER", "chat_completions")
+        .env("RUNE_BASE_URL", provider.base_url())
+        .env("RUNE_MODEL", "scripted")
+        .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
+        .env("RUNE_FIXTURE_KEY", "fixture-key")
+        .current_dir(root)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rune");
+    support::answered(child, input)
+}
+
+#[test]
+fn every_report_counts_the_requests_of_a_turn_and_not_the_turn() {
+    // One question that takes three requests, then one that takes one.
+    let turns = || {
+        let read = |id| Turn::call(id, "read_file", r#"{"path":"notes.txt"}"#);
+        vec![
+            read("r1"),
+            read("r2"),
+            Turn::text("Read."),
+            Turn::text("Yes."),
+        ]
+    };
+    let folder = || {
+        let dir = tempfile::tempdir().expect("workspace");
+        std::fs::write(
+            dir.path().join("notes.txt"),
+            "a note
+",
+        )
+        .expect("notes");
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "auto_upgrade = false
+",
+        )
+        .expect("config");
+        dir
+    };
+    let text = |output: Output| {
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("utf8")
+    };
+    let counted = |shown: &str| {
+        assert!(
+            shown.contains("this session (2 turns, 4 requests, "),
+            "{shown}"
+        );
+    };
+
+    let dir = folder();
+    let root = dir.path();
+    let provider = ScriptedProvider::start(turns());
+    let shown = text(rune(
+        root,
+        &provider,
+        &["--accessible"],
+        "read the notes twice
+sure?
+/cost
+/quit
+",
+    ));
+    counted(&shown);
+    assert!(shown.contains("  scripted   4 req   "), "{shown}");
+    // The log says the same when the session is opened again.
+    let resumed = rune(
+        root,
+        &provider,
+        &["--accessible", "-c"],
+        "/cost
+/quit
+",
+    );
+    counted(&text(resumed));
+    let usage = text(rune(root, &provider, &["usage"], ""));
+    assert!(
+        usage.contains(
+            "Requests: 4
+"
+        ),
+        "{usage}"
+    );
+    assert_eq!(provider.request_count(), 4);
+
+    let dir = folder();
+    let root = dir.path();
+    let provider = ScriptedProvider::start(turns());
+    let run = text(rune(root, &provider, &["ask", "--json", "read twice"], ""));
+    let run: serde_json::Value = serde_json::from_str(&run).expect("json");
+    assert_eq!(run["steps"], 3, "{run}");
+    assert_eq!(run["unpriced_requests"], 3, "{run}");
+    let usage = text(rune(root, &provider, &["usage"], ""));
+    assert!(
+        usage.contains(
+            "Requests: 3
+"
+        ),
+        "{usage}"
     );
 }

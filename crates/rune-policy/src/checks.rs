@@ -147,6 +147,49 @@ pub fn ends_with_check(line: &str) -> bool {
         .is_some_and(|command| is_check(command) || is_check_script(command))
 }
 
+/// True when a check comes after a command that can have changed files, and what
+/// follows it is not one of the ways files are usually changed.
+///
+/// Weaker than [`ends_with_check`]: `python edit.py && pytest; python -c 'import x'`
+/// most likely tested what it changed, and is no proof of it.
+#[must_use]
+pub fn check_follows_change(line: &str) -> bool {
+    let commands = split(line);
+    let checks = |command: &Command| is_check(command) || is_check_script(command);
+    let Some(last) = commands.iter().rposition(checks) else {
+        return false;
+    };
+    let (before, after) = commands.split_at(last);
+    before
+        .iter()
+        .any(|command| !checks(command) && !only_reads(command))
+        && after
+            .iter()
+            .all(|command| checks(command) || only_reads(command) || only_asks(command))
+}
+
+/// Whether a command runs a line of code given to it, or looks for a program:
+/// what is done to look at a result, and seldom to change a file.
+fn only_asks(command: &Command) -> bool {
+    let words = program_words(command);
+    let Some((program, arguments)) = words.split_first() else {
+        return true;
+    };
+    let given = |options: &[&str]| {
+        arguments
+            .first()
+            .is_some_and(|first| options.contains(&first.as_str()))
+    };
+    let name = program_name(program);
+    command.writes.is_empty()
+        && match name {
+            "python" | "python3" | "py" => given(&["-c", "-V", "--version"]),
+            "node" | "ruby" | "perl" => given(&["-e", "-v", "--version"]),
+            "which" | "type" | "for" | "done" | "if" | "fi" | "echo" => true,
+            _ => false,
+        }
+}
+
 /// True when every command the line runs is known only to read, so running it
 /// cannot have changed a file.
 #[must_use]
@@ -495,6 +538,32 @@ mod tests {
             "cat src/a.rs",
         ] {
             assert!(!ends_with_check(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_check_can_follow_a_change_in_the_same_line() {
+        for line in [
+            "python /tmp/edit.py && python -m pytest -q 2>&1 | tail -15; git diff --stat\n\
+             for m in mypy ruff; do python -c \"import $m\" 2>/dev/null && echo have $m || echo no $m; done; which ruff\n\
+             PYTHONPATH=src python -c \"import a; print(a.x)\"",
+            "sed -i s/a/b/ src/a.rs && cargo test",
+            "node build.js; npm test; node -e 'require(\"./x\")'",
+        ] {
+            assert!(check_follows_change(line), "{line}");
+        }
+        for line in [
+            // The check comes first, or something can change files after it.
+            "cargo test; cargo fmt",
+            "npm test && node build.js",
+            "sed -i s/a/b/ a.py && pytest; python more.py",
+            "sed -i s/a/b/ a.py && pytest; python -c 'print(1)' > b.py",
+            "sed -i s/a/b/ a.py && pytest; git checkout -- a.py",
+            // Nothing before it can have changed anything.
+            "cd src && cargo test; python -c 'import x'",
+            "sed -i s/a/b/ a.py",
+        ] {
+            assert!(!check_follows_change(line), "{line}");
         }
     }
 

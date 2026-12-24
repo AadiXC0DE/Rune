@@ -165,7 +165,9 @@ pub fn rules_for(settings: &Settings, extra: &RuleSet) -> RuleSet {
     }
     let rules = rules.for_shell(&rune_exec::shell().0);
     match readable(settings) {
-        Some(reach) => rules.within(reach),
+        Some(reach) => rules
+            .within(reach)
+            .asking_what_git_starts(rune_tools::git_programs::started_by),
         None => rules,
     }
 }
@@ -495,9 +497,10 @@ fn private_shell_rules(rules: &mut RuleSet, private: &PrivateFiles) {
 
 /// Files and directories whose contents a program runs on its own: git hooks
 /// and configuration (`core.hooksPath`, `core.fsmonitor`), CI workflows,
-/// editor tasks, tool-server and environment loaders, project settings, and
-/// the hook files other coding agents read. Each is matched at the workspace
-/// root and below it.
+/// editor tasks, tool-server and environment loaders, project settings, the
+/// hook files other coding agents read, and what a shell or a login starts,
+/// which are in reach when Rune runs in the home folder. Each is matched at the
+/// workspace root and below it.
 const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
     ".git/*",
     ".github/workflows/*",
@@ -512,6 +515,28 @@ const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
     ".cursor/*",
     ".gemini/*",
     ".codex/*",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".profile",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".kshrc",
+    ".cshrc",
+    ".tcshrc",
+    ".config/fish/*",
+    "PowerShell/*profile.ps1",
+    "WindowsPowerShell/*profile.ps1",
+    ".gitconfig",
+    ".config/git/*",
+    ".config/autostart/*",
+    ".config/systemd/*",
+    "Library/LaunchAgents/*",
+    "Start Menu/Programs/Startup/*",
 ];
 
 /// Returns the shipped rules, with the web tools offered when `web` is set.
@@ -1197,12 +1222,26 @@ mod tests {
                 ".mcp.json",
                 ".rune.toml",
                 "packages/web/.claude/settings.json",
+                ".zshrc",
+                ".gitconfig",
+                "home/.bashrc",
+                ".config/fish/conf.d/a.fish",
+                "Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+                "Documents/WindowsPowerShell/profile.ps1",
+                "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/a.cmd",
+                "Library/LaunchAgents/a.plist",
             ] {
                 for tool in FILE_WRITE_TOOLS {
                     assert_eq!(decide(tool, path), Outcome::Ask, "{mode:?} {tool} {path}");
                 }
             }
-            for path in ["src/main.rs", "docs/github-workflows.md", "git/config.rs"] {
+            for path in [
+                "src/main.rs",
+                "docs/github-workflows.md",
+                "git/config.rs",
+                "src/profile.ps1",
+                "bashrc.md",
+            ] {
                 assert_eq!(
                     decide("write_file", path),
                     Outcome::Allow,

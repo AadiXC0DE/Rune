@@ -310,7 +310,7 @@ fn find_skills(checkout: &Utf8Path) -> Vec<Skill> {
         .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
         .filter(|path| path.file_name().is_some_and(|name| name != ".git"))
         .collect();
-    folders.sort();
+    folders.sort_unstable();
     folders
         .iter()
         .flat_map(|folder| skills::scan_dir(folder).skills)

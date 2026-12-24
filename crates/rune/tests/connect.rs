@@ -25,6 +25,10 @@ struct Server {
 
 impl Server {
     fn start(reply: impl Fn(&str) -> (u16, String) + Send + 'static) -> Self {
+        Self::by_head(move |head| reply(head.lines().next().unwrap_or_default()))
+    }
+
+    fn by_head(reply: impl Fn(&str) -> (u16, String) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
         let heads = Arc::new(Mutex::new(Vec::new()));
@@ -42,9 +46,8 @@ impl Server {
                 while reader.read_line(&mut head).is_ok_and(|read| read > 0)
                     && !head.ends_with("\r\n\r\n")
                 {}
-                let line = head.lines().next().unwrap_or_default().to_owned();
+                let (status, body) = reply(&head);
                 kept.lock().expect("heads").push(head);
-                let (status, body) = reply(&line);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} Fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -686,4 +689,301 @@ fn a_person_is_asked_before_plain_http_is_used() {
         assert_eq!(output.status.success(), accepted, "{answer:?}: {output:?}");
         assert_eq!(home.config_path().exists(), accepted, "{answer:?}");
     }
+}
+
+impl Server {
+    /// Lists its models to `good` and refuses every other key.
+    fn for_key(good: &'static str, status: u16, refusal: &'static str) -> Self {
+        Self::by_head(move |head| {
+            if head.contains(&format!("Bearer {good}")) {
+                (200, r#"{"data":[{"id":"house-model"}]}"#.to_owned())
+            } else {
+                (status, refusal.to_owned())
+            }
+        })
+    }
+
+    /// The keys it was sent, in order.
+    fn keys(&self) -> Vec<String> {
+        self.heads()
+            .iter()
+            .flat_map(|head| head.lines())
+            .filter(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("authorization: bearer ")
+            })
+            .map(|line| line[22..].to_owned())
+            .collect()
+    }
+}
+
+/// What a vendor says to a wrong key.
+const WRONG_KEY: &str =
+    r#"{"error":{"message":"Incorrect API key provided.","code":"invalid_api_key"}}"#;
+
+/// Runs `rune connect` with `input` as everything a script typed.
+fn connect_with(home: &Home, args: &[&str], environment: &[(&str, &str)], input: &str) -> Output {
+    let mut child = home
+        .command(&[&["connect"], args].concat())
+        .envs(environment.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("connect");
+    // It may end before it has read everything.
+    let _ = child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes());
+    child.wait_with_output().expect("connect")
+}
+
+#[test]
+fn a_refused_key_is_an_error_and_nothing_is_saved() {
+    // Some vendors refuse a key with 403 and say so.
+    for status in [401, 403] {
+        let server = Server::for_key("good-key", status, WRONG_KEY);
+        let url = format!("{}/v1", server.url());
+        for (name, json, key, input, hint) in [
+            // One that has a default model, and one that has not.
+            ("openai", true, "bad-key", "", "correct OPENAI_API_KEY"),
+            (
+                "openai",
+                false,
+                "bad-key",
+                "",
+                "`rune connect openai --url ",
+            ),
+            (
+                "chat_completions",
+                false,
+                "bad-key",
+                "",
+                "`rune connect chat_completions --url ",
+            ),
+            // The line after the refused key is not the id of a model.
+            (
+                "chat_completions",
+                false,
+                "",
+                "bad-key
+good-key
+",
+                "in a terminal and paste a key that works",
+            ),
+        ] {
+            let home = Home::new();
+            let mut all = vec![name];
+            all.extend(json.then_some("--json"));
+            let variables = [
+                ("RUNE_PROVIDER", name),
+                ("RUNE_BASE_URL", url.as_str()),
+                ("OPENAI_API_KEY", key),
+            ];
+            let refused = connect_with(&home, &all, &variables, input);
+            assert_eq!(
+                refused.status.code(),
+                Some(1),
+                "{status} {all:?}: {refused:?}"
+            );
+            let said = stderr(&refused);
+            assert!(said.contains(&format!("{name} refused the key")), "{said}");
+            assert!(said.contains("nothing was saved"), "{said}");
+            assert!(said.contains(hint), "{hint}: {said}");
+            assert!(!said.contains("bad-key"), "{said}");
+            assert!(
+                !String::from_utf8_lossy(&refused.stdout).contains("connected"),
+                "{refused:?}"
+            );
+            assert_eq!(home.config(), "", "{all:?}");
+            assert!(!home.has_credentials(), "{all:?}");
+        }
+        assert!(
+            server.keys().iter().all(|key| key == "bad-key"),
+            "{:?}",
+            server.keys()
+        );
+    }
+}
+
+#[test]
+fn the_openai_key_goes_to_another_host_only_after_a_yes() {
+    let server = Server::for_key("openai-key", 401, WRONG_KEY);
+    let url = format!("{}/v1", server.url());
+    let host = server.address.to_string();
+    let exported = [("OPENAI_API_KEY", "openai-key")];
+    let typed = ["chat_completions", "--url", &url];
+
+    // Nobody to ask: the error names what to run, and that works.
+    let home = Home::new();
+    for output in [
+        connect_with(&home, &[&typed[..], &["--json"]].concat(), &exported, ""),
+        connect_with(&home, &typed, &exported, ""),
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let said = stderr(&output);
+        assert!(
+            said.contains(&format!("may not be meant for {host}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "`rune connect chat_completions --url {url} --key-env OPENAI_API_KEY`"
+            )),
+            "{said}"
+        );
+        assert_eq!(home.config(), "");
+    }
+    assert_eq!(server.keys(), Vec::<String>::new());
+    let named = connect_with(
+        &home,
+        &[&typed[..], &["--key-env", "OPENAI_API_KEY", "--json"]].concat(),
+        &exported,
+        "",
+    );
+    assert_eq!(report(&named)["model"], "house-model");
+    assert!(
+        home.config().contains("api_key_env = \"OPENAI_API_KEY\""),
+        "{}",
+        home.config()
+    );
+    assert_eq!(server.keys(), ["openai-key"]);
+
+    // A yes is remembered for the host, whatever is connected in between.
+    let home = Home::new();
+    let agreed = connect_with(&home, &typed, &exported, "y\n");
+    assert!(agreed.status.success(), "{agreed:?}");
+    let asked = format!("send the key in OPENAI_API_KEY to {host}?");
+    assert!(
+        String::from_utf8_lossy(&agreed.stdout).contains(&asked),
+        "{agreed:?}"
+    );
+    let other = connect_with(
+        &home,
+        &["ollama", "--json"],
+        &[("RUNE_OFFLINE", "true")],
+        "",
+    );
+    assert!(other.status.success(), "{other:?}");
+    let again = connect_with(&home, &[&typed[..], &["--json"]].concat(), &exported, "");
+    assert_eq!(report(&again)["model"], "house-model");
+}
+
+#[test]
+fn a_no_keeps_the_openai_key_from_the_host_for_good() {
+    let server = Server::for_key("its-own-key", 401, WRONG_KEY);
+    let url = format!("{}/v1", server.url());
+    let exported = [("OPENAI_API_KEY", "openai-key")];
+    let home = Home::new();
+    let typed = ["chat_completions", "--url", &url];
+    let connected = connect_with(&home, &typed, &exported, "\nits-own-key\n");
+    assert!(connected.status.success(), "{connected:?}");
+    assert!(
+        String::from_utf8_lossy(&connected.stdout)
+            .contains("chat_completions uses this key from now on, not OPENAI_API_KEY"),
+        "{connected:?}"
+    );
+    let models = |home: &Home| {
+        home.command(&["models", "--json"])
+            .envs(exported)
+            .output()
+            .expect("models")
+    };
+    assert_eq!(report(&models(&home))["models"][0]["id"], "house-model");
+
+    // The same when the variable was not there yet as the key was given.
+    let home = Home::new();
+    let connected = connect_with(&home, &typed, &[], "its-own-key\n");
+    assert!(connected.status.success(), "{connected:?}");
+    assert!(
+        !String::from_utf8_lossy(&connected.stdout).contains("OPENAI_API_KEY"),
+        "{connected:?}"
+    );
+    assert_eq!(report(&models(&home))["models"][0]["id"], "house-model");
+    assert!(
+        server.keys().iter().all(|key| key == "its-own-key"),
+        "{:?}",
+        server.keys()
+    );
+}
+
+#[test]
+fn a_configured_gateway_gets_the_openai_key_without_a_question() {
+    let server = Server::for_key("openai-key", 401, WRONG_KEY);
+    for more in ["", "api_key_env = \"OPENAI_API_KEY\"\n"] {
+        let home = Home::with_config(&format!(
+            "provider = \"chat_completions\"\nbase_url = \"{}/v1\"\n{more}",
+            server.url()
+        ));
+        let before = server.keys().len();
+        for args in [
+            &["models", "--json"][..],
+            &["connect", "chat_completions", "--json"],
+            &["models", "--json"],
+        ] {
+            let output = home
+                .command(args)
+                .env("OPENAI_API_KEY", "openai-key")
+                .output()
+                .expect("run");
+            assert!(output.status.success(), "{more} {args:?}: {output:?}");
+        }
+        assert_eq!(server.keys()[before..], ["openai-key"; 3], "{more}");
+    }
+}
+
+#[test]
+fn a_named_key_variable_has_to_be_set() {
+    let home = Home::new();
+    let output = connect_with(
+        &home,
+        &["groq", "--key-env", "RUNE_TEST_NOT_SET", "--json"],
+        &[("GROQ_API_KEY", "another-key")],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        stderr(&output).contains("RUNE_TEST_NOT_SET is not set"),
+        "{output:?}"
+    );
+    assert_eq!(home.config(), "");
+}
+
+#[test]
+fn an_address_on_this_machine_needs_no_scheme() {
+    let server = Server::for_key("its-own-key", 401, WRONG_KEY);
+    let home = Home::new();
+    let output = connect_with(
+        &home,
+        &["chat_completions"],
+        &[],
+        &format!("localhost:{}\nits-own-key\n", server.address.port()),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        home.config().contains(&format!(
+            "\"http://localhost:{}/v1\"",
+            server.address.port()
+        )),
+        "{}",
+        home.config()
+    );
+}
+
+#[test]
+fn a_key_given_where_a_provider_is_asked_for_is_not_repeated() {
+    let home = Home::new();
+    // Built here, so that nothing of a key's shape stands in this file.
+    let key = format!("sk-{}", "k3Vx9Qm2Tz7Lp4Wb8Rn5".repeat(2));
+    let output = connect_with(&home, &[], &[], &format!("{key}\n"));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(shown.contains("That looks like an API key"), "{shown}");
+    assert!(!shown.contains(&key), "{shown}");
 }

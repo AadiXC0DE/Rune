@@ -203,5 +203,46 @@ class FlipTests(unittest.TestCase):
         self.assertIsNone(stats.flips({}, {})["rate"])
 
 
+class SolvedCost(unittest.TestCase):
+    # Two tasks, two runs each. One arm spends 4 cents and solves 3, the other 8 cents and solves 2.
+    BASE = {"a": [(0.01, True), (0.01, True)], "b": [(0.01, True), (0.01, False)]}
+    OTHER = {"a": [(0.02, True), (0.02, True)], "b": [(0.02, False), (0.02, False)]}
+
+    def test_a_known_sample_gives_the_known_ratio_and_p(self):
+        value, ci = stats.solved_interval(self.BASE, 2000, 1)
+        self.assertAlmostEqual(value, 0.04 / 3)
+        self.assertLessEqual(ci[0], value)
+        self.assertGreaterEqual(ci[1], value)
+        found = stats.compare_solved(self.BASE, self.OTHER, 2000, 1)
+        self.assertAlmostEqual(found["ratio"], 3.0)
+        # Of the four ways to label two tasks, the one seen and its mirror image are this far apart.
+        self.assertEqual(found["p"], 0.5)
+        self.assertEqual(found["ci95"][1], float("inf"))
+
+    def test_failures_are_paid_for_and_nothing_solved_has_no_price(self):
+        self.assertEqual(stats.per_solved([(1.0, False), (1.0, True)]), 2.0)
+        self.assertEqual(stats.per_solved([(1.0, False)]), float("inf"))
+        nothing = {"a": [(1.0, False)]}
+        found = stats.compare_solved(nothing, nothing, 100, 1)
+        self.assertEqual((found["ratio"], found["ci95"], found["p"]), (None, None, 1.0))
+
+    def test_equal_arms_are_not_told_apart(self):
+        import random
+        rng, alarms = random.Random(5), 0
+        for i in range(60):
+            arm = lambda: {t: [(rng.uniform(0.5, 1.5) * (1 + t % 4), rng.random() < 0.6) for _ in range(3)]
+                           for t in range(14)}
+            found = stats.compare_solved(arm(), arm(), 10, i, flips=400)
+            alarms += found["p"] < 0.05
+        self.assertLessEqual(alarms, 9, "about 3 of 60 are expected")
+
+    def test_holm_corrects_for_the_number_of_comparisons(self):
+        got = stats.holm([0.01, 0.04, 0.03])
+        for value, wanted in zip(got, [0.03, 0.06, 0.06]):
+            self.assertAlmostEqual(value, wanted)
+        self.assertEqual(stats.holm([0.9, 0.8]), [1.0, 1.0])
+        self.assertEqual(stats.holm([]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,15 +20,17 @@
       <a href="providers.html">providers</a>
       <a href="keys.html">key bindings</a>
       <a href="troubleshooting.html">troubleshooting</a>
-      <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html">embedding</a>
+      <a href="apps.html">apps and editors</a>
       <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
       <a href="network.html" aria-current="page">network</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Network</h1>
 <p>This page lists every network destination Rune can contact, when it does, what it sends, and the setting that turns it off. Rune has no telemetry and no analytics. It sends no usage reports, crash reports, identifiers or pings to its authors or to anyone else, and it has no account and no hosted service. Everything below happens because you configured it or because a model turn asked for it.</p>
 <div class="table"><table>
@@ -67,10 +69,11 @@
 <tr><td><code>vercel</code></td><td><code>ai-gateway.vercel.sh</code></td></tr>
 <tr><td><code>opencode</code>, <code>opencode-go</code></td><td><code>opencode.ai</code></td></tr>
 <tr><td><code>chat_completions</code></td><td>The <code>base_url</code> you set</td></tr>
-<tr><td><code>ollama</code>, <code>lmstudio</code>, <code>llamacpp</code></td><td><code>127.0.0.1</code> on the server&#39;s usual port</td></tr>
+<tr><td><code>ollama</code>, <code>lmstudio</code>, <code>llamacpp</code>, <code>vllm</code>, <code>sglang</code>, <code>jan</code></td><td><code>127.0.0.1</code> on the server&#39;s usual port, for <code>ollama</code> the one in <code>OLLAMA_HOST</code></td></tr>
 </tbody>
 </table></div>
 <p>A <code>base_url</code> in the configuration replaces the preset&#39;s host. Rune also recognizes a few regional hosts (<code>open.bigmodel.cn</code>, <code>api.moonshot.cn</code>, <code>dashscope.aliyuncs.com</code>, <code>dashscope-intl.aliyuncs.com</code>) to adjust the request format when you set one as <code>base_url</code>; it never contacts them otherwise.</p>
+<p>Behind <code>openrouter</code> and <code>vercel</code> stand many providers. <code>data_policy = &quot;no-retention&quot;</code> or <code>&quot;no-training&quot;</code> under <code>[providers.openrouter]</code> or <code>[providers.vercel]</code> asks the gateway to use only those that do not keep, or do not train on, what they are sent.</p>
 <p>What the provider receives: the system prompt, the conversation, every tool result the model reads (file contents, command output, fetched pages), images you attach or ask the <code>vision</code> tool to read, and your key in a request header. The active key, and the credential variables withheld from commands, are replaced with <code>[redacted credential]</code> in tool output before it is sent. Keys of a known shape, private keys and the secret values of your <code>.env</code> files are replaced by a mark that names them (<code>mask_secrets</code>, on by default). All of these go to the same configured endpoint:</p>
 <ul>
   <li>Each turn of a session, <code>rune ask</code>, <code>rune rpc</code> and <code>rune acp</code>.</li>

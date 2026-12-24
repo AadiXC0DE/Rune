@@ -42,6 +42,13 @@ const BURST_IDLE: Duration = Duration::from_millis(60);
 #[cfg(not(windows))]
 const BURST_IDLE: Duration = Duration::from_millis(8);
 
+/// How long a paste may pause, on a busy machine, and still go on where it was.
+const BURST_PAUSE: Duration = Duration::from_secs(1);
+
+/// How long a paste that arrives as keystrokes is read before it is drawn. To
+/// draw after each key makes a long one take half a minute.
+const BURST_DRAWN: Duration = Duration::from_millis(100);
+
 /// Tracks keys that arrive faster than anyone types, which is how a paste
 /// looks on a terminal that does not bracket it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,12 +61,27 @@ struct Burst {
     start_char: usize,
     /// Until when Enter and Tab are taken as pasted text.
     active_until: Option<Instant>,
+    /// Where the text of the paste before began and ended, and when.
+    ended: Option<(usize, usize, Instant)>,
 }
 
 impl Burst {
     /// Returns whether the current run is long enough to be a paste.
     const fn active(&self) -> bool {
         self.run >= BURST_MIN
+    }
+
+    /// Whether the current run, however short, goes on with the paste before it.
+    fn goes_on(&self) -> bool {
+        self.run > 0
+            && self
+                .ended
+                .is_some_and(|(start, _, _)| start == self.start_char)
+    }
+
+    /// Whether something is to be done once no more keys come.
+    fn is_open(&self) -> bool {
+        self.active() || self.goes_on()
     }
 }
 
@@ -489,6 +511,12 @@ pub struct KeyReader {
     burst: Burst,
     /// An Escape still to be reported: the second of two read as one.
     escape_owed: bool,
+    /// When something was last typed or pasted into the draft.
+    typed_at: Option<Instant>,
+    /// What a key at the end of a paste asked for, which the next read reports.
+    owed: Option<KeyAction>,
+    /// The character behind the last key a one-key answer was read from.
+    answered_with: Option<char>,
 }
 
 /// A plain left or right arrow, for a menu that gives them a meaning.
@@ -546,6 +574,9 @@ impl KeyReader {
             side: None,
             burst: Burst::default(),
             escape_owed: false,
+            typed_at: None,
+            owed: None,
+            answered_with: None,
         }
     }
 
@@ -568,6 +599,9 @@ impl KeyReader {
             side: None,
             burst: Burst::default(),
             escape_owed: false,
+            typed_at: None,
+            owed: None,
+            answered_with: None,
         }
     }
 
@@ -715,6 +749,11 @@ impl KeyReader {
         self.composer.clear();
     }
 
+    /// Clears a line that must not be seen again, not by undoing either.
+    pub fn forget(&mut self) {
+        self.composer.forget();
+    }
+
     /// Replaces the line with the previous entry of a prompt history.
     ///
     /// The entries are supplied by the caller rather than held here, because
@@ -809,34 +848,67 @@ impl KeyReader {
         if std::mem::take(&mut self.escape_owed) {
             return self.apply(KeyCode::Esc.into());
         }
+        if let Some(owed) = self.owed.take() {
+            return owed;
+        }
         // Polled rather than blocking, so a resumed process redraws without
         // waiting for a key.
-        let queued = self.queued();
-        let pair = loop {
-            if crate::modes::redraw_pending() {
-                return KeyAction::Ignored;
-            }
-            let wait = if self.burst.active() {
-                BURST_IDLE
-            } else {
-                REDRAW_POLL
+        loop {
+            let queued = self.queued();
+            let pair = loop {
+                if crate::modes::redraw_pending() {
+                    return KeyAction::Ignored;
+                }
+                let wait = if self.burst.is_open() {
+                    BURST_IDLE
+                } else {
+                    REDRAW_POLL
+                };
+                match poll_event(wait) {
+                    Ok(Polled::Nothing) => {}
+                    Ok(Polled::Event { two_bytes }) => break two_bytes,
+                    Err(_) => break false,
+                }
+                if self.burst.is_open() {
+                    self.end_burst();
+                    return KeyAction::Ignored;
+                }
             };
-            match poll_event(wait) {
-                Ok(Polled::Nothing) => {}
-                Ok(Polled::Event { two_bytes }) => break two_bytes,
-                Err(_) => break false,
-            }
-            if self.burst.active() {
-                self.end_burst();
+            let Ok(event) = read_event() else {
                 return KeyAction::Ignored;
+            };
+            // Letting go of a key, which a Windows console reports, is none.
+            if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
+                continue;
             }
-        };
-        let Ok(event) = read_event() else {
-            return KeyAction::Ignored;
-        };
-        let event = self.split_escapes(event, pair);
-        self.handle_at(event, Instant::now(), queued)
-            .unwrap_or(KeyAction::Ignored)
+            let event = self.split_escapes(event, pair);
+            let action = self
+                .handle_at(event, Instant::now(), queued)
+                .unwrap_or(KeyAction::Ignored);
+            if action == KeyAction::Ignored {
+                self.read_burst();
+            }
+            return action;
+        }
+    }
+
+    /// Reads on while a paste arrives as keystrokes, for at most
+    /// [`BURST_DRAWN`]. A key that is no text ends it and is owed.
+    fn read_burst(&mut self) {
+        let begun = Instant::now();
+        while self.burst.active()
+            && self.owed.is_none()
+            && begun.elapsed() < BURST_DRAWN
+            && crossterm::event::poll(BURST_GAP).unwrap_or(false)
+        {
+            let Ok(event) = read_event() else {
+                return;
+            };
+            let event = self.split_escapes(event, false);
+            self.owed = self
+                .handle_at(event, Instant::now(), true)
+                .filter(|action| *action != KeyAction::Ignored);
+        }
     }
 
     /// Returns the next key if one is already waiting, without blocking.
@@ -851,8 +923,11 @@ impl KeyReader {
         if std::mem::take(&mut self.escape_owed) {
             return Some(self.apply(KeyCode::Esc.into()));
         }
+        if let Some(owed) = self.owed.take() {
+            return Some(owed);
+        }
         let queued = self.queued();
-        let wait = if self.burst.active() {
+        let wait = if self.burst.is_open() {
             timeout.min(BURST_IDLE)
         } else {
             timeout
@@ -862,7 +937,7 @@ impl KeyReader {
                 .burst
                 .last
                 .is_none_or(|last| last.elapsed() >= BURST_IDLE);
-            if self.burst.active() && idle {
+            if self.burst.is_open() && idle {
                 self.end_burst();
                 return Some(KeyAction::Ignored);
             }
@@ -872,7 +947,11 @@ impl KeyReader {
             return None;
         };
         let event = self.split_escapes(event, two_bytes);
-        self.handle_at(event, Instant::now(), queued)
+        let action = self.handle_at(event, Instant::now(), queued);
+        if action == Some(KeyAction::Ignored) {
+            self.read_burst();
+        }
+        action
     }
 
     /// Makes two presses of an Escape that stands for two: the second is
@@ -920,9 +999,17 @@ impl KeyReader {
     /// approval context a key bound to an approval action is reported by
     /// the action's id, so `keys.toml` can move it.
     pub fn choice_event(&mut self, event: Event) -> Option<ChoiceKey> {
+        self.answered_with = None;
         if let Event::Key(key) = &event
             && key.kind != KeyEventKind::Release
         {
+            if let KeyCode::Char(ch) = key.code
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.answered_with = Some(ch);
+            }
             if self.context == Context::Approval
                 && let Some(id) = self.keymap.action(Context::Approval, key)
                 && ACTIONS
@@ -946,6 +1033,71 @@ impl KeyReader {
         let action = self.handle(event);
         self.composer = draft;
         action.map(ChoiceKey::Action)
+    }
+
+    /// When something was last typed or pasted into the draft.
+    #[must_use]
+    pub const fn typed_at(&self) -> Option<Instant> {
+        self.typed_at
+    }
+
+    /// Types one character into the draft.
+    pub fn type_char(&mut self, ch: char) {
+        self.typed_at = Some(Instant::now());
+        self.composer.insert(&ch.to_string());
+    }
+
+    /// Whether the letter just read as an answer was the start of more text:
+    /// waits up to `within` for another character. If one comes both go to the
+    /// draft, where whoever types them meant them.
+    pub fn answer_was_typing(&mut self, within: Duration) -> bool {
+        let Some(first) = self.answered_with.take().filter(|_| self.active) else {
+            return false;
+        };
+        let until = Instant::now().checked_add(within);
+        loop {
+            let left = until.map_or(Duration::ZERO, |until| {
+                until.saturating_duration_since(Instant::now())
+            });
+            if !crossterm::event::poll(left).unwrap_or(false) {
+                return false;
+            }
+            let Ok(event) = read_event() else {
+                return false;
+            };
+            if let Some(typing) = self.typing_after(first, event) {
+                return typing;
+            }
+        }
+    }
+
+    /// What an event after the letter `first` says: more text, an answer that
+    /// is over, or nothing yet, as when a key is released.
+    fn typing_after(&mut self, first: char, event: Event) -> Option<bool> {
+        match &event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => None,
+            Event::Key(KeyEvent {
+                code: KeyCode::Char(next),
+                modifiers,
+                kind,
+                ..
+            }) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                // A key that is held down repeats its letter.
+                if *kind == KeyEventKind::Repeat || *next == first {
+                    return None;
+                }
+                self.composer.insert(&first.to_string());
+                let context = std::mem::replace(&mut self.context, Context::Turn);
+                self.handle(event);
+                self.context = context;
+                Some(true)
+            }
+            Event::Key(_) => Some(false),
+            _ => {
+                self.note_focus(&event);
+                None
+            }
+        }
     }
 
     /// Reads and drops every event already waiting, so keys typed before a
@@ -1002,9 +1154,11 @@ impl KeyReader {
             // A release also arrives on some terminals, and acting on it would
             // insert every character twice.
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.typed_at = Some(now);
                 Some(self.apply_burst(key, now, queued))
             }
             Event::Paste(text) => {
+                self.typed_at = Some(now);
                 self.paste(&text);
                 Some(KeyAction::Ignored)
             }
@@ -1076,13 +1230,23 @@ impl KeyReader {
         } else {
             self.end_burst();
             self.burst.run = 1;
-            self.burst.start_char = self.composer.cursor();
+            let here = self.composer.cursor();
+            self.burst.start_char = match self.burst.ended {
+                Some((start, end, at))
+                    if end == here && now.saturating_duration_since(at) <= BURST_PAUSE =>
+                {
+                    start
+                }
+                _ => here,
+            };
         }
         self.burst.last = Some(now);
         if self.burst.active() {
             self.burst.active_until = now.checked_add(BURST_ENTER_GRACE);
         }
-        let pasting = self.burst.active_until.is_some_and(|until| now <= until);
+        // After a pause as well, right behind another key of it.
+        let went_on = self.burst.run > 1 && self.burst.goes_on();
+        let pasting = went_on || self.burst.active_until.is_some_and(|until| now <= until);
         match key.code {
             KeyCode::Enter if pasting => {
                 self.composer.insert("\n");
@@ -1096,24 +1260,59 @@ impl KeyReader {
         }
     }
 
-    /// Ends a burst of pasted keys, turning its text into a chip when it is
-    /// as large as a bracketed paste that would become one.
+    /// Ends a burst of pasted keys, which is then what a bracketed paste of the
+    /// same text would be: a chip when it is large, an attachment when it names
+    /// an image file.
     fn end_burst(&mut self) {
-        if self.burst.active() {
-            let start = self.burst.start_char;
-            let end = self.composer.cursor();
-            let pasted: String = self
-                .composer
-                .text()
-                .chars()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .collect();
-            if end > start && crate::editor::exceeds_chip_thresholds(&pasted) {
-                self.composer.collapse_into_chip(start, end);
+        if self.burst.run == 0 {
+            return;
+        }
+        let start = self.burst.start_char;
+        let end = self.composer.cursor();
+        let pasted = self.burst.is_open() && end > start;
+        if pasted {
+            self.settle_paste(start, end, self.burst.active());
+        }
+        // What became a chip is one still when the rest arrives.
+        self.burst.ended = self
+            .burst
+            .last
+            .filter(|_| pasted)
+            .map(|at| (start, self.composer.cursor(), at));
+        self.burst.run = 0;
+    }
+
+    /// Makes of the pasted characters from `start` to `end` what they are. A few
+    /// keys after a pause may be the end of the paste or typed behind it: unless
+    /// `surely` they only complete the path of an image.
+    fn settle_paste(&mut self, start: usize, end: usize, surely: bool) {
+        let text = self.composer.text().to_owned();
+        let byte = |chars| text.char_indices().nth(chars).map_or(text.len(), |at| at.0);
+        let range = byte(start)..byte(end);
+        let pasted = text.get(range.clone()).unwrap_or_default().to_owned();
+        // Its first part may have become a chip before a pause.
+        if surely && self.composer.extend_chip(start, end) {
+            // One paste again.
+        } else if surely && crate::editor::exceeds_chip_thresholds(&pasted) {
+            self.composer.collapse_into_chip(start, end);
+        } else {
+            // Its first letters may have come one by one, as typed ones do: the
+            // path then begins where its word or its line does.
+            let before = text.get(..range.start).unwrap_or_default();
+            let line = before.rfind('\n').map_or(0, |at| at.saturating_add(1));
+            let word = before
+                .rfind(char::is_whitespace)
+                .map_or(0, |at| before.len().min(at.saturating_add(1)));
+            let path = [word, line, range.start].into_iter().find_map(|from| {
+                let path = text.get(from..range.end)?;
+                image_paths(path)?;
+                Some((from, path.to_owned()))
+            });
+            if let Some((from, path)) = path {
+                self.composer.replace_range(from..range.end, "");
+                self.paste(&path);
             }
         }
-        self.burst.run = 0;
     }
 
     /// Applies one key to the line.
@@ -1919,6 +2118,9 @@ mod tests {
             side: None,
             burst: Burst::default(),
             escape_owed: false,
+            typed_at: None,
+            owed: None,
+            answered_with: None,
         }
     }
 
@@ -2806,6 +3008,34 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_with_more_text_behind_it_is_no_answer() {
+        let key = |code, kind| Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+        let press = |ch| key(KeyCode::Char(ch), KeyEventKind::Press);
+        let mut reader = reader();
+        reader.replace("fix ");
+        reader.set_context(Context::Approval);
+        assert_eq!(
+            reader.choice_event(press('a')),
+            Some(ChoiceKey::Bound("approve_session"))
+        );
+        assert_eq!(reader.answered_with, Some('a'));
+        // Letting go of the key, or holding it, says nothing.
+        let released = key(KeyCode::Char('a'), KeyEventKind::Release);
+        assert_eq!(reader.typing_after('a', released), None);
+        let held = key(KeyCode::Char('a'), KeyEventKind::Repeat);
+        assert_eq!(reader.typing_after('a', held), None);
+        assert_eq!(reader.typing_after('a', press('a')), None);
+        let enter = key(KeyCode::Enter, KeyEventKind::Press);
+        assert_eq!(reader.typing_after('a', enter), Some(false));
+        assert_eq!(reader.line(), "fix ");
+        assert_eq!(reader.typing_after('a', press('n')), Some(true));
+        assert_eq!(reader.line(), "fix an");
+        // A letter that answers is no longer remembered after another key.
+        reader.choice_event(key(KeyCode::Esc, KeyEventKind::Press));
+        assert_eq!(reader.answered_with, None);
+    }
+
+    #[test]
     fn poll_choice_key_reports_plain_characters() {
         let mut reader = reader();
         reader.replace("draft");
@@ -3014,5 +3244,81 @@ mod tests {
         // The collapse is one edit.
         reader.apply(control('_'));
         assert_eq!(reader.line(), "see l1\nl2\nl3\nl4\n");
+    }
+
+    /// A busy machine pauses in the middle of a paste.
+    #[test]
+    fn a_paste_that_pauses_is_still_one() {
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        let begun = Instant::now();
+        let feed = |reader: &mut KeyReader, text: &str, from: u64| {
+            for (ms, c) in (from..).zip(text.chars()) {
+                let code = if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                };
+                reader.apply_at(key(code), begun + Duration::from_millis(ms));
+            }
+            reader.end_burst();
+        };
+        typed(&mut reader, "see ");
+        feed(&mut reader, "l1\nl2\nl3\nl4\n", 1_000);
+        assert_eq!(reader.line(), "see [pasted #1: 4 lines]");
+        // Then two keys, and the rest after another pause.
+        feed(&mut reader, "l5", 1_300);
+        feed(&mut reader, "+\nl6\nl7\n", 1_600);
+        assert_eq!(reader.line(), "see [pasted #1: 7 lines]");
+        assert_eq!(reader.expanded_line(), "see l1\nl2\nl3\nl4\nl5+\nl6\nl7\n");
+        // Much later it is something else.
+        feed(&mut reader, "and more", 5_000);
+        assert_eq!(reader.line(), "see [pasted #1: 7 lines]and more");
+
+        // The path of an image in two pieces.
+        let dir = tempfile::tempdir().expect("folder");
+        let picture = dir.path().join("shot.png");
+        std::fs::write(&picture, [0x89, b'P', b'N', b'G', 13, 10, 26, 10]).expect("picture");
+        let path = picture.display().to_string();
+        let (one, two) = path.split_at(path.len() / 2);
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        feed(&mut reader, one, 0);
+        feed(&mut reader, two, 400);
+        assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        // Its last letters one by one.
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        let (most, last) = path.split_at(path.len() - 3);
+        feed(&mut reader, most, 0);
+        for (letter, at) in last.chars().zip([400, 700, 1_000]) {
+            assert!(reader.images().is_empty());
+            feed(&mut reader, &letter.to_string(), at);
+        }
+        assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        // Its first letters one by one, behind a word of the message.
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        typed(&mut reader, "see ");
+        let (first, most) = path.split_at(2);
+        for (letter, at) in first.chars().zip([0, 100]) {
+            reader.apply_at(
+                key(KeyCode::Char(letter)),
+                begun + Duration::from_millis(at),
+            );
+        }
+        feed(&mut reader, most, 200);
+        assert_eq!(reader.images().len(), 1, "{}", reader.line());
+        assert!(
+            reader.line().starts_with("see [image #1"),
+            "{}",
+            reader.line()
+        );
+        // What is typed right behind a paste stays outside of it.
+        let mut reader = self::reader();
+        reader.burst_enabled = true;
+        feed(&mut reader, "aaa\nb\nc\nd\n", 0);
+        feed(&mut reader, "x", 300);
+        assert_eq!(reader.line(), "[pasted #1: 4 lines]x");
     }
 }

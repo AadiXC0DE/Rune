@@ -72,7 +72,7 @@ class Rune < Formula
   end
 
   def caveats
-    "Run rune connect to choose a provider."
+    "Run rune in a project; the first time it lets you choose a model provider."
   end
 
   test do

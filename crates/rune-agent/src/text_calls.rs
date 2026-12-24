@@ -10,9 +10,13 @@
 //!
 //! - a tagged object: `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`;
 //! - a function block: `<function=name>{...}</function>`, or the same block with
-//!   `<parameter=key>value</parameter>` pairs in place of the object.
+//!   `<parameter=key>value</parameter>` pairs in place of the object, with or
+//!   without the tag above around it.
 //!
-//! Anything else stays text, so prose that only mentions a tool is left alone.
+//! A model also writes these forms to show them: it explains a format, or
+//! repeats what it read. A model stops after a call it makes, so one that is
+//! followed by anything is shown, and so is one inside a code block. One that
+//! could be either is for the caller to ask about.
 
 use rune_core::id::ToolCallId;
 use rune_core::tool::ToolSpec;
@@ -22,6 +26,13 @@ use rune_net::transport::StreamOutcome;
 /// Most calls taken from one response.
 const MAX_CALLS: usize = 16;
 
+const OPEN: &str = "<tool_call>";
+const CLOSE: &str = "</tool_call>";
+const FUNCTION: &str = "<function=";
+
+/// How the identifier of a call taken from text begins.
+pub const ID_PREFIX: &str = "text_";
+
 /// A call found in the text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Found {
@@ -29,114 +40,183 @@ struct Found {
     arguments: String,
 }
 
-/// Turns tool calls written as text into structured calls, returning how many.
-///
-/// Does nothing when the response already holds a structured call or was cut
-/// off. The recovered calls get identifiers of their own, the text they were
-/// written in is removed, and the finish reason becomes a tool call, so the rest
-/// of the turn treats them like any other call.
-pub fn recover(outcome: &mut StreamOutcome, offered: &[ToolSpec]) -> usize {
-    if outcome.interrupted
-        || offered.is_empty()
-        || outcome
-            .events
-            .iter()
-            .any(|event| matches!(event, ProviderEvent::ToolCallStart { .. }))
-    {
-        return 0;
+/// The calls a response ends with, written as text.
+#[derive(Debug)]
+pub struct Written {
+    /// The text without them.
+    remaining: String,
+    found: Vec<Found>,
+    /// Each as it was written.
+    blocks: Vec<String>,
+    /// Whether what stands before them may introduce an example.
+    pub unclear: bool,
+}
+
+/// Finds the calls a response ends with, when it holds no structured one and was
+/// not cut off.
+#[must_use]
+pub fn find(outcome: &StreamOutcome, offered: &[ToolSpec]) -> Option<Written> {
+    let structured = |event: &ProviderEvent| matches!(event, ProviderEvent::ToolCallStart { .. });
+    if outcome.interrupted || offered.is_empty() || outcome.events.iter().any(structured) {
+        return None;
     }
-    let text = outcome.text();
-    let (remaining, found) = extract(&text, offered);
-    if found.is_empty() {
-        return 0;
+    extract(&outcome.text(), offered)
+}
+
+impl Written {
+    /// Whether `said` holds one of these calls line for line, so that the model
+    /// repeats what it was given.
+    #[must_use]
+    pub fn repeats(&self, said: &str) -> bool {
+        said.contains('<')
+            && self.blocks.iter().any(|block| {
+                let mut lines = block.lines().map(str::trim).filter(|line| !line.is_empty());
+                lines.all(|line| said.contains(line))
+            })
     }
-    // New ones each time: a result is found by the id of its call in the whole
-    // conversation, not in one answer.
-    let ids: Vec<ToolCallId> = found.iter().map(|_| ToolCallId::generate()).collect();
-    let mut events: Vec<ProviderEvent> = Vec::with_capacity(outcome.events.len());
-    let mut text_placed = false;
-    for event in outcome.events.drain(..) {
-        match event {
-            // The text is replaced as a whole, at the place it began.
-            ProviderEvent::TextDelta { .. } => {
-                if !text_placed {
-                    text_placed = true;
-                    let kept = remaining.trim();
-                    if !kept.is_empty() {
-                        events.push(ProviderEvent::TextDelta {
-                            delta: kept.to_owned(),
-                        });
+
+    /// Puts structured calls in their place, returning how many.
+    ///
+    /// They get identifiers of their own, the text they were written in is
+    /// removed, and the finish reason becomes a tool call, so the rest of the
+    /// turn treats them like any other call.
+    pub fn apply(self, outcome: &mut StreamOutcome) -> usize {
+        let mut events: Vec<ProviderEvent> = Vec::with_capacity(outcome.events.len());
+        let mut text_placed = false;
+        for event in outcome.events.drain(..) {
+            match event {
+                // The text is replaced as a whole, at the place it began.
+                ProviderEvent::TextDelta { .. } => {
+                    if !text_placed {
+                        text_placed = true;
+                        let kept = self.remaining.trim();
+                        if !kept.is_empty() {
+                            events.push(ProviderEvent::TextDelta {
+                                delta: kept.to_owned(),
+                            });
+                        }
                     }
                 }
+                ProviderEvent::Finish { .. } => {}
+                other => events.push(other),
             }
-            ProviderEvent::Finish { .. } => {}
-            other => events.push(other),
         }
-    }
-    for (id, call) in ids.into_iter().zip(&found) {
-        events.push(ProviderEvent::ToolCallStart {
-            id: id.clone(),
-            name: call.name.clone(),
+        for call in &self.found {
+            // A new one each time: a result is found by the id of its call in
+            // the whole conversation, not in one answer.
+            let fresh = ToolCallId::generate();
+            let named = fresh.as_str().replacen("call_", ID_PREFIX, 1);
+            let id = ToolCallId::new(named).unwrap_or(fresh);
+            events.push(ProviderEvent::ToolCallStart {
+                id: id.clone(),
+                name: call.name.clone(),
+            });
+            events.push(ProviderEvent::ToolCallEnd {
+                id,
+                arguments: call.arguments.clone(),
+            });
+        }
+        events.push(ProviderEvent::Finish {
+            reason: FinishReason::ToolCalls,
         });
-        events.push(ProviderEvent::ToolCallEnd {
-            id,
-            arguments: call.arguments.clone(),
-        });
+        outcome.events = events;
+        outcome.finish = Some(FinishReason::ToolCalls);
+        self.found.len()
     }
-    events.push(ProviderEvent::Finish {
-        reason: FinishReason::ToolCalls,
-    });
-    outcome.events = events;
-    outcome.finish = Some(FinishReason::ToolCalls);
-    found.len()
 }
 
-/// Returns the text with every recognized call removed, and the calls.
-fn extract(text: &str, offered: &[ToolSpec]) -> (String, Vec<Found>) {
-    let mut remaining = String::with_capacity(text.len());
-    let mut found = Vec::new();
+/// Reads the calls `text` ends with, or nothing when it ends with anything else.
+fn extract(text: &str, offered: &[ToolSpec]) -> Option<Written> {
+    let mut written = Written {
+        remaining: String::with_capacity(text.len()),
+        found: Vec::new(),
+        blocks: Vec::new(),
+        unclear: false,
+    };
+    // The mark a code block was opened with.
+    let mut fence: Option<&str> = None;
     let mut rest = text;
-    while found.len() < MAX_CALLS {
-        let tagged = rest.find("<tool_call>");
-        let function = rest.find("<function=");
-        let (start, kind) = match (tagged, function) {
-            (Some(a), Some(b)) if a <= b => (a, Kind::Tagged),
-            (Some(_), Some(b)) => (b, Kind::Function),
-            (Some(a), None) => (a, Kind::Tagged),
-            (None, Some(b)) => (b, Kind::Function),
-            (None, None) => break,
-        };
-        let block = &rest[start..];
-        let parsed = match kind {
-            Kind::Tagged => tagged_call(block, offered),
-            Kind::Function => function_call(block, offered),
-        };
-        if let Some((call, length)) = parsed {
-            remaining.push_str(&rest[..start]);
-            found.push(call);
-            rest = &block[length..];
-        } else {
-            // Not a call: keep the opening as text and look past it.
-            let skip = start.saturating_add(1);
-            remaining.push_str(&rest[..skip]);
-            rest = &rest[skip..];
+    while !rest.is_empty() {
+        let end = rest
+            .find('\n')
+            .map_or(rest.len(), |at| at.saturating_add(1));
+        let line = &rest[..end];
+        let mark = fence_mark(line);
+        if let Some(open) = fence {
+            if mark.is_some_and(|mark| mark.starts_with(open) && line.trim().len() == mark.len()) {
+                fence = None;
+            }
+        } else if mark.is_some() {
+            fence = mark;
+        } else if let Some(at) = [OPEN, FUNCTION]
+            .iter()
+            .filter_map(|tag| line.find(tag))
+            .min()
+            && let before = &line[..at]
+            && !is_shown_after(before)
+            && written.found.len() < MAX_CALLS
+            && let Some((call, length)) = call_at(&rest[at..], offered)
+        {
+            written.remaining.push_str(before);
+            if written.found.is_empty() {
+                let said = written.remaining.trim_end();
+                written.unclear = !before.trim().is_empty() || said.ends_with([':', '\u{ff1a}']);
+            } else if !before.trim().is_empty() {
+                return None;
+            }
+            let after = at.saturating_add(length);
+            written.found.push(call);
+            written.blocks.push(rest[at..after].to_owned());
+            rest = &rest[after..];
+            continue;
         }
+        if !written.found.is_empty() && !line.trim().is_empty() {
+            return None;
+        }
+        written.remaining.push_str(line);
+        rest = &rest[end..];
     }
-    remaining.push_str(rest);
-    (remaining, found)
+    (!written.found.is_empty()).then_some(written)
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Tagged,
-    Function,
+/// The mark that opens or closes a code block on this line, if one does.
+fn fence_mark(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
+    let mark = line
+        .chars()
+        .next()
+        .filter(|mark| matches!(mark, '`' | '~'))?;
+    let length = line
+        .len()
+        .saturating_sub(line.trim_start_matches(mark).len());
+    // With another one behind it, it is code within the line.
+    (length >= 3 && !line[length..].contains('`')).then(|| &line[..length])
+}
+
+/// Whether what stands before a call on its line makes it a quotation: an open
+/// code span, the mark of a quoted line, or the indent of a code block.
+fn is_shown_after(before: &str) -> bool {
+    before.matches('`').count() % 2 == 1
+        || before.trim_start().starts_with('>')
+        || (before.trim().is_empty() && (before.len() > 3 || before.contains('\t')))
+}
+
+/// Parses the call at the start of `block`, returning it and the bytes it spans.
+fn call_at(block: &str, offered: &[ToolSpec]) -> Option<(Found, usize)> {
+    let inside = block.strip_prefix(OPEN).unwrap_or(block).trim_start();
+    if !inside.starts_with(FUNCTION) {
+        return tagged_call(block, offered);
+    }
+    let (call, length) = function_call(inside, offered)?;
+    // Some models close the tag without having opened it.
+    let after = inside[length..].trim_start();
+    let left = after.strip_prefix(CLOSE).unwrap_or(&inside[length..]);
+    Some((call, block.len().saturating_sub(left.len())))
 }
 
 /// Parses `<tool_call>{...}</tool_call>` at the start of `block`, returning the
 /// call and the bytes it spans.
 fn tagged_call(block: &str, offered: &[ToolSpec]) -> Option<(Found, usize)> {
-    const OPEN: &str = "<tool_call>";
-    const CLOSE: &str = "</tool_call>";
     let body_end = block.find(CLOSE)?;
     let body = block.get(OPEN.len()..body_end)?.trim();
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -157,10 +237,9 @@ fn tagged_call(block: &str, offered: &[ToolSpec]) -> Option<(Found, usize)> {
 
 /// Parses `<function=name>...</function>` at the start of `block`.
 fn function_call(block: &str, offered: &[ToolSpec]) -> Option<(Found, usize)> {
-    const OPEN: &str = "<function=";
     const CLOSE: &str = "</function>";
     let name_end = block.find('>')?;
-    let name = block.get(OPEN.len()..name_end)?.trim();
+    let name = block.get(FUNCTION.len()..name_end)?.trim();
     let body_end = block.find(CLOSE)?;
     let body = block.get(name_end.saturating_add(1)..body_end)?.trim();
     let arguments = if body.starts_with('{') {
@@ -252,6 +331,79 @@ mod tests {
             finish: Some(FinishReason::Stop),
             refusal: None,
             interrupted: false,
+        }
+    }
+
+    /// Takes the calls out of a response, returning how many.
+    fn recover(outcome: &mut StreamOutcome, offered: &[ToolSpec]) -> usize {
+        find(outcome, offered).map_or(0, |written| written.apply(outcome))
+    }
+
+    const CALL: &str =
+        r#"<tool_call>{"name": "shell", "arguments": {"command": "ls"}}</tool_call>"#;
+
+    #[test]
+    fn a_call_that_is_only_shown_stays_text() {
+        for text in [
+            format!("The file quotes this:\n```\n{CALL}\n```\nIt is only an example."),
+            format!("The file quotes this:\n```xml\n{CALL}\n```"),
+            format!("~~~\n```\n{CALL}"),
+            format!("````\n```\n{CALL}\n```\n````"),
+            format!("> ```\n> {CALL}\n> ```"),
+            format!("It looks like this:\n\n{CALL}\n\nThe tag is what a parser looks for."),
+            format!("{CALL} is how it looks."),
+            format!("{CALL}\nThat was one, and this is another:\n{CALL}"),
+            format!("Write `{CALL}`"),
+            format!("Write `{CALL}` and stop."),
+            format!("> {CALL}"),
+            format!("Like so:\n\n    {CALL}"),
+            format!("\"{CALL}\""),
+            "```\n<function=read_file>{\"path\": \"a\"}</function>\n```".to_owned(),
+        ] {
+            let mut response = outcome(&text);
+            assert_eq!(recover(&mut response, &tools()), 0, "{text}");
+            assert_eq!(response.text(), text);
+            assert_eq!(response.finish, Some(FinishReason::Stop));
+        }
+    }
+
+    #[test]
+    fn a_call_after_an_introduction_is_unclear() {
+        for (text, unclear) in [
+            (CALL.to_owned(), false),
+            (format!("I will look.\n{CALL}\n{CALL}\n"), false),
+            (format!("As in\n```\nls\n```\nI will look.\n{CALL}"), false),
+            (format!("It looks like this:\n{CALL}"), true),
+            (format!("It looks like this:\n\n{CALL}\n"), true),
+            (format!("I will look. {CALL}"), true),
+        ] {
+            let written = find(&outcome(&text), &tools()).expect(&text);
+            assert_eq!(written.unclear, unclear, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_was_read_before_is_known_again() {
+        let written = find(&outcome(CALL), &tools()).expect("call");
+        assert!(written.repeats(&format!("1  Say this:\n2  {CALL}\n")));
+        assert!(!written.repeats("Run ls with the shell tool."));
+        let block = "<function=shell>\n<parameter=command>\nls\n</parameter>\n</function>";
+        let written = find(&outcome(block), &tools()).expect("call");
+        assert!(written.repeats(&format!("  1\t{}", block.replace('\n', "\n  2\t"))));
+        assert!(!written.repeats("<b>ls</b>"));
+    }
+
+    #[test]
+    fn a_function_block_is_read_with_the_tag_around_it() {
+        for text in [
+            "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>",
+            // Some models leave the first tag out.
+            "<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>",
+        ] {
+            let mut response = outcome(text);
+            assert_eq!(recover(&mut response, &tools()), 1, "{text}");
+            assert_eq!(response.text(), "");
+            assert_eq!(response.tool_calls()[0].2, r#"{"path":"a"}"#);
         }
     }
 

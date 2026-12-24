@@ -1,7 +1,7 @@
 tools-finished: 80x24, caret 2,16
-00|session ************|
-01|rune <version> · replay-fixture · full access · <workspace>|
-02|tip: @ mentions a file; tab completes it|
+00|rune <version> · replay-fixture · full access · <workspace>|
+01|tip: @ mentions a file; tab completes it|
+02|session ************|
 03||
 04|▌ tools|
 05||
@@ -14,7 +14,7 @@ tools-finished: 80x24, caret 2,16
 12|  <t>|
 13|hint: ctrl-o opens the full transcript|
 14|/ commands   @ files   shift-tab mode   ctrl-j newline|
-15|replay-fixture | full access | ctx ~###k (request bytes)|
+15|replay-fixture | full access | ctx ###k|
 16|>|
 17||
 18||

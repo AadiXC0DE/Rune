@@ -544,6 +544,7 @@ impl Host for RoundTripHost {
         check_spending,
         step_cost,
         other_providers,
+        limit_wait,
         pre_tool_outcome,
         post_tool_effect,
         tool_attachments,

@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
         os.write(master, b"please work\r")
         if scenario == "retry":
             wait_for("error: ", start)
-            wait_for("enter retries   esc dismisses", start)
+            wait_for("enter retries", start)
             wait_for("/ commands", transcript.index(b"enter retries", start))
             time.sleep(0.2)
             again = len(transcript)
@@ -173,8 +173,8 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("interrupted", interrupted)
         else:
             wait_for("error: ", start)
-            wait_for("refused the credential; /connect stores a new key", start)
-            wait_for("/ commands", transcript.index(b"/connect stores", start))
+            wait_for("refused the key; /connect chat_completions takes another one", start)
+            wait_for("/ commands", transcript.index(b"/connect chat_completions", start))
             time.sleep(0.2)
             # Enter on an empty draft does not retry a refused credential.
             count = len(requests)

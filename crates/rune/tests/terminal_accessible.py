@@ -303,7 +303,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         terminal.wait_for("Input: enter a prompt")
         assert terminal.output.count(b"Assistant: FIRST-REPLY") == 1
         assert b"User: " + LONG_PROMPT.encode() in terminal.output
-        assert b"Tool: shell" in terminal.output
+        assert b"Tool: done shell" in terminal.output
         terminal.finish()
     finally:
         terminal.close()

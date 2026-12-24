@@ -5,6 +5,8 @@
 
 #[cfg(windows)]
 pub mod conpty;
+#[cfg(any(windows, unix))]
+pub mod terminal;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

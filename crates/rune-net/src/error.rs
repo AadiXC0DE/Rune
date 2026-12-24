@@ -168,6 +168,11 @@ pub struct NetError {
     /// The overflow was read from a refusal with an empty body, not from
     /// anything the endpoint said.
     overflow_inferred: bool,
+    /// What the platform said about a failed connection, where the message
+    /// says it in plain words.
+    platform: Option<String>,
+    /// No connection was made, so the endpoint never saw the request.
+    never_connected: bool,
 }
 
 impl NetError {
@@ -212,7 +217,42 @@ impl NetError {
             source: None,
             partial: None,
             overflow_inferred: false,
+            platform: None,
+            never_connected: false,
         }
+    }
+
+    /// Keeps what the platform said beside a message in plain words.
+    #[must_use]
+    pub(crate) fn with_platform(mut self, said: impl Into<String>) -> Self {
+        self.platform = Some(said.into());
+        self
+    }
+
+    /// Records that no connection was made.
+    #[must_use]
+    pub(crate) const fn never_connected(mut self) -> Self {
+        self.never_connected = true;
+        self
+    }
+
+    /// The name a retry reports for this failure: that of its kind, except that
+    /// whatever kept a connection from being made is `unreachable`. The kind
+    /// alone decides how long it is retried.
+    #[must_use]
+    pub const fn retry_name(&self) -> &'static str {
+        if self.never_connected {
+            FailureKind::Unreachable.as_str()
+        } else {
+            self.kind.as_str()
+        }
+    }
+
+    /// Whether the endpoint refused the key itself. A key it knows and does not
+    /// allow what was asked, such as listing models, may do for everything else.
+    #[must_use]
+    pub fn refuses_key(&self) -> bool {
+        self.kind == FailureKind::Unauthorized && self.hint() != Some(FORBIDDEN_HINT)
     }
 
     /// Attaches the HTTP status.
@@ -328,6 +368,8 @@ impl NetError {
         }
         if let Some(status) = self.status {
             error = error.with_observed(format!("http {status}"));
+        } else if let Some(said) = &self.platform {
+            error = error.with_observed(said.clone());
         }
         if let Some(code) = &self.provider_code {
             error = error.with_provider_code(crate::redact::redact(code));
@@ -430,16 +472,76 @@ impl NetError {
 
 const OVERFLOW_HINT: &str = "the conversation is longer than this model accepts";
 const BODY_TOO_LARGE_HINT: &str = "the request body is larger than the endpoint accepts; remove large attachments or output from the conversation";
-const QUOTA_HINT: &str = "the account behind this key is out of credit or quota; add credit on the provider's billing page, or run `rune connect` to use another key";
-const PLAN_HINT: &str = "the key is fine, but the plan or billing behind it is not active; renew it on the provider's billing page, or run `rune connect` to use another key";
-const AUTH_HINT: &str = "the provider refused this key; run `rune connect` or fix the exported key";
+const QUOTA_HINT: &str = "the account behind this key is out of credit or quota; add credit on the provider's billing page, or run `rune connect` to use another provider";
+const PLAN_HINT: &str = "the key is fine, but the plan or billing behind it is not active; renew it on the provider's billing page, or run `rune connect` to use another provider";
+const AUTH_HINT: &str = "the provider refused this key; run `rune connect` and give another one, or correct the variable it comes from";
 const NO_KEY_HINT: &str =
     "the request reached the provider without a key; run `rune connect` to store one";
-const FORBIDDEN_HINT: &str = "the provider knows this key and does not allow it this; check the plan and the key's permissions on the provider's site, or run `rune connect` to use another key";
+const FORBIDDEN_HINT: &str = "the provider knows this key and does not allow it this; check the plan and the key's permissions on the provider's site, or run `rune connect` to use another provider";
 const MODEL_ACCESS_HINT: &str = "this key or plan may not use this model; run `rune models` to see the ones it lists and choose one with `--model`, or ask for access on the provider's site";
 const MODEL_HINT: &str = "this key does not see that model; run `rune models` to list the ones it does and choose one with `--model`";
 const NOT_FOUND_HINT: &str =
     "nothing answers at that address; check `base_url`, then the model id with `rune models`";
+
+/// Says why and when a request is sent again, from the name
+/// [`NetError::retry_name`] gave the failure and the address it was for:
+/// `again` is how the wait is said, and `attempts` which attempt comes next, of
+/// how many. An unreachable host is tried for a time and not a number of times.
+#[must_use]
+pub fn retry_words(
+    name: &str,
+    base_url: &str,
+    again: &str,
+    delay: std::time::Duration,
+    attempts: (usize, usize),
+) -> String {
+    let seconds = delay.as_secs_f64();
+    if name == FailureKind::Unreachable.as_str() {
+        let host = crate::transport::authority(base_url);
+        return format!("cannot reach {host}; {again} in {seconds:.1} s");
+    }
+    let (next, most) = attempts;
+    format!(
+        "provider request failed ({}); {again} in {seconds:.1} s (attempt {next} of {most})",
+        name.replace('_', " ")
+    )
+}
+
+/// Hints that send somebody out of the session they are in, and what they are
+/// in one. The line under a failure already names the command that helps, so
+/// what only repeats it is left out.
+const IN_A_SESSION: &[(&str, &str)] = &[
+    (AUTH_HINT, ""),
+    (MODEL_HINT, ""),
+    (
+        NO_KEY_HINT,
+        "the request reached the provider without a key",
+    ),
+    (
+        MODEL_ACCESS_HINT,
+        "this key or plan may not use this model; pick another, or ask for access on the provider's site",
+    ),
+    (", or run `rune connect` to use another provider", ""),
+    ("`rune connect", "`/connect"),
+    ("`rune models`", "`/model`"),
+];
+
+/// Says a hint for somebody inside a session, where only its own commands
+/// work. `None` when nothing of it is left to say.
+#[must_use]
+pub fn hint_in_session(hint: &str) -> Option<String> {
+    // These have no form inside a session.
+    if hint.contains("--new-account") {
+        return Some(hint.to_owned());
+    }
+    let said = IN_A_SESSION
+        .iter()
+        .fold(hint.to_owned(), |hint, (outside, inside)| {
+            hint.replace(outside, inside)
+        });
+    let said = said.trim_start_matches("; ");
+    (!said.is_empty()).then(|| said.to_owned())
+}
 
 /// Wordings vendors use for a request longer than the model's context window.
 const OVERFLOW_PATTERNS: &[&str] = &[
@@ -613,13 +715,7 @@ pub fn is_limit(error: &RuneError) -> bool {
 #[must_use]
 pub fn as_limit(error: RuneError) -> RuneError {
     let error = error.with_invariant(LIMIT);
-    let detail = error.detail();
-    // The vendor asks not to take any delay for the time this one resets.
-    let unsaid = detail.provider_code.as_deref() == Some(crate::chatgpt::LIMIT_REACHED);
-    let Some(wait) = detail
-        .retry_after_ms
-        .filter(|wait| *wait >= NAMED_RESET_MS && !unsaid)
-    else {
+    let Some(wait) = resets_in(&error).filter(|wait| *wait >= NAMED_RESET_MS) else {
         return error;
     };
     let resets = format!("the limit resets in {}", in_words(wait));
@@ -630,8 +726,19 @@ pub fn as_limit(error: RuneError) -> RuneError {
     error.with_hint(hint)
 }
 
+/// In how many milliseconds the limit `error` reports resets. `None` when it is
+/// no such limit, or the provider did not say.
+#[must_use]
+pub fn resets_in(error: &RuneError) -> Option<u64> {
+    let detail = error.detail();
+    // The vendor asks not to take any delay for the time this one resets.
+    let unsaid = detail.provider_code.as_deref() == Some(crate::chatgpt::LIMIT_REACHED);
+    detail.retry_after_ms.filter(|_| is_limit(error) && !unsaid)
+}
+
 /// Says how long a wait is, to the minute: `3 h 20 min`.
-fn in_words(millis: u64) -> String {
+#[must_use]
+pub fn in_words(millis: u64) -> String {
     let minutes = millis.div_ceil(60_000);
     let (days, hours) = (minutes / 1_440, minutes % 1_440 / 60);
     let rest = minutes % 60;
@@ -659,7 +766,14 @@ pub fn reset_in(body: &serde_json::Value, now: jiff::Timestamp) -> Option<u64> {
         "/metadata/headers/X-RateLimit-Reset",
     ]
     .iter()
-    .find_map(|path| error.pointer(path))?;
+    .find_map(|path| error.pointer(path));
+    let Some(at) = at else {
+        return regained(error.get("message")?.as_str()?)?
+            .duration_since(now)
+            .as_millis()
+            .try_into()
+            .ok();
+    };
     let at = match as_number(at) {
         // A moment in seconds has ten digits until the year 2286.
         Some(moment) if moment < 100_000_000_000 => moment.saturating_mul(1_000),
@@ -673,6 +787,16 @@ pub fn reset_in(body: &serde_json::Value, now: jiff::Timestamp) -> Option<u64> {
             .ok()?,
     };
     at.checked_sub(u64::try_from(now.as_millisecond()).ok()?)
+}
+
+/// Reads the moment out of "You will regain access on 2026-09-01 at 00:00 UTC.",
+/// the only place where Anthropic names the end of a spending limit
+/// (<https://platform.claude.com/docs/en/api/rate-limits>).
+fn regained(message: &str) -> Option<jiff::Timestamp> {
+    let (_, moment) = message.split_once("regain access on ")?;
+    let (moment, _) = moment.split_once(" UTC")?;
+    let (day, time) = moment.split_once(" at ")?;
+    format!("{day}T{time}:00Z").parse().ok()
 }
 
 /// A whole number, also one written as text.
@@ -924,6 +1048,14 @@ impl From<RuneError> for NetError {
     }
 }
 
+/// Parses a date as HTTP headers write it.
+#[must_use]
+pub fn parse_date(raw: &str) -> Option<jiff::Timestamp> {
+    jiff::fmt::rfc2822::DateTimeParser::new()
+        .parse_timestamp(raw.trim())
+        .ok()
+}
+
 /// Parses a `Retry-After` header value into milliseconds.
 ///
 /// The header is a number of seconds, whole or decimal, or an HTTP date. A
@@ -934,10 +1066,9 @@ pub fn parse_retry_after(raw: &str, now: jiff::Timestamp) -> Option<u64> {
     if let Some(millis) = parse_decimal(trimmed, 1000) {
         return Some(millis);
     }
-    let date = jiff::fmt::rfc2822::DateTimeParser::new()
-        .parse_timestamp(trimmed)
-        .ok()?;
-    let ahead = date.as_millisecond().saturating_sub(now.as_millisecond());
+    let ahead = parse_date(trimmed)?
+        .as_millisecond()
+        .saturating_sub(now.as_millisecond());
     Some(u64::try_from(ahead).unwrap_or(0))
 }
 
@@ -1066,6 +1197,9 @@ mod tests {
             serde_json::json!({"error": {"resets_in_seconds": 9_000}}),
             serde_json::json!({"error": {"resets_at": at}}),
             serde_json::json!({"error": {"reset_at": "2026-12-23T12:30:00Z"}}),
+            serde_json::json!({"type": "error", "error": {"message":
+                "You have reached your API usage limits: your organization has crossed its \
+                 monthly API usage threshold. You will regain access on 2026-12-23 at 12:30 UTC."}}),
             serde_json::json!({"error": {"metadata": {"headers":
                 {"X-RateLimit-Reset": (at * 1_000).to_string()}}}}),
         ] {
@@ -1622,7 +1756,52 @@ mod tests {
             assert_eq!(error.kind(), kind, "{name}: {error}");
             assert_eq!(error.hint(), Some(hint), "{name}");
             assert!(!error.is_retryable(), "{name}");
+            // Another key helps only where this one was refused or missing.
+            let another = matches!(next, Next::StoreKey | Next::FixKey);
+            assert_eq!(error.refuses_key(), another, "{name}");
         }
+    }
+
+    /// Inside a session only its own commands work, and the line under the
+    /// failure names the one that helps.
+    #[test]
+    fn a_hint_inside_a_session_sends_nobody_out_of_it() {
+        for hint in [
+            QUOTA_HINT,
+            PLAN_HINT,
+            AUTH_HINT,
+            NO_KEY_HINT,
+            FORBIDDEN_HINT,
+            MODEL_ACCESS_HINT,
+            MODEL_HINT,
+            NOT_FOUND_HINT,
+            crate::chatgpt::SIGN_IN_AGAIN,
+        ] {
+            let said = hint_in_session(hint).unwrap_or_default();
+            assert!(
+                !said.contains("`rune ") && !said.contains("--model"),
+                "{hint}
+{said}"
+            );
+        }
+        assert_eq!(hint_in_session(AUTH_HINT), None);
+        assert_eq!(hint_in_session(MODEL_HINT), None);
+        // When the limit resets is still said.
+        let limited = NetError::new(FailureKind::QuotaExceeded, "out")
+            .with_hint(QUOTA_HINT)
+            .with_retry_after(7_200_000)
+            .to_rune_error();
+        assert_eq!(
+            limited.hint().and_then(hint_in_session).as_deref(),
+            Some(
+                "the account behind this key is out of credit or quota; add credit on the provider's billing page; the limit resets in 2 h"
+            )
+        );
+        assert_eq!(
+            hint_in_session("checked `X_KEY`; run `rune connect groq` to store one").as_deref(),
+            Some("checked `X_KEY`; run `/connect groq` to store one")
+        );
+        assert_eq!(hint_in_session("start it").as_deref(), Some("start it"));
     }
 
     #[test]

@@ -193,6 +193,39 @@ class PythonExamples(ExampleTest):
         self.assertIn("no ticket T-404", environment.sent())
 
 
+class FirstFix(ExampleTest):
+    def unittest(self, folder: Path) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-B", "-m", "unittest"], cwd=str(folder), capture_output=True,
+                              text=True, encoding="utf-8", timeout=TIMEOUT)
+
+    def test_one_test_fails_and_a_session_that_fixes_it_changes_the_code_alone(self) -> None:
+        source = EXAMPLES / "first-fix"
+        files = {name: (source / name).read_text(encoding="utf-8") for name in ("bill.py", "test_bill.py")}
+        environment = self.environment([
+            {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "bill.py"}}]},
+            {"tool_calls": [{"id": "c2", "name": "edit_file", "arguments": {
+                "path": "bill.py",
+                "old_string": "    return [total // people] * people",
+                "new_string": "    share, left = divmod(total, people)\n"
+                              "    return [share + (person < left) for person in range(people)]",
+            }}]},
+            {"text": "Fixed."},
+        ])
+        project = environment.repository("first-fix", files, {})
+        before = self.unittest(project)
+        self.assertNotEqual(before.returncode, 0)
+        self.assertIn("test_every_cent_is_paid", before.stderr)
+        self.assertIn("Ran 3 tests", before.stderr)
+        self.assertIn("FAILED (failures=1)", before.stderr)
+
+        sentence = re.search(r'(?m)^rune "([^"]+)"$', (source / "README.md").read_text(encoding="utf-8"))
+        assert sentence is not None
+        self.assertRan(environment.run([binary(), "ask", sentence[1]], cwd=project))
+        after = self.unittest(project)
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual((project / "test_bill.py").read_text(encoding="utf-8"), files["test_bill.py"])
+
+
 class RustExample(ExampleTest):
     def run_example(self, key: Optional[str]) -> None:
         program = target_dir() / "debug" / "examples" / f"host_tool{EXE}"

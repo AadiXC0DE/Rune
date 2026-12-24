@@ -21,6 +21,7 @@ HELP_FLAGS = _base.HELP_FLAGS
 DIALECTS = _base.DIALECTS
 VERIFIED = False
 find_bin = _base.find_bin
+wall_paths = _base.wall_paths
 
 
 def prepare(ctx):

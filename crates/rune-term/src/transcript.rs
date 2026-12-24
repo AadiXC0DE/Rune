@@ -34,6 +34,9 @@ pub enum Severity {
     Warning,
     /// Something that stopped the work.
     Error,
+    /// A page of its own, such as the help: neither bracketed nor labelled, and
+    /// what does not fit a row goes on under the text it belongs to.
+    Page,
 }
 
 /// One entry in a transcript.
@@ -122,6 +125,15 @@ impl Entry {
         }
     }
 
+    /// Builds a page of text laid out in two columns, such as the help.
+    #[must_use]
+    pub fn page(text: impl Into<String>) -> Self {
+        Self {
+            severity: Severity::Page,
+            ..Self::notice(text)
+        }
+    }
+
     /// Builds a harness note about something that stopped the work, with what
     /// the reader can do about it.
     #[must_use]
@@ -150,7 +162,7 @@ pub fn accessible_lines(entries: &[Entry]) -> Vec<String> {
                 (Severity::Info, Speaker::Reasoning) => "Reasoning",
                 (Severity::Info, Speaker::Assistant) => "Assistant",
                 (Severity::Info, Speaker::Tool) => "Tool",
-                (Severity::Info, Speaker::Notice) => "Notice",
+                (Severity::Info, Speaker::Notice) | (Severity::Page, _) => "Notice",
             };
             let hint = entry.hint.as_deref().map(sanitize).unwrap_or_default();
             sanitize(&entry.text)
@@ -857,8 +869,25 @@ fn render_entry(entry: &Entry, display: Display, lanes: &Lanes, out: &mut String
         }
         Speaker::Notice => match entry.severity {
             Severity::Info => {
-                for line in &body {
-                    push_row(out, &painted(&lanes.dim, &format!("[{line}]"), reset));
+                // The brackets hold a whole line, also one that takes two rows.
+                for line in text.lines() {
+                    let rows = wrap(line, width);
+                    let last = rows.len().saturating_sub(1);
+                    for (index, row) in rows.iter().enumerate() {
+                        let open = if index == 0 { "[" } else { " " };
+                        let close = if index == last { "]" } else { "" };
+                        push_row(
+                            out,
+                            &painted(&lanes.dim, &format!("{open}{row}{close}"), reset),
+                        );
+                    }
+                }
+            }
+            Severity::Page => {
+                for line in text.lines() {
+                    for row in hanging(line, display.width.max(MIN_WIDTH)) {
+                        push_row(out, &row);
+                    }
                 }
             }
             Severity::Warning => labelled(out, "warning:", &lanes.warning, &text, display, reset),
@@ -889,6 +918,38 @@ fn labelled(out: &mut String, label: &str, open: &str, text: &str, display: Disp
             push_row(out, &format!("{:indent$}{line}", ""));
         }
     }
+}
+
+/// Wraps a line of two columns so that what does not fit goes on under the
+/// second one. Where too little room is left beside the first column, the second
+/// starts on a row of its own.
+fn hanging(line: &str, width: usize) -> Vec<String> {
+    /// The narrowest second column worth keeping beside the first.
+    const BESIDE: usize = 24;
+    if line.trim().is_empty() {
+        return vec![String::new()];
+    }
+    let indent = line.len().saturating_sub(line.trim_start().len());
+    let text = line.get(indent..).unwrap_or_default();
+    let gap = text.find("  ").map(|at| at.saturating_add(indent));
+    let body = gap.map_or(indent, |gap| {
+        let rest = line.get(gap..).unwrap_or_default();
+        gap.saturating_add(rest.len().saturating_sub(rest.trim_start().len()))
+    });
+    let (head, tail) = line.split_at_checked(body).unwrap_or((line, ""));
+    let mut column = str_width(head);
+    let mut rows = Vec::new();
+    let mut first = head.to_owned();
+    if gap.is_some() && column.saturating_add(BESIDE) > width && str_width(line) > width {
+        rows.extend(wrap(head.trim_end(), width));
+        column = indent.saturating_add(4);
+        first = " ".repeat(column);
+    }
+    for part in wrap(tail, width.saturating_sub(column).max(MIN_WIDTH)) {
+        rows.push(format!("{first}{part}"));
+        first = " ".repeat(column);
+    }
+    rows
 }
 
 /// Minimum nonzero text width used by transcript wrapping.
@@ -1548,6 +1609,59 @@ mod tests {
 
     fn sealed(text: &str) -> usize {
         Sealer::default().advance(text)
+    }
+
+    #[test]
+    fn a_page_goes_on_under_the_text_it_belongs_to() {
+        let rows = |text: &str, width| -> Vec<String> {
+            let display = Display {
+                width,
+                ..Display::default()
+            };
+            render_lanes(&[Entry::page(text)], display, &Lanes::default())
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let line = "/fork         branch this conversation and continue in the branch";
+        assert_eq!(rows(line, 80), [line]);
+        assert_eq!(
+            rows(line, 50),
+            [
+                "/fork         branch this conversation and",
+                "              continue in the branch"
+            ]
+        );
+        // Where the second column would be too thin it gets the row below.
+        assert_eq!(
+            rows(line, 34),
+            [
+                "/fork",
+                "    branch this conversation and",
+                "    continue in the branch"
+            ]
+        );
+        assert_eq!(
+            rows("one\n\n  two three", 9),
+            ["one", "", "  two", "  three"]
+        );
+    }
+
+    #[test]
+    fn the_brackets_of_a_note_hold_all_of_its_rows() {
+        let display = Display {
+            width: 12,
+            ..Display::default()
+        };
+        let shown = render_lanes(
+            &[Entry::notice("one two three\nfour")],
+            display,
+            &Lanes::default(),
+        );
+        assert_eq!(
+            shown.lines().collect::<Vec<_>>(),
+            ["[one two", " three]", "[four]"]
+        );
     }
 
     #[test]

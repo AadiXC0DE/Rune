@@ -89,6 +89,9 @@ jobs:
           python3 .github/scripts/test-release-workflow.py
           python3 .github/scripts/render-formula.py --self-test
 
+      - name: Test the scripts that write the pages and record the example
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: Check PTY replay prerequisites
         run: python3 -c "import fcntl, pty, termios"
 
@@ -104,6 +107,36 @@ jobs:
             cargo test --workspace --no-fail-fast
           fi
 
+      # Long for what a push can break in it, so it is part of the full run.
+      - name: Measure bytes, a restore and a short soak without a model
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          # The tests above built it: a missing binary is a failure, not a skip.
+          RUNE_BENCH_REQUIRED: '1'
+        run: |
+          python=python3
+          python3 -c '' 2>/dev/null || python=python
+          "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+          "$python" -m unittest discover -s bench/soak -p 'test_*.py'
+
+      - name: Record the first fix with a scripted model and draw it
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RUNE_RECORDER_REQUIRED: '1'
+        run: |
+          python3 -m pip install --user --break-system-packages pillow
+          python3 -m unittest discover -s scripts -p 'test_record_first_fix.py'
+
+      # The wall around an agent under test is what keeps a key from it, so a
+      # runner that has no wall fails here instead of skipping its tests.
+      - name: Test the benchmark kit and its wall
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RUNE_BENCH_REQUIRED: '1'
+          RUNE_BINARY: target/debug/rune
+        run: python3 -m unittest discover -s bench/kit -p 'test_*.py'
+
       # A pull request reads this one; what it would save itself nobody reads.
       - name: Save the build cache
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
@@ -114,6 +147,19 @@ jobs:
             ~/.cargo/git
             target
           key: fast-${{ runner.os }}-small-${{ hashFiles('**/Cargo.lock') }}
+
+  # The README and the site are read by people who then install the latest
+  # release. What they name and it does not do is listed here, and while there is
+  # any they have to say that they describe the next version.
+  pages:
+    name: pages and the latest release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ask the latest release about what the pages name
+        run: python3 scripts/front_page.py --latest
 
   wasm:
     name: WASM build and smoke test
@@ -334,6 +380,19 @@ jobs:
           else
             cargo test --workspace --no-fail-fast
           fi
+
+      # Long for what a push can break in it, so it is part of the full run.
+      - name: Measure bytes, a restore and a short soak without a model
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          # The tests above built it: a missing binary is a failure, not a skip.
+          RUNE_BENCH_REQUIRED: '1'
+        run: |
+          python=python3
+          python3 -c '' 2>/dev/null || python=python
+          "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+          "$python" -m unittest discover -s bench/soak -p 'test_*.py'
 
       - name: Test the PowerShell installer against a local release
         if: runner.os == 'Windows'

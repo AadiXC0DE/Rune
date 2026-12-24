@@ -1,17 +1,20 @@
+This page describes the next version. For the one the installer gives you, read the reference of v0.1.18: https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md
+
 <!-- https://rune.heyaadi.com/docs/index.html -->
 
 # Documentation
 
-The reference pages are generated from `rune reference --json` of rune 0.1.18, so they describe what the binary does. Embedding and Use cases are written by hand in `site/pages`.
+The reference pages are generated from `rune reference --json` of the development version, so they describe what the binary does. The guides are written by hand in `site/pages`.
 
 - [Commands](commands.html): Every command and flag the binary accepts.
 - [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.
 - [Providers](providers.html): How to connect each provider preset.
 - [Key bindings](keys.html): Every action and the keys it has by default.
 - [Troubleshooting](troubleshooting.html): What `rune doctor` checks and how to fix each problem.
-- [Benchmarks](benchmarks.html): Published benchmark results.
 - [Embedding](embedding.html): Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.
+- [Apps and editors](apps.html): Rune inside T3 Code, Paseo and Zed: setting it up, and what each of them shows.
 - [Use cases](use-cases.html): What Rune is used for, each with a working example.
+- [Trust](trust.html): What runs, what is sent and what is kept before you are asked, and how to turn it off.
 - [Network](network.html): Every host Rune can contact, when, what it sends, and how to turn it off.
 
 <!-- https://rune.heyaadi.com/docs/commands.html -->
@@ -29,6 +32,8 @@ Accepted anywhere on the command line.
 | `--model <id>` | Override the model for this process. |
 | `--provider <name>` | Override the provider for this process. Run `rune connect` to list them. |
 | `--effort <level>` | Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max. |
+| `--child-model <id>` | Run subagents on this model for this process; provider::id names one of another provider. |
+| `--child-effort <level>` | Reasoning effort of subagents for this process. |
 | `--fast` | Request fast mode where the provider supports it. |
 | `--no-fast` | Disable fast mode for this process. |
 | `--permission-mode <mode>` | Override the permission mode: ask, auto, full-access. |
@@ -75,9 +80,10 @@ Run one bounded turn without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
-| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
 | `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 
 ```text
@@ -87,6 +93,7 @@ Exit status:
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```
@@ -110,9 +117,10 @@ Run a custom command without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
-| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
 | `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 
 ### `rune acp [--log-file <path>] [--login]`
@@ -145,6 +153,7 @@ Review pending changes, a branch, a commit or a pull request, changing nothing
 | `--output-file <path>` | Also write the final answer to this file. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 
 ### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
@@ -160,7 +169,7 @@ Measure the configured model and harness on coding tasks
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
 
-### `rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]`
+### `rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -171,6 +180,7 @@ Connect a model provider, choosing from a list
 | Flag | Description |
 |---|---|
 | `--url <url>` | Address of the server, with its version path, as in http://127.0.0.1:8000/v1. |
+| `--key-env <name>` | Variable the key is read from, now and later. Says that the key in it is for this address. |
 | `--plain-http` | Accept an http:// address on your own network. Your key and your code are then sent unencrypted. |
 | `--new-account` | With chatgpt: sign in to another account in place of the one used before. |
 | `--json` | Emit JSON. |
@@ -469,6 +479,7 @@ Settings are read from the user configuration file, the project's file, the envi
 | `hyperlinks` | one of auto, on, off | auto | none | Link file targets in tool rows: auto, on or off. |
 | `notify` | one of auto, bell, off | auto | none | Notify when a turn ends or input is needed while the terminal is unfocused: auto, bell or off. |
 | `terminal_title` | boolean | true | none | Show the session and whether it is idle, working or waiting in the window title. |
+| `terminal_status` | boolean | true | none | Tell a terminal that shows it, and Herdr around it, whether a session works, waits for you or is done. |
 | `statusline` | list of strings | model,mode,unsandboxed,context,queued,agents,effort,net,branch,mcp,cost,tasks,workspace,session | none | Status row fields to show, highest priority first. |
 | `ascii` | boolean | false | `RUNE_ASCII` | Draw terminal decorations with ASCII only. |
 | `web_tools` | boolean | true | `RUNE_WEB_TOOLS` | Let the web fetch and search tools reach the network. |
@@ -490,6 +501,8 @@ Settings are read from the user configuration file, the project's file, the envi
 | `vision_model` | string | unavailable | none | Model that describes images on the active provider. |
 | `review_model` | string | default | `RUNE_REVIEW_MODEL` | Model that reviews tool calls in auto permission mode. |
 | `compaction_model` | string | default | `RUNE_COMPACTION_MODEL` | Model that summarizes a conversation too large for its own. |
+| `child_model` | string | default | `RUNE_CHILD_MODEL` | Model subagents run on; provider::model for another provider. |
+| `child_effort` | one of auto, none, minimal, low, medium, high, xhigh, max | default | `RUNE_CHILD_EFFORT` | Reasoning effort of subagents. |
 | `auto_upgrade` | one of notify, off, install | notify | `RUNE_AUTO_UPGRADE` | Check for a newer release automatically. |
 | `collapse_tool_calls` | boolean | true | none | Collapse groups of tool calls in the transcript. |
 | `banner` | boolean | true | none | Open a session with the version line and a tip. |
@@ -539,7 +552,7 @@ Every limit takes a count, or `off` to remove it. A hard ceiling still applies t
 | `provider_idle_timeout_ms` | 300000 | ms | 1000 to 3600000 | Silence allowed once a model response has started streaming. |
 | `provider_request_timeout_ms` | 600000 | ms | 1000 to 7200000 | Total time allowed for one model request attempt. |
 | `provider_max_attempts` | 10 | items | 1 to 20 | Provider attempts before the turn fails. |
-| `acp_permission_timeout_ms` | 120000 | ms | 0 to unbounded | Time allowed for a client to answer an ACP permission request. |
+| `acp_permission_timeout_ms` | off | ms | 0 to unbounded | Time an approval or a question in an editor waits for an answer, after which it is refused. |
 | `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Time allowed for one MCP operation. |
 | `mcp_startup_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for an MCP server to start and be discovered. |
 | `mcp_restart_limit` | 1 | items | 0 to 10 | Automatic restarts permitted for a local MCP server. |
@@ -869,7 +882,7 @@ chat_completions = "<model id>"
 
 ## ollama
 
-You need Ollama running on this machine. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+You need models on this machine, with Ollama. Dialect: `chat_completions`. Local servers; no credential (loopback only).
 
 ```text
 rune connect ollama
@@ -888,7 +901,7 @@ ollama = "<model id>"
 
 ## lmstudio
 
-You need LM Studio running on this machine. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+You need models on this machine, with LM Studio. Dialect: `chat_completions`. Local servers; no credential (loopback only).
 
 ```text
 rune connect lmstudio
@@ -907,7 +920,7 @@ lmstudio = "<model id>"
 
 ## llamacpp
 
-You need llama.cpp (llama-server) running on this machine. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+You need models on this machine, with llama.cpp (llama-server). Dialect: `chat_completions`. Local servers; no credential (loopback only).
 
 ```text
 rune connect llamacpp
@@ -922,6 +935,63 @@ anonymous = true
 
 [models]
 llamacpp = "<model id>"
+```
+
+## vllm
+
+You need models on this machine, with vLLM. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect vllm
+```
+
+- Endpoint: `http://127.0.0.1:8000/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "vllm"
+anonymous = true
+
+[models]
+vllm = "<model id>"
+```
+
+## sglang
+
+You need models on this machine, with SGLang. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect sglang
+```
+
+- Endpoint: `http://127.0.0.1:30000/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "sglang"
+anonymous = true
+
+[models]
+sglang = "<model id>"
+```
+
+## jan
+
+You need models on this machine, with Jan. Dialect: `chat_completions`. Local servers; no credential (loopback only).
+
+```text
+rune connect jan
+```
+
+- Endpoint: `http://127.0.0.1:1337/v1`.
+- No key: the server is reached on this machine only.
+
+```text
+provider = "jan"
+anonymous = true
+
+[models]
+jan = "<model id>"
 ```
 
 <!-- https://rune.heyaadi.com/docs/keys.html -->
@@ -988,6 +1058,7 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | legacy state | an older state layout | move what you need into the state root |
 | update | whether a newer release exists | run rune upgrade |
 | terminal | colours, keys and clipboard of this terminal | use a terminal with the missing feature |
+| session state | who is told whether a session works, waits or is done | set terminal_status, or use a terminal that knows OSC 7501 |
 | configuration | every configuration layer | fix or remove the named key |
 | provider | the endpoint, the key and the model | run rune connect |
 | limits | limits changed from their defaults | run rune limits to see each source |
@@ -1003,12 +1074,6 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 | disk | free space where sessions are kept | free space |
 | proxy | proxy variables in the environment | unset a proxy that is wrong |
 | certificates | the certificate roots requests trust | set SSL_CERT_FILE |
-
-<!-- https://rune.heyaadi.com/docs/benchmarks.html -->
-
-# Benchmarks
-
-No results are published yet.
 
 <!-- https://rune.heyaadi.com/docs/embedding.html -->
 
@@ -1028,7 +1093,7 @@ Rune runs inside other programs as well as in a terminal. Every route below runs
 
 ## One command per job
 
-`rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means the answer does not match `--output-schema`, 2 means a hook blocked the prompt, and 1 means it failed.
+`rune ask` runs one prompt and exits. `--json` prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means the answer does not match `--output-schema`, 5 means a goal set with `--goal` and `--judge` was not met, 2 means a hook blocked the prompt, and 1 means it failed.
 
 ```text
 rune ask --json --max-steps 40 --max-cost 0.50 "Fix the failing test in tests/test_parser.py"
@@ -1095,6 +1160,95 @@ await rune.close();
 
 Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.
 
+<!-- https://rune.heyaadi.com/docs/apps.html -->
+
+# Apps and editors
+
+Rune can be the agent inside another application: `rune acp` speaks the Agent Client Protocol on standard input and output, and the application shows the conversation, the approvals and the changes. T3 Code and Paseo run on your computer and have apps for the phone, so a session that works at your desk can be answered from the sofa. Zed shows it beside the code.
+
+## What has been tried
+
+Nobody has run Rune in any of the three yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune's tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).
+
+## Before you start
+
+On the computer that holds your code:
+
+1. Install Rune and connect a provider in a terminal: `rune connect`. 2. Check that it answers: `rune ask "say hello"`. 3. Find out where it is, for an application that does not find it by its name: `which rune`, or `where.exe rune` on Windows. Give the application that path as the command.
+
+An application starts Rune in your project's folder, with the settings, rules, skills and MCP servers a session in the terminal has there.
+
+## T3 Code
+
+1. Open Settings, then Providers, then Add provider, and choose Show more. 2. Under Local ACP command enter `rune` as the executable and `acp` as its one argument, and a name such as Rune. 3. Start a thread and choose a model of Rune. The mode and the reasoning effort are among the options of the model.
+
+T3 Code answers some approvals by itself, by the permission mode of the thread: in Auto and Full access all of them, in Auto-accept edits the changes inside the folder. Rune's own rules and its reviewer decide first what is asked at all. For the phone, follow [Remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) in T3 Code's documentation.
+
+## Paseo
+
+1. Add Rune to `~/.paseo/config.json`:
+
+```text
+{
+  "agents": {
+    "providers": {
+      "rune": {
+        "extends": "acp",
+        "label": "Rune",
+        "command": ["rune", "acp"]
+      }
+    }
+  }
+}
+```
+
+2. Run `paseo reload`. 3. Start an agent and choose Rune.
+
+To pair a phone, open Settings, then your host, then Pair Device.
+
+## Zed
+
+1. Open Agent Settings, External Agents, Add Agent, Add Custom Agent. Zed opens your settings. 2. Add Rune:
+
+```text
+{
+  "agent_servers": {
+    "Rune": {
+      "type": "custom",
+      "command": "rune",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+3. Start a thread with Rune in the agent panel.
+
+Without a connected provider Zed offers to connect one: the list of `rune connect` opens in a terminal, and the thread goes on when you have chosen.
+
+## What each of them shows
+
+|  | T3 Code | Paseo | Zed |
+|---|---|---|---|
+| Answer, reasoning, commands, changes, plan | yes | yes | yes |
+| Model, effort and mode | yes | yes | yes |
+| Approvals, for as long as you need | yes | yes | yes |
+| Questions with choices | yes | no | yes |
+| Tokens of each turn | yes | yes | yes |
+| Cost of the session | yes | no | yes |
+| Notices apart from the conversation | yes | no | yes |
+| Sessions started elsewhere | yes | yes | yes |
+
+This is what their source does with what Rune sends. Where a client cannot show a question, the model is not offered the tool to ask one, and a notice comes with the reasoning.
+
+## Good to know
+
+- An approval waits as long as the application is connected. `rune sessions` in a terminal lists the session as waiting, with its question. Set `acp_permission_timeout_ms` in `[limits]` if you would rather have it refused after a time.
+- The computer has to stay awake: the phone shows the session, it does not run it.
+- A session belongs to its folder. `rune resume` in that folder opens it in the terminal after the application has closed it, and the application lists the sessions of the terminal.
+- When something goes wrong, start Rune with `acp --log-file rune-acp.log` and look there. Standard output carries the protocol, so nothing else is written to it.
+
 <!-- https://rune.heyaadi.com/docs/use-cases.html -->
 
 # Use cases
@@ -1109,13 +1263,23 @@ Each of these runs as written; the ones in `examples/` are run by Rune's test su
 | A support bot | A Python session with a `lookup_ticket` tool | `examples/python/ticket_bot.py` |
 | Fix tests from a script | A Python session with a read-only notes tool, streaming its answer | `examples/python/fix_tests.py` |
 | The same change across many repositories | One bounded `rune ask --json` per repository | `examples/batch/each-repo.sh` |
-| The agent inside an editor | `rune acp` as an Agent Client Protocol agent | `examples/acp/` |
+| The agent inside an editor or an app, also from a phone | `rune acp` as an Agent Client Protocol agent | [Apps and editors](apps.html), `examples/acp/` |
 | An agent inside your own program | The Rust SDK with a host tool | `crates/rune-sdk/examples/host_tool.rs` |
 | An agent from C, C#, Swift or Go | The C library and its header | `crates/rune-capi/include/rune.h` |
 
 ## Bounding a run
 
 Unattended runs set their own limits: `--max-steps N`, `--max-cost DOLLARS`, `--timeout SECONDS`. A run stopped by a limit exits 3 and still reports what it did. In `auto` mode an action no rule decides goes to a reviewer model that clears or holds it, and a command that destroys data is never cleared that way.
+
+## A cheaper model for the reading
+
+An expensive model does not have to read every file itself. With one setting its subagents run on a cheaper model, of the same provider or of another one you connected:
+
+```text
+child_model = "deepseek::deepseek-flash"
+```
+
+`rune ask --child-model claude-haiku-5-5 "..."` does it for one run. The agent is told to hand over finding and reading and to keep the edits. What a subagent reads goes to the provider you named, with that provider's own key. `/cost`, `rune usage` and `--json` show what each model cost, and `--max-cost` counts both. In our measurements on tasks of a few minutes it saved nothing and took longer, so keep it for work with far more to read. Without the setting nothing changes.
 
 ## Reading what a run did
 
@@ -1126,6 +1290,39 @@ Unattended runs set their own limits: `--max-steps N`, `--max-cost DOLLARS`, `--
 A run killed part way can be continued: `rune ask --continue-turn last` finishes the turn without running finished tool calls again.
 
 A finished run can be asked something more: `rune ask --resume last "..."` sends the next message to the latest session of the directory, with everything that session has read.
+
+<!-- https://rune.heyaadi.com/docs/trust.html -->
+
+# What Rune does without asking you
+
+What happens before you are asked, and how to turn it off. Each point below is held by tests that run with Rune's own; a point that stops being true fails them.
+
+## On your machine
+
+- Rune reads files, and changes those of the project, without asking. It asks first, or in `auto` has the change reviewed, before it touches a private file such as those in `~/.ssh`, or a file that runs on its own later, such as a git hook or a CI workflow.
+- In `auto`, the default, three kinds of commands run at once: those that only read, test or build, those whose changes undo can take back, and, where a sandbox holds them, those that only add to the project.
+- Any other command is first read by a second model, at the provider you use. It can let the command run. What it does not clear is put to you, or refused where nobody can answer, as in `rune ask`.
+- A command that publishes something, or destroys what undo cannot bring back, is always put to you.
+- In `ask` mode every command is put to you, unless a rule you wrote allows it. `--permission-mode ask` starts in it, and Shift-Tab switches to it.
+- What a project brings to run by itself (tool servers, hooks, tools, rules that allow something) waits until you approve the project.
+- Rune installs no service and starts nothing at login. When you close a session, the commands it started are ended. Two things go on: a run you started with `rune ask --background`, and, on macOS and on Linux without a sandbox, a program that detaches itself from what started it.
+- Rune never installs an update by itself. It names a newer version once in a session, and `rune upgrade` installs it. `auto_upgrade = "install"` allows it to do so when a session ends.
+- "Always allow in this project" saves the first words of a command as a rule: the program and its subcommand, or the script it runs. What follows is not in the rule. It is in the saved session, like everything else in the conversation, in a file only you can read.
+
+## Over the network
+
+- Your messages, and the files and output the model reads, go to the model provider in use. On the first start none is contacted before you pick one.
+- By itself Rune contacts two other places. A session in the terminal asks GitHub for the newest version, and not again for a day once it has an answer. `models.dev` is asked for prices and context windows when the saved list is missing or a day old. Both requests carry the version of Rune and nothing about you.
+- `auto_upgrade = "off"` turns the first off, `model_catalog = false` the second, and `--offline` both.
+- When the model searches the web, the search service gets the words it searches for, without a question. Opening a page asks first, except for an address you wrote yourself and, in `auto`, one that the second model clears. `web_tools = false` turns both off.
+- Rune has no account and no telemetry. A tool server, a hook or a command you allow gets what it is given and can contact what it likes; that is not in Rune's hands.
+- [Network](network.html): every address, and what is sent there.
+
+## What you can look at
+
+- The second model is paid for like any other request. `/cost` shows it on a line of its own.
+- `rune prompt --show` prints the instructions the model gets.
+- `--trace DIR` writes every request to the provider and every answer into a folder, without your key.
 
 <!-- https://rune.heyaadi.com/docs/network.html -->
 
@@ -1169,9 +1366,11 @@ Rune talks to the provider you chose in a session, connected with `rune connect`
 | `vercel` | `ai-gateway.vercel.sh` |
 | `opencode`, `opencode-go` | `opencode.ai` |
 | `chat_completions` | The `base_url` you set |
-| `ollama`, `lmstudio`, `llamacpp` | `127.0.0.1` on the server's usual port |
+| `ollama`, `lmstudio`, `llamacpp`, `vllm`, `sglang`, `jan` | `127.0.0.1` on the server's usual port, for `ollama` the one in `OLLAMA_HOST` |
 
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never contacts them otherwise.
+
+Behind `openrouter` and `vercel` stand many providers. `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or `[providers.vercel]` asks the gateway to use only those that do not keep, or do not train on, what they are sent.
 
 What the provider receives: the system prompt, the conversation, every tool result the model reads (file contents, command output, fetched pages), images you attach or ask the `vision` tool to read, and your key in a request header. The active key, and the credential variables withheld from commands, are replaced with `[redacted credential]` in tool output before it is sent. Keys of a known shape, private keys and the secret values of your `.env` files are replaced by a mark that names them (`mask_secrets`, on by default). All of these go to the same configured endpoint:
 

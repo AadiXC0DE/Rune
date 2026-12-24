@@ -10,6 +10,8 @@ files=(
     ask cli headless turn_loop scenarios acp_sessions editor_parity connect
     # What may run, what is hidden and what a sandbox holds.
     auto_review private_files secrets sandbox network_hosts windows_container
+    # What the README, the site and its page on trust say.
+    front_page without_asking
     # What can be taken back or lost.
     auto_undo rewind corruption background subagent_write
     # The terminal: one file for each kind of machine, on a real screen.

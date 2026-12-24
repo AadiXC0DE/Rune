@@ -306,7 +306,7 @@ pub fn discover(
         out.profiles.push(profile);
     }
     out.profiles.extend(user);
-    out.profiles.sort_by(|a, b| a.name.cmp(&b.name));
+    crate::sort::by(&mut out.profiles, |a, b| a.name.cmp(&b.name));
     for profile in &out.profiles {
         if let Some(notice) = profile.unknown_notice() {
             out.diagnostics.push(notice);
@@ -481,7 +481,7 @@ fn read_dir(
         .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
         .filter(|path| path.extension() == Some(EXTENSION))
         .collect();
-    paths.sort();
+    paths.sort_unstable();
     for path in paths.into_iter().take(MAX_PROFILES) {
         let Some(name) = path.file_stem().map(str::to_owned) else {
             continue;

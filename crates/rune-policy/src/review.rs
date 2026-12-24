@@ -197,6 +197,8 @@ pub struct ReviewRequest {
     pub directory: String,
     /// Whether the call names one of the user's private files, such as a key.
     pub names_private_file: bool,
+    /// What the call starts besides the program it names, and why.
+    pub starts: Option<String>,
     /// True when a subagent made the call rather than the agent itself.
     pub from_subagent: bool,
     /// The user's own messages of this turn, oldest first.
@@ -254,6 +256,7 @@ impl ReviewRequest {
             target: target.filter(|_| !named).map(str::to_owned),
             arguments: Shown::bounded(&arguments.to_string(), ARGUMENT_BYTES),
             directory,
+            starts: None,
             from_subagent: false,
             user_messages: Vec::new(),
             earlier_messages: Vec::new(),

@@ -40,6 +40,7 @@ mod file_index;
 mod headless_command;
 mod help;
 mod helper_usage;
+mod herdr;
 mod hints;
 mod hooks;
 mod hosts;
@@ -52,6 +53,7 @@ mod mcp;
 mod mcp_edit;
 mod mcp_oauth;
 mod model_limits;
+mod other_provider;
 mod output_schema;
 mod overview;
 mod parts;
@@ -82,6 +84,7 @@ mod upgrade;
 mod version;
 mod vision_client;
 mod web_client;
+mod when;
 mod workspace_snapshot;
 
 use std::io::Write;
@@ -339,20 +342,15 @@ fn settings_for(
     let mut settings = load_settings(paths, workspace, &env)?;
     let launch = Launch {
         provider: None,
-        model: None,
+        // Named, so that the one of an agent profile, which was written for
+        // another provider, is not looked at.
+        model: chosen.model.clone(),
         ..launch.clone()
     };
     apply_flags(&launch, paths, workspace, &mut settings)?;
     settings.base_url.clone_from(&chosen.base_url);
     settings.api_key_env.clone_from(&chosen.api_key_env);
     settings.anonymous = chosen.anonymous;
-    // An agent profile names a model for the provider it was written for.
-    if let Some(model) = &chosen.model
-        && settings.model != *model
-    {
-        settings.model.clone_from(model);
-        settings.context_window = None;
-    }
     Ok(settings)
 }
 
@@ -923,6 +921,16 @@ fn bounded(launch: &Launch) -> Result<ask::Options> {
         )),
         None => None,
     };
+    let wait_for_limit = match launch.flag("--wait-for-limit") {
+        Some(raw) => Some(when::length(raw).ok_or_else(|| {
+            RuneError::invalid_field(
+                "--wait-for-limit",
+                format!("`{raw}` is not a length of time"),
+            )
+            .with_hint("pass one such as 90m, 8h or 1d12h")
+        })?),
+        None => None,
+    };
     let max_cost_cents = match launch.flag("--max-cost") {
         Some(raw) => Some(ask::parse_cents(raw).ok_or_else(|| {
             RuneError::invalid_field(
@@ -936,6 +944,7 @@ fn bounded(launch: &Launch) -> Result<ask::Options> {
     Ok(ask::Options {
         max_steps,
         timeout,
+        wait_for_limit,
         max_cost_cents,
         output_schema: launch
             .flag("--output-schema")
@@ -1079,7 +1088,9 @@ fn pending_changes(workspace: &Utf8Path, left_out: &mut usize) -> Result<String>
 /// there is nothing to review.
 fn run_git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
     let output = std::process::Command::new("git")
+        .args(rune_tools::git_programs::switched_off(workspace)?)
         .args(arguments)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .current_dir(workspace)
         .output()
         .map_err(|err| {
@@ -1146,7 +1157,7 @@ fn run_interactive(
         // Keys can be read and nothing can be drawn, so the numbered questions
         // come before the session.
         let answers = &mut connect_flow::StandardInput;
-        let entry = connect_flow::choose_first_provider(answers)?;
+        let entry = connect_flow::choose_first_provider(paths, answers)?;
         let connected = connect_flow::run(paths, &settings, entry, answers)?;
         // Read back rather than patched in by hand: the session then runs on
         // exactly what a later run would load.
@@ -1165,7 +1176,13 @@ fn run_interactive(
         println!("starting a session");
     }
 
+    let mut note = None;
     let resume = match &launch.resume {
+        // Going on where nothing was begun yet is to begin.
+        Some(ResumeTarget::Latest) if session_log::latest_in(paths, workspace).is_none() => {
+            note = Some(format!("{}; this is a new one", session_log::NONE_HERE));
+            None
+        }
         Some(ResumeTarget::Picker) if picker_terminal() && !launch.accessible => {
             match pick_session(paths, workspace)? {
                 Some(id) => Some(id.parse()?),
@@ -1186,6 +1203,7 @@ fn run_interactive(
         Err(err) => return Err(err),
     };
     config.accessible = launch.accessible;
+    config.note = note;
     program_resume::prepare(&launch.globals);
     config.reload = Some({
         let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
@@ -1225,6 +1243,7 @@ fn install_crash_hook(command: &'static str) {
     let written = std::sync::atomic::AtomicBool::new(false);
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
+        herdr::release();
         // A panic on another thread while this one runs writes nothing more.
         if written.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -1437,7 +1456,7 @@ fn run_connect(
         let entry = if settings.provider.is_configured() {
             connect_flow::choose_provider(answers)?
         } else {
-            connect_flow::choose_first_provider(answers)?
+            connect_flow::choose_first_provider(paths, answers)?
         };
         connect_flow::run(paths, settings, entry, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
@@ -1481,6 +1500,12 @@ fn run_connect(
             "a ChatGPT plan works at OpenAI's own address only",
         ));
     }
+    if signs_in && launch.flag("--key-env").is_some() {
+        return Err(RuneError::invalid_field(
+            "--key-env",
+            "a ChatGPT plan is used without a key",
+        ));
+    }
     if launch.has_flag("--new-account") {
         if !signs_in || output.json {
             return Err(RuneError::invalid_field(
@@ -1496,7 +1521,8 @@ fn run_connect(
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
-    let configured = launch.flag("--url").map(str::to_owned).or_else(|| {
+    let given = launch.flag("--url").map(provider_setup::typed_address);
+    let configured = given.clone().or_else(|| {
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
     });
     let configured = if signs_in {
@@ -1504,6 +1530,7 @@ fn run_connect(
     } else {
         configured
     };
+    let mut typed = given.is_some_and(|url| !connect_flow::is_known(paths, settings, &name, &url));
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
@@ -1516,7 +1543,11 @@ fn run_connect(
         // someone to ask, which is the difference between connecting a
         // self-hosted endpoint and being told to go and edit a file.
         Err(err) if output.json => return Err(err),
-        Err(_) => connect_flow::ask_endpoint(&name, answers)?,
+        Err(_) => {
+            let url = connect_flow::ask_endpoint(&name, answers)?;
+            typed = !connect_flow::is_known(paths, settings, &name, &url);
+            url
+        }
     };
 
     // A machine caller is asked nothing.
@@ -1537,7 +1568,11 @@ fn run_connect(
         paths,
         settings,
         &name,
-        base_url,
+        connect_flow::Place {
+            base_url,
+            typed,
+            key_env: launch.flag("--key-env"),
+        },
         launch.model.as_deref(),
         asked,
     )?;
@@ -3061,7 +3096,7 @@ fn run_session_delete(paths: &Paths, launch: &Launch, output: &OutputFlags) -> R
         );
     }
     let id: rune_core::id::SessionId = raw.parse()?;
-    let summary = session_log::list_scoped(paths, None)
+    let summary = session_log::list_all(paths)
         .into_iter()
         .find(|summary| summary.id == id.as_str())
         .ok_or_else(|| {
@@ -3113,8 +3148,10 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     };
     let keep = usize::try_from(number("--keep")?.unwrap_or(0)).unwrap_or(usize::MAX);
     let dry_run = launch.has_flag("--dry-run");
-    let mut sessions = session_log::list_scoped(paths, None);
-    sessions.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms()));
+    let mut sessions = session_log::list_all(paths);
+    rune_core::sort::by_key(&mut sessions, |summary| {
+        std::cmp::Reverse(summary.updated_at_ms())
+    });
     let kept: std::collections::BTreeSet<String> = sessions
         .iter()
         .take(keep)
@@ -3318,23 +3355,6 @@ fn run_acp(
     // here, before the transport, as it always has.
     settings.require_valid_user_config()?;
     provider_setup::validate_controls(settings)?;
-    // With no model, endpoint or key the connection is still answered, so an
-    // editor that started Rune can offer the login instead of seeing it exit.
-    let built = settings
-        .require_model()
-        .and_then(|()| provider_setup::configured_endpoint(settings, paths));
-    if let Err(error) = built {
-        eprintln!(
-            "rune: {}; answering until a provider is connected",
-            error.message()
-        );
-        let input = std::io::BufReader::new(std::io::stdin());
-        rune_acp::unconfigured::serve(input, std::io::stdout(), error.message())?;
-        return Ok(ExitCode::from(EXIT_OK));
-    }
-
-    let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
-    config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
     // Each session has the settings of its own folder, flags included, which
     // need not be the folder the editor started this process in.
     let load: editor::Load = {
@@ -3352,20 +3372,56 @@ fn run_acp(
             Ok(settings)
         })
     };
+    let usable = |settings: &Settings| {
+        settings.require_model()?;
+        provider_setup::validate_controls(settings)?;
+        provider_setup::configured_endpoint(settings, paths).map(drop)
+    };
+    let mut input = std::io::BufReader::new(std::io::stdin());
+    // With no model, endpoint or key the connection is still answered, so an
+    // editor that started Rune can offer the login instead of seeing it exit. The
+    // login is another process; what it saved is there for the next request.
+    let mut waited = None;
+    if let Err(error) = usable(settings) {
+        eprintln!(
+            "rune: {}; answering until a provider is connected",
+            error.message()
+        );
+        let connected = || {
+            let settings = load(workspace, None).ok()?;
+            usable(&settings).ok()?;
+            Some(settings)
+        };
+        waited = rune_acp::unconfigured::serve(
+            &mut input,
+            std::io::stdout(),
+            error.message(),
+            connected,
+        )?;
+        if waited.is_none() {
+            return Ok(ExitCode::from(EXIT_OK));
+        }
+    }
+    let settings = waited.as_ref().map_or(settings, |waited| &waited.with);
+
+    let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
+    config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
     config.session_setup = Some({
         let paths = paths.clone();
-        std::sync::Arc::new(move |workspace, provider| {
-            editor::open(&load, &paths, workspace, provider)
+        std::sync::Arc::new(move |workspace, provider, client| {
+            editor::open(&load, &paths, workspace, provider, client)
         })
     });
 
     let server = std::sync::Arc::new(rune_acp::Server::new(config, std::io::stdout())?);
-    let input = std::io::BufReader::new(std::io::stdin());
     // An editor that is ended ends this process with a signal.
     let _signals = shutdown::Shutdown::install(|| {
         rune_exec::session::end_all();
         std::process::exit(143);
     })?;
+    if let Some(waited) = waited {
+        server.take_over(&waited.handshake, waited.request);
+    }
     server.run(input)?;
     Ok(ExitCode::from(EXIT_OK))
 }

@@ -96,6 +96,38 @@ fn one_answer_is_printed_for_p_and_for_text_without_a_terminal() {
 }
 
 #[test]
+fn a_typed_command_shows_what_it_printed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = ScriptedProvider::start(Vec::new());
+    std::fs::write(dir.path().join("user.toml"), "session_titles = false\n").expect("settings");
+    let mut child = connected(
+        dir.path(),
+        &provider,
+        &[
+            "--accessible",
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("session");
+    let mut input = child.stdin.take().expect("stdin");
+    writeln!(input, "!echo shown-one\n!!echo shown-two\n/exit").expect("typed");
+    drop(input);
+    let output = child.wait_with_output().expect("output");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    for line in ["shown-one", "shown-two"] {
+        let printed = shown.lines().any(|row| row.trim() == line);
+        assert!(printed, "{line}: {shown}");
+    }
+    assert_eq!(provider.request_count(), 0);
+}
+
+#[test]
 fn a_session_starts_with_the_prompt_of_the_command_line() {
     let dir = tempfile::tempdir().expect("tempdir");
     let provider = ScriptedProvider::start(vec![Turn::text("First."), Turn::text("Second.")]);
@@ -270,9 +302,9 @@ fn each_account_problem_names_its_own_next_step() {
         let result: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
         assert_eq!(result["error_code"], *code, "{result}");
         assert!(out.stderr.contains(hint), "{body}: {}", out.stderr);
-        // Only a wrong key is answered with storing another first.
+        // Only a wrong key is answered with giving another first.
         assert_eq!(
-            out.stderr.contains("or fix the exported key"),
+            out.stderr.contains("or correct the variable it comes from"),
             *status == 401,
             "{}",
             out.stderr

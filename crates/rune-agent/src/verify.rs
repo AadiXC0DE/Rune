@@ -11,7 +11,8 @@ use crate::turn::{CallResult, PreparedCall};
 /// Whether a turn checked its own change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verification {
-    /// The turn changed no file.
+    /// The turn changed no file, or only files no check looks at: prose and
+    /// lock files.
     NotApplicable,
     /// A command may have changed files and the comparison that would tell
     /// could not promise to see them all.
@@ -52,10 +53,19 @@ impl Verification {
     /// other than a plain read that exited 0 after the change counts as
     /// checked, though never as verified. A pass followed by a command whose
     /// changes could not be seen is unknown, as is a turn whose only commands
-    /// were such.
+    /// were such. After a change to nothing but prose or lock files a check that
+    /// ran still counts, and none is missed.
     #[must_use]
     pub fn of(calls: &[CallResult]) -> Self {
-        let Some(start) = checks_start(calls) else {
+        let found = checks_start(calls).filter(|&start| {
+            calls.iter().any(needs_check)
+                || calls
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .any(|(index, call)| check_record(index, call).is_some())
+        });
+        let Some(start) = found else {
             let unseen = |call: &CallResult| gap(call).is_some();
             return if calls.iter().any(unseen) {
                 Self::Unknown
@@ -92,6 +102,7 @@ impl Verification {
                     Self::Checked
                 }
             }
+            _ if checks_among_changes(calls) => Self::Checked,
             _ => Self::Unverified,
         }
     }
@@ -130,6 +141,7 @@ pub struct CheckSummary {
     pub last_check: Option<CheckRecord>,
     /// Paths changed after the latest check of the turn ran, or every changed
     /// path when no check ran; empty when a check came after the last change.
+    /// Prose and lock files are left out: no check looks at them.
     pub unchecked_files: Vec<String>,
     /// Notes the harness added because a check kept failing, 0 or 1.
     pub stall_notes: u32,
@@ -178,13 +190,76 @@ fn gap(call: &CallResult) -> Option<Gap> {
     call.output.changes.as_ref()?.gap
 }
 
+/// Whether a file is only read by people or written by a package manager, so that
+/// no check would show whether a change to it is right.
+fn is_unchecked_kind(path: &str) -> bool {
+    /// Text files that a build or an installer reads.
+    const READ_BY_TOOLS: &[&str] = &["cmakelists", "constraints", "requirements"];
+    /// Lock files whose names do not end in `.lock`.
+    const LOCKS: &[&str] = &[
+        "bun.lockb",
+        "go.sum",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "packages.lock.json",
+        "pnpm-lock.yaml",
+    ];
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
+    match extension {
+        // A text file among tests is what a test compares with.
+        "md" | "markdown" | "rst" | "txt" => {
+            !is_test_path(path) && !READ_BY_TOOLS.iter().any(|tool| stem.starts_with(tool))
+        }
+        "lock" => true,
+        _ => LOCKS.contains(&name.as_str()),
+    }
+}
+
+/// Whether a call changed something that a check could look at.
+fn needs_check(call: &CallResult) -> bool {
+    let paths = changed_paths(call);
+    // A change whose file is not known may be to anything.
+    is_change(call) && (paths.is_empty() || !paths.iter().all(|path| is_unchecked_kind(path)))
+}
+
 /// Where the checks that saw the turn's last change begin: the call after it,
 /// or the call itself when its command went on to run a check. None when
-/// nothing changed.
+/// nothing changed. A change to prose or a lock file moves it only when nothing
+/// else changed.
 fn checks_start(calls: &[CallResult]) -> Option<usize> {
-    let last = calls.iter().rposition(is_change)?;
+    let last = calls
+        .iter()
+        .rposition(needs_check)
+        .or_else(|| calls.iter().rposition(is_change))?;
     let checked = calls.get(last).is_some_and(checks_own_change);
     Some(last.saturating_add(usize::from(!checked)))
+}
+
+/// Whether the command that made the last change went on to a check, reported no
+/// failure and then did nothing that usually changes files. The check most likely
+/// saw the change, which is enough not to ask for another.
+fn checks_among_changes(calls: &[CallResult]) -> bool {
+    let Some((index, call)) = calls
+        .iter()
+        .enumerate()
+        .rfind(|(_, call)| needs_check(call))
+    else {
+        return false;
+    };
+    let passed = call.output.check.as_ref().is_some_and(|check| {
+        check.exit_code == Some(0)
+            && check.failed_tests.unwrap_or(0) == 0
+            && check.failing.is_empty()
+    });
+    let seen = !calls
+        .iter()
+        .skip(index)
+        .any(|call| gap(call) == Some(Gap::CutShort));
+    call.executed
+        && passed
+        && seen
+        && shell_command(call).is_some_and(|command| checks::check_follows_change(&command))
 }
 
 /// Whether a command that changed files ended by running a check, which then
@@ -238,16 +313,22 @@ pub(crate) fn named_paths(call: &PreparedCall) -> Vec<String> {
 }
 
 fn paths_as_named(call: &PreparedCall) -> Vec<String> {
-    let Ok(arguments) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
-        return Vec::new();
-    };
+    serde_json::from_str(&call.arguments)
+        .map(|arguments| paths_in(&call.name, &arguments))
+        .unwrap_or_default()
+}
+
+/// Every path the arguments of a call to a file tool name, as the model wrote
+/// them: of a patch each file it touches, and of a move both ends.
+#[must_use]
+pub fn paths_in(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     let field = |name: &str| {
         arguments
             .get(name)
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     };
-    match call.name.as_str() {
+    match tool {
         "apply_patch" => field("input")
             .map(|input| rune_tools::apply_patch::paths(&input))
             .unwrap_or_default(),
@@ -262,7 +343,14 @@ fn paths_as_named(call: &PreparedCall) -> Vec<String> {
 /// Returns the check a call ran, once its outcome is known.
 #[must_use]
 pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {
-    if !call.executed {
+    // Asked of every call of a turn again and again, so most of them have to be
+    // passed over without reading their arguments.
+    let may_check = match call.call.name.as_str() {
+        "syntax_diagnostics" => true,
+        "shell" => call.output.check.is_some(),
+        _ => false,
+    };
+    if !call.executed || !may_check {
         return None;
     }
     let arguments = serde_json::from_str::<serde_json::Value>(&call.call.arguments).ok()?;
@@ -331,6 +419,10 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
             .count();
         return (changes > 0).then_some(Stall::SameFailure { changes });
     }
+    let changed = changed_paths(call);
+    if changed.is_empty() {
+        return None;
+    }
     let latest_failed = earlier
         .iter()
         .enumerate()
@@ -340,7 +432,7 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
     if !latest_failed {
         return None;
     }
-    changed_paths(call).into_iter().find_map(|path| {
+    changed.into_iter().find_map(|path| {
         let changes = calls
             .iter()
             .take(index.saturating_add(1))
@@ -352,10 +444,12 @@ pub fn stall_at(calls: &[CallResult], index: usize) -> Option<Stall> {
 
 /// The test files whose existing lines the calls removed or changed, in the
 /// order first touched. Adding tests does not count: an edit whose new text
-/// keeps the old text, and a write or patch that removes no line, only add.
+/// keeps the old text, and a write or patch that removes no line, only add. Nor
+/// does an edit that takes out what an edit of the same turn had put in.
 #[must_use]
 pub fn rewritten_tests(calls: &[CallResult]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut added: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for call in calls {
         if let Some(changes) = &call.output.changes {
             for path in &changes.rewritten {
@@ -386,7 +480,21 @@ pub fn rewritten_tests(calls: &[CallResult]) -> Vec<String> {
         };
         let rewrites = match call.call.name.as_str() {
             "edit_file" => match (text("old_string"), text("new_string")) {
-                (Some(old), Some(new)) => !old.trim().is_empty() && !new.contains(old),
+                (Some(old), Some(new)) => {
+                    let named = |line: &str| (paths[0].clone(), line.trim().to_owned());
+                    let own = old
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .filter(|line| !new.lines().any(|kept| kept.trim() == line.trim()))
+                        .all(|line| added.contains(&named(line)));
+                    let before: Vec<&str> = old.lines().map(str::trim).collect();
+                    added.extend(
+                        new.lines()
+                            .filter(|line| !before.contains(&line.trim()))
+                            .map(named),
+                    );
+                    !old.trim().is_empty() && !new.contains(old) && !own
+                }
                 _ => false,
             },
             "write_file" | "apply_patch" => removes_lines(),
@@ -443,7 +551,13 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
             let covered = calls.get(record.index).is_none_or(checks_own_change);
             record.index.saturating_add(usize::from(covered))
         });
-    let unchecked_files = distinct(calls.iter().skip(latest_check).flat_map(changed_paths));
+    let unchecked_files = distinct(
+        calls
+            .iter()
+            .skip(latest_check)
+            .flat_map(changed_paths)
+            .filter(|path| !is_unchecked_kind(path)),
+    );
     CheckSummary {
         tests_modified: changed_files.iter().any(|path| is_test_path(path)),
         changed_files,
@@ -570,6 +684,14 @@ mod tests {
         assert!(
             rewritten_tests(&[edit_test("assert a == 1", "assert a == 1\nassert b == 2")])
                 .is_empty()
+        );
+        // Taking back what this turn added leaves the tests as they were.
+        let more = "assert a == 1\nassert b == 2";
+        let less = "assert a == 1";
+        assert!(rewritten_tests(&[edit_test(less, more), edit_test(more, less)]).is_empty());
+        assert_eq!(
+            rewritten_tests(&[edit_test(less, more), edit_test(more, "assert b == 2")]),
+            ["tests/test_order.py"]
         );
         // A new test file only adds lines; overwriting one removes some.
         assert!(rewritten_tests(&[write("tests/test_new.py", "+ def test_x():")]).is_empty());
@@ -735,6 +857,15 @@ mod tests {
 
         let failed = changing(command, 101, &["src/a.rs"], None);
         assert_eq!(Verification::of(&[failed]), Verification::Failed);
+
+        // Something followed the check that may have changed files, but most
+        // likely did not. That is no proof, and no reason to ask for a test.
+        let likely = "python edit.py && cargo test | tail -3; python -c 'import a'";
+        let among = |exit| changing(likely, exit, &["src/a.rs"], None);
+        assert_eq!(Verification::of(&[among(0)]), Verification::Checked);
+        assert_eq!(Verification::of(&[among(1)]), Verification::Unverified);
+        let again = [among(0), edit("src/a.rs")];
+        assert_eq!(Verification::of(&again), Verification::Unverified);
 
         let after = changing("cargo test; cargo fmt", 0, &["src/a.rs"], None);
         assert_eq!(
@@ -930,5 +1061,54 @@ mod tests {
             ToolOutput::success("renamed"),
         );
         assert_eq!(changed_paths(&renamed), vec!["a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn a_change_to_prose_or_a_lock_file_asks_for_no_check() {
+        for path in [
+            "README.md",
+            "docs/guide.rst",
+            "notes.txt",
+            "Cargo.lock",
+            "web/package-lock.json",
+            "go.sum",
+        ] {
+            let calls = [edit(path)];
+            assert_eq!(
+                Verification::of(&calls),
+                Verification::NotApplicable,
+                "{path}"
+            );
+            let summary = summarize(&calls, false);
+            assert_eq!(summary.changed_files, [path]);
+            assert!(summary.unchecked_files.is_empty(), "{path}");
+        }
+        for path in [
+            "app.py",
+            "requirements-dev.txt",
+            "CMakeLists.txt",
+            "tests/expected/out.txt",
+            "package.json",
+        ] {
+            assert_eq!(
+                Verification::of(&[edit(path)]),
+                Verification::Unverified,
+                "{path}"
+            );
+        }
+        // Code beside prose is still to be checked, and only it is named.
+        let mixed = [edit("app.py"), edit("README.md")];
+        assert_eq!(Verification::of(&mixed), Verification::Unverified);
+        assert_eq!(summarize(&mixed, false).unchecked_files, ["app.py"]);
+        // Prose written after a check takes nothing from it.
+        let after = [
+            edit("app.py"),
+            run("cargo test", 0, Some(0)),
+            edit("README.md"),
+        ];
+        assert_eq!(Verification::of(&after), Verification::Verified);
+        // A check that ran all the same is not passed over.
+        let failed = [edit("README.md"), run("cargo test", 101, Some(1))];
+        assert_eq!(Verification::of(&failed), Verification::Failed);
     }
 }

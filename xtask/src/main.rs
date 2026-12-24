@@ -1698,8 +1698,6 @@ fn write(path: &str, contents: &str) -> Result<(), String> {
 /// adjusted work estimate is distinct from the observed raw process latency.
 fn check_startup(binary: &Path) -> Result<(), String> {
     let (program, label) = baseline_program()?;
-    let floor = measure_floor(program)?;
-    println!("process baseline minimum-of-31 {floor:.2} ms ({label})");
 
     let cases = [
         ("--version", targets::MAX_VERSION_MS),
@@ -1709,7 +1707,8 @@ fn check_startup(binary: &Path) -> Result<(), String> {
     let mut failures = Vec::new();
 
     for (flag, budget_ms) in cases {
-        let raw = startup_metrics(binary, flag)?;
+        let (raw, floor) = startup_beside(binary, flag, program)?;
+        println!("process baseline minimum-of-31 {floor:.2} ms ({label})");
         println!("{}", raw.report(flag, floor, budget_ms));
 
         if let Some(failure) = raw.budget_failure(flag, floor, budget_ms) {
@@ -1746,29 +1745,44 @@ fn baseline_program() -> Result<(&'static Path, &'static str), String> {
 
 /// Includes spawn, execution and waiting for exit of the baseline process.
 /// Subtracting its minimum gives an estimate of additional work, not latency.
-fn measure_floor(program: &Path) -> Result<f64, String> {
-    let mut samples = [0.0; MEASUREMENT_SAMPLES];
-    for sample in &mut samples {
-        let start = std::time::Instant::now();
-        let status = Command::new(program)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|err| {
-                format!(
-                    "could not run process baseline {}: {err}; startup work ceilings cannot be enforced",
-                    program.display()
-                )
-            })?;
-        if !status.success() {
-            return Err(format!(
-                "process baseline {} exited with a failure; startup work ceilings cannot be enforced",
+fn floor_sample(program: &Path) -> Result<f64, String> {
+    let start = std::time::Instant::now();
+    let status = Command::new(program)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|err| {
+            format!(
+                "could not run process baseline {}: {err}; startup work ceilings cannot be enforced",
                 program.display()
-            ));
-        }
-        *sample = start.elapsed().as_secs_f64() * 1000.0;
+            )
+        })?;
+    if !status.success() {
+        return Err(format!(
+            "process baseline {} exited with a failure; startup work ceilings cannot be enforced",
+            program.display()
+        ));
     }
-    Ok(StartupMetrics::from_samples(samples).minimum)
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// Measures an invocation and the baseline process in turns, and returns the
+/// minimum of the latter beside the former. A processor changes its speed from one
+/// second to the next, which moves both alike this way: one after the other, the
+/// same program took anything from 0 to 2.7 ms.
+fn startup_beside(
+    binary: &Path,
+    flag: &str,
+    baseline: &Path,
+) -> Result<(StartupMetrics, f64), String> {
+    let mut samples = [0.0; MEASUREMENT_SAMPLES];
+    let mut floors = [0.0; MEASUREMENT_SAMPLES];
+    for (sample, floor) in samples.iter_mut().zip(&mut floors) {
+        *floor = floor_sample(baseline)?;
+        *sample = startup_sample(binary, flag)?;
+    }
+    let floor = StartupMetrics::from_samples(floors).minimum;
+    Ok((StartupMetrics::from_samples(samples), floor))
 }
 
 /// Raw spawn-to-exit wall times in milliseconds, without baseline subtraction.
@@ -1830,23 +1844,27 @@ impl StartupMetrics {
 fn startup_metrics(binary: &Path, flag: &str) -> Result<StartupMetrics, String> {
     let mut samples = [0.0; MEASUREMENT_SAMPLES];
     for sample in &mut samples {
-        let start = std::time::Instant::now();
-        let status = Command::new(binary)
-            .arg(flag)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|err| format!("could not run {}: {err}", binary.display()))?;
-        if !status.success() {
-            return Err(format!(
-                "`{} {flag}` exited with a failure",
-                binary.display()
-            ));
-        }
-        *sample = start.elapsed().as_secs_f64() * 1000.0;
+        *sample = startup_sample(binary, flag)?;
     }
-
     Ok(StartupMetrics::from_samples(samples))
+}
+
+/// One raw wall time of an invocation path.
+fn startup_sample(binary: &Path, flag: &str) -> Result<f64, String> {
+    let start = std::time::Instant::now();
+    let status = Command::new(binary)
+        .arg(flag)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|err| format!("could not run {}: {err}", binary.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "`{} {flag}` exited with a failure",
+            binary.display()
+        ));
+    }
+    Ok(start.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Crates whose duplicate versions are accepted, with the reason.
@@ -2144,7 +2162,7 @@ mod tests {
     #[test]
     fn missing_baseline_refuses_to_enforce_work_ceilings() {
         let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-process-baseline");
-        let error = measure_floor(&missing).expect_err("missing baseline must fail the budget");
+        let error = floor_sample(&missing).expect_err("missing baseline must fail the budget");
         assert!(error.contains("could not run process baseline"), "{error}");
         assert!(
             error.contains("startup work ceilings cannot be enforced"),
@@ -2160,7 +2178,7 @@ mod tests {
         assert_eq!(label, "empty Rust executable");
         #[cfg(not(windows))]
         assert_eq!(label, "true");
-        let floor = measure_floor(program).expect("measure real baseline process");
+        let floor = floor_sample(program).expect("measure real baseline process");
         assert!(floor.is_finite() && floor > 0.0, "{floor}");
     }
 

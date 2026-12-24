@@ -1897,7 +1897,7 @@ fn snapshots_record_start_and_end_trees() {
     ]);
     let fetch = Arc::new(CountingFetch::new());
     let mut agent_options = options(&endpoint.base_url(), fetch);
-    let target = workspace.join("b.txt");
+    let target = workspace.join("b.dat");
     agent_options.tools.push(HostTool::new(
         "write",
         "Writes a file.",
@@ -1925,7 +1925,7 @@ fn snapshots_record_start_and_end_trees() {
     assert_ne!(start, end, "the tool's file is not in the end tree");
     // The call says which files it changed, as in every other host.
     let changes = result.calls[0].output.changes.as_ref().expect("compared");
-    assert_eq!(changes.files, ["b.txt"]);
+    assert_eq!(changes.files, ["b.dat"]);
     let body = endpoint.last_body().expect("a request").to_string();
     assert!(body.contains("nothing has run since the last"), "{body}");
     drop(turn);
@@ -1946,5 +1946,5 @@ fn snapshots_record_start_and_end_trees() {
         .current_dir(&workspace)
         .output()
         .expect("git status");
-    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? b.txt");
+    assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? b.dat");
 }

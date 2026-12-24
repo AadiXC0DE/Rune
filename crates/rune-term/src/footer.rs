@@ -223,6 +223,10 @@ pub struct FooterState {
     pub agents: usize,
 }
 
+/// The kind of a [`ProviderRetry`] that waits for a limit to reset. It counts no
+/// attempts.
+pub const LIMIT: &str = "limit";
+
 /// The provider attempt shown in the renderer-owned status row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProviderRetry {
@@ -236,20 +240,9 @@ pub struct ProviderRetry {
     pub retry_at: Option<std::time::SystemTime>,
     /// What failed, as the failure kind's wire name, such as `rate_limited`.
     pub kind: &'static str,
-    /// When the endpoint was first found unreachable in this step.
-    pub unreachable_since: Option<std::time::Instant>,
 }
 
 impl FooterState {
-    /// Returns the tokens left in the context window.
-    ///
-    /// An unstated window reports zero left rather than an arbitrary large
-    /// number, so a caller cannot present a budget the provider never promised.
-    #[must_use]
-    pub const fn context_remaining(&self) -> u64 {
-        self.context_limit.saturating_sub(self.context_used)
-    }
-
     /// Returns the share of the context window in use, as a percentage.
     ///
     /// Clamped to `100`, so a reading past the window is a full bar rather than
@@ -494,7 +487,7 @@ fn field_text(
         }),
         StatusField::Unsandboxed => state
             .unsandboxed
-            .then(|| styled(Slot::Warning, 0, "unsandboxed")),
+            .then(|| styled(Slot::Warning, 0, "no sandbox")),
         StatusField::Context => Some(context_field(state, theme, depth)),
         StatusField::Queued => {
             (state.queued > 0).then(|| styled(Slot::Dim, 0, &format!("queued {}", state.queued)))
@@ -539,6 +532,11 @@ fn field_text(
 /// Puts the attempt and pending delay first so they survive width clipping.
 fn retry_field(retry: ProviderRetry, theme: &Theme, depth: ColorDepth) -> String {
     let mut field = paint(theme, Slot::Accent, depth, flag::BOLD);
+    if retry.kind == LIMIT {
+        field.push_str("waiting for the limit");
+        field.push_str(&reset(theme));
+        return field;
+    }
     let _ = write!(
         field,
         "provider retry {}/{}",
@@ -551,58 +549,32 @@ fn retry_field(retry: ProviderRetry, theme: &Theme, depth: ColorDepth) -> String
     field
 }
 
-/// Returns the context usage field of the status line.
+/// Returns the context usage field of the status line: the share of the window
+/// in use. How that is known is for `/context` and `/status` to say.
 ///
 /// An unstated window prints only the amount spent, since a percentage of a
 /// window the provider never stated would be a guess.
 fn context_field(state: &FooterState, theme: &Theme, depth: ColorDepth) -> String {
-    let mut field = String::new();
-    if let Some(source) = state.context_source {
-        let slot = if state.context_is_tight() {
-            Slot::Error
-        } else {
-            Slot::Dim
-        };
-        field.push_str(&paint(theme, slot, depth, 0));
-        let _ = write!(
-            field,
-            "ctx ~{} ({source})",
-            format_tokens(state.context_used)
-        );
-        if state.context_limit > 0 {
-            let _ = write!(
-                field,
-                " ({} left)",
-                format_tokens(state.context_remaining())
-            );
-        }
-    } else if state.context_limit == 0 {
-        field.push_str(&paint(theme, Slot::Dim, depth, 0));
-        if state.context_used == 0 {
-            field.push_str("ctx ?");
-        } else {
-            let _ = write!(
-                field,
-                "ctx ? {} (provider-reported)",
-                format_tokens(state.context_used)
-            );
-        }
+    let slot = if state.context_is_tight() {
+        Slot::Error
+    } else if state.context_limit == 0 || state.context_source.is_some() {
+        Slot::Dim
     } else {
-        let slot = if state.context_is_tight() {
-            Slot::Error
-        } else {
-            Slot::Success
-        };
-        field.push_str(&paint(theme, slot, depth, 0));
-        let _ = write!(
-            field,
-            "ctx {}% (provider-reported) ({} left)",
-            state.context_percent(),
-            format_tokens(state.context_remaining())
-        );
-    }
-    field.push_str(&reset(theme));
-    field
+        Slot::Success
+    };
+    let amount = match (state.context_limit, state.context_used) {
+        (0, 0) => "?".to_owned(),
+        (0, used) => format_tokens(used),
+        (_, used) => match state.context_percent() {
+            0 if used > 0 => "<1%".to_owned(),
+            percent => format!("{percent}%"),
+        },
+    };
+    format!(
+        "{}ctx {amount}{}",
+        paint(theme, slot, depth, 0),
+        reset(theme)
+    )
 }
 
 /// Returns a styled field divider.
@@ -803,7 +775,6 @@ mod tests {
             delay: Some(Duration::from_millis(250)),
             retry_at: None,
             kind: "rate_limited",
-            unreachable_since: None,
         });
         for height in [4, 24] {
             let layout = solve((80, height), 1, false, DEFAULT_MINIMUM_ROWS);
@@ -834,13 +805,13 @@ mod tests {
     #[test]
     fn the_footer_names_an_unsandboxed_session() {
         let mut state = state();
-        assert!(!status_of(&state, 120).contains("unsandboxed"));
+        assert!(!status_of(&state, 120).contains("no sandbox"));
         state.unsandboxed = true;
         let status = status_of(&state, 120);
         let mode = status
             .find(state.permission_mode.label())
             .expect("mode chip");
-        let chip = status.find("unsandboxed").expect("unsandboxed chip");
+        let chip = status.find("no sandbox").expect("sandbox chip");
         assert!(mode < chip, "{status}");
     }
 
@@ -879,8 +850,7 @@ mod tests {
         let status = status_of(&state(), 100);
         assert!(status.contains("claude-sonnet-4"), "{status}");
         assert!(status.contains("auto"), "{status}");
-        assert!(status.contains("12%"), "{status}");
-        assert!(status.contains("175.5k left"), "{status}");
+        assert!(status.contains(" | ctx 12% | "), "{status}");
         assert!(status.contains("/Users/dev/rune"), "{status}");
         assert!(status.contains("9f2c1a7b"), "{status}");
     }
@@ -913,43 +883,26 @@ mod tests {
         let mut over = state();
         over.context_used = 500_000;
         assert_eq!(over.context_percent(), 100);
-        assert_eq!(over.context_remaining(), 0);
         let status = status_of(&over, 100);
         assert!(status.contains("100%"), "{status}");
     }
 
     #[test]
-    fn a_resume_estimate_names_its_source_even_below_one_percent() {
-        let mut resumed = state();
-        resumed.context_used = 1234;
-        for source in ["saved usage", "history bytes"] {
-            resumed.context_source = Some(source);
-            for window in [0, 200_000] {
-                resumed.context_limit = window;
-                let status = status_of(&resumed, 120);
-                assert!(
-                    status.contains(&format!("ctx ~1.2k ({source})")),
-                    "{status}"
-                );
-                assert!(!status.contains("ctx 0%"), "{status}");
-                assert_eq!(status.contains("198.7k left"), window > 0, "{status}");
+    fn a_context_reading_says_how_much_and_not_how_it_is_known() {
+        let mut state = state();
+        for source in [None, Some("request bytes"), Some("saved usage")] {
+            state.context_source = source;
+            for (window, used, shown) in [
+                (200_000, 2_600, "| ctx 1% |"),
+                (200_000, 1_234, "| ctx <1% |"),
+                (200_000, 0, "| ctx 0% |"),
+                (0, 4_200, "| ctx 4.2k |"),
+            ] {
+                (state.context_limit, state.context_used) = (window, used);
+                let status = status_of(&state, 120);
+                assert!(status.contains(shown), "{status}");
             }
         }
-    }
-
-    #[test]
-    fn an_unstated_context_window_shows_only_what_was_spent() {
-        let mut unknown = state();
-        unknown.context_limit = 0;
-        unknown.context_used = 4_200;
-        assert_eq!(unknown.context_percent(), 0);
-        assert_eq!(unknown.context_remaining(), 0);
-        let status = status_of(&unknown, 100);
-        assert!(
-            status.contains("ctx ? 4.2k (provider-reported)"),
-            "{status}"
-        );
-        assert!(!status.contains('%'), "{status}");
     }
 
     #[test]
@@ -961,27 +914,7 @@ mod tests {
         let status = status_of(&unknown, 100);
         assert!(status.contains("ctx ?"), "{status}");
         assert!(!status.contains("ctx ? 0"), "{status}");
-        assert!(!status.contains("provider-reported"), "{status}");
         assert!(!status.contains('%'), "{status}");
-    }
-
-    #[test]
-    fn provider_readings_and_byte_estimates_have_distinct_labels() {
-        let mut state = state();
-        for window in [0, 200_000] {
-            state.context_limit = window;
-            state.context_source = None;
-            let reported = status_of(&state, 160);
-            assert!(reported.contains("(provider-reported)"), "{reported}");
-            assert!(!reported.contains('~'), "{reported}");
-            state.context_source = Some("request bytes");
-            let estimated = status_of(&state, 160);
-            assert!(
-                estimated.contains("ctx ~24.5k (request bytes)"),
-                "{estimated}"
-            );
-            assert!(!estimated.contains("provider-reported"), "{estimated}");
-        }
     }
 
     #[test]
@@ -1147,23 +1080,20 @@ mod tests {
         let state = full();
         assert_eq!(
             status_of(&state, 200),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | effort high | net \
+            "replay-model-01 | auto | ctx 2.7k | queued 2 | effort high | net \
              | main | mcp 1/1 | $0.0123 | 1 running | /Users/dev/rune 9f2c1a7b"
         );
         assert_eq!(
-            status_of(&state, 120),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | effort high | net \
+            status_of(&state, 103),
+            "replay-model-01 | auto | ctx 2.7k | queued 2 | effort high | net \
              | main | mcp 1/1 | $0.0123 | 1 running"
         );
         assert_eq!(
-            status_of(&state, 119),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | effort high | net \
+            status_of(&state, 102),
+            "replay-model-01 | auto | ctx 2.7k | queued 2 | effort high | net \
              | main | mcp 1/1 | $0.0123"
         );
-        assert_eq!(
-            status_of(&state, 60),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes)"
-        );
+        assert_eq!(status_of(&state, 43), "replay-model-01 | auto | ctx 2.7k");
         assert_eq!(status_of(&state, 32), "replay-model-01 | auto");
         assert_eq!(status_of(&state, 16), "replay-model-01");
         assert_eq!(status_of(&state, 9), "replay-mo");
@@ -1174,7 +1104,6 @@ mod tests {
             delay: None,
             retry_at: None,
             kind: "unavailable",
-            unreachable_since: None,
         });
         assert_eq!(
             status_of(&retried, 40),
@@ -1191,17 +1120,17 @@ mod tests {
         state.agents = 3;
         assert_eq!(
             status_of(&state, 200),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | 3 agents | effort high | net | main | mcp 1/1 | $0.0123 | 1 running | /Users/dev/rune 9f2c1a7b"
+            "replay-model-01 | auto | ctx 2.7k | queued 2 | 3 agents | effort high | net | main | mcp 1/1 | $0.0123 | 1 running | /Users/dev/rune 9f2c1a7b"
         );
         // Lower fields go first; the chip outlasts the effort and everything
         // after it.
         assert_eq!(
-            status_of(&state, 72),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2 | 3 agents"
+            status_of(&state, 55),
+            "replay-model-01 | auto | ctx 2.7k | queued 2 | 3 agents"
         );
         assert_eq!(
-            status_of(&state, 71),
-            "replay-model-01 | auto | ctx ~2.7k (request bytes) | queued 2"
+            status_of(&state, 54),
+            "replay-model-01 | auto | ctx 2.7k | queued 2"
         );
         state.fields = Some(vec![StatusField::Model, StatusField::Session]);
         assert!(!status_of(&state, 200).contains("agents"));
@@ -1218,12 +1147,9 @@ mod tests {
             StatusField::Branch,
             StatusField::Model,
         ]);
-        assert_eq!(
-            status_of(&state, 120),
-            "ctx ~2.7k (request bytes) | main | replay-model-01"
-        );
-        assert_eq!(status_of(&state, 34), "ctx ~2.7k (request bytes) | main");
-        assert_eq!(status_of(&state, 30), "ctx ~2.7k (request bytes)");
+        assert_eq!(status_of(&state, 120), "ctx 2.7k | main | replay-model-01");
+        assert_eq!(status_of(&state, 17), "ctx 2.7k | main");
+        assert_eq!(status_of(&state, 13), "ctx 2.7k");
         state.fields = Some(Vec::new());
         assert_eq!(status_of(&state, 120), "");
         let names: Vec<&str> = StatusField::ALL.iter().map(|field| field.name()).collect();

@@ -8,6 +8,7 @@ VERSION_CMD = ["--version"]
 HELP_FLAGS = []
 DIALECTS = ["anthropic"]
 VERIFIED = True
+WALL = "never"
 
 
 def prepare(ctx):

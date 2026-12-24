@@ -128,6 +128,9 @@ pub struct FetchResponse {
     /// The `retry-after-ms` header as sent, a delay in milliseconds that some
     /// endpoints send alongside `Retry-After` with a finer resolution.
     pub retry_after_ms: Option<String>,
+    /// The `Date` header as sent. A moment the endpoint names is one of its own
+    /// clock, and the one here may be wrong.
+    pub date: Option<String>,
     /// The `x-should-retry` header as sent, the endpoint's own verdict on
     /// whether repeating the request can succeed.
     pub should_retry: Option<String>,
@@ -145,6 +148,7 @@ impl fmt::Debug for FetchResponse {
             .field("content_type", &self.content_type)
             .field("retry_after", &self.retry_after)
             .field("retry_after_ms", &self.retry_after_ms)
+            .field("date", &self.date)
             .field("should_retry", &self.should_retry)
             .field("location", &self.location)
             .finish_non_exhaustive()

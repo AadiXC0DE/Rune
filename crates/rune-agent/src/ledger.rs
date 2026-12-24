@@ -297,8 +297,11 @@ impl Ledger {
             self.changed[..kept.changed]
                 .iter()
                 .map(|entry| {
-                    // How many lines a command changed is not known.
-                    if entry.how == ChangeKind::Command {
+                    // How many lines a command changed is not known, nor what
+                    // an earlier process did.
+                    if entry.how == ChangeKind::Command
+                        || entry.added.saturating_add(entry.removed) == 0
+                    {
                         return format!("- {} ({})", entry.path, entry.how.label());
                     }
                     format!(

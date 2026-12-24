@@ -1,0 +1,186 @@
+//! Leaving a session and coming back to it: which one is opened, and that it
+//! looks as it did.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use rune_testkit::scripted::Turn;
+use support::terminal::Place;
+
+const EDIT: &str = r#"{"path":"app.py","old_string":"return a - b","new_string":"return a + b"}"#;
+
+/// The rows of a screen from the first that holds `from` to the last that holds
+/// `to`, without what depends on how long something took.
+fn rows(screen: &str, from: &str, to: &str) -> Vec<String> {
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let first = lines.iter().position(|row| row.contains(from));
+    let last = lines.iter().rposition(|row| row.contains(to));
+    let (Some(first), Some(last)) = (first, last) else {
+        panic!("no {from:?} to {to:?} in:\n{screen}");
+    };
+    lines[first..=last]
+        .iter()
+        // The line that closes a turn says what it cost and how long it took, and
+        // what cannot be undone is said once for each start.
+        .filter(|row| {
+            !row.contains(" out \u{b7} ")
+                && !row.contains("verified: ")
+                && !row.contains("(no git repository)")
+        })
+        .map(|row| {
+            row.split(" \u{b7} ")
+                .filter(|part| !part.ends_with("ms") && !part.ends_with('s'))
+                // A time at the end moves what stands before it.
+                .flat_map(str::split_whitespace)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+#[test]
+fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
+    let place = Place::new(vec![
+        Turn::call("r1", "read_file", r#"{"path":"app.py"}"#),
+        Turn::call("e1", "edit_file", EDIT),
+        Turn::text("The sign was wrong."),
+        // The answer to the note that nothing checked the change.
+        Turn::text("There is nothing to run here."),
+        Turn::call(
+            "w1",
+            "write_file",
+            r#"{"path":"new.py","content":"first = 1\nsecond = 2\n"}"#,
+        ),
+        Turn::call("f1", "read_file", r#"{"path":"missing.py"}"#),
+        Turn::text("Written."),
+        Turn::text("Nothing to run for that either."),
+    ]);
+    std::fs::write(
+        place.project().join("app.py"),
+        "def add(a, b):\n    return a - b\n",
+    )
+    .expect("file");
+    let arguments = ["--permission-mode", "full-access"];
+    let mut evening = place.start(&arguments, 100, 60);
+    evening.see("session ");
+    evening.submit("fix the sum");
+    evening.see("There is nothing to run here.");
+    evening.until("the turn to end", |screen| {
+        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+    });
+    evening.submit("now a new file");
+    let screen = evening.see("Nothing to run for that either.");
+    let seen = rows(&screen, "fix the sum", "Nothing to run for that either.");
+    for part in [
+        "- ",
+        "return a - b",
+        "return a + b",
+        "[files changed with no check since; asked for one before finishing]",
+        "+ first = 1",
+        "read_file missing.py",
+    ] {
+        assert!(
+            seen.iter().any(|row| row.contains(part)),
+            "no {part:?} in {seen:#?}"
+        );
+    }
+    evening.until("the turn to end", |screen| {
+        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+    });
+    evening.submit("/quit");
+    evening.see("saved; rune -c goes on here");
+    assert_eq!(evening.ended(), Some(0));
+
+    // Somebody looks in and leaves again without a word.
+    let mut look = place.start(&arguments, 100, 60);
+    look.see("session ");
+    look.submit("/quit");
+    assert_eq!(look.ended(), Some(0));
+    let screen = look.screen();
+    assert!(!screen.contains("saved;"), "{screen}");
+
+    let mut morning = place.start(&["-c", "--permission-mode", "full-access"], 100, 60);
+    let screen = morning.see("Nothing to run for that either.");
+    assert_eq!(
+        rows(&screen, "fix the sum", "Nothing to run for that either."),
+        seen
+    );
+    for never in ["harness_check", "old_string", "\"path\""] {
+        assert!(!screen.contains(never), "{never} in:\n{screen}");
+    }
+    // Undo reaches the turns of the evening.
+    morning.submit("/undo");
+    morning.see("restored");
+    assert!(!place.project().join("new.py").exists());
+}
+
+#[test]
+fn going_on_where_nothing_was_begun_says_so_and_begins() {
+    let place = Place::new(vec![Turn::text("Hello."), Turn::text("Hello again.")]);
+    let elsewhere = place.root.path().join("other");
+    std::fs::create_dir(&elsewhere).expect("folder");
+    let output = place.run(&["ask", "hi"], "");
+    assert!(output.status.success(), "{output:?}");
+
+    let mut session = place.start_in(&elsewhere, &["-c"], 100, 40);
+    session.see("no session in this folder yet; this is a new one");
+    session.submit("hi");
+    session.see("Hello again.");
+}
+
+#[test]
+fn a_session_nobody_said_anything_in_is_in_no_list() {
+    let place = Place::new(vec![Turn::text("Hello.")]);
+    let looked = |arguments: &[&str], input: &str| {
+        let output = place.run(arguments, input);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("utf8")
+    };
+    looked(&["--accessible"], "/quit\n");
+    assert_eq!(looked(&["sessions"], "").trim(), "no sessions stored");
+    let said = looked(&["--accessible"], "hi there\n/quit\n");
+    assert!(
+        said.contains("Notice: saved; rune -c goes on here"),
+        "{said}"
+    );
+    looked(&["--accessible"], "/quit\n");
+
+    let list = looked(&["sessions"], "");
+    assert_eq!(list.trim().lines().count(), 1, "{list}");
+    assert!(list.contains("hi there"), "{list}");
+    let list = looked(&["--accessible"], "/resume\n/quit\n");
+    assert!(!list.contains("untitled"), "{list}");
+    let last = looked(&["session", "last", "--json"], "");
+    assert!(last.contains("hi there"), "{last}");
+
+    // They are still there for who removes them.
+    let removed = looked(&["sessions", "prune", "--older-than", "0", "--dry-run"], "");
+    assert!(removed.lines().count() >= 4, "{removed}");
+}
+
+#[test]
+fn a_command_typed_before_a_message_is_shown_as_it_was() {
+    let place = Place::new(vec![Turn::text("I saw it.")]);
+    let mut first = place.start(&["--permission-mode", "full-access"], 100, 50);
+    first.see("session ");
+    first.submit("! echo SEEN-BY-BOTH");
+    first.until("the command to end", |screen| {
+        screen.contains("exit 0") && screen.contains("/ commands")
+    });
+    first.submit("what did it print?");
+    let screen = first.see("I saw it.");
+    let seen = rows(&screen, "! echo", "I saw it.");
+    first.until("the turn to end", |screen| {
+        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+    });
+    first.submit("/quit");
+    first.see("saved; rune -c goes on here");
+    first.ended();
+
+    let mut again = place.start(&["-c"], 100, 50);
+    let screen = again.see("I saw it.");
+    assert_eq!(rows(&screen, "! echo", "I saw it."), seen);
+    assert!(!screen.contains("The user ran a command"), "{screen}");
+}

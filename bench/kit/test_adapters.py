@@ -26,6 +26,7 @@ def ctx(**extra):
         "bin": "/usr/bin/tool", "cmd": ["/usr/bin/tool"], "home": "/tmp/home",
         "workspace": "/tmp/ws", "task_dir": "/tmp/task", "proxy_url": PROXY, "model": MODEL,
         "key": KEY, "prompt": "fix the bug", "timeout_s": 5,
+        "effort": None, "served": {"chat"},
     }
     base.update(extra)
     return base
@@ -147,6 +148,24 @@ class AdapterCase(unittest.TestCase):
             "OPENAI_BASE_PATH": "v1/chat/completions", "OPENAI_API_KEY": KEY,
             "GOOSE_MODE": "auto", "GOOSE_DISABLE_KEYRING": "1",
         })
+
+    def test_an_effort_is_set_where_an_adapter_says_that_it_can(self):
+        for name in RIVALS + ["rune"]:
+            module = load(name)
+            text = json.dumps(module.prepare(ctx(effort="medium")))
+            self.assertEqual("medium" in text, getattr(module, "SETS_EFFORT", False), name)
+            self.assertNotEqual(module.prepare(ctx()), None)
+
+    def test_rune_reaches_a_claude_model_over_anthropics_own_api(self):
+        rune = load("rune")
+        def route(model, *served):
+            env = rune.prepare(ctx(model=model, served=set(served)))["env"]
+            return env["RUNE_PROVIDER"], env["RUNE_BASE_URL"]
+        own, chat = ("anthropic", PROXY + "/anthropic"), ("chat_completions", PROXY + "/v1")
+        self.assertEqual(route("claude-haiku-5-5", "chat", "anthropic"), own)
+        self.assertEqual(route("claude-haiku-5-5", "chat"), chat)
+        self.assertEqual(route("deepseek-flash", "chat", "anthropic"), chat)
+        self.assertEqual(route("other", "anthropic"), own)
 
     def test_prepare_writes_nothing_to_disk_itself(self):
         import tempfile

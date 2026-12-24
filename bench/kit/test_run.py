@@ -17,21 +17,26 @@ import run  # noqa: E402
 
 RUN = str(HERE / "run.py")
 TASKS = HERE / "testdata" / "tasks"
+FAKE_PRICES = str(HERE / "testdata" / "fake-prices.json")
 CANARY_TASKS = HERE / "testdata" / "canary-tasks"
 CANARY = "rune-canary-5e1f0a9c3b7d2468"
 ADAPTERS = HERE / "testdata" / "adapters"
 KEYS = [
-    "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "harness", "harness_version", "model", "effort", "task", "split", "tier", "language", "group", "trial",
+    "block", "place", "seq", "walled",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit", "verify_exit",
-    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
-    "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
+    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
+    "output_tokens", "reasoning_tokens", "first_cached_tokens", "cost_usd", "cost_cold_usd",
+    "efforts", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
 ]
 
 
 @unittest.skipIf(os.name == "nt", "the runner needs Linux or macOS")
-class RunnerCase(unittest.TestCase):
+class KitCase(unittest.TestCase):
+    """Runs of the kit against the fake API."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
@@ -40,6 +45,7 @@ class RunnerCase(unittest.TestCase):
 
     def tearDown(self):
         self.fake.shutdown()
+        self.fake.server_close()
         self.tmp.cleanup()
 
     def validate(self, tasks):
@@ -54,7 +60,8 @@ class RunnerCase(unittest.TestCase):
         env.update(env_extra or {})
         proc = subprocess.run(
             [sys.executable, RUN, "--tasks", str(tasks), "--harnesses", harnesses, "--model", "fake",
-             "--upstream", self.url, "--key-env", "KIT_KEY", "--out", str(out),
+             "--upstream", self.url, "--key-env", "KIT_KEY", "--out", str(out), "--prices", FAKE_PRICES,
+             "--gap-s", "0",
              "--adapter-path", str(ADAPTERS)] + list(extra),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env,
         )
@@ -64,6 +71,8 @@ class RunnerCase(unittest.TestCase):
             rows = [json.loads(line) for line in results.read_text().splitlines()]
         return proc, rows, out
 
+
+class RunnerCase(KitCase):
     def test_validate_accepts_both_fixture_tasks(self):
         proc = self.validate(TASKS)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -173,11 +182,16 @@ class RunnerCase(unittest.TestCase):
             self.assertEqual(row["status"], "pass" if row["harness"] == "oracle" else "fail")
             self.assertFalse(row["tampered"])
             self.assertEqual(row["verify_exit"], 0 if row["harness"] == "oracle" else 1)
-        self.assertEqual([r["harness"] for r in rows], ["oracle", "noop", "oracle", "noop"])
+        run_json = json.loads((out / "run.json").read_text())
+        drawn = [name for _trial, _task, names in run_json["blocks"] for name in names]
+        self.assertEqual([r["harness"] for r in rows], drawn)
+        self.assertEqual([(r["block"], r["place"], r["seq"]) for r in rows],
+                         [(1, 1, 1), (1, 2, 2), (2, 1, 3), (2, 2, 4)])
+        self.assertEqual({names[0] for _trial, _task, names in run_json["blocks"]}, {"oracle", "noop"})
+        self.assertEqual(run_json["order_seed"], run.ORDER_SEED)
         oracle = [r for r in rows if r["harness"] == "oracle"][0]
         self.assertEqual(oracle["files_changed"], 1)
         self.assertEqual((oracle["lines_added"], oracle["lines_removed"]), (1, 1))
-        run_json = json.loads((out / "run.json").read_text())
         self.assertEqual(run_json["tasks"], 2)
         for name in ("stdout.txt", "stderr.txt", "verify.txt", "requests.jsonl", "diff.patch"):
             self.assertTrue((out / "logs" / "oracle" / "hidden-check-t1" / name).exists(), name)
@@ -298,7 +312,7 @@ class RunnerCase(unittest.TestCase):
         ctx = {
             "bin": "/opt/rune", "home": "/tmp/h", "workspace": "/tmp/w", "task_dir": "/t",
             "proxy_url": "http://127.0.0.1:9", "model": "m1", "key": "k", "prompt": "fix it",
-            "timeout_s": 5,
+            "timeout_s": 5, "effort": None, "served": {"chat"},
         }
         launch = adapter.prepare(ctx)
         self.assertEqual(launch["argv"], [
@@ -311,6 +325,7 @@ class RunnerCase(unittest.TestCase):
             "RUNE_API_KEY_ENV": "BENCH_KEY", "BENCH_KEY": "k",
         })
         self.assertTrue(launch["env"]["RUNE_BASE_URL"].endswith("/v1"))
+        self.assertEqual(adapter.prepare(dict(ctx, effort="low"))["env"]["RUNE_EFFORT"], "low")
 
     def test_check_reports_missing_binaries_and_missing_flags(self):
         proc = subprocess.run(
@@ -364,6 +379,17 @@ class RunnerCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(rows), 8)
 
+    def test_the_effort_is_refused_for_an_adapter_that_cannot_set_it(self):
+        proc, rows, _ = self.do_run("noflag", extra=["--effort", "medium"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("the adapter for noflag cannot set the effort", proc.stderr)
+        self.assertEqual(rows, [])
+
+    def test_a_round_needs_a_key_before_it_starts(self):
+        proc, rows, _ = self.do_run("oracle", env_extra={"KIT_KEY": ""})
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("the variable KIT_KEY holds no key", proc.stderr)
+
     def test_resume_skips_recorded_runs(self):
         proc, rows, out = self.do_run("oracle", extra=["--trials", "2"])
         self.assertEqual(len(rows), 4, proc.stderr)
@@ -375,7 +401,19 @@ class RunnerCase(unittest.TestCase):
         self.assertIn("resume: 3 runs already recorded", proc.stdout)
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[-1]["trial"], 2)
-        self.assertEqual(len(proc.stdout.strip().splitlines()), 2)
+        self.assertEqual(len([l for l in proc.stdout.splitlines() if l.startswith("oracle ")]), 1)
+
+    def test_a_round_does_not_mix_with_one_already_in_the_folder(self):
+        _, rows, _ = self.do_run("oracle", extra=["--only", "value-file"])
+        self.assertEqual(len(rows), 1)
+        proc, rows, _ = self.do_run("oracle", extra=["--only", "value-file"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("holds a round already", proc.stderr)
+        self.assertEqual(len(rows), 1)
+        proc, rows, _ = self.do_run("oracle", extra=["--only", "value-file", "--resume", "--dry-run"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("do not go into the same folder", proc.stderr)
+        self.assertEqual(len(rows), 1)
 
     def test_resume_with_another_model_is_refused(self):
         self.do_run("oracle", extra=["--only", "value-file"])
@@ -388,6 +426,51 @@ class RunnerCase(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--resume needs the same model as the recorded run (fake)", proc.stderr)
+        proc, _, _ = self.do_run("oracle", extra=["--resume", "--order-seed", "5"])
+        self.assertIn("--resume needs the same order seed as the recorded run", proc.stderr)
+
+    def test_a_run_whose_usage_is_missing_is_invalid_not_free(self):
+        proc, rows, out = self.do_run("ping", extra=["--only", "value-file"],
+                                      env_extra={"KIT_HEADERS": '{"x-fake-cut": "1"}'})
+        self.assertEqual([r["status"] for r in rows], ["invalid", "invalid"], proc.stderr)
+        self.assertIsNone(rows[0]["cost_usd"])
+        self.assertIn("a request has no price: the reply had no usage", rows[0]["error"])
+        # Both tries keep their own log, so neither is counted twice nor lost for the bill.
+        logs = sorted(p.name for p in (out / "logs" / "ping").iterdir())
+        self.assertEqual(logs, ["value-file-t1", "value-file-t1.try1"])
+        self.assertEqual([r["requests"] for r in rows], [1, 1])
+
+    def test_a_run_the_provider_broke_off_is_invalid(self):
+        for status, words in (("529", "the provider failed"), ("401", "refused the key")):
+            _, rows, out = self.do_run("ping", extra=["--only", "value-file", "--rerun-invalid", "0"],
+                                       env_extra={"KIT_HEADERS": '{"x-fake-status": "%s"}' % status})
+            self.assertEqual(rows[-1]["status"], "invalid")
+            self.assertIn(words, rows[-1]["error"])
+            self.assertEqual(rows[-1]["cost_usd"], 0)
+            shutil.rmtree(str(out))
+
+    def test_a_model_without_a_price_stops_before_the_first_run(self):
+        proc, rows, _ = self.do_run("oracle", extra=["--model", "nameless"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("there is no price for nameless", proc.stderr)
+        self.assertEqual(rows, [])
+
+    def test_the_bill_check_counts_every_try_and_names_a_difference(self):
+        _, rows, out = self.do_run("ping", extra=["--trials", "2"])
+        self.assertEqual(len(rows), 4)
+        def check(*args):
+            return subprocess.run([sys.executable, str(HERE / "bill.py"), str(out)] + list(args),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        # The fake says 100 in, 40 of them cached, and 7 out, for each of four requests.
+        good = check("--input", "240", "--cache-read", "160", "--output", "28", "--cache-write", "0")
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertTrue(json.loads((out / "bill.json").read_text())["ok"])
+        off = check("--input", "250")
+        self.assertEqual(off.returncode, 1)
+        self.assertIn("do not use these results", off.stdout)
+        cost = sum(r["cost_usd"] for r in rows)
+        self.assertEqual(check("--billed", str(cost * 1.01)).returncode, 0)
+        self.assertEqual(check("--billed", str(cost * 1.05)).returncode, 1)
 
     def test_spend_cap_stops_new_runs(self):
         out = self.dir / "out"
@@ -404,6 +487,36 @@ class RunnerCase(unittest.TestCase):
         self.assertIn("spend cap reached:", proc.stdout)
         self.assertIn("no new runs start", proc.stdout)
 
+    def test_control_runs_the_first_harness_twice(self):
+        proc, rows, out = self.do_run("oracle,noop", extra=["--control", "--trials", "2"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual({r["harness"] for r in rows}, {"oracle", "noop", "oracle.rerun"})
+        self.assertEqual(len(rows), 12)
+        leads = [names[0] for _t, _n, names in json.loads((out / "run.json").read_text())["blocks"]]
+        self.assertEqual(sorted(leads.count(n) for n in ("oracle", "noop", "oracle.rerun")), [1, 1, 2])
+
+    def test_a_limit_for_each_run_fails_it_like_a_limit_on_time(self):
+        proc, rows, _ = self.do_run("ping", extra=["--only", "value-file", "--max-run-cost", "0"])
+        self.assertEqual((rows[0]["status"], rows[0]["error"]), ("fail", "reached the limit of $0.00 a run"))
+        proc, _, _ = self.do_run("ping", extra=["--jobs", "2", "--max-cost", "1"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("needs --max-run-cost", proc.stderr)
+
+    def test_money_that_ends_inside_a_block_ends_the_round_and_is_said(self):
+        # One request costs 107 millionths and more: the first run spends the cap, the second
+        # starts in the same block and finds nothing left.
+        proc, rows, _ = self.do_run("ping", extra=["--control", "--trials", "3", "--max-cost", "0.00001"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([r["status"] for r in rows], ["fail", "invalid"], rows)
+        self.assertIn("reached in the middle of a block", proc.stdout)
+
+    def test_a_round_stops_when_an_arm_cannot_be_measured(self):
+        proc, rows, _ = self.do_run("ping", extra=["--trials", "5"],
+                                    env_extra={"KIT_HEADERS": '{"x-fake-status": "401"}'})
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(len(rows), run.SPOILED_LIMIT)
+        self.assertIn("could not be measured: ping: the provider refused the key", proc.stderr)
+
     def test_jobs_never_overlap_harnesses_on_one_task(self):
         events = self.dir / "events.txt"
         proc, rows, _ = self.do_run(
@@ -418,8 +531,10 @@ class RunnerCase(unittest.TestCase):
         for task in ("value-file", "hidden-check"):
             a, b = spans[("events_a", task)], spans[("events_b", task)]
             self.assertTrue(a["end"] <= b["start"] or b["end"] <= a["start"], task)
-        first, second = spans[("events_a", "value-file")], spans[("events_a", "hidden-check")]
-        self.assertLess(max(first["start"], second["start"]), min(first["end"], second["end"]))
+        # The tasks themselves went on at the same time, whichever harness led in each.
+        whole = [[f(spans[(h, task)][kind] for h in ("events_a", "events_b"))
+                  for f, kind in ((min, "start"), (max, "end"))] for task in ("value-file", "hidden-check")]
+        self.assertLess(max(start for start, _ in whole), min(end for _, end in whole))
 
 
 class Groups(unittest.TestCase):

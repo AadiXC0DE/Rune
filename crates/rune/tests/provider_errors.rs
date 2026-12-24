@@ -1,0 +1,206 @@
+//! What a run and a session say when the provider cannot be reached or refuses
+//! the key, and what a session does with a key or a command it cannot use.
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod support;
+use support::CommandExt as _;
+
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
+
+use rune_testkit::scripted::{ScriptedProvider, Turn};
+
+/// Runs the binary with `config` and `input` in folders of its own.
+fn run(config: &str, args: &[&str], environment: &[(&str, &str)], input: &str) -> Output {
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path();
+    std::fs::write(root.join("config.toml"), config).expect("config");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .isolated_env()
+        .env("HOME", root)
+        .env("RUNE_HOME", root.join("state"))
+        .env("RUNE_CONFIG", root.join("config.toml"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_DATA_HOME", root.join("data"))
+        .envs(environment.iter().copied())
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rune");
+    let _ = child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes());
+    child.wait_with_output().expect("output")
+}
+
+fn shown(output: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// A proxy nothing listens at, so no connection is made and no name is looked up.
+fn closed_proxy() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    format!("http://{}", listener.local_addr().expect("address"))
+}
+
+const FAR_AWAY: &str = "provider = \"groq\"\nbase_url = \"https://api.example.invalid/v1\"\n\
+                        model_catalog = false\n[models]\ngroq = \"m\"\n\
+                        [limits]\nprovider_max_attempts = 2\n";
+
+#[test]
+fn a_host_that_cannot_be_reached_is_named_from_the_first_retry_on() {
+    let proxy = closed_proxy();
+    let environment = [
+        ("GROQ_API_KEY", "fixture-key"),
+        ("HTTPS_PROXY", proxy.as_str()),
+        ("https_proxy", proxy.as_str()),
+    ];
+    let output = run(FAR_AWAY, &["ask", "hello"], &environment, "");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        said.starts_with("rune: cannot reach api.example.invalid; retrying in "),
+        "{said}"
+    );
+    assert!(
+        !said.contains("io: ") && !said.contains("os error"),
+        "{said}"
+    );
+    let last = said
+        .rfind("cannot reach api.example.invalid")
+        .expect("last");
+    assert!(said[last..].contains("check the network"), "{said}");
+
+    // What the platform said is there for whoever needs it.
+    let output = run(FAR_AWAY, &["ask", "hello", "--json"], &environment, "");
+    let result: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+    assert!(result.to_string().contains("io: "), "{result}");
+
+    let output = run(FAR_AWAY, &["--accessible"], &environment, "hello\n/quit\n");
+    let said = shown(&output);
+    assert!(
+        said.contains("Error: cannot reach api.example.invalid"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("io: ") && !said.contains("os error"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_local_server_that_is_off_is_named_without_error_numbers() {
+    let address = closed_proxy();
+    let config = format!(
+        "provider = \"lmstudio\"\nanonymous = true\nbase_url = \"{address}/v1\"\n[models]\nlmstudio = \"m\"\n"
+    );
+    let output = run(&config, &["ask", "hello"], &[], "");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    let place = address.trim_start_matches("http://");
+    assert!(
+        said.contains(&format!("nothing is listening at {place}")),
+        "{said}"
+    );
+    assert!(said.contains("start the local model server"), "{said}");
+    assert!(
+        !said.contains("io: ") && !said.contains("os error"),
+        "{said}"
+    );
+}
+
+/// Everything named under a failed turn has to work where it is read.
+#[test]
+fn errors_inside_a_session_name_what_works_in_one() {
+    for (status, body, wanted) in [
+        (
+            401,
+            r#"{"error":{"message":"Incorrect API key provided."}}"#,
+            "/connect groq takes another one",
+        ),
+        (
+            404,
+            r#"{"error":{"message":"The model `m` does not exist"}}"#,
+            "/model picks another",
+        ),
+        (
+            402,
+            r#"{"error":{"message":"Insufficient Balance"}}"#,
+            "/connect adds a provider",
+        ),
+    ] {
+        let provider = ScriptedProvider::start(vec![Turn::http_error(status, body)]);
+        let config = format!(
+            "provider = \"groq\"\nbase_url = \"{}\"\nmodel_catalog = false\n[models]\ngroq = \"m\"\n",
+            provider.base_url()
+        );
+        let output = run(
+            &config,
+            &["--accessible"],
+            &[("GROQ_API_KEY", "fixture-key")],
+            "hello\n/quit\n",
+        );
+        let said = shown(&output);
+        assert!(said.contains(wanted), "{status}: {said}");
+        assert!(
+            !said.contains("`rune ") && !said.contains("--model"),
+            "{status}: {said}"
+        );
+    }
+}
+
+/// The command a run names after a refusal is one that asks for another key.
+#[test]
+fn a_run_names_the_connection_whose_key_was_refused() {
+    let refusal = r#"{"error":{"message":"Incorrect API key provided."}}"#;
+    let provider = ScriptedProvider::start(vec![Turn::http_error(401, refusal)]);
+    let config = format!(
+        "provider = \"my-gateway\"
+base_url = \"{}\"
+api_key_env = \"GATEWAY_KEY\"
+         [models]
+my-gateway = \"m\"
+",
+        provider.base_url()
+    );
+    let output = run(
+        &config,
+        &["ask", "hello"],
+        &[("GATEWAY_KEY", "fixture-key")],
+        "",
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = shown(&output);
+    assert!(
+        said.contains("run `rune connect my-gateway` in a terminal and give another one"),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_unknown_command_names_the_one_that_was_meant() {
+    let output = run(
+        FAR_AWAY,
+        &["--accessible"],
+        &[("GROQ_API_KEY", "fixture-key")],
+        "/undoo\n/clear\n/usage\n/quit\n",
+    );
+    let said = shown(&output);
+    for wanted in [
+        "unknown command `/undoo`; did you mean /undo?",
+        "there is no `/clear` here; /new starts a fresh conversation",
+        "there is no `/usage` here; /cost shows what this session has spent",
+    ] {
+        assert!(said.contains(wanted), "{wanted}: {said}");
+    }
+}

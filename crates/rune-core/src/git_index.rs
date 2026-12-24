@@ -30,18 +30,7 @@ impl Repository {
             let text = std::fs::read_to_string(&git).ok()?;
             root.join(text.strip_prefix("gitdir:")?.trim())
         };
-        let mut common = directory.clone();
-        if let Ok(text) = std::fs::read_to_string(directory.join("commondir")) {
-            // Step by step: Windows does not follow `..` in a resolved path.
-            for part in Utf8Path::new(text.trim()).components() {
-                match part {
-                    Utf8Component::ParentDir => {
-                        common.pop();
-                    }
-                    other => common.push(other.as_str()),
-                }
-            }
-        }
+        let common = common_directory(&directory);
         let below = workspace.strip_prefix(root).ok()?.as_str();
         Some(Self {
             prefix: if below.is_empty() {
@@ -54,6 +43,32 @@ impl Repository {
             common,
         })
     }
+}
+
+/// The directory all work trees of a repository share, given the git directory
+/// of one.
+#[must_use]
+pub fn common_directory(directory: &Utf8Path) -> Utf8PathBuf {
+    std::fs::read_to_string(directory.join("commondir")).map_or_else(
+        |_| directory.to_owned(),
+        |text| step_by_step(directory, text.trim()),
+    )
+}
+
+/// A path as git writes it in its files, from a directory. Windows does not
+/// follow `..` in a resolved path, so each step is taken here.
+#[must_use]
+pub fn step_by_step(from: &Utf8Path, path: &str) -> Utf8PathBuf {
+    let mut reached = from.to_owned();
+    for part in Utf8Path::new(path).components() {
+        match part {
+            Utf8Component::ParentDir => {
+                reached.pop();
+            }
+            other => reached.push(other.as_str()),
+        }
+    }
+    reached
 }
 
 /// Mode of an entry that is another repository's commit.

@@ -21,6 +21,9 @@ import time
 scenario = sys.argv[2]
 QUESTION = "what does this do?"
 GOOD_KEY = "fixture-key"
+# Of the shape of a real key, built here so that none stands in this file.
+ANTHROPIC_SHAPED = "sk-ant-api03-" + "k3Vx9Qm2Tz7Lp4Wb8Rn5" * 3
+UNKNOWN_SHAPED = "sk-" + "k3Vx9Qm2Tz7Lp4Wb8Rn5" * 2
 errors = []
 captures = []
 
@@ -69,7 +72,7 @@ class Server:
                 outer.listings.append(self.headers.get("Authorization"))
                 if outer.release is not None:
                     outer.release.wait(20)
-                refused = scenario == "refused" and "wrong" in self.headers["Authorization"]
+                refused = "wrong" in self.headers.get("Authorization", "")
                 status = 401 if refused else outer.status
                 body = json.dumps({"data": outer.models} if status == 200 else {}).encode()
                 try:
@@ -84,6 +87,11 @@ class Server:
             def do_POST(self):
                 try:
                     request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if "wrong" in self.headers.get("Authorization", ""):
+                        self.send_response(401)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     outer.requests.append(request)
                     outer.keys.append(self.headers.get("Authorization"))
                     last = request["messages"][-1]
@@ -271,7 +279,12 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         )
         assert result.returncode == 0, result.stderr
 
-    def connect_with_card(url, key=GOOD_KEY):
+    def holding(text):
+        """The files that hold a text."""
+        return [path.name for path in root.rglob("*")
+                if path.is_file() and text.encode() in path.read_bytes()]
+
+    def connect_with_card(url, key=GOOD_KEY, stranger=None):
         """Walks the card to a service of one's own and connects it."""
         terminal.walk("more")
         terminal.enter()
@@ -281,6 +294,12 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         terminal.expect("address of the service")
         terminal.type(url)
         terminal.enter()
+        if stranger is not None:
+            terminal.expect(f"send the key in OPENAI_API_KEY to {url.split('/')[2]}?")
+            assert alpha.listings == [], alpha.listings
+            terminal.send(stranger)
+            if stranger == "y":
+                return
         terminal.expect("paste your API key for chat_completions")
         terminal.send(key)
         terminal.expect(f"(hidden, {len(key)} characters)")
@@ -381,6 +400,111 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("connected chat_completions")
             assert "wrong-key-1" not in credentials.read_text()
             terminal.quit()
+        elif scenario == "refused-command":
+            start("connect", "chat_completions", "--url", alpha.url)
+            terminal.expect("API key: ")
+            terminal.send("wrong-key-1\r")
+            terminal.expect("chat_completions refused the key", "Paste another key")
+            assert not credentials.exists(), "a refused key was saved"
+            terminal.send(GOOD_KEY + "\r")
+            # The key is not taken for the id of a model.
+            terminal.expect("Choose a model", "model: ")
+            terminal.send("1\n")
+            terminal.expect("connected chat_completions", "model     alpha-1")
+            assert drain_wait(terminal.child, terminal.master, 20, terminal.seen) == 0
+            assert GOOD_KEY not in config_file.read_text() + terminal.text()
+            assert holding("wrong-key-1") == []
+        elif scenario == "variable":
+            config_file.write_text(
+                "auto_upgrade = false\nmodel_catalog = false\nprovider = \"groq\"\n"
+                f"base_url = \"{alpha.url}\"\n[models]\ngroq = \"alpha-1\"\n")
+            start(GROQ_API_KEY="wrong-key-1")
+            terminal.expect("/ commands")
+            terminal.type("hello there")
+            terminal.enter()
+            terminal.expect("groq refused the key; /connect groq takes another one")
+            terminal.type("/connect groq")
+            terminal.enter()
+            terminal.expect("groq refused the key in GROQ_API_KEY",
+                            "paste another API key for groq, to use instead of GROQ_API_KEY")
+            terminal.send(GOOD_KEY)
+            terminal.expect(f"(hidden, {len(GOOD_KEY)} characters)")
+            terminal.enter()
+            terminal.expect("retry the failed message now?")
+            terminal.send("y")
+            terminal.expect("groq uses this key from now on, not GROQ_API_KEY", "ANSWER-ALPHA")
+            terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
+            terminal.quit()
+            # The variable is still set, and is not used again.
+            asked = subprocess.run(
+                [sys.argv[1], "ask", "hello"], cwd=workspace, capture_output=True, text=True,
+                env={**base, "GROQ_API_KEY": "wrong-key-1"}, stdin=subprocess.DEVNULL)
+            assert asked.returncode == 0, asked.stderr
+            assert alpha.keys == [f"Bearer {GOOD_KEY}"] * 2, alpha.keys
+        elif scenario == "stranger":
+            start(OPENAI_API_KEY="openai-secret")
+            terminal.expect("OPENAI_API_KEY is set")
+            connect_with_card(alpha.url, stranger="n")
+            assert "works too" not in terminal.text(), "a variable was named for it"
+            terminal.enter()
+            terminal.expect("> alpha-1")
+            terminal.enter()
+            terminal.expect("connected chat_completions")
+            terminal.quit()
+            assert set(alpha.listings) == {f"Bearer {GOOD_KEY}"}, alpha.listings
+            # A yes is for this host, and is kept.
+            alpha.listings.clear()
+            for path in (credentials, root / "state" / "connections.json"):
+                path.unlink()
+            config_file.write_text("auto_upgrade = false\nmodel_catalog = false\n")
+            start(OPENAI_API_KEY=GOOD_KEY)
+            terminal.expect("OPENAI_API_KEY is set")
+            connect_with_card(alpha.url, stranger="y")
+            terminal.expect("> alpha-1")
+            terminal.enter()
+            terminal.expect("connected chat_completions")
+            terminal.quit()
+            assert json.loads((root / "state" / "connections.json").read_text())["key_hosts"] == [
+                alpha.url.split("/")[2]]
+        elif scenario == "early-key":
+            start()
+            terminal.expect("esc not now")
+            # Offered to the one provider that issues such keys, and to no other.
+            terminal.send(f"\x1b[200~{ANTHROPIC_SHAPED}\x1b[201~")
+            terminal.expect("so it was not kept or sent", "> anthropic   with the key you gave")
+            connect_with_card(alpha.url)
+            terminal.enter()
+            terminal.expect("> alpha-1")
+            terminal.enter()
+            terminal.expect("connected chat_completions")
+            terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
+            # Nor does undoing bring it back.
+            terminal.send(b"\x1f")
+            terminal.quit()
+            assert ANTHROPIC_SHAPED[:30] not in terminal.text(), "the key was drawn"
+            assert holding(ANTHROPIC_SHAPED[:30]) == []
+            assert alpha.requests == [], alpha.requests
+        elif scenario == "early-key-lines":
+            start("--accessible")
+            terminal.expect("provider: ")
+            terminal.send(UNKNOWN_SHAPED + "\n")
+            terminal.expect("That looks like an API key", "provider: ")
+            terminal.send("\n")
+            terminal.expect("Input: enter a prompt")
+            terminal.send(UNKNOWN_SHAPED + "\n")
+            terminal.expect("That looks like an API key", "provider: ")
+            terminal.send("chat_completions\n")
+            terminal.expect("endpoint: ")
+            terminal.send(alpha.url + "\n")
+            terminal.expect("API key: ")
+            terminal.send(GOOD_KEY + "\r")
+            terminal.expect("model: ")
+            terminal.send("1\n")
+            terminal.expect("connected chat_completions", "Input: enter a prompt")
+            terminal.quit()
+            assert "message is kept" not in terminal.text(), terminal.text()
+            assert holding(UNKNOWN_SHAPED) == []
+            assert alpha.requests == [], alpha.requests
         elif scenario == "accessible":
             start("--accessible")
             terminal.expect("session ", "Which provider would you like to connect?", "provider: ")

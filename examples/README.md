@@ -5,6 +5,7 @@ and each one is run by the tests below against a scripted endpoint.
 
 | Example | What it shows |
 |---|---|
+| [`first-fix/`](first-fix/) | Start here: a small project with a failing test, what to type and what you see |
 | [`python/fix_tests.py`](python/fix_tests.py) | A session in a workspace with a read-only `project_notes` tool, streaming its answer and printing the stop reason |
 | [`python/ticket_bot.py`](python/ticket_bot.py) | A `lookup_ticket` tool backed by a dict, answering one question |
 | [`node/review-bot.mjs`](node/review-bot.mjs) | `createRune` with a `postComment` tool; prints the comments as JSON |

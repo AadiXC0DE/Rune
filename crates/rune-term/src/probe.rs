@@ -15,6 +15,10 @@ pub const BACKGROUND_QUERY: &str = "\u{1b}]11;?\u{1b}\\";
 pub const SYNC_QUERY: &str = "\u{1b}[?2026$p";
 /// Asks for the terminal's name and version.
 pub const VERSION_QUERY: &str = "\u{1b}[>q";
+/// Asks whether the terminal shows what a program is doing: the Program Status
+/// Protocol, OSC 7501, revision 0.4 at
+/// <https://www.superlogical.com/rex/docs/build/program-status>.
+pub const PROGRAM_STATUS_QUERY: &str = "\u{1b}]7501;?\u{1b}\\";
 /// Asks for the primary device attributes, which every terminal answers.
 pub const DEVICE_ATTRIBUTES_QUERY: &str = "\u{1b}[c";
 
@@ -122,6 +126,8 @@ pub struct TerminalCaps {
     pub background: Option<(u8, u8, u8)>,
     pub sync_output: Tri,
     pub name: Option<String>,
+    /// Whether it answered that it understands the Program Status Protocol.
+    pub program_status: bool,
     pub tmux: bool,
     pub ssh: bool,
     pub multiplexer_passthrough: bool,
@@ -212,6 +218,7 @@ impl TerminalCaps {
             || self.background.is_some()
             || self.sync_output != Tri::Unknown
             || self.name.is_some()
+            || self.program_status
     }
 }
 
@@ -255,6 +262,7 @@ enum Reply {
     Background((u8, u8, u8)),
     Sync(Tri),
     Name(String),
+    ProgramStatus,
     Attributes,
 }
 
@@ -285,6 +293,7 @@ pub fn parse(bytes: &[u8], caps: &mut TerminalCaps, typed: &mut Vec<u8>) -> Pars
                     Reply::Background(rgb) => caps.background = Some(rgb),
                     Reply::Sync(state) => caps.sync_output = state,
                     Reply::Name(name) => caps.name = Some(name),
+                    Reply::ProgramStatus => caps.program_status = true,
                     Reply::Attributes => {
                         caps.replied = true;
                         parsed.done = true;
@@ -312,7 +321,11 @@ fn scan(bytes: &[u8]) -> Scan {
     let found = match bytes.get(1) {
         None => Scan::Partial,
         Some(b'[') => scan_csi(bytes),
-        Some(b']') => scan_string(bytes, b"11;", background),
+        Some(b']') => match scan_string(bytes, b"11;", background) {
+            // The states it may list after the mark are those sent anyway.
+            Scan::Other => scan_string(bytes, b"7501;?", |_| Some(Reply::ProgramStatus)),
+            found => found,
+        },
         Some(b'P') => scan_string(bytes, b">|", name),
         Some(_) => Scan::Other,
     };
@@ -529,6 +542,22 @@ pub fn run(env: TerminalEnv, enabled: bool) -> Probe {
     }
 }
 
+/// Queries the terminal for a command that has no key reader of its own.
+#[must_use]
+pub fn run_once(env: TerminalEnv, enabled: bool) -> Probe {
+    use std::io::IsTerminal;
+    let raw = enabled
+        && cfg!(unix)
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && crossterm::terminal::enable_raw_mode().is_ok();
+    let probe = run(env, raw);
+    if raw {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+    probe
+}
+
 #[cfg(unix)]
 fn exchange(caps: &mut TerminalCaps) -> Vec<u8> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -538,6 +567,7 @@ fn exchange(caps: &mut TerminalCaps) -> Vec<u8> {
         BACKGROUND_QUERY,
         SYNC_QUERY,
         VERSION_QUERY,
+        PROGRAM_STATUS_QUERY,
         DEVICE_ATTRIBUTES_QUERY,
     ]
     .concat();
@@ -680,6 +710,27 @@ mod tests {
         }
         let (caps, _, _) = parse_all(&[b"\x1b[?1000;1$y"]);
         assert_eq!(caps.sync_output, Tri::Unknown);
+    }
+
+    #[test]
+    fn only_an_answer_says_that_the_terminal_knows_the_status_protocol() {
+        for reply in [
+            b"\x1b]7501;?\x1b\\\x1b[?62c".as_slice(),
+            b"\x1b]7501;?\x07\x1b[?62c",
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=auth\x1b\\\x1b[?62c",
+        ] {
+            let (caps, typed, _) = parse_all(&[reply]);
+            assert!(caps.program_status, "{reply:?}");
+            assert!(typed.is_empty(), "{typed:?}");
+            let (caps, typed, _) = parse_all(&[&reply[..4], &reply[4..]]);
+            assert!(caps.program_status && typed.is_empty(), "{typed:?}");
+        }
+        assert!(!parse_all(&[REPLIES]).0.program_status);
+        assert!(
+            !parse_all(&[b"\x1b]7501;state=idle\x1b\\\x1b[?62c"])
+                .0
+                .program_status
+        );
     }
 
     #[test]

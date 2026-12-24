@@ -4,10 +4,31 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+`rune` opens a session at once and lets you connect a provider from inside it: a key in
+your shell, a model server on your machine, or a ChatGPT plan. `/model` goes on with
+another provider's model in the same conversation. In `auto`, commands that undo can take
+back run without a question, and undo gives back what a command did to your files. On
+Windows 11 commands can run in a sandbox, off until you turn it on. Runs can go on in the
+background, and secrets Rune recognizes are masked before a model sees them.
+
 ### Added
 
 #### Providers and models
 
+- Running vLLM, SGLang and Jan servers are found and offered like Ollama and LM Studio, and
+  Ollama is found where `OLLAMA_HOST` says. Another program on one of these ports is not
+  taken for a model server any more.
+- Subagents can run on a cheaper model, also at another connected provider:
+  `child_model = "deepseek::deepseek-flash"`, with `child_effort`, as variables, as
+  `--child-model` and `--child-effort`, in an agent profile of yours, or for one call. A
+  child there uses that provider's own key, limits, prices and data policy. The agent is told
+  what is worth handing over, the list of subagents, `/cost`, `rune usage` and `--json` name
+  the model and provider, and a spending limit counts both. A provider that is not connected
+  or a model it does not list is said before anything is sent. Nothing changes until you set it.
+- `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or
+  `[providers.vercel]` keeps every request, those of reviews, summaries and subagents too,
+  with providers behind the gateway that do not keep it or do not train on it. Where nobody
+  can be asked for that, it is refused rather than ignored.
 - Continue with ChatGPT: with a Plus or Pro plan you can use Rune without an API key.
   Choose `chatgpt` in the list, sign in in the browser, and the session goes on. It works
   over SSH too, with the command that forwards the port. The plan covers the requests, so
@@ -45,6 +66,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   and keeps every request inside it. Ollama cuts a longer prompt without a word: such
   a request is now compacted or stopped with a message saying how to get a longer
   window, never sent. A short window is mentioned once.
+- `rune connect NAME --key-env VARIABLE` reads the key from a variable of any name, now and
+  in later runs.
 - `rune connect NAME --url URL` sets the address of a server without editing the
   configuration. A model server on another machine of your own network can be used over
   plain HTTP: `rune connect ollama --url http://192.168.1.20:11434/v1`. Rune warns that
@@ -102,6 +125,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Sessions
 
+- A terminal that shows what its programs are doing (OSC 7501: kitty, iTerm2, tmux 3.9)
+  marks the session that works, waits for your approval or answer, is done, or failed.
+  Rune tells only a terminal that says it understands. In a pane of Herdr the state is
+  told as well, with the command that brings the session back. `terminal_status = false`
+  turns it off, and `rune doctor` says what is used.
 - `rune sessions` and the list of `/resume` say what each session is doing: waiting for
   you, with its question, working, failed, with the reason, stopped or done, whether a
   terminal, `rune ask`, `rune review` or an editor runs it, and for how long. Those that wait
@@ -203,6 +231,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editors and libraries
 
+- The model can ask the user a question in an editor or application that shows forms, such
+  as T3 Code and Zed, and waits for the answer. It could only do that in the terminal.
+- An application can delete a session, so one it opened just to read the models does not
+  stay in `rune sessions`, and can give a session more folders than one.
+- A page on using Rune from T3 Code, Paseo and Zed, also from a phone.
+- An editor or an application is told what each turn used: input, output, cached and
+  reasoning tokens in the answer to the prompt, with those of subagents and helpers. A
+  count the provider did not give stays absent. A turn that was stopped or failed reports
+  its tokens or its cost as well.
 - An editor's model list has the models of every connected provider, the ones used last
   first, and choosing one of another provider continues the same conversation there. A
   session opened again goes on with the provider it was on.
@@ -213,6 +250,18 @@ Notable changes, newest first. Each entry describes what a user can observe.
   gets its thinking back, and one that takes an effort is not sent a budget it refuses.
 - The C library takes `allowUnsandboxed` and `limits` when it is opened, so a program can
   bound the steps of a turn or refuse commands that no sandbox holds.
+
+#### Before and after installing
+
+- A page in the documentation, Trust, says what Rune does without asking you: what runs, what
+  is sent and where, and how to turn it off. Each line of it is held by a test.
+- `examples/first-fix` is a small project with one failing test, with what to type and what
+  you see, for trying Rune before you let it into a project of your own.
+- The README and the site say when they describe a version that is not released yet, and
+  link to the README of the one the installer gives.
+- Each release carries `package-manifests.tar.gz`: the files for Scoop, winget, npm and the
+  editors' agent list, made from its own checksums. Its text begins with what is new.
+- CONTRIBUTING.md, and forms for reporting a bug or a provider that does not work.
 
 ### Changed
 
@@ -289,6 +338,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was written, edited or renamed is named from the workspace, in full only outside it;
   command output ends its lines with a line feed alone and keeps only the last state
   of a progress line that was redrawn over itself.
+- An approval in an editor or an application waits for the person, not for two minutes, so
+  it can be answered from a phone after lunch. `rune sessions` lists the session as waiting
+  meanwhile. With `acp_permission_timeout_ms` set, a request nobody answers in time is
+  refused and the model goes on with that; it ended the turn with an error before.
 - In an editor session (`rune acp`), images attached to a prompt stay in the
   conversation for later prompts instead of being dropped after the turn, so
   every request extends the one before it and the provider's prompt cache is
@@ -302,11 +355,62 @@ Notable changes, newest first. Each entry describes what a user can observe.
   release build uses. The size on the site is now that of the binary people download,
   written there by the build that measured it, and each release lists the size of
   every binary.
+- The first screens say less and say it plainly. The session id comes last in the
+  opening. The status row says `ctx 1%` and `no sandbox`, and `/context` and `/status`
+  say how the first is known and what the second means. `/help` begins with the six
+  things to know first, and what does not fit a row goes on under its own column.
+- A question about a command shows a path as it was written, with single backslashes,
+  names the folder only when it is not the project, and gives its reason in ordinary
+  words: `cannot be undone here: this folder is not a git repository`, `publishes your
+  commits`, `a second model looked at it: ...`. After you deny it there is no second
+  line about it.
+- Opened in your home folder or at the root of a drive, a session says in one line that
+  everything in it counts as the project.
+- A change to nothing but prose or lock files asks for no check and is not called
+  unverified. It cost one more request and a second answer.
+- `/goal --budget` and `--judge` go in either order. A turn that ends by itself short of
+  its goal says so with the reason, in the words of `rune ask`, and `/goal` without
+  `--judge` names it once.
 
 ### Fixed
 
+#### Installing
+
+- The install scripts no longer replace another program called `rune`. They stop, change
+  nothing and say how to go on: another folder with `--dir` or `RUNE_INSTALL_DIR`, or
+  `--force` (`RUNE_INSTALL_FORCE=1` in PowerShell). One elsewhere on `PATH` is named.
+- On macOS with zsh, and with bash, `install.sh` named `~/.profile` as the file to change,
+  which those shells do not read in a new terminal, so `rune` stayed "command not found".
+  It names the file they read.
+- Windows 11 on ARM gets the x64 program, which Windows runs in emulation, and a line that
+  says so, instead of "no release for Windows ARM64".
+- The examples of the GitHub action named a model several generations old and followed
+  `main`. They name the model Rune starts on and a release.
+
 #### Safety
 
+- Typing on while a command asked for approval could approve it: after a moment the next
+  letter counted as the answer, and an `a` in a word allowed it for the session. A request
+  now waits until you stop typing, what you type stays in your message, and a letter with
+  another one right behind it is never an answer. The transcript says `allowed once` or
+  `allowed for this session`, as it says `denied`.
+- Started in the home folder, Rune changed `.zshrc`, `.gitconfig`, a PowerShell profile and
+  the like without a question, as if they were files of a project. What a shell or a login
+  starts is now asked about or reviewed, as git hooks and CI workflows are.
+- `cat < ~/.netrc` and other commands that read a private file through a redirection ran in
+  `auto` mode without a question. They are judged like `cat ~/.netrc`.
+- A tool call that a model only quoted in its answer was run, and the answer was lost. A
+  file or a page with such text in it was enough. Calls written as text are now taken for
+  calls only from a server of your own, where they are meant for one whose parser does not
+  match the model, and only when the answer ends with them. One in a code block, followed
+  by anything, or repeated from what the model was given to read stays part of the answer,
+  which you see whole. Where it could be either, the model is asked which it was.
+- Without a sandbox, `git status`, `git diff`, `git log` and `git show` in `auto` mode
+  started programs that the settings of the repository itself name, such as a file monitor,
+  another diff program, a filter or a hook, and so did `rune review`. A folder that was
+  unpacked or shared can bring such settings along. These commands now go to the safety
+  reviewer, which is told what would start, and `rune review` starts none. What you set for
+  yourself, and what Git LFS writes into a repository, changes nothing.
 - In an editor a custom command that came with the project spoke to the safety reviewer
   in your name, and so did a file you attached and what a `user_prompt` hook added, there
   and elsewhere. The reviewer is now told only what you wrote, also when the turn is
@@ -375,6 +479,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Costs and limits
 
+- `/cost` counted a turn as one request, however many it made. It now shows turns and
+  requests apart, also in a session opened again, and agrees with `rune usage`.
 - Some models charge more once a prompt passes a size, five times as much over 100,000
   tokens for one of them. Rune showed the ordinary price, and `--max-cost` and
   `session_spend_cents` stopped late. Each request is now priced by its own size, in
@@ -403,9 +509,29 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `rune ask` and editor sessions what its subagents used.
 - An answer to `/btw` that arrives after the session moved to another provider is
   counted and priced at the provider that gave it, not at the new one.
+- With GPT-6.2 and later, OpenAI's documentation says that the field Rune sent its
+  instructions in, `AGENTS.md` included, is never cached and is paid in full on every
+  request. They are now the first message of the conversation there, which the
+  documentation names as the way to have them cached, with an API key and on a ChatGPT
+  plan. Older models and other services with the same API get what they got before.
 
 #### Sessions and undo
 
+- `rune -c` opened the newest session even when nothing was said in it, so looking in and
+  leaving hid the work of the day before. Such a session is skipped there, by `last`, in
+  the list of `/resume` and in `rune sessions`.
+- A session opened again showed Rune's own notes as your words, and calls as raw
+  arguments. It is drawn with the rows of a running session now, with coloured changes
+  and the notes as short notices. `/export html`, the list of `/rewind` and an editor
+  that loads the session tell the notes from your words too.
+- Leaving a session that had a turn says `saved; rune -c goes on here`, and `rune -c` in a
+  folder without a session says so and opens a new one instead of failing.
+- A long request survives a compaction. Of a pasted specification only the first 2,000
+  characters were kept word for word; the first and the newest message are now kept whole,
+  in up to 16 KiB for all of your messages, and one that does not fit is stored where the
+  model can read the rest.
+- A session opened again knows its plan, the files it changed and read and its last checks.
+  A later compaction told the model about none of the work done before the break.
 - `/undo` deleted a file over 2 MiB that git does not track when the turn had made it
   smaller than that. No checkpoint held it, so nothing brought it back. It stays now.
 - A conversation started with `/new` had no title. It takes one from its first message.
@@ -499,6 +625,33 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Connecting
 
+- A key the provider refused was saved, and `rune connect` said "connected". For a service
+  without a default model it asked for a model next, so the right key, typed then, became
+  the name of the model and was written to `config.toml`. Rune now asks for the key again in
+  a terminal, exits 1 elsewhere, and saves nothing.
+- A wrong key in a variable could not be replaced: every hint named a command that used the
+  variable again. `/connect NAME` and `rune connect NAME` now ask for another key at once,
+  and that one is used for the provider from then on, though the variable is still set.
+- `OPENAI_API_KEY` was sent to any address you typed. Rune asks first, once per host, and a
+  script says yes with `--key-env OPENAI_API_KEY`. A gateway that is configured already keeps
+  working without a question.
+- An API key pasted into the prompt before a provider was connected was shown, saved as a
+  draft and sent as the first message. It is taken out, and Enter connects the provider it
+  belongs to when there is only one.
+- Without a network the session said `provider error` for a while and then `io: No such host
+  is known. (os error 11001)`. From the first retry on it now says `cannot reach
+  api.example.com`, in `rune ask` and editors too. A host name that is not found counts as a
+  lost network and is tried for up to 2 minutes in a run and 10 in a session. A model server
+  that is off is named the same way: `nothing is listening at 127.0.0.1:11434`.
+- An error inside a session no longer names `rune connect`, `rune models` or `--model`, only
+  commands that work there.
+- An unknown command names the one that was meant: `/undoo` names `/undo`, and `/clear`,
+  `/config`, `/usage`, `/review` and others say what does it here.
+- The list of providers no longer says that Ollama is running when it is not, and a server
+  on this machine can be given as `localhost:11434`.
+- The safety reviewer of `auto` mode and the image model were asked in the plain request
+  format, whatever the endpoint takes and whatever `[providers.<name>.compat]` says. At an
+  endpoint that refuses it no command could be reviewed, so all of them were held.
 - `rune auth` lists every connection, not only the one in use, and `rune auth logout NAME`
   removes the key of any of them. `--json` has the others in `also_connected`.
 - `rune --provider openai ask "..."` without a model named said that none is selected. It
@@ -552,6 +705,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Scripts and checks
 
+- `rune ask` run by a program that leaves standard input open no longer says that nothing
+  arrived on it. It speaks up only when input comes too late to go with the prompt.
+- `rune ask --goal ... --judge` exits 5 when the run ends without reaching the goal, with
+  the reason on standard error and `goal` in the JSON result: `not_met`, `blocked` or
+  `unknown`. It exited 0 whatever the judge said, and a judge that answered in prose counted
+  as success; it is asked once more now.
 - `cat log | rune ask "explain this"` dropped what was piped in. It is now sent
   with the prompt.
 - Files changed by a command, and not by an edit tool, count as changes. A run that
@@ -563,6 +722,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   change and adds what the check showed. Only the last part was kept.
 - `python -m unittest discover` with a file pattern that matches every test, such as
   `-p "*.py"`, counts as running the whole suite.
+- `rune bench` fails a run that changed or removed a line of a protected test, or added or
+  removed a file there, whatever `verify` says; it was marked `tampered` and still counted as
+  passed. Lines only added to a test are allowed and marked `tests extended`, and caches that
+  running the tests writes are no longer taken for changes.
 - `rune ask` prints what helps after a run that failed part way, not only what failed.
 - `rune review` finds what is staged in a repository without a commit, and new files outside
   the folder it is started in. A diff program or colours you set for git no longer get into
@@ -609,6 +772,24 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Editor sessions
 
+- After connecting a provider in the terminal an editor opens, the thread goes on. The
+  connection the editor kept went on refusing every session until the editor was restarted.
+- What Rune has to say beside the answer, such as project rules that are not approved,
+  reaches an application that knows notices as a notice. As a message it became part of the
+  titles and commit messages an application lets the agent write.
+- An editor is told the title of a session with its first prompt.
+- An application that knows a later version of the Agent Client Protocol can open a
+  session. Rune answered with the version it speaks, as the protocol says, and then
+  refused every session. T3 Code asks this way.
+- Zed shows the mode of a session again: `ask`, `auto`, `full_access` and `plan` are one of
+  the session's options too, because a client that shows options leaves out the list of
+  modes. A file or folder mentioned in a prompt no longer fails it, and a prompt with a
+  mention is not shown twice.
+- An edit, write or patch shows its change in the conversation of an editor or application,
+  whether it was asked about or not. Every tool call names the files it is about, patches
+  and moves are marked as changes, and a permission request carries the whole command or
+  the arguments. After reopening a session, a tool call is titled with its file or command,
+  not with the tool's name.
 - MCP servers of an editor session run in the project it has open, and are told of it.
   They ran where the editor had started Rune, so `./tools/server.js` was not found or a
   file server showed another folder.
@@ -676,6 +857,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Windows
 
+- A paste of 200 lines took 22 seconds and more, during which the lines ran over the screen,
+  and could end up in several pieces. It takes about two now and is one. The path of an
+  image that is pasted or dropped becomes an attachment, as on other systems.
+- The list of keys that `?` opens stays until a key is pressed. It closed when the `?` key
+  was let go.
 - Characters that need AltGr can be typed: `@`, `{`, `[`, `\`, `|`, `~` and the euro sign on
   German, French, Spanish and similar keyboards, and the Polish letters. Nothing appeared.
 - An MCP server, a hook or a project tool named by a script, such as `npx`, starts. It said
@@ -744,6 +930,31 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 #### Everything else
 
+- A very long run no longer grows by 12 MiB for each 1,000 steps: a turn held every result
+  it had read until it ended. With a model that has no known price, such as a local one,
+  each step also looked the price up again for every step before it, and all the earlier
+  commands were read again after each step, so a run of thousands of steps became slower and
+  slower.
+- `!command` and `!!command` print what the command printed, the last 40 lines of it. Only
+  its exit status was shown.
+- The row of a failed command shows the end of what it printed, where the error is, not the
+  command again. A search that finds nothing is `no match` and no failure.
+- The lines an edit added and removed are counted as a diff shows them. Two small changes far
+  apart in a file showed as hundreds of lines.
+- In `auto` mode the text of a here-document is no longer taken for commands, so
+  `cat > script.py <<'EOF'` is not refused for a line of Python in it. It still is judged
+  as commands where something in the line could run it.
+- `cd /c/work/app && rm old.txt` in Git Bash on Windows runs like `rm old.txt`, since that is
+  the project itself. Models begin many commands that way, and their own temporary files
+  stayed behind.
+- A script that the model wrote to the temporary folder can be written again and removed
+  there without a question. A file of anybody else in that folder still asks.
+- A command that edits files and then runs the tests counts as checked. The model was asked
+  to run them again, and the answer came twice.
+- After an automatic check the model no longer answers it as if you had written it, and taking
+  back a test of its own is no longer called a change to your tests.
+- `rune ask` names a long command by its first line when the reviewer has looked at it.
+  `--json` keeps the names of folders that look like keys.
 - A command that keeps running and has printed more than 32 KiB, such as a development
   server, is heard again: `interact` gives what it printed since the last look. It gave
   nothing, and `wait_for` could match a line without showing it.
@@ -756,7 +967,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   thousand directories is no longer missed, one added or edited during a session
   is sent as it is when its directory is first touched, and on Windows and macOS a
   path in another letter case finds it too.
+- A picture in the project is shown to Claude, GPT and Gemini models when no list of models
+  was ever downloaded, or the list does not have the model. The model was told only that
+  there is one. DeepSeek's `deepseek-flash`, which takes pictures as well, had them taken
+  out of its requests.
 - `rename_file` can change a name in case alone.
+- `/goal --judge`, which keeps working until the goal is met, was missing in `/help`, the
+  command table and the README. They name it now, and REFERENCE.md says what ends it.
 - Help and hints name what exists. Some pointed at sections of the README that had moved
   to REFERENCE.md. `/help` left out the keys of an approval and said that Escape stops the
   turn there, where it denies; `rune --help` did not name `-c` and `-r`; and hints named a
@@ -785,9 +1002,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `model_catalog = false` in the user configuration stops the automatic
   downloads of the public model catalog (the daily background refresh and the
   fetch when nothing is cached); `rune models --refresh` still fetches it.
-- Each release renders an entry for the editor agent list (`acp/rune/agent.json`
-  and a monochrome icon) from its checksums, naming the archive for every
-  platform, ready to submit.
+- `packaging/render-manifests.py` writes an entry for the editor agent list
+  (`acp/rune/agent.json` and a monochrome icon) from the checksums of a release,
+  naming the archive for every platform. The release itself does not hold it.
 - `rune acp` answers an editor even before a provider is connected: the
   handshake offers a login the editor runs in a terminal (`rune acp --login`
   connects a provider and exits), and session requests are refused as needing
@@ -1154,9 +1371,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   window left the conversation just under the trigger, so the next result
   crossed it again; the kept tail is now at most 30% of the trigger, and a
   scripted 60-step run in that window compacts 12 times instead of 49.
-- The release's npm package now carries `bin/download.mjs`, which its
-  launcher loads; the rendered package listed the file but left it out, so the
-  package would have failed on its first run.
+- The npm package that `packaging/render-manifests.py` writes now carries
+  `bin/download.mjs`, which its launcher loads; it listed the file but left it out,
+  so the package would have failed on its first run. It is not published on npm.
 - "Always allow in this project" for an interpreter running a script saves a
   rule that names the script, such as `python scripts/check.py*`, rather than
   `python*`, which would also have allowed `python -c` with any code. `cmd /c`,

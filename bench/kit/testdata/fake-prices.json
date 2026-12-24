@@ -1,0 +1,13 @@
+{
+  "unit": "USD per million tokens",
+  "models": {
+    "fake": {
+      "input": 1.0,
+      "cached_input": 0.1,
+      "cache_write": 1.0,
+      "output": 5.0,
+      "source": "invented for the kit's own tests",
+      "fetched": "never"
+    }
+  }
+}

@@ -9,6 +9,7 @@
 use rune_core::config::Effort;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
+use crate::compat::{DataPolicy, DataSwitch};
 use crate::message::{ContentPart, Message, ToolSpec};
 use crate::stream::{Limit, StreamReducer};
 
@@ -402,6 +403,20 @@ pub trait Provider: Send + Sync {
                 "a strict provider selection requires a nonempty provider_order",
             ));
         }
+        // One that cannot pass it on refuses it too: what was asked for is that
+        // the request goes nowhere else.
+        if plan.compat.data_policy != DataPolicy::Any
+            && (self.routing() == Routing::Unsupported
+                || plan.compat.data_switch == DataSwitch::None)
+        {
+            return Err(RuneError::invalid_field(
+                "data_policy",
+                "this endpoint has no way to be told which upstream providers may be used",
+            )
+            .with_hint(
+                "it works for `openrouter` and `vercel`; elsewhere the provider's own terms apply, so remove `data_policy` there",
+            ));
+        }
         Ok(())
     }
 
@@ -503,13 +518,32 @@ pub fn validate_order(order: &[String]) -> Result<()> {
 /// options rather than an empty object an endpoint might reject.
 #[must_use]
 pub fn provider_options(plan: &RequestPlan) -> Option<serde_json::Value> {
-    if plan.provider_order.is_empty() {
-        return None;
-    }
     let mut options = serde_json::Map::new();
+    let policy = plan.compat.data_policy;
+    let keeps_nothing = policy == DataPolicy::NoRetention;
+    // What keeps nothing cannot train on it, but each is a list of its own.
+    let flags = match plan.compat.data_switch {
+        _ if policy == DataPolicy::Any => Vec::new(),
+        DataSwitch::None => Vec::new(),
+        DataSwitch::OpenRouter => vec![
+            ("data_collection", serde_json::json!("deny")),
+            ("zdr", serde_json::json!(keeps_nothing)),
+        ],
+        DataSwitch::Vercel => vec![
+            ("disallowPromptTraining", serde_json::json!(true)),
+            ("zeroDataRetention", serde_json::json!(keeps_nothing)),
+        ],
+    };
+    for (name, value) in flags {
+        if value != serde_json::json!(false) {
+            options.insert(name.to_owned(), value);
+        }
+    }
     // The restrictive form refuses anything off the list; the preference form
     // falls back to whatever the endpoint would have chosen.
-    if plan.provider_strict {
+    if plan.provider_order.is_empty() {
+        // The endpoint chooses.
+    } else if plan.provider_strict {
         options.insert(
             "only".to_owned(),
             serde_json::json!(plan.provider_order.clone()),
@@ -520,7 +554,7 @@ pub fn provider_options(plan: &RequestPlan) -> Option<serde_json::Value> {
             serde_json::json!(plan.provider_order.clone()),
         );
     }
-    Some(serde_json::Value::Object(options))
+    (!options.is_empty()).then_some(serde_json::Value::Object(options))
 }
 
 /// Formats a plan for display in a trace, with the message text summarized.
@@ -540,6 +574,7 @@ pub fn summarize_plan(plan: &RequestPlan) -> serde_json::Value {
         "fast_mode": plan.fast_mode,
         "provider_order": plan.provider_order.len(),
         "provider_strict": plan.provider_strict,
+        "data_policy": plan.compat.data_policy.as_str(),
     })
 }
 

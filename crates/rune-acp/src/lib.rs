@@ -17,6 +17,7 @@ pub mod jsonrpc;
 mod mcp;
 pub mod models;
 mod prompt;
+mod questions;
 pub mod server;
 pub mod session;
 pub mod unconfigured;

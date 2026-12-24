@@ -895,7 +895,7 @@ impl Tool for Shell {
                     .unwrap_or_default(),
             })
             .collect();
-        tasks.sort_by_key(|task| task.started);
+        rune_core::sort::by_key(&mut tasks, |task| task.started);
         tasks
     }
 
@@ -1117,7 +1117,9 @@ impl Tool for Shell {
                 "applies only to `run`",
             ));
         }
-        if action != Action::Interact && arguments.get("until").is_some() {
+        // A new command is waited for until it exits or the window passes in any
+        // case, so for `run` it changes nothing and is no reason to refuse.
+        if action == Action::Stop && arguments.get("until").is_some() {
             return Err(RuneError::invalid_field(
                 "until",
                 "applies only to `interact`",
@@ -1541,7 +1543,7 @@ fn check_run(body: &str) -> CheckRun {
         })
     } else {
         let mut sorted = names.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         sorted.join("\n")
     };
     names.truncate(MAX_CHECK_FAILING);
@@ -5477,9 +5479,12 @@ mod tests {
                 .to_string()
         };
         assert!(
-            refused(serde_json::json!({"action": "run", "command": "echo x", "until": "exit"}))
+            refused(serde_json::json!({"action": "stop", "session_id": "s", "until": "exit"}))
                 .contains("applies only to `interact`")
         );
+        // A new command is waited for until it exits anyway.
+        let run = serde_json::json!({"action": "run", "command": "echo x", "until": "exit"});
+        assert!(text(&tool, &context, &run).contains("status 0"));
         assert!(
             refused(serde_json::json!({"action": "interact", "session_id": "s", "until": "soon"}))
                 .contains("not a wait")

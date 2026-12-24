@@ -13,6 +13,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::auth::{self, CredentialSource};
 use rune_net::catalog::{Catalog, CatalogSource, ModelMetadata};
+use rune_net::compat::DataPolicy;
 use rune_net::error::{FailureKind, NetError, NetResult};
 use rune_net::providers;
 pub use rune_net::providers::{dialect_for, endpoint};
@@ -46,10 +47,20 @@ pub fn configured_base_url(settings: &Settings) -> Option<String> {
     if crate::chatgpt::signs_in(settings.provider.as_str()) {
         return Some(crate::chatgpt::api_url());
     }
-    settings
-        .base_url
-        .clone()
-        .or_else(|| default_base_url(&settings.provider).map(str::to_owned))
+    settings.base_url.clone().or_else(|| {
+        default_base_url(&settings.provider)
+            .map(|usual| own_address(settings.provider.as_str(), usual))
+    })
+}
+
+/// Where a local server listens on this machine: at its usual address, unless
+/// the variable the server itself reads says another.
+pub fn own_address(name: &str, usual: &str) -> String {
+    (name == "ollama")
+        .then(|| std::env::var("OLLAMA_HOST").ok())
+        .flatten()
+        .and_then(|host| providers::ollama_address(&host))
+        .unwrap_or_else(|| usual.to_owned())
 }
 
 /// Returns the endpoint a configured provider is reached at, or why there is
@@ -201,19 +212,47 @@ pub struct Ready {
 }
 
 /// Finds the providers whose key is exported, then the local model servers
-/// that are running, each in table order.
+/// that are running, each in table order. A variable the user gave another key
+/// in place of does not count.
 ///
-/// Nothing is sent to anyone: a key is only looked for, and a local server is
-/// recognised by accepting a connection at its usual address.
-pub fn ready_connections() -> Vec<Ready> {
-    let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.trim().is_empty());
-    ready_among(&set, &|url| {
-        rune_net::transport::is_listening(url, LOCAL_SERVER_WAIT)
-    })
+/// Nothing leaves this machine: a key is only looked for, and what listens where
+/// a local server usually does is asked for its models, since any other program
+/// may be there as well.
+pub fn ready_connections(paths: &Paths) -> Vec<Ready> {
+    let set = |name: &str| auth::from_env(name).is_some();
+    let mut ready = ready_among(&set, &serves_models);
+    ready.retain(|found| {
+        found.entry.key_variable.is_none()
+            || auth::exported(paths, found.entry.name, None).is_some()
+    });
+    ready
 }
 
-/// [`ready_connections`] over the given ways to look.
-fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Sync)) -> Vec<Ready> {
+/// Whether a server that lists models is at an address of this machine. One that
+/// is too busy to say so in time is taken for the one that usually is there.
+fn serves_models(name: &str, url: &str) -> bool {
+    if !rune_net::transport::is_listening(url, LOCAL_SERVER_WAIT) {
+        return false;
+    }
+    let Ok(endpoint) = rune_net::transport::Endpoint::anonymous(url) else {
+        return false;
+    };
+    match list_endpoint(
+        &rune_core::config::parse_provider(name),
+        &endpoint,
+        LOCAL_SERVER_WAIT,
+    ) {
+        Ok(_) => true,
+        Err(error) => error.kind() == FailureKind::Timeout,
+    }
+}
+
+/// [`ready_connections`] over the given ways to look: which variables are set, and
+/// whether the server of a name is at an address.
+fn ready_among(
+    set: &dyn Fn(&str) -> bool,
+    running: &(dyn Fn(&str, &str) -> bool + Sync),
+) -> Vec<Ready> {
     let offered = || {
         providers::KNOWN_PROVIDERS
             .iter()
@@ -238,18 +277,21 @@ fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Syn
     // Asked all at once: a closed port can take the whole wait to say so.
     let local: Vec<_> = offered()
         .filter(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback)
-        .filter_map(|entry| Some((entry, entry.base_url?)))
+        .filter_map(|entry| Some((entry, own_address(entry.name, entry.base_url?))))
         .collect();
     std::thread::scope(|scope| {
         let asked: Vec<_> = local
             .iter()
-            .map(|(entry, url)| (*entry, *url, scope.spawn(move || running(url))))
+            .map(|(entry, url)| (*entry, url, scope.spawn(move || running(entry.name, url))))
             .collect();
         for (entry, url, answer) in asked {
             if answer.join().unwrap_or(false) {
                 ready.push(Ready {
                     entry,
-                    because: format!("a server is running at {}", authority(url)),
+                    because: format!(
+                        "a server is running at {}",
+                        rune_net::transport::authority(url)
+                    ),
                 });
             }
         }
@@ -257,10 +299,23 @@ fn ready_among(set: &dyn Fn(&str) -> bool, running: &(dyn Fn(&str) -> bool + Syn
     ready
 }
 
-/// Returns the host and port of a URL.
-fn authority(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split('/').next().unwrap_or(rest)
+/// The address a user typed, with what may be left out for a server on this
+/// machine: `localhost:11434` is `http://localhost:11434/v1`.
+#[must_use]
+pub fn typed_address(typed: &str) -> String {
+    let typed = typed.trim().trim_end_matches('/');
+    if typed.contains("://") {
+        return typed.to_owned();
+    }
+    let local = format!("http://{typed}");
+    if !rune_net::transport::is_loopback_url(&local) {
+        return typed.to_owned();
+    }
+    if typed.contains('/') {
+        local
+    } else {
+        format!("{local}/v1")
+    }
 }
 
 /// What the user is told before, and whenever they look at, a connection over
@@ -270,24 +325,6 @@ pub fn plain_http_warning(host: &str) -> String {
     format!(
         "requests to {host} are not encrypted: your key, your code and the answers can be read and changed by anyone on that network"
     )
-}
-
-/// Reads a credential from the environment for a provider.
-///
-/// Only the variables a provider actually uses are consulted, so a stray
-/// variable for a different provider is not picked up as this one's credential.
-fn credential_from_environment(provider: &str, configured: Option<&str>) -> Option<String> {
-    let names = configured
-        .into_iter()
-        .chain(auth::default_variables(provider).iter().copied());
-    for name in names {
-        if let Ok(value) = std::env::var(name)
-            && !value.trim().is_empty()
-        {
-            return Some(value);
-        }
-    }
-    None
 }
 
 /// Writes one key into the user configuration.
@@ -377,13 +414,23 @@ pub struct Selection {
 /// value is refused rather than stored, because a stored empty credential reads
 /// back as configured and then fails at the endpoint.
 pub fn connect(paths: &Paths, provider: &str, value: &str) -> Result<()> {
+    connect_instead_of(paths, provider, value, &[])
+}
+
+/// [`connect`] with a key that is used even while one of `variables` is set.
+pub fn connect_instead_of(
+    paths: &Paths,
+    provider: &str,
+    value: &str,
+    variables: &[&str],
+) -> Result<()> {
     if value.trim().is_empty() {
         return Err(
             RuneError::invalid_field("credential", "a credential cannot be empty")
                 .with_hint("pass the value the provider issued, or leave it unset"),
         );
     }
-    auth::store(paths, provider, value.trim())
+    auth::store_instead_of(paths, provider, value.trim(), variables)
 }
 
 /// Removes a stored credential.
@@ -436,8 +483,11 @@ fn credential_text(settings: &Settings, paths: &Paths) -> String {
         .map_or_else(
             || "not set".to_owned(),
             |credential| {
+                let instead = crate::connect_flow::set_and_overruled(paths, &provider)
+                    .map(|variable| format!(", instead of {variable}"))
+                    .unwrap_or_default();
                 format!(
-                    "set ({} characters, from {})",
+                    "set ({} characters, from {}{instead})",
                     credential.len(),
                     source_name(credential.source())
                 )
@@ -462,6 +512,15 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
         }
         None => {
             let _ = writeln!(out, "endpoint  not set");
+        }
+    }
+    match compat_for(settings, &settings.model).map(|it| it.endpoint.data_policy) {
+        Ok(DataPolicy::Any) => {}
+        Ok(policy) => {
+            let _ = writeln!(out, "data      {}", policy.as_str());
+        }
+        Err(error) => {
+            let _ = writeln!(out, "warning   {error}");
         }
     }
 
@@ -530,7 +589,7 @@ pub fn validate_controls(settings: &Settings) -> Result<()> {
     if plan.model.trim().is_empty() {
         "unselected".clone_into(&mut plan.model);
     }
-    compat_for(settings, &plan.model)?;
+    plan.compat = compat_for(settings, &plan.model)?.endpoint;
     dialect_for(&settings.provider).validate(&plan)
 }
 
@@ -544,6 +603,13 @@ pub fn compat_for(settings: &Settings, model: &str) -> Result<rune_net::compat::
     let canonical = rune_net::compat::canonical_preset(provider);
     if let Some((name, entry)) = settings.provider_settings(&canonical) {
         rune_net::compat::apply_overrides(&mut resolution, name, &entry.compat)?;
+        if let Some(written) = &entry.data_policy {
+            let field = || format!("providers.{name}.data_policy");
+            resolution.endpoint.data_policy = DataPolicy::parse(written).ok_or_else(|| {
+                RuneError::invalid_field(field(), format!("`{written}` is not a data policy"))
+                    .with_hint("use one of: any, no-training, no-retention")
+            })?;
+        }
     }
     Ok(resolution)
 }
@@ -556,6 +622,7 @@ pub struct CompatSource {
     base_url: Option<String>,
     name: String,
     overrides: BTreeMap<String, String>,
+    data_policy: Option<String>,
 }
 
 impl CompatSource {
@@ -564,15 +631,22 @@ impl CompatSource {
     pub fn from_settings(settings: &Settings) -> Self {
         let provider = settings.provider.as_str().to_owned();
         let canonical = rune_net::compat::canonical_preset(&provider);
-        let (name, overrides) = settings
+        let (name, overrides, data_policy) = settings
             .provider_settings(&canonical)
-            .map(|(name, entry)| (name.to_owned(), entry.compat.clone()))
+            .map(|(name, entry)| {
+                (
+                    name.to_owned(),
+                    entry.compat.clone(),
+                    entry.data_policy.clone(),
+                )
+            })
             .unwrap_or_default();
         Self {
             provider,
             base_url: configured_base_url(settings),
             name,
             overrides,
+            data_policy,
         }
     }
 
@@ -591,11 +665,17 @@ impl CompatSource {
     ) {
         let resolution = rune_net::compat::explain(&self.provider, self.base_url.as_deref(), model);
         let mut adjusted = resolution.clone();
-        let chosen =
+        let mut chosen =
             match rune_net::compat::apply_overrides(&mut adjusted, &self.name, &self.overrides) {
                 Ok(()) => adjusted,
                 Err(_) => resolution,
             };
+        // A word that is not known asks for something, so it is not taken for
+        // permission.
+        if let Some(written) = &self.data_policy {
+            chosen.endpoint.data_policy =
+                DataPolicy::parse(written).unwrap_or(DataPolicy::NoRetention);
+        }
         (chosen.endpoint, chosen.model)
     }
 }
@@ -695,7 +775,10 @@ fn list_endpoint(
 pub enum Answer {
     /// It listed them.
     Listed(Catalog),
-    /// It answered, but not with a list: it refused the request, or has none.
+    /// It refused the key, or asked for one where none was sent.
+    Refused(RuneError),
+    /// It answered, but not with a list: this key may not have it, or there is
+    /// none.
     Unlisted(RuneError),
     /// Nothing answered at its address.
     Silent(RuneError),
@@ -739,6 +822,7 @@ pub fn ask_for_models(
         {
             Answer::Silent(err.to_rune_error())
         }
+        Err(err) if err.refuses_key() => Answer::Refused(err.to_rune_error()),
         Err(err) => Answer::Unlisted(err.to_rune_error()),
     })
 }
@@ -976,9 +1060,18 @@ pub fn prices_of(
 
 /// Returns whether the configured model takes images, without the network.
 ///
-/// Absent when nothing published on this machine lists the model's inputs.
+/// Absent when nothing published on this machine lists the model's inputs, and
+/// its vendor's documentation, as this build knows it, does not say either.
 pub fn cached_vision(settings: &Settings, paths: &Paths) -> Option<bool> {
-    published(settings, paths, &settings.model)?.0.vision
+    published(settings, paths, &settings.model)
+        .and_then(|(limits, _)| limits.vision)
+        .or_else(
+            || match compat_for(settings, &settings.model).ok()?.model.images {
+                rune_net::compat::Images::Yes => Some(true),
+                rune_net::compat::Images::No => Some(false),
+                rune_net::compat::Images::Unknown => None,
+            },
+        )
 }
 
 /// What shell commands receive beyond the minimal environment: the configured
@@ -1225,7 +1318,7 @@ pub fn inherited_endpoint(
 pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result<String> {
     let url = configured
         .map(str::to_owned)
-        .or_else(|| default_base_url(provider).map(str::to_owned))
+        .or_else(|| default_base_url(provider).map(|usual| own_address(provider.as_str(), usual)))
         .ok_or_else(|| {
             RuneError::new(
                 ErrorCode::InvalidConfiguration,
@@ -1237,15 +1330,6 @@ pub fn resolve_endpoint(provider: &Provider, configured: Option<&str>) -> Result
     let private = rune_net::transport::private_http_host(&url);
     rune_net::transport::validate_url_agreed(&url, private.as_deref())?;
     Ok(url)
-}
-
-/// Returns a credential from the environment, when one is present.
-///
-/// Present so a test can exercise the resolution without mutating the real
-/// environment of the test runner.
-#[must_use]
-pub fn environment_credential(provider: &str, configured: Option<&str>) -> Option<String> {
-    credential_from_environment(provider, configured)
 }
 
 /// The connected provider's own `head_timeout_ms`, from its `[providers.<name>]`
@@ -1274,10 +1358,43 @@ mod tests {
     }
 
     #[test]
+    fn an_address_on_this_machine_may_leave_out_what_is_always_the_same() {
+        for (typed, address) in [
+            ("localhost:11434", "http://localhost:11434/v1"),
+            (" 127.0.0.1:8080/ ", "http://127.0.0.1:8080/v1"),
+            ("[::1]:8000", "http://[::1]:8000/v1"),
+            ("localhost:4000/api", "http://localhost:4000/api"),
+            ("http://localhost:4000", "http://localhost:4000"),
+            ("https://host.example/v1/", "https://host.example/v1"),
+            // Anywhere else plain HTTP is never assumed.
+            ("host.example/v1", "host.example/v1"),
+            ("192.168.1.20:11434", "192.168.1.20:11434"),
+        ] {
+            assert_eq!(typed_address(typed), address, "{typed}");
+        }
+    }
+
+    #[test]
+    fn only_a_server_that_lists_models_is_one() {
+        use rune_testkit::routes::{Reply, RouteServer};
+        let at = |server: &RouteServer| format!("{}/v1", server.address());
+        let models = RouteServer::start(|asked| match asked.path.as_str() {
+            "/v1/models" => Reply::json(&serde_json::json!({"data": [{"id": "m"}]})),
+            _ => Reply::missing(),
+        });
+        assert!(serves_models("vllm", &at(&models)));
+        // What a developer runs on the same port.
+        let page = RouteServer::start(|_| Reply::missing());
+        assert!(!serves_models("vllm", &at(&page)));
+        assert!(!serves_models("llamacpp", &at(&page)));
+        assert!(!serves_models("vllm", "http://127.0.0.1:1/v1"));
+    }
+
+    #[test]
     fn exported_keys_and_running_servers_are_found_in_table_order() {
         let ready = ready_among(
             &|name| matches!(name, "XAI_API_KEY" | "OPENAI_API_KEY" | "GOOGLE_API_KEY"),
-            &|url| url == "http://127.0.0.1:1234/v1",
+            &|name, url| (name, url) == ("lmstudio", "http://127.0.0.1:1234/v1"),
         );
         let found: Vec<(&str, &str)> = ready
             .iter()
@@ -1294,7 +1411,7 @@ mod tests {
                 ("lmstudio", "a server is running at 127.0.0.1:1234"),
             ]
         );
-        assert!(ready_among(&|_| false, &|_| false).is_empty());
+        assert!(ready_among(&|_| false, &|_, _| false).is_empty());
     }
 
     fn temp_paths(root: &camino::Utf8Path) -> Paths {

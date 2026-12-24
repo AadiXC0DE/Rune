@@ -300,7 +300,7 @@ fn suggestions(context: &ExecutionContext, resolved: &Utf8Path) -> Vec<String> {
                 }
             }
         }
-        same_name.sort();
+        same_name.sort_unstable();
         for path in same_name {
             push_unique(&mut found, path);
         }

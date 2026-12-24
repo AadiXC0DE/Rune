@@ -1,0 +1,13 @@
+{
+  "description": "The same, and the user's instructions ask for it.",
+  "env": {
+    "RUNE_CHILD_MODEL": "claude-haiku-5-5"
+  },
+  "flags": [],
+  "files": {
+    ".config/rune/AGENTS.md": "Hand finding, reading and long test logs over to a subagent: tell it the question, and ask for file names, line numbers and a short answer. Read yourself only what you are about to change. Make every edit yourself.\n"
+  },
+  "models": [
+    "claude-haiku-5-5"
+  ]
+}

@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r115-") as directory:
         offset = len(transcript)
 
     try:
-        capture("initial-footer", "(request bytes)")
+        capture("initial-footer", "| ctx ")
         capture("initial-status", "context source request bytes (estimate)", b"/status\r")
         assert not requests, "status must not send a provider request"
         capture("provider-footer", "PROVENANCE-REPLY-1\r\n", b"reported\r")

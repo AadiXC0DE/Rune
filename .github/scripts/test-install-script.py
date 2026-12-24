@@ -22,7 +22,11 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 VERSION = "0.0.1"
 BAD_VERSION = "0.0.2"
-FAKE_RUNE = b"#!/bin/sh\necho 'rune 0.0.1 (stable, test)'\n"
+# What the installers know a program of ours by, as crates/rune/tests/front_page.rs
+# checks for the real one.
+FAKE_RUNE = b"#!/bin/sh\n# https://github.com/AadiXC0DE/Rune\necho 'rune 0.0.1 (stable, test)'\n"
+# Another program of that name. It leaves a file behind when it is started.
+FOREIGN = b"#!/bin/sh\necho 'rune 9.9.9'\n: > \"$0.started\"\n"
 
 
 def tar_archive(data):
@@ -127,13 +131,81 @@ def shell_cases(base_url, scratch):
         fail("good digest installs and runs", result)
     print("ok good digest installs and runs")
 
-    if f"add {target} to PATH, for example: echo 'export PATH=\"{target}:$PATH\"' >> ~/.profile" not in result.stdout:
+    hint = f"add {target} to PATH: echo 'export PATH=\"{target}:$PATH\"' >> "
+    if f"{hint}~/.profile\n" not in result.stdout:
         fail("the PATH hint is printed", result)
     on_path = dict(environment, PATH=f"{target}:{environment['PATH']}")
     again = run_sh(["--version", VERSION, "--dir", str(target)], on_path)
     if again.returncode != 0 or "add " in again.stdout:
         fail("the PATH hint is printed", again)
     print("ok the PATH hint is printed")
+
+    # The hint names a file the user's shell reads.
+    home = pathlib.Path(environment["HOME"])
+    home.mkdir()
+    for system, shell, extra, existing, profile in (
+        ("Linux", "/usr/bin/zsh", {}, None, "~/.zshrc"),
+        ("Darwin", "/bin/zsh", {}, None, "~/.zshrc"),
+        ("Darwin", "/bin/zsh", {"ZDOTDIR": str(home / "zsh")}, None, "~/zsh/.zshrc"),
+        ("Linux", "/bin/bash", {}, None, "~/.bashrc"),
+        ("Darwin", "/bin/bash", {}, None, "~/.bash_profile"),
+        ("Darwin", "/bin/bash", {}, ".profile", "~/.profile"),
+        ("Linux", "/bin/dash", {}, None, "~/.profile"),
+    ):
+        case = f"the PATH hint for {shell} on {system} is {profile}"
+        if existing:
+            (home / existing).write_text("")
+        arch = {"Darwin": "arm64", "Linux": "x86_64"}[system]
+        result = run_sh(["--version", VERSION, "--dir", str(target)],
+                        dict(environment, SHELL=shell, RUNE_INSTALL_OS=system, RUNE_INSTALL_ARCH=arch, **extra))
+        if existing:
+            (home / existing).unlink()
+        if result.returncode != 0 or f"{hint}{profile}\n" not in result.stdout:
+            fail(case, result)
+        print(f"ok {case}")
+
+    # Another program called rune stays, and is not started to find out whose it is.
+    for kind in ("file", "link", "broken link"):
+        case = f"another program called rune is not replaced ({kind})"
+        target = scratch / f"foreign {kind}"
+        target.mkdir()
+        named = target / "rune"
+        program = target / "their-rune" if kind != "file" else named
+        if kind != "broken link":
+            program.write_bytes(FOREIGN)
+            program.chmod(0o755)
+        if kind != "file":
+            named.symlink_to(program)
+        before = sorted(target.iterdir())
+        result = run_sh(["--version", VERSION, "--dir", str(target)], environment)
+        if result.returncode != 1 or f"rune: {named} is another program called rune; nothing was installed" not in result.stderr \
+                or "| sh -s -- --dir <path>" not in result.stderr or "| sh -s -- --force" not in result.stderr:
+            fail(case, result)
+        if sorted(target.iterdir()) != before or (kind != "broken link" and program.read_bytes() != FOREIGN):
+            fail(case, result)
+        print(f"ok {case}")
+        result = run_sh(["--version", VERSION, "--dir", str(target), "--force"], environment)
+        if result.returncode != 0 or named.is_symlink() or named.read_bytes() != FAKE_RUNE \
+                or (kind == "link" and program.read_bytes() != FOREIGN):
+            fail("--force replaces another program called rune", result)
+    print("ok --force replaces another program called rune")
+
+    # One in another directory is left where it is and named.
+    elsewhere = scratch / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "rune").write_bytes(FOREIGN)
+    (elsewhere / "rune").chmod(0o755)
+    target = scratch / "beside"
+    beside = dict(environment, PATH=f"{elsewhere}:{environment['PATH']}")
+    result = run_sh(["--version", VERSION, "--dir", str(target)], beside)
+    if result.returncode != 0 or not (target / "rune").exists() \
+            or f"PATH also has another program called rune, {elsewhere}/rune;" not in result.stderr:
+        fail("another program called rune on PATH is named", result)
+    (elsewhere / "rune").write_bytes(FAKE_RUNE)
+    result = run_sh(["--version", VERSION, "--dir", str(target)], beside)
+    if result.returncode != 0 or "another program" in result.stderr:
+        fail("another program called rune on PATH is named", result)
+    print("ok another program called rune on PATH is named")
 
     target = scratch / "bad"
     result = run_sh(["--version", BAD_VERSION, "--dir", str(target)], environment)
@@ -179,9 +251,9 @@ def powershell_cases(base_url, scratch):
         print("skipped powershell: neither pwsh nor powershell is on PATH")
         return
 
-    def run_ps(version, directory, arch="AMD64", modify_path=False):
+    def run_ps(version, directory, arch="AMD64", modify_path=False, **extra):
         environment = dict(os.environ, RUNE_INSTALL_BASE_URL=base_url,
-                           RUNE_INSTALL_DIR=str(directory), RUNE_INSTALL_ARCH=arch)
+                           RUNE_INSTALL_DIR=str(directory), RUNE_INSTALL_ARCH=arch, **extra)
         environment.pop("RUNE_VERSION", None)
         environment.pop("RUNE_NO_MODIFY_PATH", None)
         if not modify_path:
@@ -244,10 +316,47 @@ def powershell_cases(base_url, scratch):
         fail("powershell: bad digest installs nothing", result)
     print("ok powershell: bad digest installs nothing")
 
-    result = run_ps(VERSION, scratch / "ps-arm", arch="ARM64")
-    if result.returncode != 1 or "rune: no release for Windows ARM64" not in result.stderr:
+    target = scratch / "ps-arm"
+    result = run_ps(VERSION, target, arch="ARM64", RUNE_INSTALL_OS_BUILD="19045")
+    if result.returncode != 1 or "rune: no release for Windows ARM64" not in result.stderr or target.exists():
         fail("powershell: unsupported platform exits 1", result)
     print("ok powershell: unsupported platform exits 1")
+    result = run_ps(VERSION, target, arch="ARM64", RUNE_INSTALL_OS_BUILD="22000")
+    line = "rune: no ARM64 build yet; installing the x64 one, which Windows runs in emulation"
+    if result.returncode != 0 or line not in result.stdout.splitlines() \
+            or (target / "rune.exe").read_bytes() != FAKE_RUNE:
+        fail("powershell: Windows 11 on ARM gets the x64 program and is told", result)
+    print("ok powershell: Windows 11 on ARM gets the x64 program and is told")
+
+    target = scratch / "ps-foreign"
+    target.mkdir()
+    installed = target / "rune.exe"
+    installed.write_bytes(FOREIGN)
+    result = run_ps(VERSION, target)
+    if result.returncode != 1 or installed.read_bytes() != FOREIGN or len(list(target.iterdir())) != 1 \
+            or f"rune: {installed} is another program called rune; nothing was installed" not in result.stderr \
+            or "$env:RUNE_INSTALL_DIR = '<path>'" not in result.stderr \
+            or "$env:RUNE_INSTALL_FORCE = '1'" not in result.stderr:
+        fail("powershell: another program called rune is not replaced", result)
+    print("ok powershell: another program called rune is not replaced")
+    result = run_ps(VERSION, target, RUNE_INSTALL_FORCE="1")
+    if result.returncode != 0 or installed.read_bytes() != FAKE_RUNE:
+        fail("powershell: RUNE_INSTALL_FORCE replaces another program called rune", result)
+    print("ok powershell: RUNE_INSTALL_FORCE replaces another program called rune")
+
+    elsewhere = scratch / "ps-elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "rune.exe").write_bytes(FOREIGN)
+    path = f"{elsewhere};{os.environ['PATH']}"
+    result = run_ps(VERSION, target, PATH=path)
+    named = f"rune: PATH also has another program called rune, {elsewhere / 'rune.exe'};"
+    if result.returncode != 0 or named not in result.stdout:
+        fail("powershell: another program called rune on PATH is named", result)
+    (elsewhere / "rune.exe").write_bytes(FAKE_RUNE)
+    result = run_ps(VERSION, target, PATH=path)
+    if result.returncode != 0 or "another program" in result.stdout:
+        fail("powershell: another program called rune on PATH is named", result)
+    print("ok powershell: another program called rune on PATH is named")
 
     target = scratch / "ps-latest"
     result = run_ps(None, target)

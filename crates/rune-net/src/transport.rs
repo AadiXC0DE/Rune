@@ -705,7 +705,8 @@ fn send_over(
         .send(&request.body),
     }
     .map_err(|err| {
-        refused_locally(&err, &request.url).unwrap_or_else(|| classify_transport_error(&err))
+        refused_locally(&err, &request.url)
+            .unwrap_or_else(|| classify_transport_error(&err, &request.url))
     })?;
 
     let status = response.status().as_u16();
@@ -720,6 +721,7 @@ fn send_over(
         header("content-type").unwrap_or_else(|| "application/octet-stream".to_owned());
     let retry_after = header("retry-after");
     let retry_after_ms = header("retry-after-ms");
+    let date = header("date");
     let should_retry = header("x-should-retry");
     let location = header("location");
     Ok(FetchResponse {
@@ -727,6 +729,7 @@ fn send_over(
         content_type,
         retry_after,
         retry_after_ms,
+        date,
         should_retry,
         location,
         body: Box::new(response.into_body().into_reader()),
@@ -908,6 +911,11 @@ pub fn stream_completion_encoded(
     refuse_redirect(response.status)?;
 
     if response.status >= 400 {
+        let now = response
+            .date
+            .as_deref()
+            .and_then(crate::error::parse_date)
+            .unwrap_or_else(now_timestamp);
         // The finer `retry-after-ms` wins when both are sent.
         let retry_after = response
             .retry_after_ms
@@ -917,7 +925,7 @@ pub fn stream_completion_encoded(
                 response
                     .retry_after
                     .as_deref()
-                    .and_then(|raw| crate::error::parse_retry_after(raw, now_timestamp()))
+                    .and_then(|raw| crate::error::parse_retry_after(raw, now))
             });
         let should_retry = response
             .should_retry
@@ -937,7 +945,7 @@ pub fn stream_completion_encoded(
                 FailureKind::RateLimited | FailureKind::QuotaExceeded | FailureKind::PlanInactive
             );
             let body = limited.then(|| serde_json::from_str(&text).ok())??;
-            crate::error::reset_in(&body, now_timestamp())
+            crate::error::reset_in(&body, now)
         });
         if error.hint().is_none() {
             error = error.with_hint(format!(
@@ -1136,9 +1144,9 @@ fn fetch_hop_checked_with(
                 reason: ureq::Timeout::Resolve,
             },
         )
-        .map_err(|error| classify_transport_error(&error).to_rune_error())?;
+        .map_err(|error| classify_transport_error(&error, url).to_rune_error())?;
     if addresses.is_empty() {
-        return Err(classify_transport_error(&ureq::Error::HostNotFound).to_rune_error());
+        return Err(classify_transport_error(&ureq::Error::HostNotFound, url).to_rune_error());
     }
     for address in &addresses {
         check_address(address.ip())?;
@@ -1859,32 +1867,55 @@ fn refused_locally(err: &ureq::Error, url: &str) -> Option<NetError> {
     if io.kind() != std::io::ErrorKind::ConnectionRefused || !is_loopback_url(url) {
         return None;
     }
-    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let address = after_scheme.split('/').next().unwrap_or(after_scheme);
     Some(
-        classify_transport_error(err)
-            .with_should_retry(false)
-            .with_hint(format!(
-                "nothing is listening at {address}; start the local model server, or check \
-                 base_url"
-            )),
+        NetError::new(
+            FailureKind::Network,
+            format!("nothing is listening at {}", authority(url)),
+        )
+        .with_platform(redact::redact(&err.to_string()))
+        .with_should_retry(false)
+        .with_hint("start the local model server, or check `base_url`"),
     )
 }
 
+/// The host of a URL, with the port when it names one.
+#[must_use]
+pub fn authority(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let place = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    place.rsplit_once('@').map_or(place, |(_, place)| place)
+}
+
 /// Maps a transport failure onto the taxonomy.
+///
+/// A failed connection is said in plain words with the host it was for. What
+/// the platform said about it goes along as detail.
 #[cfg(not(target_family = "wasm"))]
-fn classify_transport_error(err: &ureq::Error) -> NetError {
-    let message = redact::redact(&err.to_string());
-    let kind = match err {
-        ureq::Error::Timeout(_) => FailureKind::Timeout,
-        ureq::Error::Io(io) if is_unreachable(io.kind()) => FailureKind::Unreachable,
-        ureq::Error::Io(_) => FailureKind::Network,
-        ureq::Error::ConnectionFailed => FailureKind::Network,
-        ureq::Error::HostNotFound => FailureKind::Unreachable,
-        ureq::Error::RedirectFailed => FailureKind::InvalidRequest,
-        _ => FailureKind::Network,
+fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
+    let said = redact::redact(&err.to_string());
+    let (kind, connected) = match err {
+        ureq::Error::HostNotFound => (FailureKind::Unreachable, false),
+        ureq::Error::ConnectionFailed => (FailureKind::Network, false),
+        ureq::Error::Io(io) if is_unreachable(io) => (FailureKind::Unreachable, false),
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            (FailureKind::Network, false)
+        }
+        ureq::Error::Io(_) => (FailureKind::Network, true),
+        ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => {
+            (FailureKind::Timeout, false)
+        }
+        ureq::Error::Timeout(_) => return NetError::new(FailureKind::Timeout, said),
+        ureq::Error::RedirectFailed => return NetError::new(FailureKind::InvalidRequest, said),
+        _ => return NetError::new(FailureKind::Network, said),
     };
-    NetError::new(kind, message)
+    let host = authority(url);
+    if connected {
+        return NetError::new(kind, format!("the connection to {host} broke")).with_platform(said);
+    }
+    NetError::new(kind, format!("cannot reach {host}"))
+        .with_platform(said)
+        .never_connected()
+        .with_hint("check the network, the address, and the proxy if you use one")
 }
 
 /// The current time, for reading a `Retry-After` date or pricing a request.
@@ -1900,14 +1931,20 @@ pub fn now_timestamp() -> jiff::Timestamp {
 
 /// Returns true for an I/O failure that means no route to the endpoint, as
 /// opposed to an endpoint that answered and refused.
+///
+/// A name that did not resolve has no kind of its own: Windows gives one of its
+/// socket error numbers, and elsewhere there is only the standard library's text.
 #[cfg(not(target_family = "wasm"))]
-const fn is_unreachable(kind: std::io::ErrorKind) -> bool {
+fn is_unreachable(io: &std::io::Error) -> bool {
     matches!(
-        kind,
+        io.kind(),
         std::io::ErrorKind::NetworkUnreachable
             | std::io::ErrorKind::HostUnreachable
             | std::io::ErrorKind::NetworkDown
-    )
+    ) || (cfg!(windows) && matches!(io.raw_os_error(), Some(11_001..=11_004)))
+        || io
+            .to_string()
+            .starts_with("failed to lookup address information")
 }
 
 /// Builds a request plan's message list for a one-shot request.
@@ -2188,6 +2225,7 @@ mod tests {
                 content_type: "text/event-stream".to_owned(),
                 retry_after: None,
                 retry_after_ms: None,
+                date: None,
                 should_retry: None,
                 location: None,
                 body: PacedBody::body(vec![
@@ -2799,14 +2837,13 @@ mod tests {
         .expect_err("refused");
         assert_eq!(err.should_retry(), Some(false), "{err}");
         assert_eq!(
+            err.message(),
+            format!("nothing is listening at {address}"),
+            "{err}"
+        );
+        assert_eq!(
             err.hint(),
-            Some(
-                format!(
-                    "nothing is listening at {address}; start the local model server, or check \
-                     base_url"
-                )
-                .as_str()
-            ),
+            Some("start the local model server, or check `base_url`"),
             "{err}"
         );
         // A remote refusal is left to the retry policy.
@@ -2857,6 +2894,7 @@ mod tests {
                 content_type: "application/json".to_owned(),
                 retry_after: self.retry_after.map(str::to_owned),
                 retry_after_ms: None,
+                date: None,
                 should_retry: None,
                 location: None,
                 body: Box::new(std::io::Cursor::new(b"{}".to_vec())),
@@ -2961,7 +2999,8 @@ mod tests {
     #[test]
     fn an_unresolved_host_or_a_down_network_is_unreachable() {
         use std::io::{Error, ErrorKind};
-        let kind = |err: ureq::Error| classify_transport_error(&err).kind();
+        let kind =
+            |err: ureq::Error| classify_transport_error(&err, "https://api.example.com/v1").kind();
         assert_eq!(kind(ureq::Error::HostNotFound), FailureKind::Unreachable);
         for io in [
             ErrorKind::NetworkUnreachable,
@@ -2978,6 +3017,52 @@ mod tests {
             FailureKind::Network
         );
         assert_eq!(kind(ureq::Error::ConnectionFailed), FailureKind::Network);
+    }
+
+    /// Whatever kept a connection from being made is said with the host and in
+    /// plain words; the platform's own text is in the detail.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_failed_connection_names_the_host_in_plain_words() {
+        use std::io::{Error, ErrorKind};
+        let url = "https://api.example.com/v1/models?limit=5";
+        let unresolved = if cfg!(windows) {
+            Error::from_raw_os_error(11_001)
+        } else {
+            Error::other("failed to lookup address information: Name or service not known")
+        };
+        let refused = Error::from(ErrorKind::ConnectionRefused);
+        for (io, kind) in [
+            (unresolved, FailureKind::Unreachable),
+            (
+                Error::from(ErrorKind::NetworkUnreachable),
+                FailureKind::Unreachable,
+            ),
+            (refused, FailureKind::Network),
+        ] {
+            let said = io.to_string();
+            let failed = classify_transport_error(&ureq::Error::Io(io), url);
+            assert_eq!(failed.message(), "cannot reach api.example.com", "{said}");
+            assert_eq!(failed.kind(), kind, "{said}");
+            assert_eq!(failed.retry_name(), "unreachable", "{said}");
+            let error = failed.to_rune_error();
+            let observed = error.detail().observed.clone().unwrap_or_default();
+            assert!(observed.contains(&said), "{observed}");
+        }
+        let broken = classify_transport_error(
+            &ureq::Error::Io(Error::from(ErrorKind::ConnectionReset)),
+            url,
+        );
+        assert_eq!(
+            broken.message(),
+            "the connection to api.example.com broke",
+            "{broken}"
+        );
+        assert_eq!(broken.retry_name(), "network");
+        assert_eq!(
+            authority("http://user:word@127.0.0.1:11434?x=/"),
+            "127.0.0.1:11434"
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]

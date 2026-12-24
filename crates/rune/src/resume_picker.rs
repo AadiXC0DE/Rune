@@ -146,7 +146,7 @@ impl Listed {
 
 /// Puts what waits for the user first, then what works, each newest first.
 fn sort(rows: &mut [ResumeRow]) {
-    rows.sort_by_key(|row| {
+    rune_core::sort::by_key(rows, |row| {
         (
             overview::rank(row.summary.status.state),
             std::cmp::Reverse(row.summary.updated_at_ms()),
@@ -536,9 +536,9 @@ mod tests {
             provider: None,
         });
         let (_dir, paths, _) = stored(events);
-        let mut listed = rows(&paths, None);
+        let mut listed = session_log::list_all(&paths);
         assert_eq!(listed.len(), 1);
-        listed.remove(0)
+        ResumeRow::new(listed.remove(0))
     }
 
     #[test]

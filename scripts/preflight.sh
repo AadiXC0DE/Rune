@@ -44,12 +44,11 @@ fi
 "$python" -m unittest discover -s bench/kit -p 'test_*.py'
 "$python" -m unittest discover -s bench/harbor -p 'test_*.py'
 
-step "every host in source is listed on the network page"
-"$python" -m unittest discover -s scripts -p 'test_check_network_hosts.py'
-"$python" scripts/check_network_hosts.py
+step "scripts for the pages, the README's numbers and the recording"
+"$python" -m unittest discover -s scripts -p 'test_*.py'
 
-step "soak analysis"
-"$python" -m unittest discover -s bench/soak -p 'test_*.py'
+step "every host in source is listed on the network page"
+"$python" scripts/check_network_hosts.py
 
 step "notification hook example"
 "$python" -m unittest discover -s examples/hooks -p 'test_*.py'
@@ -69,6 +68,13 @@ if [[ "${1:-}" != "--quick" ]]; then
 
     step "harness overhead between steps (against the debug binary)"
     "$python" -m unittest discover -s bench/overhead -p 'test_*.py'
+
+    step "sizes, restore and a short soak without a model (against the debug binary)"
+    "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+    "$python" -m unittest discover -s bench/soak -p 'test_*.py'
+
+    step "recording of the first fix (with the debug binary; drawn when Pillow is there)"
+    "$python" -m unittest discover -s scripts -p 'test_record_first_fix.py'
 
     if command -v node >/dev/null 2>&1; then
         step "node session tests (against the same debug binary)"

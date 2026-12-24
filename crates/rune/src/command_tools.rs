@@ -115,7 +115,7 @@ fn definition_files(directory: &Utf8Path) -> Vec<Utf8PathBuf> {
         .map(camino::Utf8DirEntry::into_path)
         .filter(|path| path.extension() == Some("toml") && path.is_file())
         .collect();
-    files.sort();
+    files.sort_unstable();
     files
 }
 

@@ -73,7 +73,7 @@ pub fn image_size(bytes: u64) -> String {
 pub fn marker_spans(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut spans = paste_marker_spans(text);
     spans.extend(image_marker_spans(text));
-    spans.sort_by_key(|span| span.start);
+    rune_core::sort::by_key(&mut spans, |span| span.start);
     spans
 }
 
@@ -586,6 +586,13 @@ impl Composer {
         }
     }
 
+    /// Clears the line for good: undoing does not bring it back.
+    pub fn forget(&mut self) {
+        self.clear();
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     /// Removes the cluster before the cursor, or the whole chip marker it
     /// ends.
     pub fn delete_back(&mut self) -> bool {
@@ -823,6 +830,33 @@ impl Composer {
         true
     }
 
+    /// Adds what follows a paste chip to it: the character range begins with the
+    /// chip's marker, and becomes the marker of the longer text, under the same
+    /// number. Returns false, changing nothing, for any other range.
+    pub fn extend_chip(&mut self, start: usize, end: usize) -> bool {
+        if start >= end || end > self.text.chars().count() {
+            return false;
+        }
+        let span = char_slice(&self.text, start, end).to_owned();
+        let found = self.chips.iter().find_map(|chip| {
+            let rest = span.strip_prefix(chip.marker.as_str())?;
+            (chip.kind == ChipKind::Paste).then(|| (chip.id, format!("{}{rest}", chip.text)))
+        });
+        let Some((id, text)) = found else {
+            return false;
+        };
+        self.record();
+        let next = std::mem::replace(&mut self.next_chip, id);
+        let marker = self.next_marker(&text);
+        let range = self.byte_of(start)..self.byte_of(end);
+        self.text.replace_range(range, &marker);
+        self.cursor = start.saturating_add(marker.chars().count());
+        self.add_chip(&marker, &text);
+        self.next_chip = next;
+        self.prune();
+        true
+    }
+
     /// Returns the chips whose markers are in the draft.
     #[must_use]
     pub fn chips(&self) -> &[Chip] {
@@ -876,7 +910,7 @@ impl Composer {
             .filter(|chip| matches!(chip.kind, ChipKind::Image { .. }))
             .filter_map(|chip| self.text.find(&chip.marker).map(|at| (at, chip)))
             .collect();
-        found.sort_by_key(|(at, _)| *at);
+        rune_core::sort::by_key(&mut found, |(at, _)| *at);
         found.into_iter().map(|(_, chip)| chip).collect()
     }
 
@@ -954,7 +988,7 @@ impl Composer {
             return self.text.clone();
         }
         let mut ranges = self.marker_bytes();
-        ranges.sort_by_key(|(range, _)| range.start);
+        rune_core::sort::by_key(&mut ranges, |(range, _)| range.start);
         let mut out = String::with_capacity(self.text.len());
         let mut at = 0usize;
         for (range, chip) in ranges {
@@ -1241,7 +1275,7 @@ impl Composer {
         let mut out = String::new();
         let mut at = start;
         let mut ranges = self.marker_ranges();
-        ranges.sort_by_key(|(start, _, _)| *start);
+        rune_core::sort::by_key(&mut ranges, |(start, _, _)| *start);
         for (from, to, index) in ranges {
             if from < at || to > end {
                 continue;

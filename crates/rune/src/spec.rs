@@ -122,6 +122,16 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
         "level",
         "Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max.",
     ),
+    option(
+        "--child-model",
+        "id",
+        "Run subagents on this model for this process; provider::id names one of another provider.",
+    ),
+    option(
+        "--child-effort",
+        "level",
+        "Reasoning effort of subagents for this process.",
+    ),
     flag(
         "--fast",
         "Request fast mode where the provider supports it.",
@@ -220,6 +230,12 @@ const TIMEOUT: FlagSpec = option(
     "Stop the run after this many seconds and report what it did.",
 );
 
+const WAIT_FOR_LIMIT: FlagSpec = option(
+    "--wait-for-limit",
+    "duration",
+    "When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.",
+);
+
 const MAX_COST: FlagSpec = option(
     "--max-cost",
     "usd",
@@ -262,6 +278,7 @@ const ANSWER_FLAGS: &[FlagSpec] = &[
     ),
     MAX_STEPS,
     TIMEOUT,
+    WAIT_FOR_LIMIT,
     MAX_COST,
     option(
         "--goal",
@@ -270,7 +287,7 @@ const ANSWER_FLAGS: &[FlagSpec] = &[
     ),
     flag(
         "--judge",
-        "With --goal, check the result against the objective before finishing.",
+        "With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times.",
     ),
     flag(
         "--context-report",
@@ -362,6 +379,7 @@ pub const RUN: &[CommandSpec] = &[
             OUTPUT_FILE,
             MAX_STEPS,
             TIMEOUT,
+            WAIT_FOR_LIMIT,
             MAX_COST,
         ],
         requirements: Requirements::FULL,
@@ -415,12 +433,17 @@ pub const RUN: &[CommandSpec] = &[
             ),
         ],
         summary: "Connect a model provider, choosing from a list",
-        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]",
+        usage: "rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]",
         flags: &[
             option(
                 "--url",
                 "url",
                 "Address of the server, with its version path, as in http://127.0.0.1:8000/v1.",
+            ),
+            option(
+                "--key-env",
+                "name",
+                "Variable the key is read from, now and later. Says that the key in it is for this address.",
             ),
             flag(
                 "--plain-http",
@@ -924,6 +947,7 @@ Exit status:
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ",

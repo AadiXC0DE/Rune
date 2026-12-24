@@ -64,10 +64,6 @@ See https://example.com/issue for the report.</p>
 </div>
 <details class="tool">
 <summary><span class="tool-name">read_file</span> <span class="subject">src/parse.rs</span><span class="status">ok</span></summary>
-<h3>Arguments</h3>
-<pre><code>{
-  &quot;path&quot;: &quot;src/parse.rs&quot;
-}</code></pre>
 <h3>Result</h3>
 <pre><code>fn parse(input: &amp;str) -&gt; Vec&lt;Token&gt; {
     todo!()
@@ -76,10 +72,6 @@ See https://example.com/issue for the report.</p>
 <details class="tool">
 <summary><span class="tool-name">apply_patch</span><span class="status">ok</span></summary>
 <p class="note">Sent as patch, ran as apply_patch: renamed the tool</p>
-<h3>Arguments</h3>
-<pre><code>{
-  &quot;patch&quot;: &quot;*** Begin Patch\n*** Update File: src/parse.rs\n@@ fn parse\n-    todo!()\n+    lex(input)\n*** End Patch&quot;
-}</code></pre>
 <h3>patch</h3>
 <pre class="diff"><code><span class="head">*** Begin Patch</span><span class="head">*** Update File: src/parse.rs</span><span class="hunk">@@ fn parse</span><span class="del">-    todo!()</span><span class="add">+    lex(input)</span><span class="head">*** End Patch</span></code></pre>
 <h3>Result</h3>
@@ -87,10 +79,6 @@ See https://example.com/issue for the report.</p>
 </details>
 <details class="tool">
 <summary><span class="tool-name">run_command</span> <span class="subject">printenv</span><span class="status failed">failed</span></summary>
-<h3>Arguments</h3>
-<pre><code>{
-  &quot;command&quot;: &quot;printenv&quot;
-}</code></pre>
 <h3>Result</h3>
 <pre><code>HOME=/home/dev
 provider key [redacted] loaded

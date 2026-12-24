@@ -24,6 +24,9 @@ pub(crate) struct Prompt {
     pub text: String,
     /// The part of the text the person wrote, without the files they attached.
     pub typed: String,
+    /// What the client is shown of the prompt again: the blocks as it sent them,
+    /// by which it knows its own, without the contents of files and images.
+    pub shown: Vec<Value>,
     /// Which parts are such files, and what the client calls each.
     attached: Vec<(usize, String)>,
     parts: Vec<ContentPart>,
@@ -51,13 +54,28 @@ impl Prompt {
                     })?;
                     prompt.push_text(text);
                     append(&mut prompt.typed, text);
+                    prompt.shown.push(block.clone());
+                }
+                // A file, a folder or anything else the person pointed at. What is
+                // in it is for the tools to read; its address is the person's word.
+                Some("resource_link") => {
+                    let uri = block.get("uri").and_then(Value::as_str).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`prompt[{index}].uri` must be a string"))
+                    })?;
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or(uri);
+                    prompt.push_text(&format!("[{name}]({uri})"));
+                    append(&mut prompt.typed, uri);
+                    prompt.shown.push(block.clone());
                 }
                 Some("resource") => {
                     let field = |name: &str| block.get("resource")?.get(name)?.as_str();
+                    let uri = field("uri").unwrap_or_default();
                     if let Some(text) = field("text") {
-                        let name = field("uri").unwrap_or_default().to_owned();
-                        prompt.attached.push((prompt.parts.len(), name));
+                        prompt.attached.push((prompt.parts.len(), uri.to_owned()));
                         prompt.push_text(text);
+                    } else if !uri.is_empty() {
+                        // Not text, so only a tool could make something of it.
+                        prompt.push_text(&format!("[{uri}]({uri})"));
                     }
                 }
                 Some("image") => {
@@ -140,6 +158,7 @@ impl Prompt {
                 )));
             }
             "[Image attached]".clone_into(&mut prompt.text);
+            prompt.shown.push(crate::session::text_block(&prompt.text));
             if prompt.attached.is_empty() {
                 prompt.typed.clone_from(&prompt.text);
             }

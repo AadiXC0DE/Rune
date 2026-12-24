@@ -22,6 +22,8 @@ pub enum Hint {
     Transcript,
     /// A double Escape rewinds.
     Rewind,
+    /// `/goal --judge` works until the goal is met.
+    Judge,
 }
 
 impl Hint {
@@ -33,6 +35,7 @@ impl Hint {
             Self::Mention => "@ mentions a file",
             Self::Transcript => "ctrl-o opens the full transcript",
             Self::Rewind => "double esc rewinds",
+            Self::Judge => "/goal --judge goes on working until the goal is met",
         }
     }
 }

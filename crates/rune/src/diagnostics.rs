@@ -191,6 +191,7 @@ fn run_with(
         check_legacy_layout(),
         update_check(settings, latest),
         check_terminal(),
+        check_status(settings),
         windows_configuration(
             check_config_layers(settings),
             cfg!(windows),
@@ -216,7 +217,7 @@ fn run_with(
                 .collect()
         })
     });
-    checks.push(listing_check(settings, listed.as_ref()));
+    checks.push(listing_check(settings, paths, listed.as_ref()));
     checks.push(check_limits(settings));
     checks.extend(reviewer_check(settings, ids.as_deref()));
     let sandbox = check_sandbox(settings);
@@ -294,6 +295,11 @@ pub fn catalogue() -> Vec<(&'static str, &'static str, &'static str)> {
             "terminal",
             "colours, keys and clipboard of this terminal",
             "use a terminal with the missing feature",
+        ),
+        (
+            "session state",
+            "who is told whether a session works, waits or is done",
+            "set terminal_status, or use a terminal that knows OSC 7501",
         ),
         (
             "configuration",
@@ -382,10 +388,49 @@ fn check_terminal() -> Check {
     )
 }
 
+/// Who a session tells what it is doing, and why.
+fn check_status(settings: &Settings) -> Check {
+    const NAME: &str = "session state";
+    if !settings.terminal_status {
+        return Check::ok(NAME, "told to nobody; terminal_status is false");
+    }
+    if !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        return Check::skipped(NAME, "standard output is not a terminal");
+    }
+    let env = |name: &str| std::env::var(name).ok();
+    // Asked as a session asks. The question shows nothing, and it is what
+    // decides.
+    let probe = rune_term::probe::run_once(
+        rune_term::probe::TerminalEnv::from_lookup(env),
+        env("RUNE_NO_PROBE").as_deref() != Some("1"),
+    );
+    let mut told = vec![
+        if probe.caps.program_status {
+            "the terminal, which answered that it knows OSC 7501"
+        } else if probe.ran {
+            "not the terminal by OSC 7501, it did not answer that it knows it"
+        } else {
+            "not the terminal by OSC 7501, it was not asked"
+        }
+        .to_owned(),
+    ];
+    if crate::session::supports_progress(env) {
+        told.push("its progress sign, OSC 9;4".to_owned());
+    }
+    if let Some((program, _)) = crate::herdr::announced() {
+        told.push(format!(
+            "Herdr, which named {} in HERDR_BIN_PATH",
+            program.display()
+        ));
+    }
+    Check::ok(NAME, told.join("; "))
+}
+
 /// The provider: configured, reachable, accepting the key and listing the
 /// model. `listed` is the model list request, when one was made.
 fn listing_check(
     settings: &Settings,
+    paths: &Paths,
     listed: Option<&rune_core::error::Result<rune_net::catalog::Catalog>>,
 ) -> Check {
     if !settings.provider.is_configured() {
@@ -414,7 +459,7 @@ fn listing_check(
                 .with_hint(err.hint().unwrap_or("run rune connect"))
         }
         Err(err) if err.detail().observed.as_deref() == Some("http 401") => {
-            let (source, hint) = key_source(settings);
+            let (source, hint) = key_source(settings, paths);
             Check::fail(
                 "provider",
                 err.code(),
@@ -470,29 +515,23 @@ fn answered(err: &rune_core::error::RuneError) -> bool {
 
 /// Where the key in use comes from, and what to do when it is refused.
 ///
-/// An exported key wins over a stored one, so storing another would change
-/// nothing while the variable is set.
-fn key_source(settings: &Settings) -> (String, String) {
+/// An exported key wins over a stored one until another is given in its place.
+fn key_source(settings: &Settings, paths: &Paths) -> (String, String) {
     if crate::chatgpt::signs_in(settings.provider.as_str()) {
         return (
             "your ChatGPT sign-in".to_owned(),
             "run rune connect chatgpt to sign in again".to_owned(),
         );
     }
-    let exported = settings
-        .api_key_env
-        .as_deref()
-        .into_iter()
-        .chain(
-            rune_net::auth::default_variables(settings.provider.as_str())
-                .iter()
-                .copied(),
-        )
-        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    let exported = rune_net::auth::exported(
+        paths,
+        settings.provider.as_str(),
+        settings.api_key_env.as_deref(),
+    );
     match exported {
-        Some(name) => (
+        Some((name, _)) => (
             format!("the key from ${name}"),
-            format!("correct ${name}, or unset it and run rune connect"),
+            format!("correct ${name}, or run rune connect and give another key"),
         ),
         None => (
             "the key from the stored credential".to_owned(),
@@ -1495,7 +1534,7 @@ mod tests {
     #[test]
     fn an_unconfigured_provider_is_a_problem() {
         let settings = config::load(None, None, &EnvironmentOverrides::default());
-        let check = listing_check(&settings, None);
+        let check = listing_check(&settings, &Paths::from_process(), None);
         assert_eq!(check.outcome, Outcome::Fail);
         assert_eq!(check.code, Some(ErrorCode::AuthenticationRequired));
         assert!(
@@ -1513,7 +1552,7 @@ mod tests {
             provider: config::Provider::Anthropic,
             ..Settings::default()
         };
-        let check = listing_check(&settings, None);
+        let check = listing_check(&settings, &Paths::from_process(), None);
         assert_eq!(check.outcome, Outcome::Warn);
         assert!(check.hint.is_some());
     }

@@ -108,9 +108,9 @@ fn millionths(value: &Value) -> i64 {
 fn a_run_is_counted_as_its_own_report_says() {
     let home = Home::new();
     // Only a command that adds to a file that is there is reviewed everywhere.
-    std::fs::write(home.work().join("mark.txt"), "").expect("file");
+    std::fs::write(home.work().join("mark.dat"), "").expect("file");
     let provider = ScriptedProvider::start(vec![
-        shell("reviewed", "echo x >> mark.txt"),
+        shell("reviewed", "echo x >> mark.dat"),
         Turn::text("clear"),
         Turn::call(
             "child",
@@ -225,7 +225,7 @@ fn a_turn_that_fails_is_counted_for_what_it_used() {
     assert_eq!(after_session["requests"], 2, "{shown}");
     let input = |report: &Value| report["tokens"]["input_tokens"].as_u64();
     assert!(input(&after_session) > input(&after_ask), "{shown}");
-    assert!(shown.contains("(1 requests, "), "{shown}");
+    assert!(shown.contains("(1 turn, 1 request, "), "{shown}");
 }
 
 #[test]

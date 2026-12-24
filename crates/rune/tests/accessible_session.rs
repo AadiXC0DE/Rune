@@ -4,6 +4,7 @@
 
 mod support;
 use support::CommandExt as _;
+use support::terminal::Place;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -19,12 +20,12 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
         {"step":"run the tests","status":"pending"}]}"#;
     let provider = ScriptedProvider::start(vec![
         Turn::call("p1", "update_plan", plan),
-        Turn::call("r1", "read_file", r#"{"path":"notes.txt"}"#),
+        Turn::call("r1", "read_file", r#"{"path":"notes.dat"}"#),
         Turn::call("r2", "read_file", r#"{"path":"missing.txt"}"#),
         Turn::call(
             "e1",
             "edit_file",
-            r#"{"path":"notes.txt","old_string":"helo","new_string":"hello"}"#,
+            r#"{"path":"notes.dat","old_string":"helo","new_string":"hello"}"#,
         ),
         Turn::text("Fixed the typo."),
         // The answer to the reminder that nothing checked the change.
@@ -32,7 +33,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
     ]);
     let dir = tempfile::tempdir().expect("workspace");
     let root = Utf8PathBuf::from_path_buf(dir.path().canonicalize().expect("root")).expect("utf8");
-    std::fs::write(root.join("notes.txt"), "helo world\nsecond line\n").expect("notes");
+    std::fs::write(root.join("notes.dat"), "helo world\nsecond line\n").expect("notes");
     let config = root.join("fixture.toml");
     std::fs::write(
         &config,
@@ -75,7 +76,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
         "Tool: failed read_file missing.txt - `missing.txt` does not exist",
         "Tool: - helo",
         "Tool: + hello",
-        "Summary: not verified: nothing checked notes.txt after it changed",
+        "Summary: not verified: nothing checked notes.dat after it changed",
     ] {
         assert!(
             lines.contains(&expected),
@@ -85,7 +86,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("Tool: done read_file notes.txt")),
+            .any(|line| line.starts_with("Tool: done read_file notes.dat")),
         "{stdout}"
     );
     assert!(
@@ -417,4 +418,31 @@ fn an_export_without_a_compaction_reads_as_the_conversation_did() {
         "\n## You\n\nfirst question\n\n## Rune\n\n- read_file notes.txt: notes.txt: 1 lines, 11 bytes\n\
          \n## Rune\n\nOne.\n\n\n## You\n\nsecond question\n\n## Rune\n\nTwo.\n\n"
     );
+}
+
+#[test]
+fn a_change_to_a_readme_takes_one_answer_and_no_verdict() {
+    let write = |path: &str| {
+        Turn::call(
+            "w1",
+            "write_file",
+            &serde_json::json!({ "path": path, "content": "words\n" }).to_string(),
+        )
+    };
+    for (path, requests) in [("README.md", 2), ("app.py", 3)] {
+        let place = Place::new(vec![
+            write(path),
+            Turn::text("Done."),
+            Turn::text("As said."),
+        ]);
+        let output = place.run(
+            &["--accessible", "--permission-mode", "full-access"],
+            "write it\n/quit\n",
+        );
+        let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(place.provider.request_count(), requests, "{path}: {shown}");
+        let checked = path == "app.py";
+        assert_eq!(shown.contains("asked for one before"), checked, "{shown}");
+        assert_eq!(shown.contains("not verified"), checked, "{shown}");
+    }
 }

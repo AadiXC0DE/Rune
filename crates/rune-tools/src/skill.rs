@@ -266,7 +266,7 @@ fn matching_mcp_tools(entries: Vec<McpEntry>, terms: &[String]) -> Vec<McpEntry>
             })
         })
         .collect();
-    ranked.sort_by(|(left_count, left), (right_count, right)| {
+    rune_core::sort::by(&mut ranked, |(left_count, left), (right_count, right)| {
         right_count
             .cmp(left_count)
             .then_with(|| left.tool.cmp(&right.tool))

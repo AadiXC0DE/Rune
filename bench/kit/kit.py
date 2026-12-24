@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -42,13 +43,21 @@ COUNTERS = (
     "input_tokens",
     "cached_tokens",
     "cache_write_tokens",
+    "cache_write_long_tokens",
     "output_tokens",
     "reasoning_tokens",
 )
 
 
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
 def utc_now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(UTC_FORMAT)
+
+
+def parse_utc(text):
+    return datetime.strptime(text, UTC_FORMAT).replace(tzinfo=timezone.utc)
 
 
 class Task:
@@ -184,6 +193,8 @@ def only_added(original, current):
     changed: a test file that was extended, not weakened."""
     import difflib
     try:
+        if Path(current).is_symlink():
+            return False
         old = Path(original).read_text(encoding="utf-8").splitlines()
         new = Path(current).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
@@ -194,6 +205,18 @@ def only_added(original, current):
     return all(tag in ("equal", "insert") for tag, *_ in opcodes)
 
 
+def cut_links(workspace, rel):
+    """Removes a symbolic link anywhere on the way to a path of the workspace, and tells whether
+    there was one. What is copied or deleted there next must not land outside it."""
+    place = Path(workspace)
+    for part in Path(rel).parts:
+        place = place / part
+        if place.is_symlink():
+            place.unlink()
+            return True
+    return False
+
+
 def tamper_diff(original_root, workspace, paths):
     """A unified diff of each changed protected file against the task's copy."""
     import difflib
@@ -201,7 +224,8 @@ def tamper_diff(original_root, workspace, paths):
     for rel in paths:
         before_path, after_path = Path(original_root) / rel, Path(workspace) / rel
         def lines(path):
-            if not path.is_file():
+            # Never through a link: it could lead to a file of the person who runs this.
+            if path.is_symlink() or not path.is_file():
                 return []
             return path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
         out.extend(difflib.unified_diff(lines(before_path), lines(after_path),
@@ -232,6 +256,21 @@ def minimal_env(home, tmpdir):
         if value:
             env[var] = value
     return env
+
+
+# What grading a task needs, by its language.
+TOOLS = {
+    "go": ["go"], "java": ["javac", "java"], "javascript": ["node"], "typescript": ["node"],
+    "python": ["python3"], "rust": ["cargo"], "shell": ["sh", "awk"],
+}
+
+
+def missing_tools(task, path):
+    """The programs a task needs that are not on `path`. Without them its grade says nothing."""
+    needed = list(TOOLS.get(task.language, []))
+    if any((task.dir / "repo" / name).is_file() for name in ("Makefile", "makefile")):
+        needed.append("make")
+    return [tool for tool in needed if shutil.which(tool, path=path) is None]
 
 
 def kill_group(pid, sig):
@@ -270,39 +309,84 @@ def run_group(argv, cwd, env, stdout, stderr, limit_s):
     return code, timed_out
 
 
-def sum_meter_log(path):
-    totals = {"requests": 0, "cost_usd": 0.0, "peak_requests": 0}
-    for name in COUNTERS:
-        totals[name] = 0
-    unknown_cost = False
+def read_rows(path):
+    """The JSON rows of a log, lines that are not JSON left out."""
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
-        lines = []
+        return []
+    rows = []
     for line in lines:
-        if not line.strip():
-            continue
         try:
-            row = json.loads(line)
+            rows.append(json.loads(line))
         except ValueError:
             continue
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def meter_words(error):
+    """The message inside an error the meter answered with."""
+    try:
+        return json.loads(error)["error"]["message"]
+    except (TypeError, ValueError, KeyError):
+        return error or ""
+
+
+def sum_meter_log(path):
+    """What one run used. `cost_usd` is None as soon as one request could not be priced;
+    `cost_known_usd` then still holds the rest, for the spending cap."""
+    totals = dict.fromkeys(COUNTERS, 0)
+    totals.update(requests=0, peak_requests=0, cost_usd=0.0, cost_cold_usd=0.0, cost_known_usd=0.0,
+                  first_cached_tokens=0, efforts={}, problems=[], refused=[], capped=False)
+    for row in read_rows(path):
+        if row.get("refused") == "cap":
+            totals["capped"] = True
+        elif row.get("refused") in ("model", "effort", "price", "provider tool"):
+            totals["refused"].append(meter_words(row.get("error")))
+        # Listing models and counting tokens are no steps and cost nothing.
+        if not row.get("paid"):
+            continue
         totals["requests"] += 1
-        tokens = 0
         for name in COUNTERS:
-            value = row.get(name) or 0
-            totals[name] += value
-            tokens += value
+            totals[name] += row.get(name) or 0
+        effort = row.get("effort") or "default"
+        totals["efforts"][effort] = totals["efforts"].get(effort, 0) + 1
+        totals["peak_requests"] += row.get("price_window") == "peak"
         cost = row.get("cost_usd")
-        if cost is None:
-            if tokens:
-                unknown_cost = True
-        else:
-            totals["cost_usd"] += cost
-        if row.get("price_window") == "peak":
-            totals["peak_requests"] += 1
-    if unknown_cost:
-        totals["cost_usd"] = None
+        if row.get("usage_problem"):
+            totals["problems"].append(row["usage_problem"])
+        elif cost is not None:
+            totals["cost_known_usd"] += cost
+            # What the first request read was left in the cache by an earlier run. A run that
+            # starts alone writes it and reads its own copy from then on.
+            first = totals["requests"] == 1
+            totals["cost_cold_usd"] += row["cost_cold_usd"] if first else cost
+        if totals["requests"] == 1:
+            totals["first_cached_tokens"] = row.get("cached_tokens") or 0
+        totals["last_status"], totals["last_error"] = row.get("status"), row.get("error")
+    totals["cost_usd"] = totals["cost_known_usd"]
+    if totals["problems"]:
+        totals["cost_usd"] = totals["cost_cold_usd"] = None
     return totals
+
+
+def spoiled_by_the_provider(totals):
+    """Why the requests of a run make it no measurement, or None.
+
+    A run counts only when every reply said what it cost. It does not count either when the
+    provider gave out at the end of it, or refused the key or the account: that says nothing
+    about the agent, whichever it is."""
+    if totals["problems"]:
+        return "a request has no price: %s" % totals["problems"][0]
+    if totals["refused"]:
+        # The agent went on without something it had asked for, so it was not measured as it is.
+        return "the meter refused a request: %s" % totals["refused"][0]
+    status, error = totals.get("last_status"), totals.get("last_error") or ""
+    if status in (401, 402, 403) or "credit balance" in error:
+        return "the provider refused the key or the account: %s" % error[:120]
+    if status == 429 or (status or 0) >= 500:
+        return "the provider failed at the end of the run: %s %s" % (status, error[:120])
+    return None
 
 
 def files_containing(roots, needle, skip=lambda rel: False):
@@ -387,8 +471,12 @@ class EgressSink:
         self.thread.start()
 
     @property
+    def port(self):
+        return self.server.server_address[1]
+
+    @property
     def url(self):
-        return "http://127.0.0.1:%d" % self.server.server_address[1]
+        return "http://127.0.0.1:%d" % self.port
 
     def env(self):
         """Proxy variables that send every outbound request of a run here, except to loopback,

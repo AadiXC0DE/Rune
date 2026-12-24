@@ -76,7 +76,9 @@ unicode-segmentation = "1"
 # Search
 ignore = "0.4"
 globset = "0.4"
-regex = "1"
+# Without the engines that only make some searches faster, and the tables of when a
+# character was added to Unicode and where text may be split: 59 KB of the program.
+regex = { version = "1", default-features = false, features = ["std", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script"] }
 
 # Time
 jiff = { version = "0.2", default-features = false }

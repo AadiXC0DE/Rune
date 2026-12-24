@@ -124,6 +124,15 @@ pub struct SessionState {
 }
 
 impl SessionState {
+    /// Whether the user has said anything in it. One that was only opened holds
+    /// nothing to come back to.
+    #[must_use]
+    pub fn has_message(&self) -> bool {
+        self.events
+            .iter()
+            .any(|frame| matches!(frame.event, SessionEvent::UserMessage { .. }))
+    }
+
     /// Finds saved conversation records by a case-insensitive literal fragment.
     ///
     /// Searches the authoritative frames, including records removed from model
@@ -759,6 +768,52 @@ fn record_holder(dir: &Utf8Path) -> Result<Activity> {
     Ok(Activity::open(dir, record))
 }
 
+/// Deletes a session and the children its turns started. One that a process has
+/// open stays; one that is not there is no error.
+///
+/// # Errors
+///
+/// Fails when the session is open, or its files cannot be removed.
+pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
+    let dir = paths.session_dir(id);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    // Only a session that had a turn has children.
+    let had_turns = load_read_only(&dir).is_ok_and(|state| state.turns > 0);
+    remove(&dir, id)?;
+    if !had_turns {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(paths.sessions_dir())?.flatten() {
+        let Ok(child) = Utf8PathBuf::from_path_buf(entry.path()) else {
+            continue;
+        };
+        let parent = load_read_only(&child).ok().and_then(|state| state.parent);
+        if parent.as_deref() == Some(id.as_str())
+            && let Ok(id) = id_from_dir(&child)
+        {
+            remove(&child, &id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes a session directory nobody writes to.
+fn remove(dir: &Utf8Path, id: &SessionId) -> Result<()> {
+    let (lock, _, activity) = acquire_lock(dir, id, 0)?;
+    // The log first, while the lock is held: without it there is no session.
+    std::fs::remove_file(dir.join(EVENTS_FILE)).or_else(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(err),
+    })?;
+    // Windows keeps a directory that holds an open file.
+    activity.close();
+    drop(lock);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 /// Builds the error reported when the writer lock cannot be taken.
 fn locked_error(dir: &Utf8Path, id: &SessionId) -> RuneError {
     let holder = std::fs::read_to_string(dir.join(HOLDER_FILE))
@@ -831,6 +886,37 @@ mod tests {
         SessionEvent::UserMessage {
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn deleting_a_session_takes_its_children_and_leaves_one_that_is_open() {
+        let root = tempfile::tempdir().expect("temp");
+        let (paths, parent) = store_in(&root);
+        let id = parent.id();
+        parent
+            .append(SessionEvent::TurnStarted { turn: 1 })
+            .expect("turn");
+        let other = |of: Option<&SessionId>| {
+            let id = SessionId::generate();
+            let store = SessionStore::create(&paths, &id).expect("create");
+            if let Some(parent) = of {
+                store
+                    .append(SessionEvent::ChildOf {
+                        parent: parent.to_string(),
+                    })
+                    .expect("child");
+            }
+            id
+        };
+        let (child, stranger) = (other(Some(&id)), other(None));
+        let there = |id: &SessionId| paths.session_dir(id).exists();
+
+        delete(&paths, &id).expect_err("a process has it open");
+        assert!(there(&id) && there(&child));
+        drop(parent);
+        delete(&paths, &id).expect("deleted");
+        assert!(!there(&id) && !there(&child) && there(&stranger));
+        delete(&paths, &id).expect("it is gone already");
     }
 
     #[test]

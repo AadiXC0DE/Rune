@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apps and editors · Rune</title>
+<meta name="description" content="Rune inside T3 Code, Paseo and Zed: setting it up, and what each of them shows.">
+<link rel="canonical" href="https://rune.heyaadi.com/docs/apps.html">
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
+    <nav>
+      <a href="index.html">documentation</a>
+      <a href="commands.html">commands</a>
+      <a href="configuration.html">configuration</a>
+      <a href="providers.html">providers</a>
+      <a href="keys.html">key bindings</a>
+      <a href="troubleshooting.html">troubleshooting</a>
+      <a href="embedding.html">embedding</a>
+      <a href="apps.html" aria-current="page">apps and editors</a>
+      <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
+      <a href="network.html">network</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
+<h1>Apps and editors</h1>
+<p>Rune can be the agent inside another application: <code>rune acp</code> speaks the Agent Client Protocol on standard input and output, and the application shows the conversation, the approvals and the changes. T3 Code and Paseo run on your computer and have apps for the phone, so a session that works at your desk can be answered from the sofa. Zed shows it beside the code.</p>
+<h2>What has been tried</h2>
+<p>Nobody has run Rune in any of the three yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune&#39;s tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).</p>
+<h2>Before you start</h2>
+<p>On the computer that holds your code:</p>
+<p>1. Install Rune and connect a provider in a terminal: <code>rune connect</code>. 2. Check that it answers: <code>rune ask &quot;say hello&quot;</code>. 3. Find out where it is, for an application that does not find it by its name: <code>which rune</code>, or <code>where.exe rune</code> on Windows. Give the application that path as the command.</p>
+<p>An application starts Rune in your project&#39;s folder, with the settings, rules, skills and MCP servers a session in the terminal has there.</p>
+<h2>T3 Code</h2>
+<p>1. Open Settings, then Providers, then Add provider, and choose Show more. 2. Under Local ACP command enter <code>rune</code> as the executable and <code>acp</code> as its one argument, and a name such as Rune. 3. Start a thread and choose a model of Rune. The mode and the reasoning effort are among the options of the model.</p>
+<p>T3 Code answers some approvals by itself, by the permission mode of the thread: in Auto and Full access all of them, in Auto-accept edits the changes inside the folder. Rune&#39;s own rules and its reviewer decide first what is asked at all. For the phone, follow [Remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) in T3 Code&#39;s documentation.</p>
+<h2>Paseo</h2>
+<p>1. Add Rune to <code>~/.paseo/config.json</code>:</p>
+<pre>{
+  &quot;agents&quot;: {
+    &quot;providers&quot;: {
+      &quot;rune&quot;: {
+        &quot;extends&quot;: &quot;acp&quot;,
+        &quot;label&quot;: &quot;Rune&quot;,
+        &quot;command&quot;: [&quot;rune&quot;, &quot;acp&quot;]
+      }
+    }
+  }
+}</pre>
+<p>2. Run <code>paseo reload</code>. 3. Start an agent and choose Rune.</p>
+<p>To pair a phone, open Settings, then your host, then Pair Device.</p>
+<h2>Zed</h2>
+<p>1. Open Agent Settings, External Agents, Add Agent, Add Custom Agent. Zed opens your settings. 2. Add Rune:</p>
+<pre>{
+  &quot;agent_servers&quot;: {
+    &quot;Rune&quot;: {
+      &quot;type&quot;: &quot;custom&quot;,
+      &quot;command&quot;: &quot;rune&quot;,
+      &quot;args&quot;: [&quot;acp&quot;],
+      &quot;env&quot;: {}
+    }
+  }
+}</pre>
+<p>3. Start a thread with Rune in the agent panel.</p>
+<p>Without a connected provider Zed offers to connect one: the list of <code>rune connect</code> opens in a terminal, and the thread goes on when you have chosen.</p>
+<h2>What each of them shows</h2>
+<div class="table"><table>
+<thead><tr><th></th><th>T3 Code</th><th>Paseo</th><th>Zed</th></tr></thead>
+<tbody>
+<tr><td>Answer, reasoning, commands, changes, plan</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Model, effort and mode</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Approvals, for as long as you need</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Questions with choices</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>Tokens of each turn</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Cost of the session</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>Notices apart from the conversation</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>Sessions started elsewhere</td><td>yes</td><td>yes</td><td>yes</td></tr>
+</tbody>
+</table></div>
+<p>This is what their source does with what Rune sends. Where a client cannot show a question, the model is not offered the tool to ask one, and a notice comes with the reasoning.</p>
+<h2>Good to know</h2>
+<ul>
+  <li>An approval waits as long as the application is connected. <code>rune sessions</code> in a terminal lists the session as waiting, with its question. Set <code>acp_permission_timeout_ms</code> in <code>[limits]</code> if you would rather have it refused after a time.</li>
+  <li>The computer has to stay awake: the phone shows the session, it does not run it.</li>
+  <li>A session belongs to its folder. <code>rune resume</code> in that folder opens it in the terminal after the application has closed it, and the application lists the sessions of the terminal.</li>
+  <li>When something goes wrong, start Rune with <code>acp --log-file rune-acp.log</code> and look there. Standard output carries the protocol, so nothing else is written to it.</li>
+</ul>
+</main>
+
+</body>
+</html>

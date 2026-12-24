@@ -36,6 +36,7 @@ use rune_tools::hosts::HostAnswer;
 use rune_tools::{Registry, Tool};
 
 use crate::history::History;
+use crate::limit::LimitWait;
 use crate::repair::{self, Resolved};
 use crate::retry::{self, Decision, RetryPolicy, RetryState};
 use crate::steering::{Boundary, Cancellation, SteeringQueue};
@@ -231,6 +232,21 @@ pub enum Event {
     ProviderRetryFinished {
         /// Step index, starting at one.
         step: u32,
+    },
+    /// A plan or usage limit is reached, and the request waits until it resets
+    /// before it is sent again.
+    LimitWait {
+        /// Step index, starting at one.
+        step: u32,
+        /// When it goes on.
+        until: std::time::SystemTime,
+    },
+    /// That wait is over, because the time came or the turn was stopped.
+    LimitWaitEnded {
+        /// Step index, starting at one.
+        step: u32,
+        /// How long it was.
+        waited: Duration,
     },
     /// A step's request failed and is being sent again.
     ///
@@ -616,6 +632,11 @@ pub trait Host {
     /// is another, the turn ends and says so instead of waiting it out.
     fn other_providers(&self) -> Vec<String>;
 
+    /// How long this host waits for a limit to reset. A host that can wait for one
+    /// is told of a rate limit that lasts, as of one of the plan. None waits for
+    /// no such limit.
+    fn limit_wait(&self) -> Option<&LimitWait>;
+
     /// Work that calls leave running after they were answered, for a host whose
     /// tools do so.
     fn late_work(&self) -> Option<&dyn LateWork>;
@@ -626,7 +647,9 @@ pub trait Host {
     fn host_refused(&self, host: &str, arguments: &serde_json::Value) -> HostAnswer;
 
     /// Records delegated provider usage without adding child conversation events.
-    fn record_child_usage(&self, model: &str, usage: &Usage);
+    /// `provider` names the one that served it when that is another than the one
+    /// in use.
+    fn record_child_usage(&self, provider: Option<&str>, model: &str, usage: &Usage);
 
     /// Refuses more spending once this host's limit is reached. A subagent asks
     /// its parent before each of its own requests; a host checks its own turns
@@ -1041,7 +1064,9 @@ pub struct TurnOutcome {
     pub last_request: Usage,
     /// Steps taken.
     pub steps: u32,
-    /// Tool calls made, in order.
+    /// Tool calls made, in order. Of a long turn only the last results are whole,
+    /// about a megabyte of them; the older keep their beginning. The history has
+    /// what the model was given.
     pub calls: Vec<CallResult>,
     /// Calls that ran in a repaired form, in order.
     pub repairs: Vec<CallRepair>,
@@ -1064,12 +1089,51 @@ pub struct JudgeReport {
     /// Judge requests made.
     pub rounds: u32,
     /// The last verdict: `done`, `continue` or `blocked`, or `failed` when
-    /// the judge request itself failed.
+    /// the judge request itself failed or no reply could be read.
     pub last_status: String,
     /// The reason given with the last verdict.
     pub last_reason: String,
     /// Usage of the judge requests, also counted in the turn's usage.
     pub usage: Usage,
+}
+
+impl JudgeReport {
+    /// Where the goal stood at the last verdict.
+    #[must_use]
+    pub fn goal(&self) -> GoalState {
+        match self.last_status.as_str() {
+            "done" => GoalState::Met,
+            "continue" => GoalState::NotMet,
+            "blocked" => GoalState::Blocked,
+            _ => GoalState::Unknown,
+        }
+    }
+}
+
+/// Where the goal of a run stands at its end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GoalState {
+    /// The judge found it met.
+    Met,
+    /// Something is missing still.
+    NotMet,
+    /// It cannot be reached without something the run does not have.
+    Blocked,
+    /// No verdict could be had.
+    Unknown,
+}
+
+impl GoalState {
+    /// The name in results.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Met => "met",
+            Self::NotMet => "not_met",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// A call that ran in a repaired form.
@@ -1134,13 +1198,25 @@ fn shell_run_command(arguments: &str) -> Option<String> {
         .map(|command| command.trim().to_owned())
 }
 
+/// Ends a note that follows an answer. Without it a model thanks the user for a
+/// note they never wrote, or gives the whole answer again.
+macro_rules! after_an_answer {
+    () => {
+        " This check is automatic. The user did not write it and has your answer above, so \
+         reply only with what is new.</harness_check>"
+    };
+}
+
 /// Asks the model to check a change before the turn ends.
 ///
 /// Sent as a turn from the harness, and only once per configured reminder,
 /// so a model that has a reason not to run anything can say so and finish.
-const VERIFICATION_REMINDER: &str = "<harness_check>Files were changed and nothing has \
-run since the last change to check it. Run the focused test, build, or command that \
-exercises the change and report what it shows, or say why it cannot be run.</harness_check>";
+const VERIFICATION_REMINDER: &str = concat!(
+    "<harness_check>Files were changed and nothing has run since the last change to check it. \
+     Run the focused test, build, or command that exercises the change and report what it \
+     shows, or say why it cannot be run.",
+    after_an_answer!()
+);
 
 /// Asked once before a checked turn finishes, when the host checks the contract.
 const CONTRACT_NOTE: &str = "<harness_check>Passing tests show only what they cover. Before \
@@ -1149,12 +1225,15 @@ each behaviour they state (error cases, boundaries, signs, empty and absent valu
 check every one that no test you ran covers, for example with a one-line command. Fix what \
 does not hold, then give your final answer.</harness_check>";
 
+/// Begins the note about a check that ran only part of the suite.
+const PARTIAL_CHECK: &str = "<harness_check>The last check after your change, ";
+
 /// Asks, once, about a turn whose last check ran only part of the suite.
 fn partial_check_note(command: &str) -> String {
     format!(
-        "<harness_check>The last check after your change, `{command}`, ran only part of the \
-         test suite. Run the whole suite, or say in your answer which tests you did not run.\
-         </harness_check>"
+        "{PARTIAL_CHECK}`{command}`, ran only part of the \
+         test suite. Run the whole suite, or say which tests you did not run.{}",
+        after_an_answer!()
     )
 }
 
@@ -1168,7 +1247,7 @@ fn hook_continue_note(name: &str, message: &str) -> String {
 
 /// Tells the model its last check after a change failed, once per turn.
 const CHECK_FAILED_NOTE: &str = "<harness_check>The last check after your changes failed: \
-`{command}` ({detail}). Fix it, or say why it cannot pass, before finishing.</harness_check>";
+`{command}` ({detail}). Fix it, or say why it cannot pass, before finishing.{end}";
 
 /// Asks for competing explanations when the work has stopped making progress.
 const STALL_NOTE: &str = "<harness_check>The same check is still failing after {n} {changes}. \
@@ -1230,8 +1309,9 @@ fn tests_changed_note(paths: &[String]) -> String {
     format!(
         "<harness_check>You changed lines of existing tests: {}. Unless the task asked you to \
          change those tests, put them back as they were and change the code so the tests pass \
-         as written. If it did ask, say so in your answer.</harness_check>",
-        named.join(", ")
+         as written. If it did ask, or they are as they were, say so in one sentence.{}",
+        named.join(", "),
+        after_an_answer!()
     )
 }
 
@@ -1262,8 +1342,41 @@ fn check_failed_note(record: &verify::CheckRecord) -> String {
         detail
     };
     CHECK_FAILED_NOTE
+        .replace("{end}", after_an_answer!())
         .replace("{command}", &command)
         .replace("{detail}", &detail)
+}
+
+/// Whether a message is one of the loop's own notes to the model, and not
+/// something its user wrote.
+#[must_use]
+pub fn is_harness_note(text: &str) -> bool {
+    text.starts_with("<harness_check>") && text.ends_with("</harness_check>")
+}
+
+/// Said when a turn goes on because nothing checked its change.
+pub const CHECK_ASKED: &str = "files changed with no check since; asked for one before finishing";
+
+/// What a person was shown when the loop sent this note, for a session that is
+/// drawn again. `None` for a note that was sent without a word.
+#[must_use]
+pub fn note_shown(text: &str) -> Option<&'static str> {
+    let begins = |note: &str| {
+        // The words up to what is filled in.
+        let fixed = note.split(['`', '{']).next().unwrap_or(note);
+        text.starts_with(fixed)
+    };
+    if text == INTERRUPTED_CONTINUE {
+        Some(CUT_NOTICE)
+    } else if text == VERIFICATION_REMINDER
+        || text == CONTRACT_NOTE
+        || begins(CHECK_FAILED_NOTE)
+        || begins(PARTIAL_CHECK)
+    {
+        Some(CHECK_ASKED)
+    } else {
+        None
+    }
 }
 
 /// Why a host is asked to compact outside its own trigger.
@@ -1306,6 +1419,11 @@ large writes into smaller steps.</harness_check>";
 const INTERRUPTED_CONTINUE: &str = "<harness_check>The previous response was interrupted. \
 Continue from where it stopped without repeating what is already there.</harness_check>";
 
+/// Asks about a call that was written as text and may only have been shown.
+const TEXT_CALL_NOTE: &str = "<harness_check>Your reply ends with a tool call written as text, \
+and it was not run. If you meant to make that call, reply with the call alone. If you only \
+showed it, say so in one sentence.</harness_check>";
+
 /// Cut streams continued in a row before the next cut is retried in full.
 const MAX_CUT_CONTINUATIONS: u8 = 2;
 
@@ -1345,8 +1463,12 @@ const JUDGE_TEXT_BYTES: usize = 500;
 /// Next step used when the judge asks to continue and names none.
 const JUDGE_DEFAULT_NEXT: &str = "decide the next step from the evidence above.";
 
-/// Reason recorded for a judge reply that does not decode.
+/// Reason recorded when no judge reply decodes.
 const JUDGE_UNREADABLE: &str = "the judge reply could not be read";
+
+/// Follows the question when the first reply to it did not decode.
+const JUDGE_AGAIN: &str =
+    "\nYour last reply to this could not be read. Begin the reply with { and end it with }.";
 
 /// Runs one turn to completion.
 ///
@@ -1396,6 +1518,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let mut usage = Usage::default();
     let mut last_request = Usage::default();
     let mut calls = Vec::new();
+    let mut held = HeldResults::default();
     let mut repairs: Vec<CallRepair> = Vec::new();
     // Reasoning accumulated across steps, so a multi-step turn keeps all of it.
     let mut reasoning = String::new();
@@ -1412,6 +1535,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let mut text = String::new();
     // The answer given before a note asked about finished work.
     let mut explained = String::new();
+    // An answer with a call in it that may be an example, while that is asked.
+    let mut showed: Option<String> = None;
     let mut narration: Vec<Narration> = Vec::new();
     let mut judge: Option<JudgeReport> = None;
     // The judge's last reason, normalized, and how many times in a row it came.
@@ -1570,9 +1695,12 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // Everything below judges the calls so far by the files they changed.
         record_changes(&mut watcher, &mut calls, history);
 
-        // A local server that failed to parse a call hands it back as text;
-        // read it as the call it is rather than ending the turn on it.
-        crate::text_calls::recover(&mut outcome, &host.tools());
+        let unclear = take_text_calls(&mut outcome, host, history, showed.is_some());
+        if let Some(showed) = showed.take()
+            && outcome.tool_calls().is_empty()
+        {
+            explained = with_check(&explained, &showed);
+        }
         host.observe_response(&outcome);
         usage = usage.merge_sum(outcome.usage);
         last_request = outcome.usage;
@@ -1668,6 +1796,11 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && host.objective_tokens_remaining() != Some(0)
                 && host.late_work().is_some_and(LateWork::wait)
             {
+                continue;
+            }
+            if unclear && !last_step && host.objective_tokens_remaining() != Some(0) {
+                showed = Some(text.clone());
+                push_user_note(history, host, "text_call", TEXT_CALL_NOTE);
                 continue;
             }
             // A reply cut off before any answer is asked for once more, shorter.
@@ -1830,7 +1963,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && let Some(objective) = host.goal_judge()
             {
                 let prompt = judge_prompt(&objective, &calls, stall_noted);
-                let (verdict, spent) = match ask_judge(
+                let (verdict, spent, asked) = match ask_judge(
                     client.as_ref(),
                     host,
                     history,
@@ -1856,6 +1989,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                             next: String::new(),
                         },
                         Usage::default(),
+                        1,
                     ),
                 };
                 usage = usage.merge_sum(spent);
@@ -1868,7 +2002,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 };
                 judge_reason = key;
                 let report = judge.get_or_insert_with(JudgeReport::default);
-                report.rounds = report.rounds.saturating_add(1);
+                report.rounds = report.rounds.saturating_add(asked);
                 report.usage = report.usage.merge_sum(spent);
                 report.last_status.clone_from(&verdict.status);
                 report.last_reason.clone_from(&verdict.reason);
@@ -2060,6 +2194,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             history.set_settled_turn(seq);
         }
         calls.extend(results);
+        held.add(&mut calls);
 
         if last_step {
             settle!(StopReason::StepLimit);
@@ -2115,6 +2250,95 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             explained.clear();
         }
     }
+}
+
+/// Bytes of result text a turn keeps beside its history.
+const HELD_RESULTS_BYTES: usize = 1024 * 1024;
+
+/// Bytes an old result keeps: its first line, which says what it was.
+const OLD_RESULT_BYTES: usize = 256;
+
+/// Gives back the memory of results a turn is done with. They are in the history
+/// as long as the model needs them and in the session's log, and a turn of
+/// thousands of steps would hold them all once more until it ends.
+#[derive(Default)]
+struct HeldResults {
+    /// Calls counted so far.
+    counted: usize,
+    /// Calls whose result was cut.
+    cut: usize,
+    bytes: usize,
+}
+
+impl HeldResults {
+    fn add(&mut self, calls: &mut [CallResult]) {
+        for call in calls.iter().skip(self.counted) {
+            self.bytes = self.bytes.saturating_add(call.output.text.len());
+        }
+        self.counted = calls.len();
+        while self.bytes > HELD_RESULTS_BYTES
+            && let Some(call) = calls.get_mut(self.cut)
+        {
+            let text = &mut call.output.text;
+            self.bytes = self.bytes.saturating_sub(text.len());
+            text.truncate(cut_bytes(text, OLD_RESULT_BYTES).len());
+            text.shrink_to_fit();
+            call.output.image = None;
+            self.cut = self.cut.saturating_add(1);
+        }
+    }
+}
+
+/// Reads a call that a local server failed to parse and handed back as text as
+/// the call it is, rather than ending the turn on it. Returns true when it may
+/// as well be an example, which is asked about unless it was `asked` already.
+///
+/// The services in the provider table parse the calls of their models, so what
+/// is text there is an answer. So is a call the model was given to read before.
+fn take_text_calls(
+    outcome: &mut StreamOutcome,
+    host: &dyn Host,
+    history: &History,
+    asked: bool,
+) -> bool {
+    use rune_net::message::Role;
+
+    let Some(written) = crate::text_calls::find(outcome, &host.tools()) else {
+        return false;
+    };
+    if rune_net::providers::is_hosted(&host.endpoint().base_url) {
+        return false;
+    }
+    let given = history
+        .turns()
+        .iter()
+        .filter(|turn| turn.role != Role::Assistant)
+        .flat_map(|turn| &turn.parts)
+        .any(|part| match part {
+            ContentPart::Text { text } | ContentPart::ToolResult { content: text, .. } => {
+                written.repeats(text)
+            }
+            _ => false,
+        });
+    if given {
+        return false;
+    }
+    // A server that parsed a call of this model can parse the next.
+    let origin = request_origin(host);
+    let parsed = history
+        .turns()
+        .iter()
+        .filter(|turn| turn.origin.as_ref() == Some(&origin))
+        .flat_map(|turn| &turn.parts)
+        .any(|part| {
+            matches!(part, ContentPart::ToolCall { id, .. }
+                if !id.as_str().starts_with(crate::text_calls::ID_PREFIX))
+        });
+    if !asked && (written.unclear || parsed) {
+        return true;
+    }
+    written.apply(outcome);
+    false
 }
 
 /// Joins an answer and what a later check of it reported. A reply that says
@@ -2427,12 +2651,18 @@ fn stream_with_retry(
     // Resends after compacting for an overflow, which do not use up the
     // provider attempts: the request changed, it did not fail transiently.
     let mut overflow_compactions = 0_usize;
+    // Waits for a limit to reset, which do not use up the attempts either.
+    let mut limit_waits = 0_usize;
+    if let Some(until) = host.limit_wait().and_then(LimitWait::take_agreed) {
+        wait_for_limit(host, step, until, cancellation)?;
+        limit_waits = 1;
+    }
 
     loop {
         cancellation.check()?;
 
         check_objective_budget(host)?;
-        if attempt > 0 && !quiet {
+        if (attempt > 0 || limit_waits > 0) && !quiet {
             host.emit(Event::StepRestarted { step });
             // Include corrections from the failed stream or retry delay before
             // constructing the plan and preparing its context.
@@ -2444,7 +2674,15 @@ fn stream_with_retry(
         if last_step {
             plan.tool_choice = ToolChoice::None;
         }
-        host.prepare_request(history, &mut plan, client)?;
+        // A summary made for the request can reach the limit as well.
+        if let Err(err) = host.prepare_request(history, &mut plan, client) {
+            let Some(until) = until_reset(host, &err, limit_waits) else {
+                return Err(err);
+            };
+            wait_for_limit(host, step, until, cancellation)?;
+            limit_waits = limit_waits.saturating_add(1);
+            continue;
+        }
         let encoded = host.take_encoded_request();
         cancellation.check()?;
         // Added after preparation, which can rebuild the messages.
@@ -2587,42 +2825,79 @@ fn stream_with_retry(
                     }
                     return Err(err.to_rune_error().with_hint(OVERFLOW_HINT));
                 }
-                let delay = match retry_policy.decide(&mut retry_state, &err) {
+                let ended = match retry_policy.decide(&mut retry_state, &err) {
                     Decision::Wait(delay)
-                        if retry::outlasts(&err, delay) && !host.other_providers().is_empty() =>
+                        if retry::outlasts(&err, delay)
+                            && (host.limit_wait().is_some()
+                                || !host.other_providers().is_empty()) =>
                     {
-                        return Err(rune_net::error::as_limit(err.to_rune_error()));
+                        rune_net::error::as_limit(err.to_rune_error())
                     }
-                    Decision::Wait(delay) => delay,
-                    Decision::Stop => return Err(err.to_rune_error()),
+                    Decision::Wait(delay) => {
+                        check_objective_budget(host)?;
+                        let now = std::time::SystemTime::now();
+                        host.emit(Event::ProviderRetry {
+                            step,
+                            next_attempt: attempt.saturating_add(1),
+                            max_attempts,
+                            delay,
+                            retry_at: now.checked_add(delay).unwrap_or(now),
+                            kind: err.retry_name(),
+                        });
+                        retry::wait(delay, cancellation)?;
+                        continue;
+                    }
+                    Decision::Stop => err.to_rune_error(),
                     Decision::TooLong(requested) => {
                         let seconds = requested.as_millis().div_ceil(1000);
                         let hint = format!(
                             "the provider asked to wait {seconds} s, longer than this run allows"
                         );
                         let failed = err.to_rune_error();
-                        return Err(if retry::outlasts(&err, retry::LASTING) {
+                        if retry::outlasts(&err, retry::LASTING) {
                             rune_net::error::as_limit(failed)
                         } else {
                             failed
                         }
-                        .with_hint(hint));
+                        .with_hint(hint)
                     }
                 };
-                check_objective_budget(host)?;
-                let now = std::time::SystemTime::now();
-                host.emit(Event::ProviderRetry {
-                    step,
-                    next_attempt: attempt.saturating_add(1),
-                    max_attempts,
-                    delay,
-                    retry_at: now.checked_add(delay).unwrap_or(now),
-                    kind: err.kind().as_str(),
-                });
-                retry::wait(delay, cancellation)?;
+                let Some(until) = until_reset(host, &ended, limit_waits) else {
+                    return Err(ended);
+                };
+                wait_for_limit(host, step, until, cancellation)?;
+                limit_waits = limit_waits.saturating_add(1);
+                retry_state = RetryState::default();
             }
         }
     }
+}
+
+/// Until when the host waits after `error`, when it is a limit it waits for.
+/// `waits` counts the waits the request already had.
+fn until_reset(host: &dyn Host, error: &RuneError, waits: usize) -> Option<std::time::SystemTime> {
+    host.limit_wait()?.plan(error, waits)
+}
+
+/// Waits for a limit to reset, telling the host before and after.
+fn wait_for_limit(
+    host: &dyn Host,
+    step: u32,
+    until: std::time::SystemTime,
+    cancellation: &Cancellation,
+) -> Result<()> {
+    let Some(limit) = host.limit_wait() else {
+        return Ok(());
+    };
+    check_objective_budget(host)?;
+    let before = limit.waited();
+    host.emit(Event::LimitWait { step, until });
+    let ended = limit.wait(until, cancellation);
+    host.emit(Event::LimitWaitEnded {
+        step,
+        waited: limit.waited().saturating_sub(before),
+    });
+    ended
 }
 
 /// One decoded verdict of the goal judge.
@@ -2657,9 +2932,9 @@ fn cut_bytes(text: &str, limit: usize) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
-/// Reads the judge's reply; anything unreadable counts as `done`.
-fn parse_judge_reply(text: &str) -> JudgeVerdict {
-    let decoded = text
+/// Reads the judge's reply, or returns `None` for one that gives no verdict.
+fn parse_judge_reply(text: &str) -> Option<JudgeVerdict> {
+    let value = text
         .find('{')
         .zip(text.rfind('}'))
         .and_then(|(start, end)| text.get(start..=end))
@@ -2669,14 +2944,7 @@ fn parse_judge_reply(text: &str) -> JudgeVerdict {
                 value.get("status").and_then(serde_json::Value::as_str),
                 Some("done" | "continue" | "blocked")
             )
-        });
-    let Some(value) = decoded else {
-        return JudgeVerdict {
-            status: "done".to_owned(),
-            reason: JUDGE_UNREADABLE.to_owned(),
-            next: String::new(),
-        };
-    };
+        })?;
     let field = |name: &str| {
         let text = value
             .get(name)
@@ -2684,11 +2952,11 @@ fn parse_judge_reply(text: &str) -> JudgeVerdict {
             .unwrap_or_default();
         cut_bytes(text.trim(), JUDGE_TEXT_BYTES).to_owned()
     };
-    JudgeVerdict {
+    Some(JudgeVerdict {
         status: field("status"),
         reason: field("reason"),
         next: field("next"),
-    }
+    })
 }
 
 /// Words the note that resumes the turn with the judge's next step.
@@ -2712,7 +2980,8 @@ fn judge_effort(dialect: &str, lowest: Effort) -> Option<Effort> {
     (dialect != rune_net::anthropic::NAME).then_some(lowest)
 }
 
-/// Sends one judge request on the conversation as it stands.
+/// Asks the judge on the conversation as it stands, once more when the first
+/// reply cannot be read. Returns the verdict, what it used and the requests made.
 #[allow(clippy::too_many_arguments)]
 fn ask_judge(
     client: &dyn Fetch,
@@ -2723,24 +2992,47 @@ fn ask_judge(
     timeouts: transport::RequestTimeouts,
     max_attempts: usize,
     cancellation: &Cancellation,
-) -> Result<(JudgeVerdict, Usage)> {
-    // A cut reply cannot be decoded, so it is sent again rather than kept.
-    let mut cuts = MAX_CUT_CONTINUATIONS;
-    let (outcome, _, _) = stream_with_retry(
-        client,
-        host,
-        history,
-        step,
-        false,
-        timeouts,
-        max_attempts,
-        cancellation,
-        &mut cuts,
-        Some(prompt),
-        judge_effort(host.dialect().name(), host.lowest_effort()),
-        true,
-    )?;
-    Ok((parse_judge_reply(&outcome.text()), outcome.usage))
+) -> Result<(JudgeVerdict, Usage, u32)> {
+    let mut spent = Usage::default();
+    let again = format!("{prompt}{JUDGE_AGAIN}");
+    for (asked, question) in [(1, prompt), (2, again.as_str())] {
+        // A cut reply cannot be decoded, so it is sent again rather than kept.
+        let mut cuts = MAX_CUT_CONTINUATIONS;
+        let sent = stream_with_retry(
+            client,
+            host,
+            history,
+            step,
+            false,
+            timeouts,
+            max_attempts,
+            cancellation,
+            &mut cuts,
+            Some(question),
+            judge_effort(host.dialect().name(), host.lowest_effort()),
+            true,
+        );
+        let outcome = match sent {
+            Ok((outcome, _, _)) => outcome,
+            // What the first request used is known, and a cancellation is told.
+            Err(err) if asked == 1 || err.code() == ErrorCode::Cancelled => return Err(err),
+            Err(_) => return Ok((unreadable(), spent, asked)),
+        };
+        spent = spent.merge_sum(outcome.usage);
+        if let Some(verdict) = parse_judge_reply(&outcome.text()) {
+            return Ok((verdict, spent, asked));
+        }
+    }
+    Ok((unreadable(), spent, 2))
+}
+
+/// The verdict when the judge gave none.
+fn unreadable() -> JudgeVerdict {
+    JudgeVerdict {
+        status: "failed".to_owned(),
+        reason: JUDGE_UNREADABLE.to_owned(),
+        next: String::new(),
+    }
 }
 
 /// Most `subagent` calls run together in one group.
@@ -3934,6 +4226,10 @@ fn authorize(
     } else if call.name == "apply_patch" {
         (Outcome::Allow, String::new())
     } else {
+        let directory = arguments.get("cwd").and_then(serde_json::Value::as_str);
+        let _starting = rune_policy::git_use::Starting::in_directory(
+            directory.filter(|_| call.name == "shell"),
+        );
         host.decide_with_arguments(&call.name, target.as_deref(), &arguments)
     };
 
@@ -4552,7 +4848,7 @@ fn infer_activity(name: &str) -> Activity {
 }
 
 /// Resolves built-in targets for hosts without a registry.
-fn infer_target(name: &str, arguments: &serde_json::Value) -> Option<String> {
+pub fn infer_target(name: &str, arguments: &serde_json::Value) -> Option<String> {
     static BUILTIN: std::sync::OnceLock<Option<Registry>> = std::sync::OnceLock::new();
     match BUILTIN.get_or_init(|| rune_tools::inventory::builtin_default().ok()) {
         Some(registry) => permission_target_for(registry, name, arguments),
@@ -4970,9 +5266,13 @@ mod tests {
         );
     }
 
+    fn verdict_of(reply: &str) -> JudgeVerdict {
+        parse_judge_reply(reply).expect("a verdict")
+    }
+
     #[test]
     fn a_judge_reply_is_read_from_the_outermost_braces() {
-        let verdict = parse_judge_reply(
+        let verdict = verdict_of(
             "Verdict:\n{\"status\":\"continue\",\"reason\":\" no check ran. \",\"next\":\"run it\",\"extra\":1} thanks",
         );
         assert_eq!(verdict.status, "continue");
@@ -4981,7 +5281,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_judge_reply_counts_as_done() {
+    fn an_unreadable_judge_reply_is_no_verdict() {
         for reply in [
             "",
             "no json",
@@ -4992,25 +5292,23 @@ mod tests {
             r#"{"status":"maybe","reason":"r"}"#,
             r#"{"status":1}"#,
         ] {
-            let verdict = parse_judge_reply(reply);
-            assert_eq!(verdict.status, "done", "{reply}");
-            assert_eq!(verdict.reason, JUDGE_UNREADABLE, "{reply}");
+            assert_eq!(parse_judge_reply(reply), None, "{reply}");
         }
     }
 
     #[test]
     fn a_missing_or_null_next_is_empty() {
-        let verdict = parse_judge_reply(r#"{"status":"blocked","reason":"r","next":null}"#);
+        let verdict = verdict_of(r#"{"status":"blocked","reason":"r","next":null}"#);
         assert_eq!(verdict.status, "blocked");
         assert_eq!(verdict.next, "");
-        assert_eq!(parse_judge_reply(r#"{"status":"done"}"#).reason, "");
+        assert_eq!(verdict_of(r#"{"status":"done"}"#).reason, "");
     }
 
     #[test]
     fn a_judge_reason_and_next_are_cut_on_a_character_boundary() {
         let long = "é".repeat(400);
         let reply = serde_json::json!({"status": "continue", "reason": long, "next": long});
-        let verdict = parse_judge_reply(&reply.to_string());
+        let verdict = verdict_of(&reply.to_string());
         assert_eq!(verdict.reason.len(), 500);
         assert_eq!(verdict.next.len(), 500);
         assert!(verdict.reason.chars().all(|c| c == 'é'));

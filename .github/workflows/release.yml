@@ -29,7 +29,28 @@ jobs:
       - name: Check the built-in prices against the public catalog
         run: cargo xtask prices --check
 
+  # What people read must be about the version they get. This stops the release
+  # while the README and the site still say that they describe the next version,
+  # or while nobody has written what is new.
+  ready:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the README, the site and the changelog for this version
+        if: inputs.channel == 'stable'
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION:-$(sed -n 's/^pub const VERSION: &str = "\(.*\)";/\1/p' crates/rune/src/version.rs)}"
+          test -n "$version"
+          python3 scripts/front_page.py --released "$version"
+          python3 .github/scripts/release-notes.py --check "$version"
+
   macos:
+    needs: ready
     runs-on: macos-latest
     timeout-minutes: 25
     # Both architectures are built here rather than one per manual dispatch: the
@@ -162,6 +183,7 @@ jobs:
   # Static musl archives for Linux, each built on a runner of its own
   # architecture and checked in Alpine and Debian before it is published.
   linux-static:
+    needs: ready
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -201,6 +223,7 @@ jobs:
   # The Windows archive, built natively and checked by extracting it and
   # replacing a running copy, as an upgrade would.
   windows:
+    needs: ready
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -287,6 +310,17 @@ jobs:
           ls -l release
           cat release/SHA256SUMS
 
+      # The files a package manager or the editors' agent list asks for. Handing
+      # them in is done by hand.
+      - name: Write the package files of this release
+        run: |
+          set -euo pipefail
+          version=$(basename "$(ls release/rune-*-aarch64-apple-darwin.tar.gz | head -1)" | sed 's/^rune-\(.*\)-aarch64-apple-darwin\.tar\.gz$/\1/')
+          test -n "$version"
+          python3 packaging/render-manifests.py "$version" release/SHA256SUMS packages
+          tar -czf release/package-manifests.tar.gz -C packages .
+          tar -tzf release/package-manifests.tar.gz
+
       - name: Record where the archives were built
         uses: actions/attest-build-provenance@v2
         with:
@@ -307,28 +341,26 @@ jobs:
           test -n "$version"
 
           if [ -n "$CERTIFICATE_P12" ] && [ -n "$APPLE_NOTARY_KEY_P8" ] && [ -n "$APPLE_NOTARY_KEY_ID" ] && [ -n "$APPLE_NOTARY_ISSUER_ID" ]; then
-            note="The macOS archives are signed with this repository's Developer ID certificate and notarised by Apple."
+            macos=notarised
           elif [ -n "$CERTIFICATE_P12" ]; then
-            note="These macOS archives are signed with this repository's Developer ID certificate."
+            macos=signed
           else
-            note="These archives are **not signed**: no Developer ID certificate is configured for this repository, which requires a paid Apple Developer Program membership. Installing through Homebrew is unaffected, because the download does not carry the quarantine flag. A tarball downloaded by hand does, and Gatekeeper will refuse an unsigned binary."
+            macos=unsigned
           fi
 
-          printf '%s\n\n%s\n' "$note" \
-            "Linux archives are static musl builds for x86_64 and aarch64. The Windows archive is not signed." > notes.md
-          # The sizes come from the manifests of the archives themselves.
-          {
-            printf '%s\n\n' "Size of each binary:"
-            jq -r '"- `\(.target)`: \(.binary.bytes) bytes"' release/*-manifest.json
-          } >> notes.md
+          # What is new, from the changelog; the sizes come from the manifests of
+          # the archives themselves.
+          python3 .github/scripts/release-notes.py "$version" --macos "$macos" release/*-manifest.json > notes.md
+          cat notes.md
 
           if draft=$(gh release view "v$version" --json isDraft -q .isDraft 2>/dev/null); then
             if [ "$draft" = true ]; then
               gh release upload "v$version" release/* --clobber
+              gh release edit "v$version" --draft --notes-file notes.md
             else
               echo "::error::v$version is already published; bump the version before releasing again"
               exit 1
             fi
           else
-            gh release create "v$version" release/* --draft --title "Rune v$version" --generate-notes --notes-file notes.md
+            gh release create "v$version" release/* --draft --title "Rune v$version" --notes-file notes.md
           fi

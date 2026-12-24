@@ -224,6 +224,13 @@ impl Tool for GitDiff {
             )
             .with_hint("inspect a full clone without promisor or partial-clone configuration"));
         }
+        // Git takes what stands before the first `=` for the name.
+        if keys.contains('=') {
+            return Err(RuneError::new(
+                ErrorCode::InvalidState,
+                "git_diff cannot switch off a filter with `=` in its name",
+            ));
+        }
         for key in keys.split('\0').filter(|key| !key.is_empty()) {
             argv.push("-c".to_owned());
             argv.push(format!(
@@ -421,7 +428,7 @@ fn environment() -> BTreeMap<String, String> {
     environment
 }
 
-const fn null_device() -> &'static str {
+pub(crate) const fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
@@ -429,9 +436,21 @@ const fn null_device() -> &'static str {
 const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Runs `git` with the inspection environment and returns standard output, or `None` on
-/// any failure or when `limit` passes (the process group is stopped).
+/// any failure or when `limit` passes (the process group is stopped). It starts no program
+/// that the repository names.
 #[must_use]
 pub fn git_output(workspace: &Utf8Path, args: &[&str], limit: Duration) -> Option<String> {
+    let off = crate::git_programs::switched_off(workspace).ok()?;
+    let args: Vec<&str> = off
+        .iter()
+        .map(String::as_str)
+        .chain(args.iter().copied())
+        .collect();
+    run_git(workspace, &args, limit)
+}
+
+/// [`git_output`] for a command that starts nothing whatever is set.
+pub(crate) fn run_git(workspace: &Utf8Path, args: &[&str], limit: Duration) -> Option<String> {
     let started = Instant::now();
     let mut argv = base_argv();
     argv.extend(args.iter().map(|arg| (*arg).to_owned()));

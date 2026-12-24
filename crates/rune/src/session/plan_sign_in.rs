@@ -3,10 +3,15 @@
 //! The browser does the asking, so all there is to show is what to do there.
 //! The prompt stays alive meanwhile, and Escape stops waiting.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rune_core::config::Settings;
+use rune_core::error::{Result, RuneError};
+
+use super::screen::LiveSink;
 use super::setup::{Asked, ask_provider, meanwhile};
-use super::*;
+use super::{SessionHost, Standing};
 use crate::chatgpt::{account, sign_in};
 use crate::provider_setup::Answer;
 
@@ -30,7 +35,7 @@ pub(super) fn ask(
         })?;
         let refused = match answer {
             None => return Ok(Err(None)),
-            Some(Ok(Answer::Unlisted(err)) | Err(err)) => err,
+            Some(Ok(Answer::Refused(err) | Answer::Unlisted(err)) | Err(err)) => err,
             Some(Ok(answer)) => return Ok(Ok((None, Some(answer)))),
         };
         if signed_in || !crate::chatgpt::needs_sign_in(&refused) {
@@ -72,7 +77,7 @@ fn in_the_browser(
 }
 
 fn words(err: &RuneError) -> String {
-    match err.hint() {
+    match err.hint().and_then(rune_net::error::hint_in_session) {
         Some(hint) => format!("{}; {hint}", err.message()),
         None => err.message().to_owned(),
     }

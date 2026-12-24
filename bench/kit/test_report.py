@@ -112,6 +112,57 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(quiet["peak_pricing"], "no")
         self.assertEqual(peak["peak_pricing"], "yes, 3 requests at peak prices")
 
+    def round(self, *arms, **info):
+        """The report of a round of 12 tasks with 3 runs each: (data, text). An arm is a name, a
+        cost and how many of the three runs of a task pass."""
+        with tempfile.TemporaryDirectory() as d:
+            rows = [row(name, "t%02d" % t, trial, trial <= passes, cost_usd=cost, cost_cold_usd=cost,
+                        effort="medium", walled=True, wall_ms=int(cost * 1e6))
+                    for name, cost, passes in arms for t in range(12) for trial in (1, 2, 3)]
+            (Path(d) / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            (Path(d) / "run.json").write_text(json.dumps(dict({"order_seed": 1, "command": "c"}, **info)))
+            _, data, md = report.build([str(Path(d) / "results.jsonl")], "rune", 1, 400)
+            return data, md
+
+    def test_a_loss_is_said_as_plainly_as_a_win(self):
+        data, md = self.round(("rune", 0.02, 2), ("rune.rerun", 0.02, 2), ("x", 0.01, 3), ("y", 0.02, 2))
+        self.assertEqual([line["harness"] for line in data["solved"]], ["x", "rune", "rune.rerun", "y"])
+        self.assertIn("- x cost 67% less per solved task than rune on these tasks.", md)
+        self.assertIn("- We could not tell y and rune apart", md)
+        self.assertIn("- Running rune twice already differed by +0%", md)
+        self.assertIn("- rune was behind in: tasks solved (x); cost per solved task (x); cost per run (x); time (x).", md)
+        self.assertIn("| rune again (the noise) 1.0 | 24 of 36 |", md)
+        # The rerun is no comparison of its own, so the correction is for two.
+        by_name = {line["harness"]: line["against"] for line in data["solved"]}
+        self.assertAlmostEqual(by_name["x"]["p_holm"], 2 * by_name["x"]["p"])
+        self.assertNotIn("p_holm", by_name["rune.rerun"])
+        data, md = self.round(("rune", 0.01, 3), ("x", 0.02, 3))
+        self.assertIn("- rune cost 50% less per solved task than x on these tasks.", md)
+        self.assertIn("- rune was behind in none of the measures", md)
+
+    def test_a_rerun_that_differs_is_called_a_false_alarm(self):
+        _, md = self.round(("rune", 0.02, 3), ("rune.rerun", 0.01, 3), ("x", 0.02, 3))
+        self.assertIn("THAT IS A FALSE ALARM", md)
+
+    def test_the_report_says_what_it_cannot_show(self):
+        _, md = self.round(("rune", 0.02, 2), ("x", 0.01, 3), dry_run=True, left_out={"go-x": ["go"]})
+        limits = md.split("## What it cannot show")[1].split("## ")[0]
+        # 1.96 x 0.38 x sqrt(2 / 36) is 17.6 points.
+        self.assertIn("about plus or minus 18 points", limits)
+        for words in ("We wrote the tasks", "Large repositories", "Other models, efforts and versions"):
+            self.assertIn(words, limits)
+        for words in ("THIS WAS A DRY RUN", "No harness was run twice", "Tasks left out because their tools are not installed: go-x."):
+            self.assertIn(words, md.split("## ")[0])
+
+    def test_a_bill_that_was_not_checked_is_said_first(self):
+        _, md = self.round(("rune", 0.02, 2), ("rune.rerun", 0.02, 2))
+        self.assertIn("not compared with the provider's bill", md.split("Same model for all")[0])
+
+    def test_costs_are_compared_from_a_cold_start(self):
+        rows = [row("h", "a", 1, True, cost_usd=0.01, cost_cold_usd=0.03)]
+        line = report.solved_table({"h": rows}, "rune", 1, 50)[0]
+        self.assertEqual((line["per_solved"], line["per_run"], line["charged_per_run"]), (0.03, 0.03, 0.01))
+
     def test_later_file_wins_and_main_writes_three_files(self):
         with tempfile.TemporaryDirectory() as d:
             first, second = Path(d) / "a.jsonl", Path(d) / "b.jsonl"

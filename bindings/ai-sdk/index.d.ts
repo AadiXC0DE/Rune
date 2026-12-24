@@ -196,7 +196,7 @@ export interface RuneHarnessSettings {
   cwd?: string;
   /**
    * How long rune waits for an approval before denying the call, in
-   * milliseconds (`acp_permission_timeout_ms`; rune's default is two minutes).
+   * milliseconds (`acp_permission_timeout_ms`; without it, rune waits).
    */
   approvalTimeoutMs?: number;
   /** Deadline for each protocol request other than a prompt, 30 seconds by default. */

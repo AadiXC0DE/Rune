@@ -92,6 +92,8 @@ struct TestHost {
     /// Cancels the turn from inside the next tool call, as a user pressing
     /// Escape while a tool runs would.
     cancel_on_execute: Mutex<bool>,
+    /// Where requests really go, when `endpoint` only names another service.
+    stand_in: Option<String>,
     /// Runs before each tool call with the tool's name.
     on_execute: Mutex<Option<OnExecute>>,
     /// Largest answer the model is described as producing.
@@ -133,6 +135,19 @@ struct TestHost {
     checks_contract: bool,
 }
 
+/// Sends what is meant for the first address to the second.
+struct StandIn(String, String);
+
+impl rune_net::fetch::Fetch for StandIn {
+    fn send(
+        &self,
+        mut request: rune_net::fetch::FetchRequest,
+    ) -> rune_net::error::NetResult<rune_net::fetch::FetchResponse> {
+        request.url = request.url.replace(&self.0, &self.1);
+        rune_net::transport::UreqFetch::new().send(request)
+    }
+}
+
 impl TestHost {
     fn new(endpoint: MockEndpoint) -> Self {
         let base = endpoint.base_url();
@@ -140,6 +155,7 @@ impl TestHost {
             server: Some(endpoint),
             endpoint: Endpoint::new(base, "test-key"),
             offline_fetch_calls: None,
+            stand_in: None,
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),
             model: "test/model".to_owned(),
             tools: Vec::new(),
@@ -282,6 +298,7 @@ impl Host for TestHost {
         check_spending,
         step_cost,
         other_providers,
+        limit_wait,
         provider_head_timeout_ms,
         conversation
     );
@@ -437,6 +454,8 @@ impl Host for TestHost {
     fn fetch(&self) -> Box<dyn rune_net::fetch::Fetch> {
         if let Some(calls) = &self.offline_fetch_calls {
             Box::new(CountingOfflineFetch(Arc::clone(calls)))
+        } else if let Some(address) = &self.stand_in {
+            Box::new(StandIn(self.endpoint.base_url.clone(), address.clone()))
         } else {
             Box::new(rune_net::transport::UreqFetch::new())
         }
@@ -1310,6 +1329,64 @@ fn a_completed_request_anchors_the_next_estimate() {
     assert_eq!(anchor.model, host.model);
     assert_eq!(anchor.dialect, host.dialect.name());
     assert!(anchor.measure.text_bytes > 0, "{anchor:?}");
+}
+
+const TEXT_CALL: &str = r#"I will read it.
+<tool_call>{"name": "read_file", "arguments": {"path": "a.rs"}}</tool_call>"#;
+
+#[test]
+fn a_call_in_the_text_of_a_known_service_is_part_of_the_answer() {
+    for (url, runs) in [
+        ("https://api.deepseek.com", false),
+        ("https://openrouter.ai/api/v1", false),
+        ("https://models.example.test/v1", true),
+    ] {
+        let endpoint = MockEndpoint::start(vec![Script::text(TEXT_CALL), Script::text("done")]);
+        let mut host = TestHost::new(endpoint).with_tools(vec![read_tool()]);
+        host.stand_in = Some(std::mem::replace(
+            &mut host.endpoint.base_url,
+            url.to_owned(),
+        ));
+        let mut history = rune_agent::History::new();
+        history.push_user("read a.rs");
+        let outcome = run_turn(&mut history, &host).expect("turn");
+        assert_eq!(host.executed_calls().len(), usize::from(runs), "{url}");
+        assert_eq!(
+            outcome.answer,
+            if runs { "done" } else { TEXT_CALL },
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn a_call_in_the_text_is_asked_about_where_an_earlier_one_was_parsed() {
+    let bare = TEXT_CALL.lines().nth(1).expect("call");
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("call_1", "read_file", "{\"path\":\"b.rs\"}"),
+        Script::text(TEXT_CALL),
+        Script::text(bare),
+        Script::text("done"),
+    ]);
+    let host = TestHost::new(endpoint).with_tools(vec![read_tool()]);
+    let mut history = rune_agent::History::new();
+    history.push_user("read a.rs");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    let paths: Vec<_> = host
+        .executed_calls()
+        .into_iter()
+        .map(|(_, arguments)| arguments["path"].clone())
+        .collect();
+    assert_eq!(paths, ["b.rs", "a.rs"]);
+    assert_eq!(outcome.answer, "done");
+    let asked = |turn: &rune_agent::history::Turn| {
+        let text = turn
+            .parts
+            .first()
+            .and_then(rune_net::message::ContentPart::as_text);
+        text.is_some_and(|text| text.contains("and it was not run"))
+    };
+    assert_eq!(history.turns().iter().filter(|turn| asked(turn)).count(), 1);
 }
 
 #[test]
@@ -5623,7 +5700,7 @@ fn a_known_output_ceiling_is_requested_only_where_the_dialect_needs_one() {
 fn an_unchecked_change_is_sent_back_once_for_verification() {
     for (reminders, expected_requests) in [(1, 3), (0, 2)] {
         let endpoint = MockEndpoint::start(vec![
-            Script::tool_call("w", "write_file", "{\"path\":\"a.txt\",\"content\":\"x\"}"),
+            Script::tool_call("w", "write_file", "{\"path\":\"a.dat\",\"content\":\"x\"}"),
             Script::text("Done."),
             Script::text("Nothing here can run a check."),
         ]);
@@ -5633,7 +5710,7 @@ fn an_unchecked_change_is_sent_back_once_for_verification() {
                 description: "Write a file.".to_owned(),
                 input_schema: serde_json::json!({"type": "object"}),
             }])
-            .with_tool_response(ToolOutput::success("Wrote `a.txt` (new file, 1 line)"));
+            .with_tool_response(ToolOutput::success("Wrote `a.dat` (new file, 1 line)"));
         host.limits
             .set(
                 rune_core::LimitName::VerificationReminders,
@@ -6034,6 +6111,47 @@ fn a_shortened_result_names_a_handle_to_its_full_text() {
         "{text}"
     );
     assert_eq!(history.result_store().len(), 1);
+}
+
+/// A turn of thousands of steps held every result it had read until it ended.
+#[test]
+fn a_long_turn_holds_only_its_last_results_whole() {
+    let steps = 90;
+    let mut script: Vec<Script> = (0..steps)
+        .map(|step| {
+            Script::tool_call(
+                &format!("run-{step}"),
+                "read_file",
+                &format!(r#"{{"path":"log-{step}"}}"#),
+            )
+        })
+        .collect();
+    script.push(Script::text("done"));
+    // Cut inside a character unless care is taken.
+    let output = ToolOutput::success(format!("first line\n{}", "\u{e9}".repeat(50_000)));
+    let host = TestHost::new(MockEndpoint::start(script))
+        .with_tools(vec![read_tool()])
+        .with_tool_response(output);
+    let mut history = rune_agent::History::new();
+    history.push_user("run");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    assert_eq!(outcome.text, "done");
+    assert_eq!(outcome.calls.len(), steps);
+    let held: usize = outcome
+        .calls
+        .iter()
+        .map(|call| call.output.text.len())
+        .sum();
+    assert!(held < 1_100_000, "{held}");
+    let (first, last) = (&outcome.calls[0], &outcome.calls[steps - 1]);
+    assert!(first.output.text.starts_with("first line\n"));
+    assert!(first.output.text.len() <= 256);
+    assert!(
+        last.output.text.len() > 10_000,
+        "{}",
+        last.output.text.len()
+    );
+    history.validate().expect("the history is whole");
 }
 
 fn cut_off_empty() -> Script {
@@ -7440,11 +7558,16 @@ fn a_blocked_verdict_settles_the_turn() {
 
 #[test]
 fn an_unreadable_judge_reply_settles_the_turn() {
-    let host = judged_host(vec![Script::text("Done."), Script::text("looks fine")]);
+    let host = judged_host(vec![
+        Script::text("Done."),
+        Script::text("looks fine"),
+        Script::text("still fine"),
+    ]);
     let outcome = run_turn(&mut judged_history(), &host).expect("turn");
     assert_eq!(outcome.text, "Done.");
     let judge = outcome.judge.expect("a report");
-    assert_eq!(judge.last_status, "done");
+    assert_eq!(judge.rounds, 2);
+    assert_eq!(judge.goal(), rune_agent::turn::GoalState::Unknown);
     assert_eq!(judge.last_reason, "the judge reply could not be read");
 }
 

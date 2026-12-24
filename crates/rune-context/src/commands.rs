@@ -340,8 +340,7 @@ pub fn discover(workspace: &Utf8Path, config_root: &Utf8Path) -> Result<Discover
         &mut out,
     );
 
-    out.commands
-        .sort_by(|left, right| left.name.cmp(&right.name));
+    rune_core::sort::by(&mut out.commands, |left, right| left.name.cmp(&right.name));
     Ok(out)
 }
 

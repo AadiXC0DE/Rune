@@ -20,7 +20,7 @@
           "id": "call_2",
           "name": "edit_file",
           "arguments": {
-            "path": "a.txt",
+            "path": "a.dat",
             "old_string": "v0",
             "new_string": "v1"
           }
@@ -33,7 +33,7 @@
           "id": "call_3",
           "name": "edit_file",
           "arguments": {
-            "path": "a.txt",
+            "path": "a.dat",
             "old_string": "v1",
             "new_string": "v2"
           }
@@ -46,7 +46,7 @@
           "id": "call_4",
           "name": "edit_file",
           "arguments": {
-            "path": "a.txt",
+            "path": "a.dat",
             "old_string": "v2",
             "new_string": "v3"
           }
@@ -59,7 +59,7 @@
           "id": "call_5",
           "name": "edit_file",
           "arguments": {
-            "path": "a.txt",
+            "path": "a.dat",
             "old_string": "v3",
             "new_string": "v4"
           }
@@ -67,7 +67,7 @@
       ]
     },
     {
-      "text": "Two explanations: the check ignores a.txt, or it always fails."
+      "text": "Two explanations: the check ignores a.dat, or it always fails."
     },
     {
       "text": "It cannot be checked."
@@ -75,11 +75,11 @@
   ],
   "expect": {
     "files": {
-      "a.txt": "v4\n"
+      "a.dat": "v4\n"
     },
     "exit_code": 0,
     "error_code": null,
-    "final_output": "Two explanations: the check ignores a.txt, or it always fails.\n\nIt cannot be checked.",
+    "final_output": "Two explanations: the check ignores a.dat, or it always fails.\n\nIt cannot be checked.",
     "requests": 7,
     "request_contains": [
       {

@@ -499,7 +499,7 @@ pub fn parse_project_file(text: &str, path: &Utf8Path) -> Result<Vec<ProjectServ
             headers,
         });
     }
-    out.sort_by(|left, right| left.name.cmp(&right.name));
+    rune_core::sort::by(&mut out, |left, right| left.name.cmp(&right.name));
     Ok(out)
 }
 

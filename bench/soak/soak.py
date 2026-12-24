@@ -11,7 +11,8 @@ over the second half of the run (growth that compaction does not bring back is
 a leak), and a verdict against the limits below.
 
 Standard library only; works on Linux, macOS and Windows. The binary is
-RUNE_BINARY, else the debug build under CARGO_TARGET_DIR or target/.
+RUNE_BINARY, else the debug build under CARGO_TARGET_DIR or target/. The
+endpoint is the one of `bench/nomodel.py`.
 """
 
 from __future__ import annotations
@@ -23,19 +24,23 @@ import platform
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "bench"))
+
+import nomodel  # noqa: E402
 
 # Limits the verdict holds the run to.
 PEAK_LIMIT_MIB = 64.0
-# Growth over the second half, in MiB per thousand steps, that counts as a leak.
-SLOPE_LIMIT_MIB_PER_KSTEP = 2.0
+# Growth over the second half, in MiB per thousand steps, that counts as a leak. A turn keeps
+# about 2 KiB of each call for the result it reports at its end.
+SLOPE_LIMIT_MIB_PER_KSTEP = 3.0
 SAMPLE_INTERVAL = 0.5
+# With the default window a run of this many steps has to compact.
+MIN_STEPS = 100
 
 
 def binary() -> str:
@@ -46,7 +51,7 @@ def binary() -> str:
     return str(target / "debug" / ("rune.exe" if os.name == "nt" else "rune"))
 
 
-# --- the scripted endpoint ---------------------------------------------------
+# --- the script --------------------------------------------------------------
 
 
 def step_call(step: int, lines: int) -> dict:
@@ -62,128 +67,14 @@ def step_call(step: int, lines: int) -> dict:
     }
 
 
-def chunk(delta: dict, finish: Optional[str] = None, usage: Optional[dict] = None) -> str:
-    body = {"id": "soak", "object": "chat.completion.chunk", "model": "soak",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-    if usage is not None:
-        body["usage"] = usage
-    return "data: %s\n\n" % json.dumps(body)
-
-
-class Endpoint:
-    """Answers each request: a tool call per step, text for a summary, then done."""
-
-    def __init__(self, steps: int, lines: int):
-        self.steps = steps
-        self.lines = lines
-        self.calls = 0
-        self.summaries = 0
-        self.lock = threading.Lock()
-        endpoint = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                pass
-
-            def do_POST(self):  # noqa: N802
-                length = int(self.headers.get("content-length", "0"))
-                raw = self.rfile.read(length)
-                body = json.loads(raw or b"{}")
-                payload = endpoint.answer(body, len(raw)).encode("utf-8")
-                self.send_response(200)
-                self.send_header("content-type", "text/event-stream")
-                self.send_header("content-length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def do_GET(self):  # noqa: N802
-                self.send_response(404)
-                self.send_header("content-length", "0")
-                self.end_headers()
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    @property
-    def base_url(self) -> str:
-        host, port = self.server.server_address[:2]
-        return "http://%s:%d/v1" % (host, port)
-
-    def answer(self, body: dict, size: int) -> str:
-        usage = {"prompt_tokens": size // 4, "completion_tokens": 20,
-                 "total_tokens": size // 4 + 20}
-        start = chunk({"role": "assistant"})
-        # The summarizer asks for a checkpoint in sections.
-        messages = body.get("messages") or [{}]
-        last = json.dumps(messages[-1]).lower()
-        if "checkpoint" in last and ("headings" in last or "summary" in last):
-            with self.lock:
-                self.summaries += 1
-            text = ("## Goal\n- work through data.txt and the commands\n## Constraints\n- none\n"
-                    "## Decisions\n- none\n## State\n### Done\n- earlier slices were read\n"
-                    "### In progress\n- the next slice\n### Blocked\n- none\n## Next steps\n"
-                    "- keep reading\n## Files that matter\n- data.txt\n## Facts to keep\n- none")
-            return start + chunk({"content": text}) + chunk({}, "stop", usage) + "data: [DONE]\n\n"
-        with self.lock:
-            self.calls += 1
-            step = self.calls
-        if step > self.steps:
-            return start + chunk({"content": "Done."}) + chunk({}, "stop", usage) + "data: [DONE]\n\n"
-        call = step_call(step, self.lines)
-        frame = chunk({"tool_calls": [{"index": 0, "id": "call_%d" % step, "type": "function",
-                                        "function": {"name": call["name"],
-                                                     "arguments": json.dumps(call["arguments"])}}]})
-        return start + frame + chunk({}, "tool_calls", usage) + "data: [DONE]\n\n"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-
-
-# --- memory sampling ---------------------------------------------------------
-
-
-def rss_reader(process: subprocess.Popen) -> Callable[[], Optional[int]]:
-    """A function returning the process's resident memory in bytes, or None."""
-    if sys.platform.startswith("linux"):
-        def linux() -> Optional[int]:
-            try:
-                for line in Path("/proc/%d/status" % process.pid).read_text().splitlines():
-                    if line.startswith("VmRSS:"):
-                        return int(line.split()[1]) * 1024
-            except OSError:
-                return None
+def script(steps: int, lines: int) -> Callable[[int], Optional[Tuple[str, dict]]]:
+    """What the model asks for at each step; nothing once the steps are done."""
+    def next_call(step: int) -> Optional[Tuple[str, dict]]:
+        if step > steps:
             return None
-        return linux
-    if sys.platform == "darwin":
-        def mac() -> Optional[int]:
-            out = subprocess.run(["ps", "-o", "rss=", "-p", str(process.pid)],
-                                 capture_output=True, text=True, check=False).stdout.strip()
-            return int(out) * 1024 if out.isdigit() else None
-        return mac
-    import ctypes
-    from ctypes import wintypes
-
-    class Counters(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-
-    psapi = ctypes.WinDLL("psapi")
-    handle = int(process._handle)  # type: ignore[attr-defined]
-
-    def windows() -> Optional[int]:
-        counters = Counters()
-        counters.cb = ctypes.sizeof(Counters)
-        if psapi.GetProcessMemoryInfo(wintypes.HANDLE(handle), ctypes.byref(counters),
-                                      counters.cb):
-            return int(counters.WorkingSetSize)
-        return None
-    return windows
+        call = step_call(step, lines)
+        return call["name"], call["arguments"]
+    return next_call
 
 
 # --- analysis ----------------------------------------------------------------
@@ -224,8 +115,7 @@ def analyse(samples: List[Tuple[float, int, int]], steps: int) -> Dict[str, obje
 
 def run(steps: int, window: int, timeout: float) -> Dict[str, object]:
     lines = 4000
-    with tempfile.TemporaryDirectory(prefix="rune-soak-") as directory:
-        root = Path(directory)
+    with nomodel.own_folder("rune-soak-") as root:
         workspace = root / "work"
         workspace.mkdir()
         (workspace / "big.py").write_text(
@@ -236,18 +126,10 @@ def run(steps: int, window: int, timeout: float) -> Dict[str, object]:
         config = root / "config" / "rune"
         config.mkdir(parents=True)
         (config / "config.toml").write_text(
-            "auto_upgrade = \"off\"\n[models.chat_completions]\nid = \"soak\"\n"
-            "context_window = %d\n" % window, encoding="utf-8")
-        endpoint = Endpoint(steps, lines)
-        env = {key: value for key, value in os.environ.items() if not key.startswith("RUNE_")}
-        env.update({
-            "HOME": str(root), "USERPROFILE": str(root),
-            "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
-            "XDG_STATE_HOME": str(root / "state-xdg"), "RUNE_HOME": str(root / "state"),
-            "RUNE_PROVIDER": "chat_completions", "RUNE_BASE_URL": endpoint.base_url,
-            "RUNE_MODEL": "soak", "RUNE_API_KEY_ENV": "RUNE_SOAK_KEY", "RUNE_SOAK_KEY": "soak",
-            "RUNE_RELEASES_API": "http://127.0.0.1:9/none",
-        })
+            "auto_upgrade = \"off\"\n[models.chat_completions]\nid = \"%s\"\n"
+            "context_window = %d\n" % (nomodel.MODEL, window), encoding="utf-8")
+        endpoint = nomodel.ScriptedModel(script(steps, lines))
+        env = nomodel.rune_env(root, endpoint.url)
         started = time.monotonic()
         # Files rather than pipes: a pipe nobody reads until the end fills up
         # and stops the run that writes to it.
@@ -258,15 +140,14 @@ def run(steps: int, window: int, timeout: float) -> Dict[str, object]:
              "ask", "--json", "--no-save", "Work through the data file and the commands."],
             cwd=workspace, env=env, stdin=subprocess.DEVNULL,
             stdout=stdout_file, stderr=stderr_file)
-        read = rss_reader(process)
         samples: List[Tuple[float, int, int]] = []
         while process.poll() is None:
             if time.monotonic() - started > timeout:
                 process.kill()
                 break
-            value = read()
+            value = nomodel.memory(process)
             if value:
-                samples.append((time.monotonic() - started, endpoint.calls, value))
+                samples.append((time.monotonic() - started, endpoint.steps, value[0]))
             time.sleep(SAMPLE_INTERVAL)
         process.wait()
         stdout_file.seek(0)
@@ -283,7 +164,7 @@ def run(steps: int, window: int, timeout: float) -> Dict[str, object]:
         report = analyse(samples, steps)
         report.update({
             "steps": steps, "context_window": window, "elapsed_s": round(elapsed, 1),
-            "exit_code": process.returncode, "requests": endpoint.calls,
+            "exit_code": process.returncode, "requests": endpoint.steps,
             "summaries": endpoint.summaries,
             "compactions": (result.get("counters") or {}).get("compactions", 0),
             "stop_reason": result.get("stop_reason"),
@@ -294,6 +175,14 @@ def run(steps: int, window: int, timeout: float) -> Dict[str, object]:
             report["error"] = result.get("error") or stderr.decode("utf-8", "replace")[-2000:]
             report["passed"] = False
             report["failures"] = list(report["failures"]) + ["rune exited %s" % process.returncode]
+        elif endpoint.steps != steps + 1:
+            report["passed"] = False
+            report["failures"] = list(report["failures"]) + [
+                "rune made %d requests for %d steps" % (endpoint.steps, steps)]
+        # A run that never made its history smaller says nothing about what that gives back.
+        if steps >= MIN_STEPS and not report["compactions"]:
+            report["passed"] = False
+            report["failures"] = list(report["failures"]) + ["the run never compacted"]
         return report
 
 

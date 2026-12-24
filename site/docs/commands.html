@@ -20,15 +20,17 @@
       <a href="providers.html">providers</a>
       <a href="keys.html">key bindings</a>
       <a href="troubleshooting.html">troubleshooting</a>
-      <a href="benchmarks.html">benchmarks</a>
       <a href="embedding.html">embedding</a>
+      <a href="apps.html">apps and editors</a>
       <a href="use-cases.html">use cases</a>
+      <a href="trust.html">trust</a>
       <a href="network.html">network</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
+<p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Commands</h1>
 <p>Generated from the command table the parser reads, so every entry here is a command the binary accepts.</p>
 <h2>Global flags</h2>
@@ -39,6 +41,8 @@
 <tr><td><code>--model &lt;id&gt;</code></td><td>Override the model for this process.</td></tr>
 <tr><td><code>--provider &lt;name&gt;</code></td><td>Override the provider for this process. Run <code>rune connect</code> to list them.</td></tr>
 <tr><td><code>--effort &lt;level&gt;</code></td><td>Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max.</td></tr>
+<tr><td><code>--child-model &lt;id&gt;</code></td><td>Run subagents on this model for this process; provider::id names one of another provider.</td></tr>
+<tr><td><code>--child-effort &lt;level&gt;</code></td><td>Reasoning effort of subagents for this process.</td></tr>
 <tr><td><code>--fast</code></td><td>Request fast mode where the provider supports it.</td></tr>
 <tr><td><code>--no-fast</code></td><td>Disable fast mode for this process.</td></tr>
 <tr><td><code>--permission-mode &lt;mode&gt;</code></td><td>Override the permission mode: ask, auto, full-access.</td></tr>
@@ -82,9 +86,10 @@
 <tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
 <tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--wait-for-limit &lt;duration&gt;</code></td><td>When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.</td></tr>
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 <tr><td><code>--goal &lt;objective&gt;</code></td><td>Work toward this objective; it is added to the instructions.</td></tr>
-<tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing.</td></tr>
+<tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times.</td></tr>
 <tr><td><code>--context-report</code></td><td>Add a context object to the JSON result: the last request&#39;s estimated tokens by part.</td></tr>
 </tbody>
 </table></div>
@@ -94,6 +99,7 @@
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP</pre>
 <h3><code>rune run [flags] &lt;name&gt; [arguments]</code></h3>
@@ -114,9 +120,10 @@
 <tr><td><code>--image &lt;path&gt;</code></td><td>Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
 <tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--wait-for-limit &lt;duration&gt;</code></td><td>When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.</td></tr>
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 <tr><td><code>--goal &lt;objective&gt;</code></td><td>Work toward this objective; it is added to the instructions.</td></tr>
-<tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing.</td></tr>
+<tr><td><code>--judge</code></td><td>With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times.</td></tr>
 <tr><td><code>--context-report</code></td><td>Add a context object to the JSON result: the last request&#39;s estimated tokens by part.</td></tr>
 </tbody>
 </table></div>
@@ -151,6 +158,7 @@
 <tr><td><code>--output-file &lt;path&gt;</code></td><td>Also write the final answer to this file.</td></tr>
 <tr><td><code>--max-steps &lt;n&gt;</code></td><td>Stop after this many model steps; the last one answers without tools. 0 means no limit.</td></tr>
 <tr><td><code>--timeout &lt;seconds&gt;</code></td><td>Stop the run after this many seconds and report what it did.</td></tr>
+<tr><td><code>--wait-for-limit &lt;duration&gt;</code></td><td>When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default.</td></tr>
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 </tbody>
 </table></div>
@@ -167,7 +175,7 @@
 <tr><td><code>--json</code></td><td>Print one JSON object with every run and the summary.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--url &lt;url&gt;] [--plain-http] [--new-account] [--json]</code></h3>
+<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--url &lt;url&gt;] [--key-env &lt;name&gt;] [--plain-http] [--new-account] [--json]</code></h3>
 <p>Connect a model provider, choosing from a list</p>
 <ul>
   <li><code>login</code>: Same as <code>rune connect</code>; connects a provider, choosing from a list when no name is given.</li>
@@ -178,6 +186,7 @@
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
 <tr><td><code>--url &lt;url&gt;</code></td><td>Address of the server, with its version path, as in http://127.0.0.1:8000/v1.</td></tr>
+<tr><td><code>--key-env &lt;name&gt;</code></td><td>Variable the key is read from, now and later. Says that the key in it is for this address.</td></tr>
 <tr><td><code>--plain-http</code></td><td>Accept an http:// address on your own network. Your key and your code are then sent unencrypted.</td></tr>
 <tr><td><code>--new-account</code></td><td>With chatgpt: sign in to another account in place of the one used before.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>

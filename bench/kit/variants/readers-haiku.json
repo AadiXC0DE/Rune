@@ -1,0 +1,11 @@
+{
+  "description": "Subagents run on Haiku 5.5, and the tool says what to hand over.",
+  "env": {
+    "RUNE_CHILD_MODEL": "claude-haiku-5-5"
+  },
+  "flags": [],
+  "files": {},
+  "models": [
+    "claude-haiku-5-5"
+  ]
+}

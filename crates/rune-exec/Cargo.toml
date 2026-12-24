@@ -20,6 +20,8 @@ camino = { workspace = true }
 # the unsafe surface to the one child setup `pre_exec` call.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
+# The system's time zone, as Unix keeps it.
+jiff = { workspace = true, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 
 # Linux PTYs reuse rustix rather than adding a terminal runtime dependency.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -34,6 +36,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_Time",
 ] }
 
 [dev-dependencies]

@@ -1,6 +1,7 @@
 {
   "agent_servers": {
     "Rune": {
+      "type": "custom",
       "command": "rune",
       "args": ["acp"],
       "env": {}

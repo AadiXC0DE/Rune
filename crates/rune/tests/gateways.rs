@@ -32,9 +32,21 @@ fn gateway(usage: Value) -> RouteServer {
 
 /// One `ask` through `provider` at the server, and its result.
 fn ask(server: &RouteServer, provider: &str, model: &str, more: &[&str]) -> Value {
+    ask_with(server, provider, model, "", more)
+}
+
+/// The same with `config` as the user's settings.
+fn ask_with(
+    server: &RouteServer,
+    provider: &str,
+    model: &str,
+    config: &str,
+    more: &[&str],
+) -> Value {
     let dir = tempfile::tempdir().expect("profile");
     let work = dir.path().join("work");
     std::fs::create_dir(&work).expect("workspace");
+    std::fs::write(dir.path().join("config.toml"), config).expect("settings");
     let output = Command::new(env!("CARGO_BIN_EXE_rune"))
         .isolated_env()
         .env("HOME", dir.path())
@@ -54,6 +66,100 @@ fn ask(server: &RouteServer, provider: &str, model: &str, more: &[&str]) -> Valu
         .output()
         .expect("rune runs");
     serde_json::from_slice(&output.stdout).unwrap_or_else(|err| panic!("{err}: {output:?}"))
+}
+
+/// Asks to run a program no rule knows, which `auto` mode has reviewed.
+fn asks_for_a_review() -> RouteServer {
+    RouteServer::start(|asked| {
+        let usage = json!({"prompt_tokens": 9, "completion_tokens": 1});
+        if asked.method == "GET" {
+            return Reply::missing();
+        }
+        if asked.body.contains("vendor/small") || asked.body.contains(r#""role":"tool""#) {
+            return Reply::chat(&["Done."], &usage);
+        }
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":"c1","type":"function",
+                "function":{"name":"shell","arguments":"{\"action\":\"run\",\"command\":\"frobnicate --all\"}"}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    })
+}
+
+/// Every request names the policy, the ones beside the conversation too: one
+/// that did not would send the same code to anybody.
+#[test]
+fn a_data_policy_goes_with_every_request() {
+    let auto = ["--permission-mode", "auto"];
+    for (provider, policy, field, sent) in [
+        (
+            "openrouter",
+            "no-retention",
+            "/provider",
+            json!({"data_collection": "deny", "zdr": true}),
+        ),
+        (
+            "openrouter",
+            "no-training",
+            "/provider",
+            json!({"data_collection": "deny"}),
+        ),
+        (
+            "vercel",
+            "no-retention",
+            "/providerOptions/gateway",
+            json!({"disallowPromptTraining": true, "zeroDataRetention": true}),
+        ),
+        (
+            "vercel",
+            "no-training",
+            "/providerOptions/gateway",
+            json!({"disallowPromptTraining": true}),
+        ),
+    ] {
+        let server = asks_for_a_review();
+        let config = format!(
+            "review_model = \"vendor/small\"
+[providers.{provider}]
+data_policy = \"{policy}\"
+"
+        );
+        ask_with(&server, provider, "vendor/model", &config, &auto);
+        let bodies: Vec<Value> = posts(&server).iter().map(Asked::json).collect();
+        let reviewed = |body: &&Value| body["model"] == "vendor/small";
+        assert!(bodies.iter().any(|body| reviewed(&body)), "{bodies:?}");
+        assert!(bodies.len() >= 3, "{bodies:?}");
+        for body in &bodies {
+            let mut found = body.pointer(field).cloned().unwrap_or_default();
+            if let Some(options) = found.as_object_mut() {
+                options.remove("caching");
+            }
+            assert_eq!(found, sent, "{provider} {policy}: {body}");
+        }
+    }
+}
+
+#[test]
+fn a_data_policy_nobody_can_be_told_stops_the_run_before_a_request() {
+    for (provider, policy, says) in [
+        ("groq", "no-retention", "has no way to be told"),
+        ("anthropic", "no-training", "has no way to be told"),
+        ("openrouter", "none", "is not a data policy"),
+    ] {
+        let server = gateway(json!({}));
+        let config = format!(
+            "[providers.{provider}]
+data_policy = \"{policy}\"
+"
+        );
+        let result = ask_with(&server, provider, "vendor/model", &config, &[]);
+        let error = result["error"].as_str().expect("an error");
+        assert!(error.contains(says), "{error}");
+        assert!(posts(&server).is_empty(), "{provider}");
+    }
 }
 
 fn posts(server: &RouteServer) -> Vec<Asked> {

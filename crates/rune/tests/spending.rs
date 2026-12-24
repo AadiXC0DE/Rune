@@ -125,7 +125,7 @@ fn a_limit_counts_what_was_spent_before_a_rewind_and_a_new_session_starts_it_aga
     // What is shown belongs to the branch: its one message, with its price.
     assert_eq!(
         shown
-            .matches("spent $0.301000 this session (1 requests")
+            .matches("spent $0.301000 this session (1 turn, 1 request,")
             .count(),
         2,
         "{shown}"
@@ -161,7 +161,7 @@ fn a_limit_counts_what_was_spent_before_another_session_was_opened() {
     assert_eq!(chats(&first).len(), before + 2, "{shown}");
     // Back in the first one, what this process counted there is still known.
     assert!(
-        shown.contains("spent at least $0.602000 this session (3 requests"),
+        shown.contains("spent at least $0.602000 this session (3 turns, 3 requests,"),
         "{shown}"
     );
 
@@ -242,7 +242,7 @@ fn a_turn_that_failed_is_counted_when_its_session_is_opened_again() {
         assert_eq!(logged(&home), (700, 7), "{host}");
         let shown = resumed(&home, &sessions(&home)[0], "/cost\n/quit\n");
         assert!(
-            shown.contains("cost unknown this session (1 requests, 700 in, 7 out)"),
+            shown.contains("cost unknown this session (1 turn, 1 request, 700 in, 7 out)"),
             "{host}: {shown}"
         );
     }

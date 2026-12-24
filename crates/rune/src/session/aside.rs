@@ -7,13 +7,25 @@
 //! turn too, and the answer is printed when it lands.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use rune_agent::history::History;
+use rune_agent::turn::{self, Host};
+use rune_core::config::Effort;
+use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_net::compat::{Sampling, accepts_sampling, clamp_effort};
 use rune_net::message::Message;
-use rune_net::provider::{MarkerPolicy, RequestPlan, ToolChoice};
+use rune_net::provider::{MarkerPolicy, Provider, RequestPlan, ToolChoice};
 use rune_net::stream::Usage;
+use rune_net::transport::Endpoint;
+use rune_session::usage::HelperKind;
+use rune_term::transcript::{self, Entry};
 
-use super::*;
+use super::compaction::request_estimate;
+use super::line::{Conversation, Keys};
+use super::screen::RowKind;
+use super::text::error_note;
+use super::{SessionHost, lock_value};
 
 /// Room for an answer of a few sentences, and for a model that thinks first.
 const ANSWER_TOKENS: u64 = 4_096;
@@ -72,6 +84,26 @@ pub(super) struct Aside {
     timeouts: rune_net::transport::RequestTimeouts,
 }
 
+impl Conversation<'_> {
+    /// Asks `question` on the side; without keys to serve, its answer is waited
+    /// for.
+    pub(super) fn aside(&self, question: &str, keys: &mut Keys<'_>, note: &mut dyn FnMut(String)) {
+        let host = self.host;
+        match prepare(host, Some(self.history), question) {
+            Err(err) => note(error_note(&err)),
+            Ok(asked) if keys.reader.is_active() => {
+                asked.send(&host.asides);
+                note(ASKING.to_owned());
+            }
+            Ok(asked) => {
+                for entry in host.aside_entries(asked.ask()) {
+                    note(format!("{}\n", entry.text));
+                }
+            }
+        }
+    }
+}
+
 /// Prepares a question on `history`, or on the running turn's last request.
 pub(super) fn prepare(
     host: &SessionHost,
@@ -117,7 +149,7 @@ pub(super) fn prepare(
             plan.sampling = Sampling::default();
         }
     }
-    let window = host.context_limit.load(Ordering::Relaxed);
+    let window = host.meter.limit.load(Ordering::Relaxed);
     let needed = request_estimate(host, &plan, None)?
         .input_tokens
         .saturating_add(ANSWER_TOKENS);
@@ -189,7 +221,7 @@ impl Aside {
 
 impl SessionHost {
     /// Counts what an answer cost and returns the entries that show it.
-    pub(super) fn aside_entries(&self, answer: Answer) -> Vec<Entry> {
+    fn aside_entries(&self, answer: Answer) -> Vec<Entry> {
         if !answer.usage.is_empty() {
             let (provider, model) = (&answer.provider, &answer.model);
             self.charge_at(provider, HelperKind::Main, model, &answer.usage, 1);
@@ -211,7 +243,7 @@ impl SessionHost {
         }
         if landed {
             // Sets it apart from what the turn says next.
-            *lock_value(&self.last_kind) = RowKind::Notice;
+            *lock_value(&self.screen.last_kind) = RowKind::Notice;
         }
         landed
     }

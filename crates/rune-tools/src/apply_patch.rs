@@ -685,7 +685,7 @@ fn update(
         });
         cursor = at.saturating_add(old.len());
     }
-    replacements.sort_by_key(|replacement| replacement.start);
+    rune_core::sort::by_key(&mut replacements, |replacement| replacement.start);
     let mut output: Vec<(String, String)> = Vec::with_capacity(lines.len());
     let mut copied = 0usize;
     for replacement in replacements {

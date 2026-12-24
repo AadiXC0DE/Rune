@@ -20,7 +20,8 @@ what a person at the prompt gets.
 tokens, the cost when prices are known, each tool call with its status, and whether a check ran
 after the last change. `--jsonl` prints a record per event as it happens, each stamped with `t_ms`.
 Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means
-the answer does not match `--output-schema`, 2 means a hook blocked the prompt, and 1 means it failed.
+the answer does not match `--output-schema`, 5 means a goal set with `--goal` and `--judge` was not
+met, 2 means a hook blocked the prompt, and 1 means it failed.
 
 ```
 rune ask --json --max-steps 40 --max-cost 0.50 "Fix the failing test in tests/test_parser.py"

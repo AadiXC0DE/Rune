@@ -10,9 +10,10 @@ use jiff::Timestamp;
 use crate::chatgpt::{COVERED, is_plan};
 use crate::stream::Usage;
 
-/// A request waiting for a price.
+/// One request waiting for a price, or those of one turn counted together.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Request {
+    requests: u64,
     provider: String,
     model: String,
     usage: Usage,
@@ -26,6 +27,10 @@ pub struct Tally {
     spent: Option<u64>,
     unpriced: Vec<Request>,
     covered: u64,
+    /// What the requests since [`Tally::take_tokens`] used, and how many of them
+    /// did not say.
+    tokens: Usage,
+    uncounted: u64,
 }
 
 impl Tally {
@@ -34,10 +39,27 @@ impl Tally {
     /// another provider, so both are kept until it is.
     /// What a plan covers has no price to wait for, and is only counted.
     pub fn add(&mut self, provider: &str, model: &str, usage: &Usage, cost: Option<u64>) {
+        self.add_all(provider, model, usage, cost, 1);
+    }
+
+    /// [`Self::add`], for `requests` whose usage and cost are already one sum.
+    pub fn add_all(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: &Usage,
+        cost: Option<u64>,
+        requests: u64,
+    ) {
+        self.tokens = self.tokens.merge_sum(*usage);
+        if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
+            self.uncounted = self.uncounted.saturating_add(1);
+        }
         match cost {
-            _ if is_plan(provider) => self.covered = self.covered.saturating_add(1),
+            _ if is_plan(provider) => self.covered = self.covered.saturating_add(requests),
             Some(cost) => self.spent = Some(self.spent.unwrap_or(0).saturating_add(cost)),
             None => self.unpriced.push(Request {
+                requests,
                 provider: provider.to_owned(),
                 model: model.to_owned(),
                 usage: *usage,
@@ -50,7 +72,19 @@ impl Tally {
     /// `price`, given the provider and the model, now knows one.
     pub fn settle(&mut self, price: impl Fn(&str, &str, &Usage, Timestamp) -> Option<u64>) {
         let spent = &mut self.spent;
+        // A model without a price has none for the next request either, and each
+        // step of a run asks again for all of them.
+        // One that did not say what it used has none whatever is known of its
+        // model, so those are kept apart.
+        let mut without: Vec<(String, String, bool)> = Vec::new();
         self.unpriced.retain(|request| {
+            let said =
+                request.usage.input_tokens.is_some() && request.usage.output_tokens.is_some();
+            if without.iter().any(|(provider, model, of_said)| {
+                *provider == request.provider && *model == request.model && *of_said == said
+            }) {
+                return true;
+            }
             let cost = price(
                 &request.provider,
                 &request.model,
@@ -59,9 +93,20 @@ impl Tally {
             );
             if let Some(cost) = cost {
                 *spent = Some(spent.unwrap_or(0).saturating_add(cost));
+            } else {
+                without.push((request.provider.clone(), request.model.clone(), said));
             }
             cost.is_none()
         });
+    }
+
+    /// Returns the tokens of the requests added since the last call. Absent when
+    /// there were none, or when one did not say what it read and wrote: the sum of
+    /// the others would pass for the whole.
+    pub fn take_tokens(&mut self) -> Option<Usage> {
+        let tokens = std::mem::take(&mut self.tokens);
+        let complete = std::mem::take(&mut self.uncounted) == 0;
+        Some(tokens).filter(|tokens| complete && tokens.input_tokens.is_some())
     }
 
     /// Returns what is known of the cost.
@@ -69,7 +114,10 @@ impl Tally {
     pub fn cost(&self) -> Cost {
         Cost {
             known: self.spent,
-            unpriced: u64::try_from(self.unpriced.len()).unwrap_or(u64::MAX),
+            unpriced: self
+                .unpriced
+                .iter()
+                .fold(0, |sum, request| sum.saturating_add(request.requests)),
             covered: self.covered,
         }
     }
@@ -195,6 +243,62 @@ mod tests {
         // A second look must not charge it again.
         tally.settle(price);
         assert_eq!(tally.cost().whole(), Some(38_000));
+    }
+
+    #[test]
+    fn a_model_without_a_price_is_looked_up_once() {
+        let counted = Usage {
+            output_tokens: Some(2),
+            ..usage(3)
+        };
+        let mut tally = Tally::default();
+        for _ in 0..50 {
+            tally.add("here", "local", &counted, None);
+            tally.add("here", "late", &counted, None);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let list = |known: bool| {
+            let asked = &asked;
+            move |_: &str, model: &str, _: &Usage, _: Timestamp| {
+                asked.borrow_mut().push(model.to_owned());
+                (known && model == "late").then_some(10)
+            }
+        };
+        tally.settle(list(false));
+        assert_eq!(*asked.borrow(), ["local", "late"]);
+        // The list arrived: every request of the model it knows is priced.
+        tally.settle(list(true));
+        assert_eq!((tally.cost().known, tally.cost().unpriced), (Some(500), 50));
+        // One that did not say what it used tells nothing of the model.
+        tally.add("here", "quiet", &Usage::default(), None);
+        tally.add("here", "quiet", &counted, None);
+        tally.settle(|_, model, usage, _| {
+            (model == "quiet" && usage.input_tokens.is_some()).then_some(1)
+        });
+        assert_eq!((tally.cost().known, tally.cost().unpriced), (Some(501), 51));
+    }
+
+    #[test]
+    fn tokens_are_the_sum_of_every_request_or_absent() {
+        let counted = Usage {
+            output_tokens: Some(2),
+            cache_read_tokens: Some(1),
+            ..usage(3)
+        };
+        let mut tally = Tally::default();
+        assert_eq!(tally.take_tokens(), None);
+        tally.add("here", "one", &counted, None);
+        tally.add("there", "two", &counted, Some(1));
+        let sum = tally.take_tokens().expect("both said");
+        assert_eq!((sum.input_tokens, sum.output_tokens), (Some(6), Some(4)));
+        assert_eq!(sum.cache_read_tokens, Some(2));
+        assert_eq!(sum.cache_write_tokens, None);
+        assert_eq!(tally.take_tokens(), None, "each is given once");
+        tally.add("here", "one", &counted, None);
+        tally.add("here", "silent", &Usage::default(), None);
+        assert_eq!(tally.take_tokens(), None);
+        tally.add("here", "one", &counted, None);
+        assert!(tally.take_tokens().is_some(), "the next turn is its own");
     }
 
     #[test]

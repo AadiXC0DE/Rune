@@ -18,7 +18,7 @@ use rune_core::budget::BudgetSet;
 use rune_core::config::{Effort, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
-use rune_net::compat::ModelTraits;
+use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::error::FailureKind;
 use rune_net::error::NetError;
 use rune_net::message::Message;
@@ -192,6 +192,12 @@ impl AutoReview {
         if let Some(reason) = self.routine(call) {
             return Verdict::Routine(reason.to_owned());
         }
+        // A call names one only when it would go to a provider nobody chose.
+        if let ("subagent", Some(model)) = (call.tool, call.target) {
+            return Verdict::Person(format!(
+                "it would send the work to a provider you did not choose for subagents: {model}"
+            ));
+        }
         if call.tool == "shell" {
             let dialect = Dialect::of(&rune_exec::shell().0);
             match settle_line(call, dialect, &|| {
@@ -221,6 +227,10 @@ impl AutoReview {
         .with_user_messages(&lock(&self.messages))
         .with_earlier_messages(&lock(&self.earlier));
         request.from_subagent = rune_agent::acting::seq().is_some();
+        if call.tool == "shell" {
+            let workspace = call.context.workspace();
+            request.starts = call.rules.started_by_git(call.label(), workspace);
+        }
         match lock(&self.session).review(reviewer.as_ref(), &request) {
             ReviewOutcome::Clear { .. } => Verdict::Cleared,
             ReviewOutcome::Caution { reason } => Verdict::Held(reason),
@@ -292,6 +302,7 @@ impl AutoReview {
     fn routine(&self, call: &OpenCall<'_>) -> Option<&'static str> {
         let text = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
         let reason = match call.tool {
+            "subagent" if call.target.is_some() => return None,
             tool if always_routine(tool).is_some() => always_routine(tool)?,
             "shell"
                 if text("action") == Some("stop")
@@ -348,9 +359,12 @@ pub fn foresee_tool(tool: &str) -> Option<Foreseen> {
     })
 }
 
-/// The reason shown for a held call, to the user it is put to or in a refusal.
+/// Begins the reason for a call the reviewer held.
+pub const HELD: &str = "held by the safety reviewer: ";
+
+/// The reason for a held call, as a refusal gives it.
 pub fn held_reason(why: &str) -> String {
-    format!("held by the safety reviewer: {why}")
+    format!("{HELD}{why}")
 }
 
 /// Returns true when `message` contains exactly the address `url`.
@@ -592,7 +606,8 @@ pub fn foresee(
 }
 
 /// Judges the commands of a `run` call, or returns `None` for a line that is
-/// judged as a whole: one that cannot be followed, or that a rule asks about.
+/// judged as a whole: one that cannot be followed, that a rule asks about, or
+/// that starts more than it names.
 fn judge_line(call: &OpenCall<'_>, dialect: Dialect) -> Option<Vec<Judged>> {
     let text = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
     if text("action") != Some("run") || text("command") != Some(call.label()) {
@@ -602,7 +617,8 @@ fn judge_line(call: &OpenCall<'_>, dialect: Dialect) -> Option<Vec<Judged>> {
     let decided = call
         .rules
         .evaluate_in_workspace("shell", call.label(), Outcome::Ask, workspace);
-    if decided.from_rule {
+    // What git would start does not show in the commands taken one by one.
+    if decided.from_rule || call.rules.started_by_git(call.label(), workspace).is_some() {
         return None;
     }
     let own: Vec<Utf8PathBuf> = call
@@ -746,13 +762,14 @@ fn configure(
 
     let dialect = crate::provider_setup::dialect_for(&settings.provider);
     // The reviewer's own model decides, which may not be the session's.
-    let (_, traits) =
-        rune_net::compat::resolve(settings.provider.as_str(), Some(&base_url), kind.model());
+    let (compat, traits) =
+        crate::provider_setup::CompatSource::from_settings(settings).resolve(kind.model());
     let effort = rune_agent::compaction::lowest_effort(traits.efforts, dialect.as_ref());
 
     Ok(Some(ModelReviewer {
         model: kind.model().to_owned(),
         effort,
+        compat,
         traits,
         usage,
         dialect,
@@ -788,6 +805,8 @@ fn vendor_review_model(provider: &str, base_url: &str) -> Option<&'static str> {
 struct ModelReviewer {
     model: String,
     effort: Effort,
+    /// How requests to the endpoint are shaped.
+    compat: EndpointCompat,
     /// How the reviewing model takes its effort setting.
     traits: ModelTraits,
     /// Where each request's usage is left for the session to count.
@@ -872,6 +891,7 @@ impl ModelReviewer {
         plan.messages = vec![Message::user(render_request(request))];
         plan.max_output_tokens = Some(200);
         plan.effort = self.effort;
+        plan.compat = self.compat;
         plan.traits = self.traits;
         plan.cache_markers = MarkerPolicy::None;
 
@@ -982,6 +1002,9 @@ fn render_request(request: &ReviewRequest) -> String {
     );
     if request.names_private_file {
         out.push_str("it names a file the user keeps private, such as a key or a password\n");
+    }
+    if let Some(starts) = &request.starts {
+        let _ = writeln!(out, "about its git command: {}", json_string(starts));
     }
     if request.from_subagent {
         out.push_str("called by: a subagent the agent started\n");
@@ -1339,7 +1362,9 @@ arguments: {"action":"run","command":"rm -rf build"}
             ("rm -- $(git ls-files -o)", "person", "person"),
             ("xargs rm < a.txt", "review", "review"),
             ("echo hi > .git/hooks/pre-commit", "review", "review"),
-            ("echo hi > /tmp/zz_probe", "review", "review"),
+            ("echo hi > /etc/zz_probe", "review", "review"),
+            // New in the temporary folder, where models keep their own scripts.
+            ("echo hi > /tmp/zz_probe", "undo", "sandbox"),
             ("cd / && rm a.txt", "person", "person"),
             ("alias ls=rm; rm a.txt", "person", "person"),
             ("ls && git push", "person", "person"),
@@ -1753,6 +1778,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: usage.clone(),
             dialect: Box::new(rune_net::anthropic::Anthropic),
@@ -1809,6 +1835,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = |base: &str| ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: HelperUsage::default(),
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),
@@ -1843,6 +1870,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: HelperUsage::default(),
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),
@@ -1868,6 +1896,7 @@ arguments: {"action":"run","command":"rm -rf build"}
         let reviewer = ModelReviewer {
             model: "review/test".to_owned(),
             effort: Effort::Auto,
+            compat: EndpointCompat::default(),
             traits: ModelTraits::default(),
             usage: HelperUsage::default(),
             dialect: Box::new(rune_net::chat_completions::ChatCompletions),

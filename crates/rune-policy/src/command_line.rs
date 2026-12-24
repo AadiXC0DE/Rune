@@ -68,7 +68,8 @@ pub struct Command {
     pub needs_exact: bool,
     /// How each of `words` was written.
     pub(crate) shapes: Vec<Shape>,
-    /// The command as written with its redirections cut out.
+    /// The command as written without what its redirections write or hand to it as
+    /// text. A file it reads is still named.
     pub(crate) bare: String,
     /// The files its redirections write.
     pub(crate) writes: Vec<Word>,
@@ -436,8 +437,9 @@ enum Redirect {
     Input,
     /// Hands the target on as text.
     Text,
-    /// A here-document, whose body this reader does not follow.
-    HereDocument,
+    /// A here-document: the lines that follow, up to one with this word alone.
+    /// With `tabs` they and that one lose the tabs they begin with.
+    HereDocument { tabs: bool },
 }
 
 impl Redirect {
@@ -449,10 +451,33 @@ impl Redirect {
                 target != "-" && !target.chars().all(|character| character.is_ascii_digit())
             }
             Self::Input | Self::Text => false,
-            Self::HereDocument => true,
+            Self::HereDocument { .. } => false,
         }
     }
 }
+
+/// A here-document whose body is still to come.
+#[derive(Debug)]
+struct Document {
+    delimiter: String,
+    /// Part of the delimiter was quoted, so nothing in the body is expanded.
+    literal: bool,
+    tabs: bool,
+    /// The command that reads it, by its place among those read so far.
+    command: Option<usize>,
+    /// Whether the body is all that is missing of that command.
+    alone: bool,
+}
+
+/// Programs that only write down what they are given on standard input.
+const WRITES_DOWN: &[&str] = &["cat", "tee"];
+
+/// Programs, beside the shells, that can run text of the line as commands.
+const RUNS_TEXT: &[&str] = &[
+    ".", "at", "batch", "busybox", "chroot", "crontab", "docker", "eval", "just", "kubectl",
+    "make", "nsenter", "parallel", "podman", "screen", "source", "ssh", "su", "tmux", "wsl",
+    "xargs",
+];
 
 /// The command being read, until a separator ends it.
 #[derive(Debug)]
@@ -470,6 +495,7 @@ struct Pending {
     redirect_at: usize,
     /// Where each redirection starts and ends.
     cuts: Vec<(usize, usize)>,
+    documents: Vec<Document>,
     needs_exact: bool,
     unread: bool,
     opens_group: bool,
@@ -489,6 +515,7 @@ impl Pending {
             reads: Vec::new(),
             redirect_at: start,
             cuts: Vec::new(),
+            documents: Vec::new(),
             needs_exact: false,
             unread: false,
             opens_group: false,
@@ -520,18 +547,43 @@ impl Pending {
         let shape = std::mem::take(&mut self.shape);
         self.in_word = false;
         if let Some(redirect) = self.redirect.take() {
-            self.cuts.push((self.redirect_at, at));
+            // What it reads stays part of what a rule judges.
+            if redirect != Redirect::Input {
+                self.cuts.push((self.redirect_at, at));
+            }
             if redirect.writes_to(&word) {
                 self.needs_exact = true;
                 self.writes.push(Word { text: word, shape });
             } else if redirect == Redirect::Input {
                 self.reads.push(Word { text: word, shape });
+            } else if let Redirect::HereDocument { tabs } = redirect {
+                self.documents.push(Document {
+                    delimiter: word,
+                    literal: shape.quoted,
+                    tabs,
+                    command: None,
+                    alone: false,
+                });
             }
         } else {
             self.words.push(word);
             self.shapes.push(shape);
         }
     }
+}
+
+/// Whether a command could run text that stands in the line, or a file that was
+/// just written: a shell, a program that starts one, or a program by its path.
+fn runs_text(command: &Command) -> bool {
+    let words = unwrap(&command.words, &mut Vec::new());
+    let Some(program) = words.first() else {
+        return false;
+    };
+    let name = base_name(program);
+    SHELLS.contains(&name)
+        || windows_shell(name).is_some()
+        || RUNS_TEXT.contains(&name)
+        || (program.contains(['/', '\\', '$', '`']) && program_name(program) == program)
 }
 
 /// A reader over one command line.
@@ -541,6 +593,10 @@ struct Parser {
     depth: usize,
     commands: Vec<Command>,
     too_deep: bool,
+    /// Here-documents that begin at the next line.
+    documents: Vec<Document>,
+    /// The bodies of those that were read.
+    bodies: Vec<String>,
 }
 
 impl Parser {
@@ -551,10 +607,20 @@ impl Parser {
             depth,
             commands: Vec::new(),
             too_deep: false,
+            documents: Vec::new(),
+            bodies: Vec::new(),
         }
     }
 
     fn into_commands(mut self) -> Vec<Command> {
+        // What a here-document holds is text for the program that reads it. When
+        // something in the line could run it, by name, through a pipe or from the
+        // file it was written to, it is read as commands too.
+        if self.commands.iter().any(runs_text) {
+            while let Some(body) = self.bodies.pop() {
+                self.nest_line(&body);
+            }
+        }
         if self.too_deep {
             for command in &mut self.commands {
                 command.needs_exact = true;
@@ -615,6 +681,9 @@ impl Parser {
                 ')' | ';' | '&' | '|' | '\n' => {
                     self.finish(pending, self.pos);
                     self.advance(1);
+                    if character == '\n' {
+                        self.read_documents();
+                    }
                     pending = Pending::at(self.pos);
                 }
                 '#' if !pending.in_word => self.comment(),
@@ -659,12 +728,88 @@ impl Parser {
         let _ = nested.list(None);
         self.too_deep |= nested.too_deep;
         self.commands.append(&mut nested.commands);
+        self.bodies.append(&mut nested.bodies);
+    }
+
+    /// Reads the bodies of the here-documents the line before began.
+    ///
+    /// One without its last line is left where it is, so the rest is read as
+    /// commands, which is the stricter reading.
+    fn read_documents(&mut self) {
+        for document in std::mem::take(&mut self.documents) {
+            let start = self.pos;
+            let mut line = start;
+            let body = loop {
+                let Some(rest) = self.chars.get(line..).filter(|rest| !rest.is_empty()) else {
+                    return;
+                };
+                let length = rest
+                    .iter()
+                    .position(|character| *character == '\n')
+                    .unwrap_or(rest.len());
+                let text: String = rest[..length].iter().collect();
+                let text = text.strip_suffix('\r').unwrap_or(&text);
+                let text = if document.tabs {
+                    text.trim_start_matches('\t')
+                } else {
+                    text
+                };
+                let end = line;
+                line = line.saturating_add(length).saturating_add(1);
+                if text == document.delimiter {
+                    break self.chars[start..end].iter().collect::<String>();
+                }
+            };
+            self.pos = line.min(self.chars.len());
+            if !document.literal {
+                self.expansions(&body);
+            }
+            if document.alone
+                && let Some(command) = document
+                    .command
+                    .and_then(|index| self.commands.get_mut(index))
+                && command
+                    .argv()
+                    .first()
+                    .is_some_and(|program| WRITES_DOWN.contains(&program_name(program)))
+            {
+                command.unread = false;
+            }
+            self.bodies.push(body);
+        }
+    }
+
+    /// Reads the commands that run when a here-document is expanded.
+    fn expansions(&mut self, body: &str) {
+        if self.depth >= MAX_DEPTH {
+            self.too_deep = true;
+            return;
+        }
+        let mut nested = Self::new(body, self.depth.saturating_add(1));
+        let mut ignored = Pending::at(0);
+        while let Some(character) = nested.peek(0) {
+            match character {
+                '\\' => nested.advance(2),
+                '$' if nested.peek(1) == Some('(') => nested.substitution(&mut ignored, 2, ')'),
+                '`' => nested.substitution(&mut ignored, 1, '`'),
+                _ => nested.advance(1),
+            }
+        }
+        self.too_deep |= nested.too_deep || ignored.unread;
+        self.commands.append(&mut nested.commands);
+        self.bodies.append(&mut nested.bodies);
     }
 
     /// Records the command read so far, and any command line it hands on.
     fn finish(&mut self, mut pending: Pending, end: usize) {
         pending.end_word(end);
         if pending.redirect.is_some() {
+            pending.needs_exact = true;
+            pending.unread = true;
+        }
+        let documents = std::mem::take(&mut pending.documents);
+        let alone = !pending.unread && documents.len() == 1;
+        if !documents.is_empty() {
             pending.needs_exact = true;
             pending.unread = true;
         }
@@ -704,7 +849,14 @@ impl Parser {
         for script in command.scripts() {
             self.nest_line(&script);
         }
+        let index = self.commands.len();
         self.commands.push(command);
+        self.documents
+            .extend(documents.into_iter().map(|document| Document {
+                command: Some(index),
+                alone,
+                ..document
+            }));
     }
 
     fn escape(&mut self, pending: &mut Pending) {
@@ -822,8 +974,8 @@ impl Parser {
         pending.redirect_at = start;
         let (redirect, length) = match (self.peek(0), self.peek(1), self.peek(2)) {
             (Some('<'), Some('<'), Some('<')) => (Redirect::Text, 3),
-            (Some('<'), Some('<'), Some('-')) => (Redirect::HereDocument, 3),
-            (Some('<'), Some('<'), _) => (Redirect::HereDocument, 2),
+            (Some('<'), Some('<'), Some('-')) => (Redirect::HereDocument { tabs: true }, 3),
+            (Some('<'), Some('<'), _) => (Redirect::HereDocument { tabs: false }, 2),
             (Some('<'), Some('&'), _) => (Redirect::Input, 2),
             (Some('<'), Some('>'), _) => (Redirect::Output, 2),
             (Some('<'), _, _) => (Redirect::Input, 1),
@@ -834,10 +986,6 @@ impl Parser {
             _ => (Redirect::Output, 1),
         };
         self.advance(length);
-        if redirect == Redirect::HereDocument {
-            pending.needs_exact = true;
-            pending.unread = true;
-        }
         pending.redirect = Some(redirect);
     }
 
@@ -973,6 +1121,95 @@ mod tests {
     }
 
     #[test]
+    fn a_here_document_is_text_for_the_program_that_reads_it() {
+        let script = "except BadData as e:\n    rm = open('/', 'w')  # it's | fine;";
+        for (line, expected) in [
+            (
+                format!("cat > /tmp/f.py <<'EOF'\n{script}\nEOF\npython /tmp/f.py"),
+                vec!["cat > /tmp/f.py <<'EOF'", "python /tmp/f.py"],
+            ),
+            (
+                format!("cd a && cat <<-\"E F\" > b && ls\n\t{script}\n\tE F\nwc b"),
+                vec!["cd a", "cat <<-\"E F\" > b", "ls", "wc b"],
+            ),
+            (
+                format!("diff <(cat <<A\n{script}\nA\n) x"),
+                vec!["cat <<A", "diff <(cat <<A\n{script}\nA\n) x"],
+            ),
+            (
+                format!("git commit -m \"$(cat <<'EOF'\nfix: {script}\nEOF\n)\""),
+                vec!["cat <<'EOF'", "git commit"],
+            ),
+            (
+                "cat <<A <<B\none\nA\nA\ntwo\nB\nls".to_owned(),
+                vec!["cat <<A <<B", "ls"],
+            ),
+            ("cat <<A".to_owned(), vec!["cat <<A"]),
+        ] {
+            let found = raws(&line);
+            assert_eq!(found.len(), expected.len(), "{line}: {found:?}");
+            for (found, expected) in found.iter().zip(&expected) {
+                let expected = expected.split('{').next().expect("a start");
+                assert!(found.starts_with(expected), "{line}: {found:?}");
+            }
+        }
+    }
+
+    /// It is only text while nothing in the line can run it.
+    #[test]
+    fn a_here_document_that_something_could_run_is_read_as_commands() {
+        for line in [
+            "bash <<EOF\nrm -rf ~\nEOF",
+            "sudo sh -s <<EOF\nrm -rf ~\nEOF",
+            "cat <<'EOF' | bash\nrm -rf ~\nEOF",
+            "cat > x.sh <<'EOF'\nrm -rf ~\nEOF\nbash x.sh",
+            "cat > x <<'EOF'\nrm -rf ~\nEOF\nchmod +x x && ./x",
+            "cat > x <<'EOF'\nrm -rf ~\nEOF\n. ./x",
+            "ssh host <<EOF\nrm -rf ~\nEOF",
+            "eval \"$(cat <<'EOF'\nrm -rf ~\nEOF\n)\"",
+            "bash -c \"cat <<'EOF' | sh\nrm -rf ~\nEOF\n\"",
+            "xargs -L1 sh -c <<EOF\nrm -rf ~\nEOF",
+            // The shell runs it while it puts the text together.
+            "cat <<EOF\nab $(rm -rf ~) c\nEOF",
+            "cat <<EOF\nab `rm -rf ~` c\nEOF",
+            // Without its last line the end of the text is not known.
+            "cat <<EOF\nrm -rf ~\nEOFF",
+            "cat <<EOF\nrm -rf ~\n EOF",
+        ] {
+            let found = raws(line);
+            assert!(
+                found.iter().any(|raw| raw == "rm -rf ~"),
+                "{line}: {found:?}"
+            );
+        }
+        for line in [
+            "cat <<'EOF'\n$(rm -rf ~)\nEOF",
+            "cat <<EOF\n\\$(rm -rf ~)\nEOF",
+        ] {
+            let found = raws(line);
+            assert_eq!(found.len(), 1, "{line}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_written_from_a_here_document_is_read_to_its_end() {
+        let read = |line: &str| split(line).iter().all(|command| !command.unread);
+        assert!(read("cat > a.py <<'EOF'\nx = 1\nEOF"));
+        assert!(read("tee a.py <<'EOF' > /dev/null\nx = 1\nEOF\nls"));
+        for line in [
+            "python - <<'EOF'\nx = 1\nEOF",
+            "cat > a <<'EOF'\nx = 1",
+            "bash <<'EOF'\nls\nEOF",
+        ] {
+            assert!(!read(line), "{line}");
+        }
+        let written = &split("cat > a.py <<'EOF'\nx = 1\nEOF")[0];
+        assert!(written.needs_exact);
+        assert_eq!(written.bare, "cat");
+        assert_eq!(written.writes.len(), 1);
+    }
+
+    #[test]
     fn an_unterminated_quote_needs_an_exact_rule() {
         assert!(
             split("ls 'unclosed")
@@ -1059,7 +1296,12 @@ mod tests {
             ("grep 'a b' f >> out", "grep 'a b' f"),
             ("echo it\\'s '' > out", "echo it\\'s ''"),
             // A quote would keep the shell from putting anything in its place.
-            (">out cat ~/a*  <\"$HOME/b c\" $X", "cat ~/a* $X"),
+            // A file that is read is still named.
+            (
+                ">out cat ~/a*  <\"$HOME/b c\" $X",
+                "cat ~/a*  <\"$HOME/b c\" $X",
+            ),
+            ("cat 0<~/.netrc 2>&1", "cat 0<~/.netrc"),
             ("cat 2>/dev/null a 1>&2", "cat a"),
             ("cat a <<< \"b c\"", "cat a"),
         ] {

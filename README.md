@@ -3,13 +3,25 @@
 [![CI](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml/badge.svg)](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
+<!-- next version -->
+> This page describes the next version. For the one the installer gives you, read the [README of v0.1.18](https://github.com/AadiXC0DE/Rune/blob/v0.1.18/README.md).
+<!-- /next version -->
+
+<!-- A recording of a real session goes here, made by scripts/record-first-fix.py:
+![A terminal session: Rune runs a failing test, changes one file, and the test passes.](assets/first-fix.gif)
+*One real session, waiting time cut. Model, time and cost are in the last frame.* -->
+
 Rune is an open-source coding agent. You tell it what you want in a terminal; it reads
 your project, changes files, runs commands and checks the result. It works with the
 model you choose, hosted or on your own machine.
 
 It is one native binary for macOS, Linux and Windows, written in Rust, with no account
-and no telemetry. It also runs in scripts and CI, in editors that speak the Agent Client
-Protocol, and inside other programs.
+and no telemetry: [what it does without asking you](https://rune.heyaadi.com/docs/trust.html).
+It also runs in scripts and CI, in editors that speak the Agent Client Protocol, and
+inside other programs.
+
+<!-- five numbers -->
+<!-- /five numbers -->
 
 Try it without installing at [rune.heyaadi.com](https://rune.heyaadi.com): the
 page runs the harness as WebAssembly.
@@ -29,7 +41,7 @@ Windows, in PowerShell:
 irm https://rune.heyaadi.com/install.ps1 | iex
 ```
 
-Homebrew:
+Homebrew (the full name matters: `brew install rune` is a programming language):
 
 ```sh
 brew install aadixc0de/tap/rune
@@ -43,7 +55,11 @@ cd Rune && cargo build --release
 ```
 
 Release archives for each platform are on the
-[releases page](https://github.com/AadiXC0DE/Rune/releases).
+[releases page](https://github.com/AadiXC0DE/Rune/releases). Another program called `rune`
+in the same folder is left alone, and the script says how to go on.
+
+On Windows without `sandbox = "windows"`, commands run under the approval rules only, not
+in a sandbox.
 
 ## Getting started
 
@@ -57,6 +73,9 @@ The first time, Rune shows a short list of model providers under the prompt. A k
 exported in your shell, or a model server running on your machine, comes first and Enter
 takes it. Otherwise choose what you have and paste its key, or choose ChatGPT and sign in
 in the browser. What you type before that is kept and sent once you are connected.
+
+To see it work before you let it into a project of your own, there is
+[a small one with a failing test](examples/first-fix/).
 
 In a session:
 
@@ -94,13 +113,17 @@ machine.
 - **Runs headless.** `rune ask --json` returns a structured result with exit
   codes and cost and time limits, for scripts and CI. A GitHub action reviews
   pull requests and works on issues.
+- **Works until it is done, if you say so.** `/goal --judge make the tests pass` checks
+  each result against the goal and goes on while something is missing, at most 20 times;
+  `rune ask --goal "..." --judge` does it in a script.
 - **Keeps long sessions going.** Sessions are saved and resumable, compact
   themselves near the context limit, and in a git repository every turn can be undone.
 - **Extends.** MCP servers, skills, hooks, custom commands and subagents.
 
 ## Use it from other programs
 
-- `rune acp` serves the Agent Client Protocol for editors.
+- `rune acp` serves the Agent Client Protocol for editors and apps:
+  [T3 Code, Paseo and Zed](https://rune.heyaadi.com/docs/apps.html).
 - `rune rpc` holds sessions over JSON-RPC on standard input and output.
 - `crates/rune-sdk` embeds the agent in a Rust program; `bindings/node`,
   `bindings/python` and `crates/rune-capi` cover Node, Python and C, and
@@ -127,11 +150,8 @@ the command line and configuration may still change between releases.
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a pull request, run:
-
-```sh
-cargo xtask gate    # format, lint, size and startup budgets, and tests
-```
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what helps
+and what to run first.
 
 ## License
 

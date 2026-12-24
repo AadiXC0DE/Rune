@@ -29,10 +29,37 @@ struct Reporter {
 
 static REPORTER: OnceLock<Option<Reporter>> = OnceLock::new();
 
+/// How this process is started again, up to the session's id. None when it could
+/// not be, so that nothing says it can.
+static COMMAND: OnceLock<Option<Vec<String>>> = OnceLock::new();
+
 /// Decides whether this process reports. `globals` are the options it was
 /// started with, which a resumed session has to have as well.
 pub fn prepare(globals: &[String]) {
-    REPORTER.get_or_init(|| Reporter::new(globals));
+    COMMAND.get_or_init(|| resuming(globals));
+    REPORTER.get_or_init(Reporter::new);
+}
+
+/// The command that brings session `id` back, for a program that is not told
+/// through the terminal.
+pub fn command(id: &str) -> Option<Vec<String>> {
+    let mut command = COMMAND.get()?.clone()?;
+    command.push(id.to_owned());
+    Some(command)
+}
+
+fn resuming(globals: &[String]) -> Option<Vec<String>> {
+    // The shell that runs the command does not have what was set for this
+    // run alone, and without it the session could reach another provider
+    // or be allowed more than was asked for.
+    let set_here = |(name, _): (std::ffi::OsString, _)| name.to_string_lossy().starts_with("RUNE_");
+    if std::env::vars_os().any(set_here) {
+        return None;
+    }
+    let mut command = vec![program()?];
+    command.extend_from_slice(globals);
+    command.push("--resume".to_owned());
+    Some(command)
 }
 
 /// The report for session `id`, unless it is the one already made.
@@ -61,26 +88,15 @@ pub fn clear() -> Option<String> {
 }
 
 impl Reporter {
-    fn new(globals: &[String]) -> Option<Self> {
+    fn new() -> Option<Self> {
         let token = std::env::var(TOKEN).ok()?;
         let known = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
         if !(22..=64).contains(&token.len()) || !token.bytes().all(known) {
             return None;
         }
-        // The shell that runs the command does not have what was set for this
-        // run alone, and without it the session could reach another provider
-        // or be allowed more than was asked for.
-        let set_here =
-            |(name, _): (std::ffi::OsString, _)| name.to_string_lossy().starts_with("RUNE_");
-        if std::env::vars_os().any(set_here) {
-            return None;
-        }
-        let mut command = vec![program()?];
-        command.extend_from_slice(globals);
-        command.push("--resume".to_owned());
         Some(Self {
             token,
-            command,
+            command: COMMAND.get()?.clone()?,
             directory: std::env::current_dir().ok()?.to_str()?.to_owned(),
             reported: Mutex::new(None),
         })

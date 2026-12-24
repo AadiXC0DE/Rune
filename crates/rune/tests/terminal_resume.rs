@@ -51,8 +51,9 @@ fn interactive_resume_replays_saved_exchanges_once_before_input() {
         let text = rows.join("\n");
         let caret = grid.cursor();
         if capture.stage.starts_with("resume-") && capture.cols == 80 {
-            assert!(text.contains("ctx ~1.2k (saved usage)"), "{text}");
+            assert!(text.contains("| ctx "), "{text}");
             assert!(!text.contains("ctx 0%"), "{text}");
+            assert!(!text.contains("(saved usage)"), "{text}");
         }
         if capture.stage == "new-session-before-input" {
             assert!(!text.contains("SAVED-REPLY"), "{text}");

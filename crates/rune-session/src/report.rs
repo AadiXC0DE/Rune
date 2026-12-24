@@ -164,6 +164,9 @@ pub struct Summary {
     pub by_helper: BTreeMap<HelperKind, Breakdown>,
     /// Requests and tokens per model, ordered by model name.
     pub by_model: BTreeMap<String, Breakdown>,
+    /// The same per provider and model. Records that name no provider are under
+    /// an empty name.
+    pub by_provider: BTreeMap<String, BTreeMap<String, Breakdown>>,
     /// Whether the period is only partly covered by the records available.
     pub coverage_is_partial: bool,
     /// Timestamp of the oldest record the ledger holds, at any age.
@@ -199,6 +202,7 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
             .map(|kind| (kind, Breakdown::default()))
             .collect(),
         by_model: BTreeMap::new(),
+        by_provider: BTreeMap::new(),
         coverage_is_partial: false,
         first_record_at_ms,
     };
@@ -220,6 +224,16 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         }
         fold(
             summary.by_model.entry(record.model.clone()).or_default(),
+            record,
+        );
+        let provider = record.provider.clone().unwrap_or_default();
+        fold(
+            summary
+                .by_provider
+                .entry(provider)
+                .or_default()
+                .entry(record.model.clone())
+                .or_default(),
             record,
         );
     }
@@ -264,12 +278,21 @@ pub fn to_json(summary: &Summary) -> Value {
         .collect();
     object.insert("by_helper".to_owned(), Value::Object(by_helper));
 
-    let by_model: Map<String, Value> = summary
-        .by_model
+    let models = |groups: &BTreeMap<String, Breakdown>| -> Value {
+        groups
+            .iter()
+            .map(|(model, group)| (model.clone(), breakdown_json(group)))
+            .collect::<Map<String, Value>>()
+            .into()
+    };
+    object.insert("by_model".to_owned(), models(&summary.by_model));
+    let by_provider: Map<String, Value> = summary
+        .by_provider
         .iter()
-        .map(|(model, group)| (model.clone(), breakdown_json(group)))
+        .filter(|(provider, _)| !provider.is_empty())
+        .map(|(provider, groups)| (provider.clone(), models(groups)))
         .collect();
-    object.insert("by_model".to_owned(), Value::Object(by_model));
+    object.insert("by_provider".to_owned(), Value::Object(by_provider));
 
     Value::Object(object)
 }
@@ -305,7 +328,18 @@ pub fn render_text(summary: &Summary) -> String {
     if summary.by_model.is_empty() {
         let _ = writeln!(out, "  none");
     }
-    for (model, group) in &summary.by_model {
+    // The provider is worth a word only where there is more than one.
+    let several = summary.by_provider.len() > 1;
+    let rows = summary.by_provider.iter().flat_map(|(provider, groups)| {
+        groups.iter().map(move |(model, group)| {
+            if several && !provider.is_empty() {
+                (format!("{model} on {provider}"), group)
+            } else {
+                (model.clone(), group)
+            }
+        })
+    });
+    for (model, group) in rows {
         let _ = writeln!(
             out,
             "  {}: {} requests, {}, cost {}",

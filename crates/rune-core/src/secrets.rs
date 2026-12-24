@@ -590,6 +590,30 @@ impl Shape {
     }
 }
 
+/// What a text is when the whole of it is one token of a shape that services
+/// give their keys, such as `Anthropic key`.
+#[must_use]
+pub fn token_kind(text: &str) -> Option<&'static str> {
+    let shape = SHAPES
+        .iter()
+        .find(|shape| text.starts_with(shape.prefix))
+        .filter(|shape| shape.length(text) == Some(text.len()));
+    if let Some(shape) = shape {
+        return Some(shape.label);
+    }
+    // Some services put hyphens in their keys. A name has words between its own.
+    let body = text.strip_prefix("sk-")?;
+    let random = |part: &str| part.len() >= 16 && is_issued(part);
+    (body.len() >= 32 && body.bytes().all(is_token_byte) && body.split(['-', '_']).any(random))
+        .then_some("API key")
+}
+
+/// Whether a text begins as such a token does, and may still become one.
+#[must_use]
+pub fn begins_like_token(text: &str) -> bool {
+    SHAPES.iter().any(|shape| text.starts_with(shape.prefix)) && text.bytes().all(is_token_byte)
+}
+
 /// The length of the JSON web token `text` begins with: two encoded objects and
 /// a signature.
 fn web_token(text: &str) -> Option<usize> {
@@ -831,7 +855,7 @@ fn replace(text: &str, mut found: Vec<Found>, typed: bool) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     // At one place the first finder wins, which knows the more telling name.
-    found.sort_by_key(|part| part.start);
+    crate::sort::by_key(&mut found, |part| part.start);
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for part in found {
@@ -996,6 +1020,37 @@ mod tests {
     const ALNUM: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     const HEX: &str = "0123456789abcdef";
+
+    #[test]
+    fn a_text_that_is_one_key_and_nothing_else_is_told_apart() {
+        for (text, kind) in [
+            (
+                format!("sk-ant-api03-{}", body(ALNUM, 93)),
+                Some("Anthropic key"),
+            ),
+            (format!("AIza{}", body(ALNUM, 35)), Some("Google API key")),
+            (format!("sk-{}", body(HEX, 32)), Some("API key")),
+            // One service puts hyphens in its keys.
+            (
+                format!("sk-api-{}-{}", body(ALNUM, 20), body(ALNUM, 30)),
+                Some("API key"),
+            ),
+            (format!("is sk-{} mine?", body(HEX, 32)), None),
+            (format!("sk-{} works", body(HEX, 32)), None),
+            ("sk-loading-indicator-with-a-long-name-v2".to_owned(), None),
+            (
+                "what-does-this-do-and-why-does-it-do-that-1".to_owned(),
+                None,
+            ),
+            ("sk-".to_owned(), None),
+        ] {
+            assert_eq!(token_kind(&text), kind, "{text}");
+        }
+        assert!(begins_like_token("sk-an") && begins_like_token("gsk_1"));
+        for text in ["", "s", "sk", "sketch", "sk-learn is slow"] {
+            assert!(!begins_like_token(text), "{text}");
+        }
+    }
 
     #[test]
     fn the_shapes_of_real_keys_are_replaced_by_what_they_are() {

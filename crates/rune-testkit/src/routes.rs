@@ -52,16 +52,26 @@ impl Asked {
 pub struct Reply {
     status: u16,
     content_type: &'static str,
+    /// More headers, each with its line end.
+    headers: String,
     body: String,
 }
 
 impl Reply {
+    /// The same reply with one more header.
+    #[must_use]
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        let _ = write!(self.headers, "{name}: {value}\r\n");
+        self
+    }
+
     /// A JSON document.
     #[must_use]
     pub fn json(value: &serde_json::Value) -> Self {
         Self {
             status: 200,
             content_type: "application/json",
+            headers: String::new(),
             body: value.to_string(),
         }
     }
@@ -95,6 +105,7 @@ impl Reply {
         Self {
             status: 200,
             content_type: "text/event-stream",
+            headers: String::new(),
             body,
         }
     }
@@ -241,9 +252,10 @@ fn serve(
     let mut out = stream;
     write!(
         out,
-        "HTTP/1.1 {} Status\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} Status\r\ncontent-type: {}\r\n{}content-length: {}\r\nconnection: close\r\n\r\n{}",
         reply.status,
         reply.content_type,
+        reply.headers,
         reply.body.len(),
         reply.body
     )?;

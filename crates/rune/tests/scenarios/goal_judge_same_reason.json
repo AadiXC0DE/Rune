@@ -29,8 +29,8 @@
     }
   ],
   "expect": {
-    "exit_code": 0,
-    "error_code": null,
+    "exit_code": 5,
+    "error_code": "goal_not_met",
     "final_output": "Three.",
     "stop_reason": "end_turn",
     "requests": 6

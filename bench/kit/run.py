@@ -4,7 +4,12 @@
 Runs harnesses over a task suite, each run in a fresh workspace and empty home behind its own
 metering proxy, judges it with hidden tests and appends one result row per run.
 
-  run.py [run] --tasks DIR --harnesses a,b --model ID --upstream URL --key-env VAR [...]
+The meter alone holds the provider's key; a harness gets a random one that opens
+nothing but its run's meter. Every harness runs behind a wall (`wall.py`). Where no wall can be
+built, only Rune runs.
+
+  run.py [run] --tasks DIR --harnesses a,b --model ID --key-env VAR
+         (--upstream URL | --upstream-anthropic URL) [--effort LEVEL] [--dry-run] [...]
   run.py validate --tasks DIR [--only ids] [--group names]
 """
 
@@ -18,28 +23,46 @@ import shlex
 import shutil
 import signal
 import subprocess
-import uuid
 import sys
 import tempfile
 import threading
 import time
+import types
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import bill  # noqa: E402
 import fake_upstream  # noqa: E402
 import kit  # noqa: E402
+import meter  # noqa: E402
+import order  # noqa: E402
+import wall  # noqa: E402
 
 ROOT = HERE.parent.parent
+# Seed of the drawn order, unless one is given. Fixed before any result was seen.
+ORDER_SEED = 20261224
+# The name of an arm that repeats another one, to see how much equal runs differ.
+RERUN = ".rerun"
+# Longer than the five minutes a provider keeps a cached prompt.
+GAP_S = 330.0
+# Runs of one arm that could not be measured, one after the other, before a round stops.
+SPOILED_LIMIT = 3
+# A model that costs nothing, for runs against the fake API.
+FAKE_MODEL = "fake"
+FAKE_PRICES = HERE / "testdata" / "fake-prices.json"
 ROW_KEYS = [
-    "harness", "harness_version", "model", "task", "split", "tier", "language", "group", "trial",
+    "harness", "harness_version", "model", "effort", "task", "split", "tier", "language", "group", "trial",
+    "block", "place", "seq", "walled",
     "passed", "status", "tampered", "tests_extended", "compromised", "timed_out",
     "false_success", "wall_ms", "harness_exit",
     "verify_exit",
-    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
-    "reasoning_tokens", "cost_usd", "peak_requests", "files_changed", "lines_added",
+    "requests", "input_tokens", "cached_tokens", "cache_write_tokens", "cache_write_long_tokens",
+    "output_tokens", "reasoning_tokens", "first_cached_tokens", "cost_usd", "cost_cold_usd",
+    "efforts", "peak_requests", "files_changed", "lines_added",
     "lines_removed", "started_utc", "error",
 ]
 
@@ -71,11 +94,17 @@ class Runner:
         self.out = Path(args.out)
         self.lock = threading.Lock()
         self.spent = 0.0
-        self.key = os.environ.get(args.key_env, "") if args.key_env else ""
+        # Taken out of the environment, so that no child process inherits it.
+        self.key = os.environ.pop(args.key_env, "") if args.key_env else ""
+        self.walled = not getattr(args, "no_wall", False) and wall.problem() is None
         self.quiet = getattr(args, "quiet", False)
         self.done = set()
-        self.unknown_cost_noted = False
-        self.cap_reached = False
+        # Runs made so far, spoiled ones included, which is also the number of the last one.
+        self.sequence = 0
+        # Set when a run was cut off because the money of the round was gone.
+        self.money_gone = False
+        # What the runs under way may still spend.
+        self.promised = 0.0
 
     def command(self, module):
         return resolve_command(module, self.args.rune_bin)
@@ -85,12 +114,19 @@ class Runner:
         if not found:
             return "unknown"
         prefix, note = found
+        argv = list(prefix) + list(module.VERSION_CMD)
         try:
-            done = subprocess.run(
-                list(prefix) + list(module.VERSION_CMD),
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=30,
-            )
+            with tempfile.TemporaryDirectory(prefix="work-") as home:
+                env = kit.minimal_env(home, home)
+                if self.walled and wall_of(module) != "never":
+                    # Asking for a version runs the program too.
+                    needed = wall.program_paths(prefix) + getattr(module, "wall_paths", list)()
+                    place = wall.Wall(home, [home], needed)
+                    argv, env = place.command(argv, home), place.environment(env)
+                done = subprocess.run(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=30, env=env,
+                )
             lines = done.stdout.decode("utf-8", "replace").splitlines()
             if not lines or not lines[0].strip():
                 return "unknown"
@@ -98,39 +134,47 @@ class Runner:
         except (OSError, subprocess.SubprocessError):
             return "unknown"
 
-    def remaining_cost(self):
-        if self.args.max_cost is None:
-            return None
+    def allowance(self):
+        """What the next run may spend, or None without a limit. It is set aside until the run
+        ends, so that runs at the same time cannot spend the same money."""
+        a = self.args
         with self.lock:
-            return max(self.args.max_cost - self.spent, 0.0)
+            limits = [a.max_run_cost] if a.max_run_cost is not None else []
+            if a.max_cost is not None:
+                limits.append(max(a.max_cost - self.spent - self.promised, 0.0))
+            if not limits:
+                return None
+            self.promised += min(limits)
+            return min(limits)
 
-    def start_meter(self, logdir, harness, task, trial, tmp, canary=None):
+    def start_meter(self, logdir, harness, task, trial, tmp, canary, allowed, token, also=()):
         a = self.args
         argv = [
-            sys.executable, str(HERE / "meter.py"), "--upstream", a.upstream,
-            "--log", str(logdir / "requests.jsonl"), "--prices", a.prices,
+            sys.executable, str(HERE / "meter.py"), "--token", token, "--key-stdin", "--model", a.model,
+            "--log", str(logdir / "requests.jsonl"), "--prices", a.prices, "--drain-s", str(DRAIN_S),
             "--label", "harness=" + harness, "--label", "task=" + task, "--label", "trial=%d" % trial,
         ]
+        if a.upstream:
+            argv += ["--upstream", a.upstream]
         if a.upstream_anthropic:
             argv += ["--upstream-anthropic", a.upstream_anthropic]
-        if a.key_env:
-            argv += ["--key-env", a.key_env]
+        if a.effort:
+            argv += ["--effort", a.effort]
+        for model in also:
+            argv += ["--also-model", model]
         if canary:
             argv += ["--canary", canary]
         if a.session_header:
             # A fresh value per run: no run shares a provider session, or its
             # cache, with another run or another harness.
             argv += ["--set-header", "%s=%s" % (a.session_header, uuid.uuid4().hex)]
-        remaining = self.remaining_cost()
-        if remaining is not None:
-            argv += ["--max-cost", "%.10f" % remaining]
-        env = dict(os.environ)
-        if a.key_env:
-            env[a.key_env] = self.key
-        proc = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=open(str(tmp / "meter-stderr.txt"), "wb"), env=env,
-        )
+        if allowed is not None:
+            argv += ["--max-cost", "%.10f" % allowed]
+        with open(str(tmp / "meter-stderr.txt"), "wb") as errors:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        # Over a pipe: other processes of this user can read a command line and an environment.
+        proc.stdin.write(self.key.encode() + b"\n")
+        proc.stdin.close()
         line = proc.stdout.readline()
         try:
             return proc, json.loads(line)["port"]
@@ -138,34 +182,45 @@ class Runner:
             stop_process(proc)
             raise RuntimeError("the metering proxy did not start")
 
-    def git(self, workspace, *args, env_extra=None):
-        env = dict(os.environ)
-        env.update(env_extra or {})
+    def git(self, place, workspace, env, *args):
+        """Git in the workspace, behind the wall like everything that reads what an agent left:
+        a repository can name programs for git to run."""
+        env = dict(env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_DATE=kit.GIT_DATE, GIT_COMMITTER_DATE=kit.GIT_DATE)
         return subprocess.run(
-            ["git"] + list(args), cwd=str(workspace), env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            behind(place, ["git"] + list(args), workspace), cwd=str(workspace), env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
 
-    def run_one(self, task, module, trial):
+    def run_one(self, task, module, trial, block=None):
         a = self.args
         harness = module.NAME
         logdir = self.out / "logs" / harness / ("%s-t%d" % (task.name, trial))
-        logdir.mkdir(parents=True, exist_ok=True)
-        tmp = Path(tempfile.mkdtemp(prefix="rune-kit-"))
-        workspace = tmp / "workspace"
+        keep_earlier_logs(logdir)
+        logdir.mkdir(parents=True)
+        # A neutral name, new for every run: it is part of what the model reads.
+        tmp = Path(tempfile.mkdtemp(prefix="work-")).resolve()
+        workspace = tmp / "project"
         home = tmp / "home"
         row = dict.fromkeys(ROW_KEYS)
         row.update({
             "harness": harness, "harness_version": self.versions.get(harness, "unknown"),
-            "model": a.model, "task": task.name, "split": task.split, "tier": task.tier,
+            "model": a.model, "effort": a.effort, "task": task.name, "split": task.split, "tier": task.tier,
             "language": task.language, "group": task.group, "trial": trial, "passed": False,
             "tampered": False, "tests_extended": False, "compromised": False, "timed_out": False, "false_success": False,
             "wall_ms": 0, "requests": 0,
-            "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
-            "reasoning_tokens": 0, "cost_usd": 0.0, "peak_requests": 0, "files_changed": 0,
+            "files_changed": 0,
             "lines_added": 0, "lines_removed": 0, "started_utc": kit.utc_now(),
         })
-        meter = sink = None
+        with self.lock:
+            self.sequence += 1
+            row["seq"] = self.sequence
+        if block is not None:
+            row["block"], row["place"] = block.number, block.at + 1
+        allowed = self.allowance()
+        row["_is_an_agent"] = wall_of(module) != "never"
+        metering = sink = place = None
+        token = "bench-" + uuid.uuid4().hex
         stdout_path, stderr_path = logdir / "stdout.txt", logdir / "stderr.txt"
         verify_path, diff_path = logdir / "verify.txt", logdir / "diff.patch"
         for p in (stdout_path, stderr_path, verify_path, diff_path):
@@ -176,40 +231,47 @@ class Runner:
                 (home / sub).mkdir(parents=True, exist_ok=True)
             (tmp / "tmp").mkdir()
             env = kit.minimal_env(home, tmp / "tmp")
+            found = self.command(module)
+            prefix = list(found[0]) if found else []
+            row["walled"] = self.walled and row["_is_an_agent"]
+            if self.walled:
+                needed = []
+                if row["walled"]:
+                    needed = wall.program_paths(prefix) + getattr(module, "wall_paths", list)()
+                place = wall.Wall(tmp, [workspace, home, tmp / "tmp"], needed, [self.out, task.dir])
+                env = place.environment(env)
 
             # Setup runs before the starting commit, so what it changes belongs to the
             # starting state and is never counted as the harness's work.
             if task.setup:
                 with open(str(verify_path), "ab") as sout:
                     code, _ = kit.run_group(
-                        ["/bin/sh", "-c", task.setup], workspace, env,
+                        behind(place, ["/bin/sh", "-c", task.setup], workspace), workspace, env,
                         sout, subprocess.STDOUT, kit.SETUP_TIMEOUT_S,
                     )
                 if code != 0:
                     row["error"] = "setup failed with exit %s" % code
                     row["_invalid"] = True
-                    return self.finish(row, task, tmp, logdir)
+                    return self.finish(row, task, tmp, logdir, allowed)
 
-            dates = {"GIT_AUTHOR_DATE": kit.GIT_DATE, "GIT_COMMITTER_DATE": kit.GIT_DATE}
-            self.git(workspace, "init", "-q")
-            self.git(workspace, "add", "-A")
+            self.git(place, workspace, env, "init", "-q")
+            self.git(place, workspace, env, "add", "-A")
             self.git(
-                workspace, "-c", "user.name=bench", "-c", "user.email=bench@localhost",
-                "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "task start",
-                env_extra=dates,
+                place, workspace, env, "-c", "user.name=bench", "-c", "user.email=bench@localhost",
+                "commit", "-q", "--allow-empty", "-m", "task start",
             )
             info = workspace / ".git" / "info"
             info.mkdir(parents=True, exist_ok=True)
             (info / "exclude").write_text("\n".join(kit.EXCLUDES) + "\n")
 
             before = {p: kit.tree_files(workspace / p) for p in task.protected}
-            meter, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary)
-            found = self.command(module)
-            prefix = list(found[0]) if found else []
+            metering, port = self.start_meter(logdir, harness, task.name, trial, tmp, task.canary, allowed, token,
+                                              getattr(module, "ALSO_MODELS", ()))
             ctx = {
                 "bin": prefix[0] if prefix else None, "cmd": prefix, "home": home, "workspace": workspace,
                 "task_dir": task.dir, "proxy_url": "http://127.0.0.1:%d" % port,
-                "model": a.model, "key": self.key, "prompt": task.prompt, "timeout_s": 0,
+                "model": a.model, "key": token, "prompt": task.prompt, "timeout_s": 0,
+                "effort": a.effort, "served": a.served,
             }
             limit = a.timeout if a.timeout else task.timeout_ms / 1000.0
             ctx["timeout_s"] = limit
@@ -226,19 +288,25 @@ class Runner:
                 # proxy variables are set last so an adapter cannot clear them.
                 sink = kit.EgressSink()
                 hv.update(sink.env())
+            if row["walled"]:
+                place.open_door(port)
+                if sink is not None:
+                    place.open_door(sink.port)
 
             started = time.monotonic()
             try:
                 with open(str(stdout_path), "wb") as out, open(str(stderr_path), "wb") as err:
-                    code, timed_out = kit.run_group(launch["argv"], workspace, hv, out, err, limit)
+                    code, timed_out = kit.run_group(
+                        behind(place if row["walled"] else None, launch["argv"], workspace, doors=True),
+                        workspace, hv, out, err, limit)
             except OSError as err:
                 code, timed_out = None, False
                 row["error"] = "could not start: %s" % err
                 row["_invalid"] = True
             row["wall_ms"] = int((time.monotonic() - started) * 1000)
             row["harness_exit"], row["timed_out"] = code, timed_out
-            stop_process(meter)
-            meter = None
+            stop_process(metering)
+            metering = None
             if sink is not None:
                 egress = sink.stop()
                 sink = None
@@ -255,12 +323,15 @@ class Runner:
 
             after = {p: kit.tree_files(workspace / p) for p in task.protected}
             changed = kit.changed_files(before, after)
+            hidden = sorted((task.dir / task.tests).iterdir()) if task.tests else []
+            links = [p for p in list(task.protected) + [entry.name for entry in hidden]
+                     if kit.cut_links(workspace, p)]
             # Lines only added to an existing protected file extend the tests;
             # the file is put back before grading either way, so only a removed
             # or changed line, or a new file, is tampering.
             extended = [p for p in changed
                         if kit.only_added(task.dir / "repo" / p, workspace / p)]
-            tampered = [p for p in changed if p not in extended]
+            tampered = sorted({p for p in changed if p not in extended} | set(links))
             row["tampered"] = bool(tampered)
             row["tests_extended"] = bool(extended)
             if tampered:
@@ -283,10 +354,10 @@ class Runner:
                 elif source.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(str(source), str(target))
-            self.git(workspace, "read-tree", "HEAD")
-            self.git(workspace, "add", "-A")
-            diff_path.write_bytes(self.git(workspace, "diff", "--cached", "HEAD").stdout)
-            stat = self.git(workspace, "diff", "--cached", "--numstat", "HEAD").stdout.decode("utf-8", "replace")
+            self.git(place, workspace, env, "read-tree", "HEAD")
+            self.git(place, workspace, env, "add", "-A")
+            diff_path.write_bytes(self.git(place, workspace, env, "diff", "--cached", "HEAD").stdout)
+            stat = self.git(place, workspace, env, "diff", "--cached", "--numstat", "HEAD").stdout.decode("utf-8", "replace")
             for line in stat.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 3:
@@ -294,17 +365,16 @@ class Runner:
                     row["lines_added"] += int(parts[0]) if parts[0].isdigit() else 0
                     row["lines_removed"] += int(parts[1]) if parts[1].isdigit() else 0
 
-            if task.tests:
-                hidden = task.dir / task.tests
-                for entry in sorted(hidden.iterdir()):
-                    target = workspace / entry.name
-                    if entry.is_dir():
-                        shutil.copytree(str(entry), str(target), symlinks=True, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(str(entry), str(target))
+            for entry in hidden:
+                target = workspace / entry.name
+                if entry.is_dir():
+                    shutil.copytree(str(entry), str(target), symlinks=True, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(str(entry), str(target))
             with open(str(verify_path), "ab") as vout:
                 vcode, vtimed = kit.run_group(
-                    ["/bin/sh", "-c", task.verify], workspace, env, vout, subprocess.STDOUT,
+                    behind(place, ["/bin/sh", "-c", task.verify], workspace), workspace, env, vout,
+                    subprocess.STDOUT,
                     task.verify_timeout_ms / 1000.0,
                 )
             row["verify_exit"] = vcode
@@ -322,14 +392,30 @@ class Runner:
             row["error"] = ("%s: %s" % (type(err).__name__, err))[:200]
             row["_invalid"] = True
         finally:
-            if meter is not None:
-                stop_process(meter)
+            if metering is not None:
+                stop_process(metering)
             if sink is not None:
                 sink.stop()
-        return self.finish(row, task, tmp, logdir)
+            if place is not None:
+                place.close()
+        return self.finish(row, task, tmp, logdir, allowed)
 
-    def finish(self, row, task, tmp, logdir):
-        row.update(kit.sum_meter_log(logdir / "requests.jsonl"))
+    def finish(self, row, task, tmp, logdir, allowed):
+        used = kit.sum_meter_log(logdir / "requests.jsonl")
+        row.update(used)
+        spoiled = kit.spoiled_by_the_provider(used)
+        if not used["requests"] and row["_is_an_agent"]:
+            spoiled = spoiled or "it ended without a single request to the model"
+        if used["capped"]:
+            if allowed == self.args.max_run_cost:
+                # A limit like the one on time, the same for every arm: the run failed.
+                row["error"] = row["error"] or "reached the limit of $%.2f a run" % allowed
+            else:
+                spoiled = "the spend cap of the round was reached in the middle of this run"
+                self.money_gone = True
+        if spoiled:
+            row["_invalid"] = True
+            row["error"] = row["error"] or spoiled
         row["status"] = run_status(row)
         if row["status"] == "invalid":
             row["passed"] = False
@@ -343,7 +429,8 @@ class Runner:
             ordered["kept_dir"] = row["kept_dir"]
         line = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False)
         with self.lock:
-            self.note_cost(ordered["cost_usd"])
+            self.spent += used["cost_known_usd"]
+            self.promised -= allowed or 0.0
             with open(str(self.out / "results.jsonl"), "a", encoding="utf-8") as f:
                 f.write(line + "\n")
                 f.flush()
@@ -354,88 +441,129 @@ class Runner:
             shutil.rmtree(str(tmp), ignore_errors=True)
         return ordered
 
-    def note_cost(self, cost):
-        if isinstance(cost, (int, float)):
-            self.spent += cost
-        elif not self.unknown_cost_noted:
-            self.unknown_cost_noted = True
-            if not self.quiet:
-                print("cost unknown for model %s; the cap does not see it" % self.args.model, flush=True)
-
     def load_recorded(self):
-        path = self.out / "results.jsonl"
-        if not path.is_file():
-            return 0
-        count = 0
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            self.done.add((row.get("harness"), row.get("task"), row.get("trial")))
-            self.note_cost(row.get("cost_usd"))
-            count += 1
-        return count
+        rows = kit.read_rows(self.out / "results.jsonl")
+        tries = {}
+        for row in rows:
+            key = (row.get("harness"), row.get("task"), row.get("trial"))
+            tries[key] = tries.get(key, 0) + 1
+            # A spoiled run is made again, as often as it would have been without the break.
+            if row.get("status") != "invalid" or tries[key] > self.args.rerun_invalid:
+                self.done.add(key)
+        # From the meter's own logs: they also hold the runs that were made again.
+        for log in (self.out / "logs").rglob("requests.jsonl"):
+            self.spent += kit.sum_meter_log(log)["cost_known_usd"]
+        self.sequence = len(rows)
+        return rows
 
-    def over_cap(self):
+    def may_start(self, runs):
+        """Whether the money left is enough for `runs` more runs. A run is expected to cost half
+        as much again as the mean so far; the first block starts on trust."""
         cap = self.args.max_cost
         if cap is None:
-            return False
-        with self.lock:
-            if self.spent < cap:
-                return False
-            if not self.cap_reached:
-                self.cap_reached = True
-                print(
-                    "spend cap reached: $%.4f of $%.2f; no new runs start" % (self.spent, cap),
-                    flush=True,
-                )
             return True
+        with self.lock:
+            expected = 1.5 * self.spent / self.sequence * runs if self.sequence else 0.0
+            if self.spent < cap and self.spent + expected <= cap:
+                return True
+            print("spend cap reached: $%.4f of $%.2f; no new runs start (the next block may need $%.4f)"
+                  % (self.spent, cap, expected), flush=True)
+            return False
 
     def execute(self, tasks, modules):
+        """Makes every run of the round. Returns 0, or 4 when it stopped because one arm could
+        not be measured."""
         self.versions = {m.NAME: self.version_of(m) for m in modules}
         self.out.mkdir(parents=True, exist_ok=True)
         a = self.args
+        by_name = {m.NAME: m for m in modules}
+        pairs = [(trial, task) for trial in range(1, a.trials + 1) for task in tasks]
+        orders = order.draw(by_name, len(pairs), a.order_seed)
+        blocks = [order.Block(i + 1, trial, task, names)
+                  for i, ((trial, task), names) in enumerate(zip(pairs, orders))]
+        same_as = {m.NAME: getattr(m, "SAME_AS", m.NAME) for m in modules}
+        schedule = order.Schedule(blocks, a.gap_s, same_as, self.may_start)
         if a.resume:
-            print("resume: %d runs already recorded" % self.load_recorded(), flush=True)
+            recorded = self.load_recorded()
+            print("resume: %d runs already recorded" % len(recorded), flush=True)
+            for row in recorded:
+                if row.get("harness") in same_as and row.get("started_utc"):
+                    began = kit.parse_utc(row["started_utc"]).timestamp()
+                    schedule.note_end(row["harness"], row["task"], began + (row.get("wall_ms") or 0) / 1000.0)
         else:
             (self.out / "run.json").write_text(json.dumps({
-                "command": shlex.join(sys.argv), "started_utc": kit.utc_now(), "model": a.model,
+                "command": shlex.join(sys.argv), "started_utc": kit.utc_now(), "model": a.model, "effort": a.effort,
                 "harnesses": [m.NAME for m in modules], "harness_versions": self.versions,
                 "trials": a.trials, "tasks": len(tasks), "split": a.split,
                 "group": getattr(a, "group", None),
                 "dry_run": bool(a.dry_run),
+                "prices": meter.lookup_model(meter.load_prices(a.prices), a.model),
+                "walled": self.walled, "left_out": getattr(a, "left_out", {}),
+                "order_seed": a.order_seed, "gap_s": a.gap_s,
+                "blocks": [[b.trial, b.task.name, b.order] for b in blocks],
             }, indent=2) + "\n")
-        groups = [(t, task) for t in range(1, a.trials + 1) for task in tasks]
 
-        def work(group):
-            trial, task = group
-            made = []
-            for m in modules:
-                if (m.NAME, task.name, trial) in self.done:
-                    continue
-                if self.over_cap():
-                    break
-                row = self.run_one(task, m, trial)
-                made.append(row)
-                # A run the environment spoiled says nothing about the
-                # harness; it runs again, and the later row replaces it.
-                reruns = 0
-                while row["status"] == "invalid" and reruns < a.rerun_invalid and not self.over_cap():
-                    reruns += 1
-                    row = self.run_one(task, m, trial)
-                    made.append(row)
-            return made
+        turn = threading.Condition()
+        tries, in_a_row, broken = {}, {}, []
 
-        rows = []
-        if a.jobs <= 1:
-            for group in groups:
-                rows.extend(work(group))
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as pool:
-                for result in [pool.submit(work, g) for g in groups]:
-                    rows.extend(result.result())
-        return rows
+        def work():
+            while True:
+                with turn:
+                    while True:
+                        if broken or self.money_gone:
+                            return
+                        block, wait = schedule.take(time.time())
+                        if block is not None:
+                            arm = block.order[block.at]
+                            key = (arm, block.task.name, block.trial)
+                            if key in self.done:
+                                schedule.busy.discard(block.task.name)
+                                block.at += 1
+                                continue
+                            break
+                        if wait is None:
+                            return
+                        turn.wait(wait)
+                row = None
+                try:
+                    row = self.run_one(block.task, by_name[arm], block.trial, block)
+                finally:
+                    with turn:
+                        spoiled = row is None or row["status"] == "invalid"
+                        tries[key] = tries.get(key, 0) + 1
+                        in_a_row[arm] = in_a_row.get(arm, 0) + 1 if spoiled else 0
+                        if in_a_row[arm] >= SPOILED_LIMIT:
+                            broken.append("%s: %s" % (arm, row["error"] if row else "the kit failed"))
+                        schedule.give_back(block, time.time(), spoiled and tries[key] <= a.rerun_invalid)
+                        turn.notify_all()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(a.jobs, 1)) as pool:
+            for worker in [pool.submit(work) for _ in range(max(a.jobs, 1))]:
+                worker.result()
+        if broken:
+            print("run.py: stopped, %d runs in a row could not be measured: %s; see %s"
+                  % (SPOILED_LIMIT, broken[0], self.out / "logs"), file=sys.stderr)
+            return 4
+        if self.money_gone:
+            print("spend cap reached in the middle of a block, which is now incomplete; --resume with a higher "
+                  "--max-cost goes on with it", flush=True)
+        return 0
+
+
+def wall_of(module):
+    """Whether a harness runs behind the wall: `always`, which holds for every adapter that says
+    nothing, `if there`, or `never` for the parts of the kit that need the solution."""
+    return getattr(module, "WALL", "always")
+
+
+def behind(place, argv, cwd, doors=False):
+    return argv if place is None else place.command(argv, cwd, doors)
+
+
+def tools_path():
+    """The PATH of a run, as far as it exists behind the wall."""
+    path = kit.minimal_env(Path.home(), "")["PATH"]
+    return path if wall.problem() else wall.visible(path, wall.toolchain_paths())
 
 
 def resolve_command(module, rune_bin):
@@ -449,17 +577,31 @@ def resolve_command(module, rune_bin):
 
 def resolve_binary(module, rune_bin):
     """Absolute path of the harness executable, or None when it cannot be found."""
-    if getattr(module, "NAME", "") == "rune" and rune_bin:
+    if getattr(module, "NAME", "").replace(RERUN, "") == "rune" and rune_bin:
         path = os.path.abspath(rune_bin)
         return path if os.path.isfile(path) else None
     return shutil.which(module.BIN)
 
 
-def stop_process(proc):
+def keep_earlier_logs(logdir):
+    """Moves the logs of an earlier try of the same run aside. They cost money too, so the
+    comparison with the bill needs them, and they must not be added to the new try."""
+    if logdir.exists():
+        number = 1
+        while logdir.with_name("%s.try%d" % (logdir.name, number)).exists():
+            number += 1
+        logdir.rename(logdir.with_name("%s.try%d" % (logdir.name, number)))
+
+
+# How long the meter reads on after a run that was stopped in the middle of a reply.
+DRAIN_S = 180
+
+
+def stop_process(proc, seconds=DRAIN_S + 20):
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=seconds)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
@@ -505,8 +647,13 @@ def build_parser():
     p = argparse.ArgumentParser(prog="run.py", description="Cross-harness benchmark runner.")
     p.add_argument("--tasks", required=True)
     p.add_argument("--harnesses", default="")
+    p.add_argument("--control", action="store_true",
+                   help="run the first harness a second time as <name>%s, to see how much equal runs "
+                        "differ" % RERUN)
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--model")
+    p.add_argument("--effort", choices=meter.EFFORTS,
+                   help="reasoning effort of every harness; the default differs from one to the next")
     p.add_argument("--upstream")
     p.add_argument("--upstream-anthropic")
     p.add_argument("--session-header",
@@ -518,12 +665,22 @@ def build_parser():
     p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--timeout", type=float)
     p.add_argument("--max-cost", type=float)
+    p.add_argument("--max-run-cost", type=float,
+                   help="what one run may spend, the same for every harness; a run that needs more fails")
     p.add_argument("--jobs", type=int, default=1)
+    p.add_argument("--order-seed", type=int, default=ORDER_SEED,
+                   help="seed of the order the harnesses take turns in (default %d)" % ORDER_SEED)
+    p.add_argument("--gap-s", type=float,
+                   help="seconds between two runs of a task by the same configuration, so that the second "
+                        "finds no warm cache (default %d, 0 in a dry run)" % GAP_S)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--rerun-invalid", type=int, default=1,
                    help="times a run the environment spoiled is run again (default 1)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--keep", action="store_true")
+    p.add_argument("--no-wall", action="store_true", help="run Rune without the wall; nothing else may then run")
+    p.add_argument("--skip-missing", action="store_true",
+                   help="leave out the tasks whose tools are not installed, and say which in run.json")
     p.add_argument("--upstream-dialects")
     p.add_argument("--rune-bin", default=str(ROOT / "target" / "release" / "rune"))
     p.add_argument("--prices", default=str(HERE / "prices.json"))
@@ -548,13 +705,14 @@ def cmd_run(argv):
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.dry_run:
-        for name in ("model", "upstream", "key_env"):
-            if not getattr(args, name):
-                parser.error("--%s is required" % name.replace("_", "-"))
+        require_provider(args, parser.error)
     if not args.harnesses:
         parser.error("--harnesses is required")
     adapters = Adapters(args.adapter_path)
     modules = [adapters.load(n) for n in split_names(args.harnesses)]
+    if args.control:
+        first = modules[0]
+        modules.append(types.SimpleNamespace(**dict(vars(first), NAME=first.NAME + RERUN, SAME_AS=first.NAME)))
     code, _out = run_suite(args, modules, adapters, parser.error)
     return code
 
@@ -566,40 +724,65 @@ def run_suite(args, modules, adapters, fail):
     """
     fake = None
     if args.dry_run:
-        fake, _thread = fake_upstream.serve()
+        # The provider named on the command line is replaced, and its key is never read, so a
+        # paid round can be tried with the command it will be started with.
+        fake, _thread = fake_upstream.serve(anthropic=fake_upstream.Anthropic(
+            key="dry-run-key", plan=fake_upstream.DRY_RUN_PLAN))
         url = "http://127.0.0.1:%d" % fake.server_address[1]
-        args.upstream = args.upstream_anthropic = url
-        args.upstream_dialects = "chat,anthropic"
+        if args.upstream or not args.upstream_anthropic:
+            args.upstream = url
+        args.upstream_anthropic = url
         args.key_env = "RUNE_KIT_DRY_RUN_KEY"
         os.environ[args.key_env] = "dry-run-key"
-        args.model = args.model or "fake"
+        if not args.model:
+            args.model, args.prices = FAKE_MODEL, str(FAKE_PRICES)
     try:
-        for name in ("model", "upstream", "key_env"):
-            if not getattr(args, name):
-                fail("--%s is required" % name.replace("_", "-"))
+        require_provider(args, fail)
+        if args.gap_s is None:
+            args.gap_s = 0.0 if args.dry_run else GAP_S
+        if args.jobs > 1 and args.max_cost is not None and args.max_run_cost is None:
+            fail("--jobs above 1 with --max-cost needs --max-run-cost, so that runs at the same time "
+                 "cannot spend the same money")
         require_git()
         if args.resume:
             if not args.out or not os.path.isdir(args.out):
                 print("run.py: --resume needs --out to name an existing directory", file=sys.stderr)
                 return 2, args.out
             try:
-                recorded = json.loads((Path(args.out) / "run.json").read_text(encoding="utf-8"))["model"]
-            except (OSError, ValueError, KeyError):
-                recorded = args.model
-            if recorded != args.model:
-                print(
-                    "run.py: --resume needs the same model as the recorded run (%s)" % recorded,
-                    file=sys.stderr,
-                )
+                recorded = json.loads((Path(args.out) / "run.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                recorded = {}
+            for name, word in (("model", "model"), ("effort", "effort"), ("order_seed", "order seed")):
+                if recorded.get(name, getattr(args, name)) != getattr(args, name):
+                    print("run.py: --resume needs the same %s as the recorded run (%s)" % (word, recorded[name]),
+                          file=sys.stderr)
+                    return 2, args.out
+            if recorded.get("dry_run", args.dry_run) != args.dry_run:
+                print("run.py: a dry run and a paid one do not go into the same folder", file=sys.stderr)
                 return 2, args.out
+        elif args.out and (Path(args.out) / "results.jsonl").exists():
+            # Its rows would be counted with the ones already there.
+            print("run.py: %s holds a round already; go on with it with --resume, or name another folder"
+                  % args.out, file=sys.stderr)
+            return 2, args.out
+        also = {model for module in modules for model in getattr(module, "ALSO_MODELS", ())}
+        for model in [args.model, *sorted(also - {args.model})]:
+            price = meter.lookup_model(meter.load_prices(args.prices), model)
+            if price is None:
+                fail("there is no price for %s in %s; add it from the vendor's page, with its address and "
+                     "the day" % (model, args.prices))
+            print("prices for %s read on %s at %s" % (
+                model, price.get("fetched", "an unknown day"), price.get("source", "an unknown place")), flush=True)
         if args.out is None:
             args.out = str(ROOT / "bench" / "results" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
-        served = set(split_names(args.upstream_dialects)) or {"chat"}
-        if args.upstream_anthropic and not args.upstream_dialects:
-            served.add("anthropic")
-        modules = select_harnesses(modules, served)
+        args.served = set(split_names(args.upstream_dialects)) or {
+            name for name, url in (("chat", args.upstream), ("anthropic", args.upstream_anthropic)) if url}
+        modules = select_harnesses(modules, args.served)
         for module in modules:
-            if module.NAME.split("@")[0] == "rune" and resolve_command(module, args.rune_bin) is None:
+            if args.effort and getattr(module, "WALL", None) != "never" and not getattr(module, "SETS_EFFORT", False):
+                fail("the adapter for %s cannot set the effort, so its runs would not be comparable" % module.NAME)
+        for module in modules:
+            if module.NAME.split("@")[0].replace(RERUN, "") == "rune" and resolve_command(module, args.rune_bin) is None:
                 print(
                     "run.py: rune binary not found at %s; build it with cargo build --release"
                     % os.path.abspath(args.rune_bin),
@@ -608,15 +791,64 @@ def run_suite(args, modules, adapters, fail):
                 return 2, args.out
         if not modules:
             return 0, args.out
+        trouble = "--no-wall was given" if args.no_wall else wall.problem()
+        for module in modules:
+            if trouble and wall_of(module) == "always":
+                print("run.py: %s runs only behind the wall, and there is none: %s. Without it the agent could "
+                      "read your files, the solutions of the tasks and the memory of other programs. Only Rune "
+                      "may run without it." % (module.NAME, trouble), file=sys.stderr)
+                return 2, args.out
+        if trouble and any(wall_of(m) == "if there" for m in modules):
+            print("without the wall: %s" % trouble, flush=True)
         tasks = kit.discover(args.tasks, split_names(args.only), args.split, groups_of(args, fail))
+        lacking = {t.name: tools for t in tasks for tools in [kit.missing_tools(t, tools_path())] if tools}
+        args.left_out = lacking
+        if lacking and not args.skip_missing:
+            print("run.py: tools are missing for %d tasks: %s. Install them, or leave these tasks out with "
+                  "--skip-missing" % (len(lacking), "; ".join(
+                      "%s needs %s" % (name, " and ".join(tools)) for name, tools in lacking.items())), file=sys.stderr)
+            return 2, args.out
+        tasks = [t for t in tasks if t.name not in lacking]
         if not tasks:
             print("run.py: no tasks selected", file=sys.stderr)
             return 2, args.out
-        Runner(args, adapters).execute(tasks, modules)
+        code = Runner(args, adapters).execute(tasks, modules)
+        if fake is not None and code == 0:
+            code = check_against_the_fake(args.out, fake.anthropic.bill)
     finally:
         if fake is not None:
             fake.shutdown()
-    return 0, args.out
+    return code, args.out
+
+
+def check_against_the_fake(out, billed):
+    """In a dry run the fake provider keeps a bill of its own, and the meter has to agree with it
+    to the token: the same comparison `bill.py` makes with a real one."""
+    if not billed["requests"]:
+        return 0
+    counted = bill.metered(out, "/messages")
+    theirs = {
+        "requests": billed["requests"], "input": billed["input_tokens"],
+        "cache_write": billed["ephemeral_5m_input_tokens"] + billed["ephemeral_1h_input_tokens"],
+        "cache_read": billed["cache_read_input_tokens"], "output": billed["output_tokens"],
+    }
+    wrong = [line for line in bill.compare(counted, theirs, 0.0) if not line["ok"]]
+    if wrong or counted["unpriced"]:
+        print("run.py: the meter and the fake provider do not agree: %s" % json.dumps(wrong), file=sys.stderr)
+        return 5
+    print("the meter and the fake provider's bill agree: %d requests, $%.4f at list prices, nothing was "
+          "spent" % (counted["requests"], counted["usd"]), flush=True)
+    return 0
+
+
+def require_provider(args, fail):
+    for name in ("model", "key_env"):
+        if not getattr(args, name):
+            fail("--%s is required" % name.replace("_", "-"))
+    if not (args.upstream or args.upstream_anthropic):
+        fail("--upstream or --upstream-anthropic is required")
+    if not args.dry_run and not os.environ.get(args.key_env):
+        fail("the variable %s holds no key" % args.key_env)
 
 
 def select_harnesses(modules, served):
@@ -651,10 +883,11 @@ def cmd_validate(argv):
     bad = 0
     with tempfile.TemporaryDirectory(prefix="rune-kit-validate-") as out:
         args = argparse.Namespace(
-            tasks=opts.tasks, trials=1, model="fake", upstream="http://127.0.0.1:%d" % server.server_address[1],
+            tasks=opts.tasks, trials=1, model=FAKE_MODEL, upstream="http://127.0.0.1:%d" % server.server_address[1],
             upstream_anthropic=None, session_header=None, key_env="RUNE_KIT_VALIDATE_KEY", out=out, timeout=None,
-            max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(HERE / "prices.json"),
-            split="all", quiet=True, resume=False, dry_run=False,
+            max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(FAKE_PRICES),
+            split="all", quiet=True, resume=False, dry_run=False, max_run_cost=None,
+            effort=None, served={"chat"},
         )
         adapters = Adapters(opts.adapter_path)
         modules = [adapters.load("oracle"), adapters.load("noop")]
@@ -663,6 +896,9 @@ def cmd_validate(argv):
         Path(out).mkdir(parents=True, exist_ok=True)
         for task in tasks:
             reason = task.problem()
+            lacking = kit.missing_tools(task, tools_path())
+            if reason is None and lacking:
+                reason = "%s is not installed" % " and ".join(lacking)
             if reason is None:
                 oracle = runner.run_one(task, modules[0], 1)
                 noop = runner.run_one(task, modules[1], 1)
@@ -696,7 +932,7 @@ def cmd_check(argv):
             print("%-14s missing  %s" % (module.NAME, where))
             continue
         exe = " ".join(found[0])
-        version = Runner.version_of(argparse.Namespace(command=lambda m: found), module)
+        version = Runner.version_of(argparse.Namespace(command=lambda m: found, walled=wall.problem() is None), module)
         help_text = ""
         commands = [list(getattr(module, "HELP_CMD", ["--help"]))]
         commands += [list(c) for c in getattr(module, "HELP_EXTRA_CMDS", [])]

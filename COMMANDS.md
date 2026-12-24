@@ -11,6 +11,8 @@ Accepted anywhere on the command line.
 | `--model` | `id` | Override the model for this process. |
 | `--provider` | `name` | Override the provider for this process. Run `rune connect` to list them. |
 | `--effort` | `level` | Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max. |
+| `--child-model` | `id` | Run subagents on this model for this process; provider::id names one of another provider. |
+| `--child-effort` | `level` | Reasoning effort of subagents for this process. |
 | `--fast` | - | Request fast mode where the provider supports it. |
 | `--no-fast` | - | Disable fast mode for this process. |
 | `--permission-mode` | `mode` | Override the permission mode: ask, auto, full-access. |
@@ -57,9 +59,10 @@ Run one bounded turn without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
-| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
 | `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 
 ```text
@@ -69,6 +72,7 @@ Exit status:
   2    a user_prompt hook blocked the prompt
   3    a limit ended the run and its output is usable: max_model_turns, max_output_tokens, time_limit, spend_limit, objective_token_budget
   4    the answer does not match --output-schema
+  5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP
 ```
@@ -91,9 +95,10 @@ Run a custom command without an interactive session
 | `--image <path>` | Attach a PNG, JPEG, GIF, or WebP file. Repeatable; 8 MiB total, at most 16 images. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 | `--goal <objective>` | Work toward this objective; it is added to the instructions. |
-| `--judge` | With --goal, check the result against the objective before finishing. |
+| `--judge` | With --goal, check the result against the objective before finishing, and keep working until it is met, at most 20 times. |
 | `--context-report` | Add a context object to the JSON result: the last request's estimated tokens by part. |
 ### `rune acp [--log-file <path>] [--login]`
 
@@ -128,6 +133,7 @@ Aliases:
 | `--output-file <path>` | Also write the final answer to this file. |
 | `--max-steps <n>` | Stop after this many model steps; the last one answers without tools. 0 means no limit. |
 | `--timeout <seconds>` | Stop the run after this many seconds and report what it did. |
+| `--wait-for-limit <duration>` | When a plan or usage limit is reached and the provider says when it resets, wait and go on then, for at most this long in all, such as 90m or 8h. Off by default. |
 | `--max-cost <usd>` | Stop the run once its estimated cost reaches this many dollars. |
 ### `rune bench <tasks-dir> [--only <ids>] [--trials <n>] [--split <name>] [--jobs <n>] [--logs <dir>] [--json]`
 
@@ -141,7 +147,7 @@ Measure the configured model and harness on coding tasks
 | `--jobs <n>` | Run this many tasks at once, 1 to 16. |
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
-### `rune connect [<name> | brave | tavily] [--url <url>] [--plain-http] [--new-account] [--json]`
+### `rune connect [<name> | brave | tavily] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
@@ -154,6 +160,7 @@ Aliases:
 | Flag | Description |
 |---|---|
 | `--url <url>` | Address of the server, with its version path, as in http://127.0.0.1:8000/v1. |
+| `--key-env <name>` | Variable the key is read from, now and later. Says that the key in it is for this address. |
 | `--plain-http` | Accept an http:// address on your own network. Your key and your code are then sent unencrypted. |
 | `--new-account` | With chatgpt: sign in to another account in place of the one used before. |
 | `--json` | Emit JSON. |
@@ -449,7 +456,7 @@ Every limit takes a count, or `off` to remove it. A hard ceiling still applies t
 | `provider_idle_timeout_ms` | 300000 | ms | 1000 to 3600000 | Silence allowed once a model response has started streaming. |
 | `provider_request_timeout_ms` | 600000 | ms | 1000 to 7200000 | Total time allowed for one model request attempt. |
 | `provider_max_attempts` | 10 | items | 1 to 20 | Provider attempts before the turn fails. |
-| `acp_permission_timeout_ms` | 120000 | ms | 0 to unbounded | Time allowed for a client to answer an ACP permission request. |
+| `acp_permission_timeout_ms` | off | ms | 0 to unbounded | Time an approval or a question in an editor waits for an answer, after which it is refused. |
 | `mcp_operation_timeout_ms` | 60000 | ms | 0 to unbounded | Time allowed for one MCP operation. |
 | `mcp_startup_timeout_ms` | 30000 | ms | 0 to unbounded | Time allowed for an MCP server to start and be discovered. |
 | `mcp_restart_limit` | 1 | items | 0 to 10 | Automatic restarts permitted for a local MCP server. |

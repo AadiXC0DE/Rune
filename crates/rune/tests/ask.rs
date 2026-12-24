@@ -918,9 +918,13 @@ fn ask_stops_at_once_when_the_requested_delay_is_longer_than_the_run_allows() {
     assert_eq!(requests.len(), 1);
     let result: Value = serde_json::from_slice(&output.stdout).expect("ask JSON");
     assert_eq!(result["error_code"], "rate_limited");
-    assert_eq!(
-        result["error_detail"]["hint"],
-        "the provider asked to wait 3600 s, longer than this run allows"
+    let hint = result["error_detail"]["hint"].as_str().expect("a hint");
+    assert!(
+        hint.starts_with(
+            "the provider asked to wait 3600 s, longer than this run allows; \
+             add `--wait-for-limit 2h` to wait until "
+        ),
+        "{hint}"
     );
 }
 
@@ -1563,9 +1567,17 @@ fn streaming_jsonl_fixture(delta: &str, complete: bool) -> (Vec<Value>, Output) 
     assert_eq!(events[2]["step"], 1);
     assert!(child.try_wait().expect("running status").is_none());
     release.send(()).expect("release provider completion");
-    while let Ok(line) = receive.recv_timeout(Duration::from_secs(5)) {
-        assert!(line.len() < 1024 * 1024, "bounded JSONL record");
-        events.push(serde_json::from_str(&line).expect("JSON event"));
+    // Until the program closes its output. Windows takes seconds to say that
+    // nobody listens any more, and a busy machine longer.
+    loop {
+        match receive.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) => {
+                assert!(line.len() < 1024 * 1024, "bounded JSONL record");
+                events.push(serde_json::from_str(&line).expect("JSON event"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("no end: {events:?}"),
+        }
     }
     reader.join().expect("stdout reader");
     let output = child.wait_with_output().expect("completion");

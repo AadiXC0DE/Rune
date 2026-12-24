@@ -92,9 +92,36 @@ fn a_pipe_nothing_is_written_to_does_not_hold_the_prompt() {
     drop(input);
     assert!(output.status.success(), "{output:?}");
     assert!(sent(&provider).contains("just this"));
+    // Most programs that run another one leave it open, so it is no news.
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn input_that_comes_after_the_prompt_had_gone_is_named() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut slow = Turn::text("done");
+    slow.delay_ms = 3_000;
+    let provider = ScriptedProvider::start(vec![slow]);
+    let mut child = ask(root.path(), &provider, &["just this"]);
+    let mut input = child.stdin.take().expect("stdin");
+    let begun = std::time::Instant::now();
+    while provider.request_count() == 0 {
+        assert!(begun.elapsed().as_secs() < 60, "no request");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    input
+        .write_all(
+            b"too late
+",
+        )
+        .expect("write");
+    drop(input);
+    let output = child.wait_with_output().expect("output");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!sent(&provider).contains("too late"));
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(
-        errors.contains("nothing arrived on standard input"),
+        errors.contains("came after the prompt had gone"),
         "{errors}"
     );
 }

@@ -546,7 +546,7 @@
     <div class="wrap">
       <div>
         <h1 class="rise">Rune is a coding agent for the terminal, editors and CI.</h1>
-        <p class="lede rise">It is a single native binary for macOS, Linux and Windows. Commands run in an OS sandbox, edits to files that run on their own need approval, and any provider works, hosted or local. It has no account and sends no telemetry.</p>
+        <p class="lede rise">It is a single native binary for macOS, Linux and Windows. Commands run in an OS sandbox on macOS and Linux, and on Windows 11 if you turn it on; without it they run under the approval rules only. Any provider works, hosted or local. It has no account and sends no telemetry: <a href="docs/trust.html">what it does without asking you</a>.</p>
         <div class="install rise">
           <div role="tablist" aria-label="Install on">
             <button role="tab" id="tab-unix" aria-controls="panel-unix" aria-selected="true" data-target="unix">macOS, Linux</button>
@@ -572,6 +572,7 @@
           </div>
         </div>
         <p class="sr" aria-live="polite" id="copy-status"></p>
+        <!-- next version --><p class="fineprint">This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/README.md">README of v0.1.18</a>.</p><!-- /next version -->
         <p class="fineprint rise">Apache-2.0. Version 0.1, under active development.</p>
       </div>
       <figure class="glyph" aria-hidden="true">

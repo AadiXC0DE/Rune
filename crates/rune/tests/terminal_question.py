@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r008-") as directory:
         os.write(master, data)
 
     def settle():
-        # A new question ignores keys for its first 300 ms.
+        # A question takes no answer before 300 ms without a key.
         time.sleep(0.4)
 
     def question(prompt="question"):
@@ -233,7 +233,8 @@ with tempfile.TemporaryDirectory(prefix="rune-r008-") as directory:
         wait_for("correction", start)
         release_draft.set()
         wait_for("answer required (1/1)", start)
-        settle()
+        # The correction was typed a moment ago, so the question waits longer.
+        time.sleep(1.2)
         send(b"\x1b[200~SHOULD_NOT_STEER\x1b[201~\x15\x1b[B\r")
         wait_for_committed("QUESTION_REPLY_4", start)
         assert results[3]["content"].endswith("Answer: Beta"), results

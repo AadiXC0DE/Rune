@@ -282,8 +282,8 @@ fn default_branch(workspace: &Utf8Path) -> Result<(String, String)> {
 
 /// Runs a git command that prints a diff or a listing of the whole repository,
 /// without the user's private files, and adds how many it would have named to
-/// `left_out`. What the user set for their own screen, colours or another diff
-/// program, does not apply.
+/// `left_out`. What the user set for their own screen, colours, another diff
+/// program or a text converter, does not apply.
 pub fn without_private(
     workspace: &Utf8Path,
     arguments: &[&str],
@@ -298,7 +298,13 @@ pub fn without_private(
         all.extend(if listing {
             &["--full-name"][..]
         } else {
-            &["--no-ext-diff", "--no-color"]
+            &[
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--submodule=short",
+                "--ignore-submodules=dirty",
+            ]
         });
         all.extend(options);
         all.push("--");
@@ -401,9 +407,12 @@ fn unquoted(name: &str) -> String {
 }
 
 fn git(workspace: &Utf8Path, arguments: &[&str]) -> Result<String> {
+    let mut all = rune_tools::git_programs::switched_off(workspace)?;
+    all.extend(arguments.iter().map(|&argument| argument.to_owned()));
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
     read(
         "git",
-        arguments,
+        &all,
         workspace,
         "install git, or review the changes another way",
     )
@@ -424,6 +433,7 @@ fn read(program: &str, arguments: &[&str], workspace: &Utf8Path, missing: &str) 
         .args(arguments)
         .current_dir(workspace)
         .stdin(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .map_err(|err| {
             RuneError::new(

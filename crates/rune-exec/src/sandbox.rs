@@ -973,7 +973,7 @@ pub(crate) fn protected_paths(writable: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBu
             }
         }
         // Stable order keeps policy diagnostics and generated rules repeatable.
-        directories.sort();
+        directories.sort_unstable();
         pending.extend(directories.into_iter().rev());
     }
     Ok(paths)

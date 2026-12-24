@@ -2,9 +2,9 @@
   "id": "rune",
   "name": "Rune",
   "version": "1.2.3",
-  "description": "A tiny, native coding agent harness.",
+  "description": "Coding agent for the terminal, editors and CI. Any model provider, no account.",
   "repository": "https://github.com/AadiXC0DE/Rune",
-  "website": "https://github.com/AadiXC0DE/Rune",
+  "website": "https://rune.heyaadi.com",
   "authors": [
     "AadiXC0DE"
   ],

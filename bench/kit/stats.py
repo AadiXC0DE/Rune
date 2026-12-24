@@ -11,9 +11,13 @@ arms ran. Every task weighs the same however many trials it has.
   verdict            better, worse, equivalent, non-inferior or unresolved
   compare            all of the above for one metric
   flips              how often pass/fail differs between two arms on the same runs
+  solved_interval    cost per solved task of one arm, with its interval
+  compare_solved     the same of two arms, as a ratio
+  holm               p-values corrected for how many comparisons were made
 """
 
 import itertools
+import math
 import random
 
 SEED = 20261207
@@ -219,3 +223,107 @@ def flips(control, candidate):
         "rate": len(differ) / len(keys) if keys else None,
         "tasks": len(tasks), "tasks_flipped": len(flipped),
     }
+
+
+def per_solved(cells):
+    """What a solved task cost: everything spent, on failures too, over the tasks solved. An arm
+    that solved nothing has no such price, which counts as infinite."""
+    spent = sum(cost for cost, _solved in cells)
+    solved = sum(solved for _cost, solved in cells)
+    return spent / solved if solved else math.inf
+
+
+def _redraw(rng, runs):
+    return [runs[int(rng.random() * len(runs))] for _ in runs]
+
+
+def solved_interval(arm, resamples=RESAMPLES, seed=SEED):
+    """(cost per solved task, 95% interval) of one arm, a map from task to its runs as
+    (cost, solved). The interval draws tasks and then runs within them, like `cluster_bootstrap`.
+    An end that is infinite says that too few tasks were solved to bound it."""
+    tasks, rng = [arm[name] for name in sorted(arm)], random.Random(seed)
+    if not tasks:
+        return math.inf, None
+    draws = []
+    for _ in range(resamples):
+        cells = []
+        for _ in tasks:
+            cells += _redraw(rng, tasks[int(rng.random() * len(tasks))])
+        draws.append(per_solved(cells))
+    draws.sort()
+    return per_solved([run for runs in tasks for run in runs]), percentile_interval(draws, 0.95)
+
+
+def _ratio(base, other):
+    """other / base for two costs that may be infinite; None when neither arm solved anything."""
+    if math.isinf(base):
+        return None if math.isinf(other) else 0.0
+    if base == 0.0:
+        return 1.0 if other == 0.0 else math.inf
+    return other / base
+
+
+def _distance(ratio):
+    """How far a ratio is from 1, the same for twice and for half."""
+    if ratio is None:
+        return 0.0
+    return math.inf if ratio in (0.0, math.inf) else abs(math.log(ratio))
+
+
+def compare_solved(base, other, resamples=RESAMPLES, seed=SEED, flips=FLIPS // 2):
+    """The cost per solved task of `other` as a multiple of that of `base`, over the tasks both
+    ran: the ratio, its 95% interval, and the p of a test that swaps the two arms within tasks.
+    If the arms did not differ, each task could as well carry the other label."""
+    names = sorted(set(base) & set(other))
+    out = {"tasks": len(names), "ratio": None, "ci95": None, "p": 1.0}
+    pairs = [(base[name], other[name]) for name in names if base[name] and other[name]]
+    if not pairs:
+        return out
+    rng, draws = random.Random(seed), []
+    for _ in range(resamples):
+        left, right = [], []
+        for _ in pairs:
+            a, b = pairs[int(rng.random() * len(pairs))]
+            left += _redraw(rng, a)
+            right += _redraw(rng, b)
+        ratio = _ratio(per_solved(left), per_solved(right))
+        if ratio is not None:
+            draws.append(ratio)
+    draws.sort()
+
+    sums = [tuple((sum(c for c, _ in runs), sum(s for _, s in runs)) for runs in pair) for pair in pairs]
+
+    def swapped(pattern):
+        left, right = [0.0, 0], [0.0, 0]
+        for i, (a, b) in enumerate(sums):
+            if (pattern >> i) & 1:
+                a, b = b, a
+            left[0], left[1] = left[0] + a[0], left[1] + a[1]
+            right[0], right[1] = right[0] + b[0], right[1] + b[1]
+        return _distance(_ratio(per_solved([left]), per_solved([right])))
+
+    seen = swapped(0)
+    enough = seen - 1e-9
+    if seen == 0.0:
+        p = 1.0
+    elif len(sums) <= 12:
+        p = sum(swapped(i) >= enough for i in range(2 ** len(sums))) / 2 ** len(sums)
+    else:
+        hits = sum(swapped(rng.getrandbits(len(sums))) >= enough for _ in range(flips))
+        p = (hits + 1) / (flips + 1)
+    whole = [[run for pair in pairs for run in pair[side]] for side in (0, 1)]
+    out.update(ratio=_ratio(per_solved(whole[0]), per_solved(whole[1])),
+               ci95=percentile_interval(draws, 0.95), p=p)
+    return out
+
+
+def holm(ps):
+    """Holm's correction: the p-values as they stand when all of the comparisons are looked at
+    together, in the order given. The smallest is multiplied by their number, the next by one
+    less, and none ends up below a smaller one."""
+    order = sorted(range(len(ps)), key=lambda i: ps[i])
+    out, floor = [None] * len(ps), 0.0
+    for rank, i in enumerate(order):
+        floor = max(floor, min(1.0, ps[i] * (len(ps) - rank)))
+        out[i] = floor
+    return out

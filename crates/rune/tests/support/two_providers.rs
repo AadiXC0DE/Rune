@@ -128,7 +128,11 @@ pub struct Keys(crate::support::conpty::ConPty);
 impl Keys {
     /// Starts it and waits for the prompt.
     pub fn start(home: &Home) -> Self {
-        let command = home.command();
+        Self::start_as(&home.command(), home)
+    }
+
+    /// The same with a command that has more in its environment.
+    pub fn start_as(command: &Command, home: &Home) -> Self {
         let mut variables: Vec<(String, String)> = command
             .get_envs()
             .filter_map(|(name, value)| {
@@ -160,6 +164,16 @@ impl Keys {
         self.0
             .wait_for(what, std::time::Duration::from_secs(30))
             .unwrap_or_else(|message| panic!("{message}"));
+    }
+
+    /// Every byte the console was sent.
+    pub fn sent(&self) -> String {
+        self.0.transcript()
+    }
+
+    /// Waits until the program has ended.
+    pub fn end(&mut self) -> Option<u32> {
+        self.0.wait_exit(std::time::Duration::from_secs(30))
     }
 
     pub fn press(&mut self, keys: &str) {

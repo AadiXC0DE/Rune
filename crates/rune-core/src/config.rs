@@ -848,6 +848,8 @@ pub struct UserConfig {
     /// Whether the window title shows the session and its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_title: Option<bool>,
+    /// Whether the terminal and a program around it are told what a session does.
+    pub terminal_status: Option<bool>,
 
     /// Status row fields to show, highest priority first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -908,6 +910,12 @@ pub struct UserConfig {
     /// Model that summarizes a conversation too large for its own model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model: Option<String>,
+    /// Model subagents run on, as `model` or `provider::model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_model: Option<String>,
+    /// Reasoning effort of subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_effort: Option<Effort>,
     /// Keep Claude's prompt cache warm while idle (up to 27 minutes; costs a
     /// cache read each 4.5 minutes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1018,6 +1026,10 @@ pub struct ProviderEntry {
     /// key and the code travel unencrypted. No other address is meant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plain_http: Option<String>,
+    /// What the providers behind a gateway may do with a request: `any`,
+    /// `no-training` or `no-retention`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_policy: Option<String>,
 }
 
 /// The resolved settings of one provider.
@@ -1031,6 +1043,8 @@ pub struct ProviderSettings {
     pub headers: Vec<(String, String)>,
     /// The private address that may be reached over plain HTTP.
     pub plain_http: Option<String>,
+    /// What the providers behind a gateway may do with a request, as written.
+    pub data_policy: Option<String>,
 }
 
 /// A diagnostic produced while loading configuration.
@@ -1198,6 +1212,8 @@ pub struct Settings {
     pub notify: String,
     /// Whether the window title shows the session and its state.
     pub terminal_title: bool,
+    /// Whether the terminal and a program around it are told what a session does.
+    pub terminal_status: bool,
     /// Status row fields to show, highest priority first.
     pub statusline: Vec<String>,
     /// Whether terminal decorations use only ASCII.
@@ -1240,6 +1256,10 @@ pub struct Settings {
     pub review_model: Option<String>,
     /// Model that summarizes a conversation too large for its own model.
     pub compaction_model: Option<String>,
+    /// Model subagents run on, as `model` or `provider::model`.
+    pub child_model: Option<String>,
+    /// Reasoning effort of subagents, when it is not the session's.
+    pub child_effort: Option<Effort>,
     /// Whether an idle Claude session keeps its prompt cache warm.
     pub cache_warming: bool,
     /// Whether the model catalog is refreshed in the background.
@@ -1332,6 +1352,7 @@ impl Default for Settings {
             hyperlinks: HYPERLINK_VALUES[0].to_owned(),
             notify: NOTIFY_VALUES[0].to_owned(),
             terminal_title: true,
+            terminal_status: true,
             statusline: STATUSLINE_FIELDS.map(str::to_owned).to_vec(),
             ascii: false,
             auto_upgrade: AutoUpgrade::Notify,
@@ -1352,6 +1373,8 @@ impl Default for Settings {
             vision_model: None,
             review_model: None,
             compaction_model: None,
+            child_model: None,
+            child_effort: None,
             cache_warming: false,
             model_catalog: true,
             trace_dir: None,
@@ -1519,6 +1542,7 @@ impl Settings {
             ("hyperlinks", self.hyperlinks.clone()),
             ("notify", self.notify.clone()),
             ("terminal_title", self.terminal_title.to_string()),
+            ("terminal_status", self.terminal_status.to_string()),
             ("statusline", listed(&self.statusline)),
             ("ascii", self.ascii.to_string()),
             ("web_tools", self.web_tools.to_string()),
@@ -1595,6 +1619,17 @@ impl Settings {
                 self.compaction_model
                     .clone()
                     .unwrap_or_else(|| "default".to_owned()),
+            ),
+            (
+                "child_model",
+                self.child_model
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned()),
+            ),
+            (
+                "child_effort",
+                self.child_effort
+                    .map_or_else(|| "default".to_owned(), |effort| effort.to_string()),
             ),
             ("auto_upgrade", self.auto_upgrade.as_str().to_owned()),
             ("collapse_tool_calls", self.collapse_tool_calls.to_string()),
@@ -1709,6 +1744,10 @@ pub struct EnvironmentOverrides {
     pub review_model: Option<String>,
     /// `RUNE_COMPACTION_MODEL`: model for a standalone summary.
     pub compaction_model: Option<String>,
+    /// `RUNE_CHILD_MODEL`: model for subagents.
+    pub child_model: Option<String>,
+    /// `RUNE_CHILD_EFFORT`, as written.
+    pub child_effort: Option<String>,
     /// Offline mode.
     pub offline: Option<bool>,
     /// Whether the web tools may reach the network.
@@ -1797,6 +1836,8 @@ impl EnvironmentOverrides {
             shell: lookup("RUNE_SHELL"),
             review_model: lookup("RUNE_REVIEW_MODEL"),
             compaction_model: lookup("RUNE_COMPACTION_MODEL"),
+            child_model: lookup("RUNE_CHILD_MODEL"),
+            child_effort: lookup("RUNE_CHILD_EFFORT"),
             offline: boolean(&mut lookup, "RUNE_OFFLINE"),
             web_tools: boolean(&mut lookup, "RUNE_WEB_TOOLS"),
             network: boolean(&mut lookup, "RUNE_NETWORK"),
@@ -1989,6 +2030,7 @@ pub const USER_KEYS: &[&str] = &[
     "hyperlinks",
     "notify",
     "terminal_title",
+    "terminal_status",
     "statusline",
     "ascii",
     "auto_upgrade",
@@ -2004,6 +2046,8 @@ pub const USER_KEYS: &[&str] = &[
     "vision_model",
     "review_model",
     "compaction_model",
+    "child_model",
+    "child_effort",
     "cache_warming",
     "model_catalog",
     "provider_order",
@@ -2038,6 +2082,7 @@ pub const SCALAR_KEYS: &[&str] = &[
     "hyperlinks",
     "notify",
     "terminal_title",
+    "terminal_status",
     "ascii",
     "auto_upgrade",
     "collapse_tool_calls",
@@ -2049,6 +2094,8 @@ pub const SCALAR_KEYS: &[&str] = &[
     "vision_model",
     "review_model",
     "compaction_model",
+    "child_model",
+    "child_effort",
     "cache_warming",
     "model_catalog",
     "provider_strict",
@@ -2085,6 +2132,7 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "collapse_tool_calls"
         | "banner"
         | "terminal_title"
+        | "terminal_status"
         | "session_titles"
         | "checkpoints"
         | "context"
@@ -2097,7 +2145,7 @@ pub fn scalar_kind(key: &str) -> Option<ScalarKind> {
         "mcp_tools" => ScalarKind::Choice(&["auto", "eager", "deferred"]),
         "sandbox" => ScalarKind::Choice(&["auto", "windows"]),
         "permission_mode" => ScalarKind::Choice(&["ask", "auto", "full_access"]),
-        "effort" => ScalarKind::Choice(&[
+        "effort" | "child_effort" => ScalarKind::Choice(&[
             "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
         ]),
         "color" => ScalarKind::Choice(&COLOR_VALUES),
@@ -2239,6 +2287,10 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
         "Show the session and whether it is idle, working or waiting in the window title.",
     ),
     (
+        "terminal_status",
+        "Tell a terminal that shows it, and Herdr around it, whether a session works, waits for you or is done.",
+    ),
+    (
         "statusline",
         "Status row fields to show, highest priority first.",
     ),
@@ -2313,6 +2365,11 @@ pub const SETTING_HELP: &[(&str, &str)] = &[
         "compaction_model",
         "Model that summarizes a conversation too large for its own.",
     ),
+    (
+        "child_model",
+        "Model subagents run on; provider::model for another provider.",
+    ),
+    ("child_effort", "Reasoning effort of subagents."),
     ("auto_upgrade", "Check for a newer release automatically."),
     (
         "collapse_tool_calls",
@@ -3212,6 +3269,10 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.terminal_title = title;
         settings.sources.record("terminal_title", layer);
     }
+    if let Some(status) = user.terminal_status {
+        settings.terminal_status = status;
+        settings.sources.record("terminal_status", layer);
+    }
     if let Some(names) = &user.statusline {
         let mut fields: Vec<String> = Vec::with_capacity(names.len());
         for raw in names {
@@ -3320,6 +3381,14 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
         settings.compaction_model = Some(compaction.clone());
         settings.sources.record("compaction_model", layer);
     }
+    if let Some(model) = &user.child_model {
+        settings.child_model = Some(model.clone());
+        settings.sources.record("child_model", layer);
+    }
+    if let Some(effort) = user.child_effort {
+        settings.child_effort = Some(effort);
+        settings.sources.record("child_effort", layer);
+    }
     if let Some(warming) = user.cache_warming {
         settings.cache_warming = warming;
         settings.sources.record("cache_warming", layer);
@@ -3359,6 +3428,13 @@ fn apply_providers(
                 .entry(name.clone())
                 .or_default()
                 .plain_http = Some(address.trim().to_ascii_lowercase());
+        }
+        if let Some(policy) = &entry.data_policy {
+            settings
+                .providers
+                .entry(name.clone())
+                .or_default()
+                .data_policy = Some(policy.trim().to_owned());
         }
         if let Some(headers) = &entry.headers {
             apply_provider_headers(settings, name, headers, layer);
@@ -3602,33 +3678,12 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
         }
     }
     if let Some(raw) = &env.effort {
-        let parsed = match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Effort::Auto),
-            "none" => Some(Effort::None),
-            "minimal" => Some(Effort::Minimal),
-            "low" => Some(Effort::Low),
-            "medium" => Some(Effort::Medium),
-            "high" => Some(Effort::High),
-            "xhigh" => Some(Effort::Xhigh),
-            "max" => Some(Effort::Max),
-            _ => None,
-        };
-        match parsed {
-            Some(effort) => {
-                settings.effort = effort;
-                settings.sources.record("effort", layer);
-            }
-            None => settings.diagnostics.push(
-                Diagnostic::new(
-                    layer,
-                    ErrorCode::InvalidField,
-                    format!("RUNE_EFFORT is `{raw}`"),
-                )
-                .with_key("effort")
-                .with_hint(
-                    "accepted values are auto, none, minimal, low, medium, high, xhigh, and max",
-                ),
-            ),
+        if let Some(effort) = Effort::from_name(raw) {
+            settings.effort = effort;
+            settings.sources.record("effort", layer);
+        } else {
+            let problem = unknown_effort(layer, "effort", "RUNE_EFFORT", raw);
+            settings.diagnostics.push(problem);
         }
     }
     if let Some(raw) = &env.temperature {
@@ -3754,6 +3809,19 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
     if let Some(compaction) = &env.compaction_model {
         settings.compaction_model = Some(compaction.clone());
         settings.sources.record("compaction_model", layer);
+    }
+    if let Some(model) = &env.child_model {
+        settings.child_model = Some(model.clone());
+        settings.sources.record("child_model", layer);
+    }
+    if let Some(raw) = &env.child_effort {
+        if let Some(effort) = Effort::from_name(raw) {
+            settings.child_effort = Some(effort);
+            settings.sources.record("child_effort", layer);
+        } else {
+            let problem = unknown_effort(layer, "child_effort", "RUNE_CHILD_EFFORT", raw);
+            settings.diagnostics.push(problem);
+        }
     }
     for (variable, raw) in &env.invalid_booleans {
         settings.diagnostics.push(
@@ -3916,6 +3984,31 @@ pub fn parse_provider(raw: &str) -> Provider {
     }
 }
 
+/// Between a provider's name and one of its models, where a model of another
+/// provider than the one in use can be named.
+pub const MODEL_SEPARATOR: &str = "::";
+
+/// Splits `provider::model` into the provider and the model. Without a provider
+/// the whole is the model.
+#[must_use]
+pub fn split_model(written: &str) -> (Option<&str>, &str) {
+    match written.split_once(MODEL_SEPARATOR) {
+        Some((provider, model)) => (Some(provider.trim()), model.trim()),
+        None => (None, written.trim()),
+    }
+}
+
+/// Says that a variable holds no effort.
+fn unknown_effort(layer: Layer, key: &str, variable: &str, raw: &str) -> Diagnostic {
+    Diagnostic::new(
+        layer,
+        ErrorCode::InvalidField,
+        format!("{variable} is `{raw}`"),
+    )
+    .with_key(key)
+    .with_hint("accepted values are auto, none, minimal, low, medium, high, xhigh, and max")
+}
+
 /// Describes why a command cannot proceed without a connected provider.
 ///
 /// Returned instead of a generic failure so the message names every way to
@@ -3975,6 +4068,7 @@ pub fn to_status_json(settings: &Settings, workspace: &Utf8Path) -> serde_json::
         "hyperlinks": settings.hyperlinks,
         "notify": settings.notify,
         "terminal_title": settings.terminal_title,
+        "terminal_status": settings.terminal_status,
         "statusline": settings.statusline,
         "ascii": settings.ascii,
         "auto_upgrade": settings.auto_upgrade.as_str(),
@@ -3990,6 +4084,8 @@ pub fn to_status_json(settings: &Settings, workspace: &Utf8Path) -> serde_json::
         "shell": settings.shell,
         "review_model": settings.review_model,
         "compaction_model": settings.compaction_model,
+        "child_model": settings.child_model,
+        "child_effort": settings.child_effort,
         "cache_warming": settings.cache_warming,
         "model_catalog": settings.model_catalog,
         "vision_model": settings.vision_model,
@@ -4857,6 +4953,62 @@ command_output_bytes = 65536
         assert!(settings.diagnostics.is_empty());
         assert!(settings.cache_warming);
         assert_eq!(settings.source_of("cache_warming"), Layer::User);
+    }
+
+    #[test]
+    fn the_model_of_subagents_is_the_user_s_to_choose() {
+        let dir = tempfile::tempdir().expect("dir");
+        let project = write(
+            &dir,
+            ".rune.toml",
+            "child_model = \"far::away\"
+",
+        );
+        let settings = load(Some(&project), None, &empty_env());
+        assert_eq!(settings.child_model, None);
+        assert!(
+            settings
+                .diagnostics
+                .iter()
+                .any(|found| found.key.as_deref() == Some("child_model")),
+            "{:?}",
+            settings.diagnostics
+        );
+
+        let user = write(
+            &dir,
+            "config.toml",
+            "child_model = \"far::small\"
+child_effort = \"low\"
+",
+        );
+        let settings = load(Some(&project), Some(&user), &empty_env());
+        assert_eq!(settings.child_model.as_deref(), Some("far::small"));
+        assert_eq!(settings.child_effort, Some(Effort::Low));
+        assert_eq!(settings.source_of("child_model"), Layer::User);
+
+        let env = |effort: &str| {
+            let effort = effort.to_owned();
+            EnvironmentOverrides::from_lookup(move |key| match key {
+                "RUNE_CHILD_MODEL" => Some("smaller".to_owned()),
+                "RUNE_CHILD_EFFORT" => Some(effort.clone()),
+                _ => None,
+            })
+        };
+        let settings = load(None, Some(&user), &env("HIGH"));
+        assert_eq!(settings.child_model.as_deref(), Some("smaller"));
+        assert_eq!(settings.child_effort, Some(Effort::High));
+        assert_eq!(settings.source_of("child_effort"), Layer::Environment);
+        let settings = load(None, Some(&user), &env("huge"));
+        assert_eq!(settings.child_effort, Some(Effort::Low), "the file's stays");
+        assert_eq!(settings.diagnostics.len(), 1, "{:?}", settings.diagnostics);
+    }
+
+    #[test]
+    fn a_model_is_split_from_its_provider_at_the_first_mark() {
+        assert_eq!(split_model(" m "), (None, "m"));
+        assert_eq!(split_model("p::v/m:free"), (Some("p"), "v/m:free"));
+        assert_eq!(split_model("p::a::b"), (Some("p"), "a::b"));
     }
 
     #[test]
