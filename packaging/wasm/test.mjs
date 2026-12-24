@@ -79,8 +79,8 @@ function scriptedFetch(replies) {
 
 test('a prompt reads and edits a workspace file and calls a host tool', { skip: jspi }, async () => {
   const { fetch, requests } = scriptedFetch([
-    toolCall('call_1', 'read_file', { path: 'notes.md' }),
-    toolCall('call_2', 'edit_file', { path: 'notes.md', old_string: 'status: draft', new_string: 'status: ready' }),
+    toolCall('call_1', 'read_file', { path: 'notes.yml' }),
+    toolCall('call_2', 'edit_file', { path: 'notes.yml', old_string: 'status: draft', new_string: 'status: ready' }),
     toolCall('call_3', 'lookup_ticket', { id: '7' }),
     answer('Marked the notes ready; ticket 7 is open. '),
     // A changed file brings the harness's own check, which the model answers.
@@ -90,7 +90,7 @@ test('a prompt reads and edits a workspace file and calls a host tool', { skip: 
   const agent = await createAgent({
     wasm: WASM,
     fetch,
-    files: { 'notes.md': '# Release\n\nstatus: draft\n', 'src/lib.rs': 'pub fn one() -> u8 { 1 }\n' },
+    files: { 'notes.yml': '# Release\n\nstatus: draft\n', 'src/lib.rs': 'pub fn one() -> u8 { 1 }\n' },
     model: { id: 'scripted', baseUrl: BASE_URL, apiKey: 'test-key' },
     instructions: 'Keep release notes short.',
     tools: [{
@@ -129,7 +129,7 @@ test('a prompt reads and edits a workspace file and calls a host tool', { skip: 
 
   // The edit landed in the in-memory workspace, and nothing else changed.
   assert.deepEqual(agent.files(), {
-    'notes.md': '# Release\n\nstatus: ready\n',
+    'notes.yml': '# Release\n\nstatus: ready\n',
     'src/lib.rs': 'pub fn one() -> u8 { 1 }\n',
   });
 
