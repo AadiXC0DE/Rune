@@ -1033,6 +1033,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   passed after the last change count as such whatever the command does after them.
 - The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
   tests passed and failed first.
+- In the Linux sandbox every command had an empty `/tmp` of its own, so what one command put
+  there, such as the output of a test run, was gone for the next. The commands of a
+  conversation share one, which others cannot open and which goes with the conversation. A
+  folder in `/tmp` that `TMPDIR` names is there too, so `mktemp` works.
 - `/cost`, `rune usage` and `--json` tell how many tokens Claude models spent on reasoning.
 - A certificate that is not accepted, as behind a company proxy or with a wrong clock, and a
   proxy that wants a password were taken for a broken connection and tried ten times. They

@@ -28,6 +28,8 @@ pub mod read_tool_result;
 pub mod registry;
 pub mod rename_file;
 pub mod result_store;
+#[cfg(target_os = "linux")]
+mod scratch;
 pub mod shell;
 pub mod skill;
 pub mod syntax_diagnostics;

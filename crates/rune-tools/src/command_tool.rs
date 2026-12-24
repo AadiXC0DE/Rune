@@ -366,6 +366,7 @@ impl CommandTool {
             self.limits.output_cap(context),
             context,
             Input::Piped,
+            None,
             SpawnOptions {
                 streams: Streams::Separate,
                 leftovers: Leftovers::End,

@@ -155,6 +155,9 @@ pub struct SandboxPolicy {
     /// allows reading folder by folder. The others allow it everywhere but in
     /// the credential locations.
     pub read_roots: Vec<Utf8PathBuf>,
+    /// The folder shown as `/tmp` where the machine's own is hidden. Without one a
+    /// command gets an empty `/tmp` that goes with it.
+    pub scratch: Option<Utf8PathBuf>,
 }
 
 impl SandboxPolicy {
@@ -168,7 +171,15 @@ impl SandboxPolicy {
             gate: None,
             cache_roots: Vec::new(),
             read_roots: Vec::new(),
+            scratch: None,
         }
+    }
+
+    /// Shows this folder as `/tmp` where the machine's own is hidden.
+    #[must_use]
+    pub fn with_scratch(mut self, folder: Option<Utf8PathBuf>) -> Self {
+        self.scratch = folder;
+        self
     }
 
     /// Lets the command connect to this gate and to nothing else.
@@ -1356,12 +1367,14 @@ impl LinuxSandbox {
             String::from("/dev"),
             String::from("--proc"),
             String::from("/proc"),
-            // The host's temporary directory is deliberately not carried over,
-            // so a temporary file is written somewhere the command cannot
-            // inspect later.
-            String::from("--tmpfs"),
-            String::from("/tmp"),
         ]);
+        // The host's temporary directory is deliberately not carried over: it
+        // holds what other programs of the user left there.
+        match &policy.scratch {
+            Some(folder) => argv.extend(["--bind".to_owned(), folder.to_string()]),
+            None => argv.push(String::from("--tmpfs")),
+        }
+        argv.push(String::from("/tmp"));
         let paths = policy.resolved_paths()?;
         // Everything outside the temporary directory can be read already.
         for root in &policy.read_roots {

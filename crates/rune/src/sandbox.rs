@@ -461,7 +461,9 @@ fn report(
             .into()
     };
     let temporary_source = match backend.name() {
-        "namespaces" => "namespaces private tmpfs (host /tmp is replaced before writable binds)",
+        "namespaces" => {
+            "a private folder of the conversation (host /tmp is replaced before writable binds)"
+        }
         "windows-container" => "Rune's own folder for temporary files and downloaded packages",
         _ => "seatbelt temporary_roots from TMPDIR, system temp directory and /tmp",
     };

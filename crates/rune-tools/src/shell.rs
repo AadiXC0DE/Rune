@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::LimitName;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -194,6 +194,10 @@ struct State {
     /// Finished commands whose groups still have processes running, oldest
     /// first.
     leftovers: Vec<Leftover>,
+    /// What the commands of each conversation see as `/tmp`, made with its first
+    /// command.
+    #[cfg(target_os = "linux")]
+    scratch: BTreeMap<Option<Arc<str>>, Option<crate::scratch::Scratch>>,
 }
 
 /// A finished command whose group still has processes running.
@@ -452,6 +456,28 @@ impl Shell {
         }
     }
 
+    /// The folder this conversation's commands see as `/tmp`, where the sandbox hides
+    /// the machine's own.
+    #[cfg(target_os = "linux")]
+    fn scratch(&self, context: &ExecutionContext) -> Option<Utf8PathBuf> {
+        if !context.sandboxed || context.outside_sandbox {
+            return None;
+        }
+        let owner = context.owner().map(Arc::from);
+        lock(&self.state)
+            .scratch
+            .entry(owner)
+            .or_insert_with(crate::scratch::Scratch::make)
+            .as_ref()
+            .map(|scratch| scratch.path().to_owned())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_self)]
+    fn scratch(&self, _context: &ExecutionContext) -> Option<Utf8PathBuf> {
+        None
+    }
+
     /// Starts a command and returns either its finished output or a session.
     fn run(&self, arguments: &serde_json::Value, context: &ExecutionContext) -> Result<ToolOutput> {
         let command = string_arg(arguments, "command")?
@@ -526,7 +552,8 @@ impl Shell {
                 "a command outside the sandbox takes no input",
             ));
         }
-        let (process, held) = start(&command, cwd.as_deref(), cap, context, input)?;
+        let scratch = self.scratch(context);
+        let (process, held) = start(&command, cwd.as_deref(), cap, context, input, scratch)?;
         if let Some(timeout) = timeout {
             process
                 .kill_after(Duration::from_millis(timeout))
@@ -1327,6 +1354,7 @@ fn start(
     cap: usize,
     context: &ExecutionContext,
     input: Input,
+    scratch: Option<Utf8PathBuf>,
 ) -> Result<(Process, Held)> {
     let workspace = cwd.unwrap_or(&context.workspace);
     // The shell tool exists to run shell commands, so its input always goes to a
@@ -1344,6 +1372,7 @@ fn start(
         cap,
         context,
         input,
+        scratch,
         SpawnOptions {
             streams: Streams::Merged,
             leftovers: Leftovers::Keep,
@@ -1373,10 +1402,11 @@ pub(crate) fn spawn(
     cap: usize,
     context: &ExecutionContext,
     input: Input,
+    scratch: Option<Utf8PathBuf>,
     options: SpawnOptions,
 ) -> Result<(Process, Held)> {
     let workspace = &prepared.cwd;
-    let mut policy = sandbox_policy(context);
+    let mut policy = sandbox_policy(context).with_scratch(scratch);
     let mut environment = Cow::Borrowed(&prepared.environment);
     let gate = match &context.hosts {
         Some(hosts)
@@ -4533,6 +4563,46 @@ mod tests {
                 "external_access={external_access}, offline={offline}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commands_of_a_conversation_share_a_temporary_folder_of_their_own() {
+        let Some((_dir, context)) = sandboxed_workspace() else {
+            return;
+        };
+        let name = format!("rune-shared-{}", std::process::id());
+        let outside = Utf8PathBuf::from("/tmp").join(&name);
+        std::fs::write(&outside, "of the machine").expect("write");
+        let tool = Shell::default();
+        let run = |context: &ExecutionContext, command: &str| {
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            tool.call(&arguments, context).expect("runs").text
+        };
+        // The machine's own is not shown.
+        let said = run(&context, &format!("ls /tmp/{name} || echo hidden"));
+        assert!(said.contains("hidden"), "{said}");
+        run(&context, "echo kept > /tmp/notes");
+        let said = run(&context, "cat /tmp/notes; mktemp > /dev/null && echo made");
+        assert!(said.contains("kept") && said.contains("made"), "{said}");
+        // Another conversation has another.
+        let other = context.fork().with_owner("other");
+        let said = run(&other, "ls /tmp/notes || echo none");
+        assert!(said.contains("none"), "{said}");
+        let folders: Vec<Utf8PathBuf> = lock(&tool.state)
+            .scratch
+            .values()
+            .flatten()
+            .map(|scratch| scratch.path().to_owned())
+            .collect();
+        assert_eq!(folders.len(), 2);
+        drop(tool);
+        assert!(folders.iter().all(|folder| !folder.exists()));
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("untouched"),
+            "of the machine"
+        );
+        std::fs::remove_file(&outside).expect("remove");
     }
 
     #[cfg(target_os = "linux")]
