@@ -170,7 +170,9 @@ impl SessionState {
     /// as it is, except for secrets in a log from before they were masked. No
     /// export-time values or synthesized replay events are added.
     /// A torn tail, if present, is excluded as it is when reading the session.
-    pub fn export_jsonl(&self, mut writer: impl Write) -> Result<()> {
+    pub fn export_jsonl(&self, writer: impl Write) -> Result<()> {
+        // Standard output would make a system call of every line.
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, writer);
         for frame in &self.events {
             let line = frame.encode()?;
             writeln!(writer, "{}", rune_core::secrets::mask_typed(&line))?;
@@ -1014,6 +1016,33 @@ mod tests {
                 truncated_at: None
             }
         );
+    }
+
+    #[test]
+    fn an_export_is_written_in_large_pieces() {
+        #[derive(Default)]
+        struct Pieces(usize, Vec<u8>);
+        impl Write for Pieces {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                self.1.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        for at in 0..100 {
+            store.append(user(&format!("said {at}"))).expect("append");
+        }
+        let mut pieces = Pieces::default();
+        let read = store.read().expect("read");
+        read.export_jsonl(&mut pieces).expect("exported");
+        assert_eq!(pieces.1, std::fs::read(store.events_path()).expect("log"));
+        assert!(pieces.0 < 10, "{} writes for 100 lines", pieces.0);
     }
 
     #[test]
