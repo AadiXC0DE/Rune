@@ -205,7 +205,11 @@ class Wall:
         """`argv` behind the wall, with the doors opened only for the agent itself."""
         out = _system()
         for path in self.readable:
-            out += ["--ro-bind", path, path]
+            real = os.path.realpath(path)
+            # A script started through a link looks for its own files beside the
+            # file the link leads to, so the link stays one.
+            linked = os.path.islink(path) and os.path.isfile(real) and real in self.readable
+            out += ["--symlink", real, path] if linked else ["--ro-bind", path, path]
         for path in self.folders:
             out += ["--bind", path, path]
         out += ["--chdir", str(cwd)]

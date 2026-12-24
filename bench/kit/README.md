@@ -321,7 +321,7 @@ runs with your permissions outside the wall. These are the commands the adapters
 | --- | --- |
 | fx | `curl -fsSL https://fx.sh/setup.sh \| bash` |
 | Sutra | clone its repository, run `npm install` in the clone, set `BENCH_SUTRA_REPO` to the clone |
-| opencode | `npm i -g opencode-ai` |
+| opencode | `npm i -g @opencode/cli` |
 | pi | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` |
 | Claude Code | `npm install -g @anthropic-ai/claude-code` |
 | Codex | `npm install -g @openai/codex` |

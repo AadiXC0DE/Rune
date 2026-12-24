@@ -288,6 +288,11 @@ def effort_of(dialect, request):
         return None
     if dialect == "anthropic":
         found = (request.get("output_config") or {}).get("effort")
+        # A client can change it on the way without losing its cache: a system message in the
+        # conversation carries the new one, and the last of them holds.
+        for message in request.get("messages") or []:
+            if isinstance(message, dict) and message.get("role") == "system":
+                found = (message.get("output_config") or {}).get("effort") or found
         off = (request.get("thinking") or {}).get("type") == "disabled"
         return found or ("none" if off else None)
     if dialect == "responses":

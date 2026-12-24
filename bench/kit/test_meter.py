@@ -369,6 +369,9 @@ class HoldsTheKey(MeterCase):
                 (403, "model", {"model": "claude-opus-5-6"}),
                 (403, "effort", {"output_config": {"effort": "high"}}),
                 (403, "effort", {"output_config": {}}),
+                (403, "effort", {"output_config": {"effort": "low"}, "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "system", "content": [], "output_config": {"effort": "high"}}]}),
                 (403, "provider tool", {"tools": [{"type": "web_search_20260209", "name": "web_search"}]})):
             self.assertEqual(self.ask(dict(ASK, **change))[0], status, reason)
             self.assertEqual((self.rows()[-1]["refused"], self.rows()[-1]["cost_usd"]), (reason, 0))
