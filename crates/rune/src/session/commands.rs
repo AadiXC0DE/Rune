@@ -115,6 +115,7 @@ impl Conversation<'_> {
         if ends_warming(&handled) {
             host.stop_warming();
         }
+        let mut judge_unnamed = false;
         match handled {
             Handled::Exit => return Ok(Step::Exit),
             Handled::PickModel => return Ok(Step::PickModel),
@@ -227,7 +228,10 @@ impl Conversation<'_> {
                 host.set_title_state("idle");
                 note(format!("renamed this session to {title}"));
             }
-            Handled::Goal(request) => self.goal(request, &mut note)?,
+            Handled::Goal(request) => {
+                judge_unnamed = request.as_ref().is_some_and(|request| !request.judge);
+                self.goal(request, &mut note)?;
+            }
             // Without a connection there is nothing to set it on, and
             // another provider's model needs the loop to move there.
             Handled::SetModel(model)
@@ -295,6 +299,11 @@ impl Conversation<'_> {
         }
         let lines = output_lines(&captured);
         flush_lines(host, sink, &lines)?;
+        if judge_unnamed {
+            host.hint_shown
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            host.offer_hint(crate::hints::Hint::Judge);
+        }
         Ok(Step::Continue)
     }
 
@@ -368,6 +377,9 @@ impl Conversation<'_> {
                     recorder.set_objective(objective)?;
                 }
                 host.queue_update(crate::ask::objective_update(objective));
+            }
+            if request.judge {
+                host.hint_used(crate::hints::Hint::Judge);
             }
             refused = request.judge && recorder.objective().is_none();
             host.goal_judge.store(
@@ -834,37 +846,29 @@ pub(super) fn handle_command<W: std::io::Write>(
             if arguments.is_empty() {
                 return Ok(Handled::Goal(None));
             }
-            let (first, remainder) = arguments
-                .split_once(char::is_whitespace)
-                .unwrap_or((arguments, ""));
-            let judge = first == "--judge";
-            let arguments = if judge { remainder.trim() } else { arguments };
-            if judge && arguments.is_empty() {
-                return Ok(Handled::Goal(Some(GoalRequest {
-                    objective: None,
-                    budget: None,
-                    judge,
-                })));
-            }
-            let mut words = arguments.splitn(2, char::is_whitespace);
-            if words.next() == Some("--budget") {
-                let rest = words.next().unwrap_or_default().trim();
-                let mut words = rest.splitn(2, char::is_whitespace);
-                let budget = words
-                    .next()
-                    .unwrap_or_default()
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|value| *value > 0);
-                let objective = words.next().unwrap_or_default().trim();
-                if let Some(budget) = budget.filter(|_| !objective.is_empty()) {
-                    return Ok(Handled::Goal(Some(GoalRequest {
-                        objective: Some(objective.to_owned()),
-                        budget: Some(budget),
-                        judge,
-                    })));
+            // The options come first, in any order; the rest is the objective.
+            let (mut judge, mut budget, mut rest) = (false, None, arguments);
+            let usable = loop {
+                let (word, after) = rest
+                    .split_once(char::is_whitespace)
+                    .map_or((rest, ""), |(word, after)| (word, after.trim_start()));
+                match word {
+                    "--judge" => (judge, rest) = (true, after),
+                    "--budget" => {
+                        let (count, after) = after
+                            .split_once(char::is_whitespace)
+                            .map_or((after, ""), |(count, after)| (count, after.trim_start()));
+                        budget = count.parse::<u64>().ok().filter(|count| *count > 0);
+                        rest = after;
+                        if budget.is_none() {
+                            break false;
+                        }
+                    }
+                    _ => break !rest.is_empty() || judge && budget.is_none(),
                 }
-                let usage = if judge {
+            };
+            if !usable {
+                let usage = if arguments.split_whitespace().any(|word| word == "--judge") {
                     GOAL_JUDGE_USAGE
                 } else {
                     "usage: /goal --budget <positive tokens> <objective>"
@@ -873,8 +877,8 @@ pub(super) fn handle_command<W: std::io::Write>(
                 return Ok(Handled::Continue);
             }
             Ok(Handled::Goal(Some(GoalRequest {
-                objective: Some(arguments.to_owned()),
-                budget: None,
+                objective: (!rest.is_empty()).then(|| rest.to_owned()),
+                budget,
                 judge,
             })))
         }
@@ -1032,6 +1036,12 @@ mod tests {
                 "--judge --budget 30 Fix it",
                 goal(Some("Fix it"), Some(30), true),
             ),
+            (
+                "--budget 30 --judge  Fix it --judge",
+                goal(Some("Fix it --judge"), Some(30), true),
+            ),
+            ("--budget 30 --judge", Handled::Continue),
+            ("--budget --judge Fix it", Handled::Continue),
             ("--judge --budget 0 work", Handled::Continue),
             ("--judge --budget 30", Handled::Continue),
             ("--budget 0 work", Handled::Continue),

@@ -355,6 +355,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   release build uses. The size on the site is now that of the binary people download,
   written there by the build that measured it, and each release lists the size of
   every binary.
+- `/goal --budget` and `--judge` go in either order. A turn that ends by itself short of
+  its goal says so with the reason, in the words of `rune ask`, and `/goal` without
+  `--judge` names it once.
 
 ### Fixed
 

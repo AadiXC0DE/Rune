@@ -92,25 +92,6 @@ pub fn exit_code(stop: StopReason, error: Option<&RuneError>, signal: Option<i32
     }
 }
 
-/// What a run says that ended by itself short of its goal.
-fn goal_error(goal: turn::GoalState, judge: Option<&turn::JudgeReport>) -> Option<RuneError> {
-    let what = match goal {
-        turn::GoalState::Met => return None,
-        turn::GoalState::NotMet => "the goal is not met",
-        turn::GoalState::Blocked => "the goal cannot be reached",
-        turn::GoalState::Unknown => "it is not known whether the goal is met",
-    };
-    let why = match judge.map(|judge| judge.last_reason.trim()) {
-        Some("") => String::new(),
-        Some(reason) => format!(": {reason}"),
-        None => ": the run ended before it was checked".to_owned(),
-    };
-    Some(RuneError::new(
-        ErrorCode::GoalNotMet,
-        format!("{what}{why}"),
-    ))
-}
-
 /// Largest prompt accepted from standard input.
 pub const MAX_STDIN_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -3120,7 +3101,8 @@ pub fn run(
     // The answer and the facts stand; only the run did not get where it should.
     let missed = goal
         .filter(|_| exit_code == EXIT_OK)
-        .and_then(|goal| goal_error(goal, outcome.judge.as_ref()));
+        .and_then(|_| crate::proof::goal_missed(outcome.judge.as_ref()))
+        .map(|words| RuneError::new(ErrorCode::GoalNotMet, words));
     if missed.is_some() {
         exit_code = EXIT_GOAL;
     }

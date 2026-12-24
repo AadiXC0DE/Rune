@@ -94,9 +94,13 @@ impl SessionHost {
         if self.hint_shown.load(Ordering::Relaxed) {
             return;
         }
-        // Line input has no Tab, Ctrl-O or Escape gestures, so only the hint
-        // about typed text applies there.
-        if self.accessible && hint != crate::hints::Hint::Mention {
+        // Line input has no Tab, Ctrl-O or Escape gestures, so only the hints
+        // about typed text apply there.
+        let typed = matches!(
+            hint,
+            crate::hints::Hint::Mention | crate::hints::Hint::Judge
+        );
+        if self.accessible && !typed {
             return;
         }
         let Some(text) = lock_value(&self.hints).offer(hint) else {

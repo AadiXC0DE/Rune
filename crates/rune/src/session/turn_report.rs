@@ -350,6 +350,13 @@ pub(super) fn report_turn(
         }
         StopReason::StepLimit => notices.push(Entry::notice("reached the model step limit")),
         StopReason::Cancelled => notices.push(Entry::notice("interrupted")),
+        // Held to its goal like a run of `rune ask`: only when it ended by itself.
+        StopReason::Completed if turn::Host::goal_judge(host).is_some() => {
+            let missed = crate::proof::goal_missed(outcome.judge.as_ref());
+            notices.extend(missed.map(|words| {
+                Entry::warning(words.split_whitespace().collect::<Vec<_>>().join(" "))
+            }));
+        }
         _ => {}
     }
 

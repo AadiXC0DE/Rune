@@ -1922,9 +1922,10 @@ the model is sent on with what is missing. That happens at most 20 times in one 
 ends earlier when the same thing is missing three times in a row or the work is blocked.
 `/goal --judge` alone does it for the objective already set, and `/goal` shows
 `judge: on`. It is off again once the session was closed or an objective is set without
-`--judge`. With a token budget, write `--judge`
-first: `/goal --judge --budget 200000 make the tests pass`. `rune ask --goal <objective>
---judge` does the same for one run.
+`--judge`. A token budget goes before or after it: `/goal --budget 200000 --judge make
+the tests pass`. A turn that ends by itself short of the objective says so with the
+reason, as in "the goal is not met: ...". `rune ask --goal <objective> --judge` does the
+same for one run.
 
 Use `/goal --budget <positive tokens> <objective>` to
 set an explicit input plus output token budget. `/goal` also shows accounted
