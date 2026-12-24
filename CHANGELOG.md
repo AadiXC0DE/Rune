@@ -355,6 +355,17 @@ background, and secrets Rune recognizes are masked before a model sees them.
   release build uses. The size on the site is now that of the binary people download,
   written there by the build that measured it, and each release lists the size of
   every binary.
+- The first screens say less and say it plainly. The session id comes last in the
+  opening. The status row says `ctx 1%` and `no sandbox`, and `/context` and `/status`
+  say how the first is known and what the second means. `/help` begins with the six
+  things to know first, and what does not fit a row goes on under its own column.
+- A question about a command shows a path as it was written, with single backslashes,
+  names the folder only when it is not the project, and gives its reason in ordinary
+  words: `cannot be undone here: this folder is not a git repository`, `publishes your
+  commits`, `a second model looked at it: ...`. After you deny it there is no second
+  line about it.
+- Opened in your home folder or at the root of a drive, a session says in one line that
+  everything in it counts as the project.
 - A change to nothing but prose or lock files asks for no check and is not called
   unverified. It cost one more request and a second answer.
 - `/goal --budget` and `--judge` go in either order. A turn that ends by itself short of
@@ -468,6 +479,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Costs and limits
 
+- `/cost` counted a turn as one request, however many it made. It now shows turns and
+  requests apart, also in a session opened again, and agrees with `rune usage`.
 - Some models charge more once a prompt passes a size, five times as much over 100,000
   tokens for one of them. Rune showed the ordinary price, and `--max-cost` and
   `session_spend_cents` stopped late. Each request is now priced by its own size, in

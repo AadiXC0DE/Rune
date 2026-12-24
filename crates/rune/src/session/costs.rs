@@ -671,8 +671,8 @@ mod tests {
             input_tokens: Some(100),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(None, "p", "m", &usage, Some(1_500_000), 1);
-        totals.record(None, "p", "m", &usage, None, 9);
+        totals.record(None, None, "p", "m", &usage, Some(1_500_000), 1);
+        totals.record(None, None, "p", "m", &usage, None, 9);
         let mut info = test_info_with(totals);
         info.turns = 2;
         let rendered = render_cost(&info);
@@ -740,7 +740,15 @@ mod tests {
         ] {
             totals.record(None, elsewhere, provider, model, &usage, None, 1);
         }
-        totals.record(Some("permission review"), None, "p", "small", &usage, None, 1);
+        totals.record(
+            Some("permission review"),
+            None,
+            "p",
+            "small",
+            &usage,
+            None,
+            1,
+        );
         let rendered = render_cost(&test_info_with(totals));
         assert_eq!(
             rendered,
