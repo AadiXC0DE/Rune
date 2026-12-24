@@ -420,7 +420,9 @@ A name has up to 32 letters, digits, `-`, `_` and `.`. Providers with an API key
   model. Rune never changes the account by itself, not at a limit either: there the other
   one is in the list like any provider. A model that only the other account lists is not a
   reason to go there.
-- A saved session goes on with the account it was with, wherever new ones start. When that
+- A saved session goes on with the account it was with, wherever new ones start. With
+  `RUNE_BASE_URL` or `RUNE_API_KEY_ENV` set it would go elsewhere: `rune ask --resume` then
+  stops and names `--provider`, and a session at the keyboard says it. When the account
   is not connected any more, `rune ask --resume` stops before anything is sent and names
   `--provider`; a session at the keyboard or in an editor says it and goes on with the one
   in use. Reasoning that OpenAI or Google encrypted for one account is not sent with the
@@ -1480,8 +1482,9 @@ action each belongs to. Those used most:
 `/diff` opens every file the session changed, commands included, in the order they are
 worth reading: what runs or sets up tools, dependencies, stored data and interfaces, files
 that lost tests or skip more of them, then the code, tests and text. What a program wrote,
-such as a lock file, comes last and closed. `/diff src` keeps to one folder. What you
-changed yourself between two turns is not in it, and what you undid is not either.
+such as a lock file, comes last and closed. `/diff src` keeps to one folder. A file only you
+changed is not in it, and what you undid is not either. A file the session changed is shown
+as it is now, with your own changes in it.
 
 | Key | What it does |
 | --- | --- |
@@ -1494,8 +1497,10 @@ changed yourself between two turns is not in it, and what you undid is not eithe
 | `q` | leave; your comments are in the prompt, each with its file, line and the line itself, for you to change and send |
 
 A file you closed stays closed the next time, until it changes again, and then it says so.
-Without a git repository, or with `checkpoints = false`, only what the file tools changed is
-known, and the review says that. With `--accessible` or without keys the same changes are
+Files that git ignores are listed only when a file tool changed them. Without a git
+repository, or with `checkpoints = false`, only what the file tools changed is known. The
+review says so above the list, as it does when a snapshot came late or is still being
+written, or when more than 1,000 files changed. With `--accessible` or without keys the same changes are
 printed in the same order.
 
 To change a key, name its action in `keys.toml` in the configuration directory, with one
@@ -1834,6 +1839,8 @@ not report is `null`.
 | `final` | `result`, with the same fields as `--json`, including failures and saved session IDs |
 
 Skip a record whose `type` you do not know: new ones are added without a new `schema`.
+A record has at most 1 MiB. When a long answer would make `final` larger, the text is left
+out of `narration`, and then `output` is empty; `final_output` has the answer.
 A step's `step_finish` comes after its text and before its tool calls. Each
 `tool_call` comes before its `tool_result`; independent reads in one reply run
 together, so several `tool_call` records can come before their results, which

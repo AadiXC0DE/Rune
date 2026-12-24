@@ -701,10 +701,27 @@ pub fn start_jsonl(settings: &Settings, session_id: Option<&SessionId>) -> Resul
     )
 }
 
-/// Emits a final record, replacing an oversized result with a bounded failure.
+/// Emits a final record. One that is too large first leaves out what it says more
+/// than once, and only then is replaced with a bounded failure.
 /// Returns the effective exit code and prints any size diagnostic on stderr.
 pub fn final_jsonl(result: &JsonResult) -> Result<u8> {
-    match write_jsonl(&mut std::io::stdout().lock(), &JsonlEvent::Final { result }) {
+    let write = |result: &JsonResult| {
+        write_jsonl(&mut std::io::stdout().lock(), &JsonlEvent::Final { result })
+    };
+    let mut written = write(result);
+    if matches!(&written, Err(error) if error.code() == ErrorCode::TooLarge) {
+        let mut brief = result.clone();
+        // The text was streamed before this record.
+        brief
+            .narration
+            .retain(|entry| matches!(entry, NarrationReport::Tool { .. }));
+        written = write(&brief);
+        if written.is_err() && !brief.final_output.is_empty() {
+            brief.output.clear();
+            written = write(&brief);
+        }
+    }
+    match written {
         Ok(()) => Ok(u8::try_from(result.exit_code).unwrap_or(EXIT_FAILURE)),
         Err(error) if error.code() == ErrorCode::TooLarge => {
             let failure = JsonResult::failure("", result.effort, &error, i32::from(EXIT_FAILURE));

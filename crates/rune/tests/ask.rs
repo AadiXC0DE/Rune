@@ -1484,10 +1484,16 @@ fn streaming_jsonl_fixture(delta: &str, complete: bool) -> (Vec<Value>, Output) 
     let listener = TcpListener::bind("127.0.0.1:0").expect("streaming fixture");
     let address = listener.local_addr().expect("address");
     let (release, gate) = std::sync::mpsc::channel();
-    let first = format!(
-        "data: {}\n\n",
-        json!({"choices": [{"delta": {"content": delta}, "finish_reason": null}]})
-    );
+    // One event of the provider may not be as long as a long answer.
+    let mut first = String::new();
+    for piece in delta.chars().collect::<Vec<char>>().chunks(300_000) {
+        let piece: String = piece.iter().collect();
+        first.push_str("data: ");
+        first.push_str(
+            &json!({"choices": [{"delta": {"content": piece}, "finish_reason": null}]}).to_string(),
+        );
+        first.push_str("\n\n");
+    }
     let tail = if complete {
         format!(
             "data: {}\n\ndata: [DONE]\n\n",
@@ -1624,9 +1630,25 @@ fn ask_jsonl_delivers_flushed_events_before_provider_completion() {
     );
 }
 
+/// The last record says the answer up to three times, and a long one made a run
+/// that had gone well fail.
+#[test]
+fn a_long_answer_is_in_the_final_record_once() {
+    for (bytes, output_too) in [(400_000, true), (700_000, false)] {
+        let answer = "a".repeat(bytes);
+        let (events, output) = streaming_jsonl_fixture(&answer, true);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let result = &events.last().expect("final")["result"];
+        assert!(result["final_output"] == answer, "{bytes}");
+        assert_eq!(result["output"] == answer, output_too, "{bytes}");
+        assert!(result.get("narration").is_none(), "{bytes}");
+        assert_eq!(result["exit_code"], 0);
+    }
+}
+
 #[test]
 fn ask_jsonl_bounds_the_final_record_and_reports_size_failure_on_stderr() {
-    let (events, output) = streaming_jsonl_fixture(&"a".repeat(600_000), true);
+    let (events, output) = streaming_jsonl_fixture(&"a".repeat(1_100_000), true);
     assert_eq!(output.status.code(), Some(1));
     let final_event = events.last().expect("final");
     assert_eq!(final_event["type"], "final");
