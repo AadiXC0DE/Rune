@@ -139,6 +139,14 @@ impl Connections {
         self.providers.contains_key(provider)
     }
 
+    /// Whether one of the connections is a named account.
+    #[must_use]
+    pub fn has_accounts(&self) -> bool {
+        self.providers
+            .keys()
+            .any(|name| rune_core::config::is_account(name))
+    }
+
     /// The models a provider listed the last time it answered.
     #[must_use]
     pub fn models(&self, provider: &str) -> &[ModelMetadata] {
@@ -154,7 +162,7 @@ impl Connections {
 
     /// The model to go on with at a provider: the one used there last, the one
     /// configured for it, the preset's own, or the first it listed.
-    fn model_for(&self, settings: &Settings, provider: &str) -> Option<String> {
+    pub fn model_for(&self, settings: &Settings, provider: &str) -> Option<String> {
         self.last_used(provider)
             .and_then(|at| self.used.get(at))
             .map(|used| used.model.clone())
@@ -210,7 +218,7 @@ impl Connections {
                 .unwrap_or_default();
         target.context_window = None;
         if crate::chatgpt::signs_in(name) {
-            return crate::chatgpt::account::is_signed_in(paths).then_some(target);
+            return crate::chatgpt::account::is_signed_in(paths, name).then_some(target);
         }
         let usable = target.anonymous
             || rune_net::auth::resolve(paths, name, target.api_key_env.as_deref())

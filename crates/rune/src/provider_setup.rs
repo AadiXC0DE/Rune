@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use rune_core::config::{Provider, Settings};
+use rune_core::config::{Provider, Settings, account_of, is_account};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::auth::{self, CredentialSource};
@@ -96,7 +96,7 @@ pub fn configured_endpoint(
             &base_url,
             "",
             settings.offline,
-            configured,
+            &configured,
         )
         .headers;
         return traced(settings, anonymous.offline(settings.offline));
@@ -105,7 +105,7 @@ pub fn configured_endpoint(
     let signs_in = crate::chatgpt::signs_in(provider);
     let credential = if signs_in {
         // Read for each request instead: it lasts an hour, a session longer.
-        crate::chatgpt::account::check(paths)?;
+        crate::chatgpt::account::check(paths, provider)?;
         String::new()
     } else {
         auth::resolve(paths, provider, settings.api_key_env.as_deref())?
@@ -120,13 +120,13 @@ pub fn configured_endpoint(
         &base_url,
         &credential,
         settings.offline,
-        configured,
+        &configured,
     );
     endpoint.plain_http = agreed;
     if signs_in {
-        let paths = paths.clone();
+        let (paths, provider) = (paths.clone(), provider.to_owned());
         endpoint.renewed = Some(std::sync::Arc::new(move || {
-            let token = crate::chatgpt::account::token(&paths)?;
+            let token = crate::chatgpt::account::token(&paths, &provider)?;
             keep_from_trace(&token);
             Ok(token)
         }));
@@ -145,11 +145,12 @@ pub fn agreed_plain_http(settings: &Settings, base_url: &str) -> Option<String> 
 }
 
 /// The headers the active provider's `[providers.<name>.headers]` table adds.
-fn configured_headers(settings: &Settings) -> &[(String, String)] {
+fn configured_headers(settings: &Settings) -> Vec<(String, String)> {
     let canonical = rune_net::compat::canonical_preset(settings.provider.as_str());
     settings
         .provider_settings(&canonical)
-        .map_or(&[], |(_, provider)| provider.headers.as_slice())
+        .map(|(_, provider)| provider.into_owned().headers)
+        .unwrap_or_default()
 }
 
 /// The trace every endpoint of this process writes to, so numbering is shared.
@@ -357,7 +358,17 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
         || providers::lookup(&selection.provider)
             .is_some_and(|entry| entry.credential == providers::CredentialKind::AnonymousLoopback);
     let previous = document.get("provider").and_then(toml::Value::as_str);
+    // A model chosen while a run is on another account than the file, for its
+    // project or by a flag, says nothing of where the next one starts.
+    let model_alone = selection.base_url.is_none()
+        && previous.is_some_and(|previous| {
+            previous != selection.provider
+                && (is_account(previous) || is_account(&selection.provider))
+        });
 
+    if model_alone {
+        return model_edit(document, selection).into_iter().collect();
+    }
     let mut edits = vec![Edit::set(&["provider"], text(&selection.provider))];
     if let Some(base_url) = &selection.base_url {
         edits.push(Edit::set(&["base_url"], text(base_url)));
@@ -374,23 +385,26 @@ fn selection_edits(document: &toml::Table, selection: &Selection) -> Vec<Edit> {
     } else if previous.is_some_and(|previous| previous != selection.provider) {
         edits.push(Edit::remove(&["api_key_env"]));
     }
-    // The model is selected by a table keyed on the provider, not by a bare
-    // key, so writing it anywhere else produces a file the loader refuses. An
-    // entry that already names the model keeps what else it declares about it.
-    if let Some(model) = &selection.model {
-        let key = rune_core::config::provider_key(&rune_core::config::parse_provider(
-            &selection.provider,
-        ));
-        let declared = document
-            .get("models")
-            .and_then(|models| models.get(&key))
-            .and_then(|entry| entry.get("id"))
-            .and_then(toml::Value::as_str);
-        if declared != Some(model.as_str()) {
-            edits.push(Edit::set(&["models", &key], text(model)));
-        }
-    }
+    edits.extend(model_edit(document, selection));
     edits
+}
+
+/// Returns what the model of a selection changes.
+///
+/// The model is selected by a table keyed on the provider, not by a bare key, so
+/// writing it anywhere else produces a file the loader refuses. An entry that
+/// already names the model keeps what else it declares about it.
+fn model_edit(document: &toml::Table, selection: &Selection) -> Option<Edit> {
+    let model = selection.model.as_ref()?;
+    let key =
+        rune_core::config::provider_key(&rune_core::config::parse_provider(&selection.provider));
+    let declared = document
+        .get("models")
+        .and_then(|models| models.get(&key))
+        .and_then(|entry| entry.get("id"))
+        .and_then(toml::Value::as_str);
+    (declared != Some(model.as_str()))
+        .then(|| Edit::set(&["models", &key], toml::Value::String(model.clone())))
 }
 
 /// What a connection writes into the configuration.
@@ -469,9 +483,8 @@ fn credential_text(settings: &Settings, paths: &Paths) -> String {
         return "anonymous (this machine or network only)".to_owned();
     }
     if crate::chatgpt::signs_in(&provider) {
-        let account = crate::chatgpt::account::load(paths).ok().flatten();
-        return match account.filter(|account| account.tokens.is_some()) {
-            Some(account) => format!("signed in as {}", account.name()),
+        return match crate::chatgpt::account::described(paths, &provider) {
+            Some(account) => format!("signed in as {account}"),
             None => format!("not signed in; run `rune connect {provider}`"),
         };
     }
@@ -528,7 +541,7 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
     let _ = writeln!(out, "credential {credential}");
     if !settings.anonymous
         && crate::chatgpt::signs_in(&provider)
-        && crate::chatgpt::account::is_signed_in(paths)
+        && crate::chatgpt::account::is_signed_in(paths, &provider)
     {
         let _ = writeln!(out, "usage     {}", rune_net::chatgpt::USAGE_PAGE);
     }
@@ -801,7 +814,7 @@ pub fn ask_for_models(
         &base_url,
         credential.unwrap_or_default(),
         settings.offline,
-        configured_headers(settings),
+        &configured_headers(settings),
     );
     if credential.is_none() {
         let headers = std::mem::take(&mut target.headers);
@@ -1078,7 +1091,8 @@ pub fn cached_vision(settings: &Settings, paths: &Paths) -> Option<bool> {
 /// `shell_env` names, never the active provider's credential variables.
 #[must_use]
 pub fn command_environment(settings: &Settings) -> std::sync::Arc<rune_tools::EnvironmentPolicy> {
-    let mut withheld: Vec<String> = auth::default_variables(&settings.provider.to_string())
+    let vendor = account_of(settings.provider.as_str());
+    let mut withheld: Vec<String> = auth::default_variables(vendor)
         .iter()
         .map(|name| (*name).to_owned())
         .collect();

@@ -726,6 +726,78 @@ fn signing_out_ends_it_at_the_service_and_here() {
 }
 
 #[test]
+fn a_second_account_is_kept_beside_the_first() {
+    let service = Service::greeting();
+    let home = Home::new(&service);
+    home.sign_in(&service);
+    let first = home.stored();
+    // The browser still knows the first one, which is worth a word.
+    let connect = ["connect", "chatgpt", "--as", "work"];
+    let (output, asked) = home.signing_in(&service, &connect);
+    let shown = text(&output);
+    assert!(output.status.success(), "{shown}");
+    assert_eq!(asked["client_id"], "dynamic_agent_client");
+    assert_eq!(home.read("state/chatgpt-host"), asked["ext_agent_host_id"]);
+    assert!(
+        shown.contains("signed in to ChatGPT as ada@example.com, as chatgpt is"),
+        "{shown}"
+    );
+    service.books().user = "grace".to_owned();
+    let again = ["connect", "chatgpt@work", "--new-account"];
+    let (output, _) = home.signing_in(&service, &again);
+    let shown = text(&output);
+    assert!(output.status.success(), "{shown}");
+    assert!(shown.contains("connected chatgpt@work"), "{shown}");
+    assert!(
+        shown.contains("signed in to ChatGPT as grace@example.com\n"),
+        "{shown}"
+    );
+    assert_eq!(home.stored(), first, "the first is as it was");
+    // Each request carries the token of its own.
+    let token = |stored: &str| -> String {
+        let stored: Value = serde_json::from_str(&home.read(stored)).expect("a sign-in");
+        let token = stored["tokens"]["access_token"].as_str().expect("a token");
+        format!("Bearer {token}")
+    };
+    let work = "state/chatgpt-accounts/chatgpt@work.json";
+    let (first, second) = (token("state/chatgpt.json"), token(work));
+    assert_ne!(first, second);
+    home.works(&["ask", "--provider", "chatgpt", "hello"]);
+    let shown = home.works(&["ask", "--provider", "chatgpt@work", "hello"]);
+    assert!(shown.contains("Hello from the plan."), "{shown}");
+    let sent: Vec<String> = service
+        .asked("/v1/responses")
+        .iter()
+        .map(|asked| asked.header("authorization").unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(sent, [first, second]);
+    let usage = home.works(&["usage"]);
+    assert!(
+        usage.contains("chatgpt@work: 1 requests")
+            && usage.contains("covered by your ChatGPT plan"),
+        "{usage}"
+    );
+    let shown = home.works(&["auth"]);
+    assert!(
+        shown.contains("signed in as grace@example.com")
+            && shown.contains("chatgpt  signed in as ada@example.com"),
+        "{shown}"
+    );
+    assert_eq!(
+        home.works(&["auth", "logout", "chatgpt@work"]).trim(),
+        "signed out of ChatGPT (chatgpt@work)"
+    );
+    assert!(!home.read(work).contains("plan.refresh"));
+    let output = home.run(&["ask", "--provider", "chatgpt@work", "hello"]);
+    assert!(!output.status.success());
+    assert!(
+        text(&output).contains("rune connect chatgpt@work"),
+        "{output:?}"
+    );
+    home.works(&["ask", "--provider", "chatgpt", "hello"]);
+    assert_eq!(service.books().wrong, Vec::<String>::new());
+}
+#[test]
 fn no_token_is_shown_logged_sent_or_given_to_a_command() {
     // The command prints its whole environment and then the file itself.
     let (shell, command) = if cfg!(windows) {

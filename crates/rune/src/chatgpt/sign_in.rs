@@ -15,7 +15,6 @@ use rune_context::mcp::oauth::{challenge, encode, random_secret, read_request};
 use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_net::chatgpt::NAME;
 
 use super::account::{self, Account, NOT_PERMITTED, PERMISSION, RESOURCE, Tokens};
 use super::{get, id_token, is_code, issuer, now, post, stand_in};
@@ -55,13 +54,16 @@ pub struct SignIn {
     nonce: String,
     verifier: String,
     deadline: Instant,
+    /// The provider it is for, or the user's name for an account there.
+    name: String,
     /// The account that signs in again.
     known: Option<Account>,
     opened: bool,
 }
 
-/// Starts a sign-in and opens the browser on it. The account that was used
-/// before signs in again, unless it is to be a `new_account`.
+/// Starts a sign-in for the provider of `settings` and opens the browser on it.
+/// The account that was used before under that name signs in again, unless it is
+/// to be a `new_account`.
 ///
 /// # Errors
 ///
@@ -76,7 +78,11 @@ pub fn begin(paths: &Paths, settings: &Settings, new_account: bool) -> Result<Si
     }
     let host_id = account::host_id(paths)?;
     // A file that cannot be read is no reason to refuse: this replaces it.
-    let known = account::load(paths).ok().flatten().filter(|_| !new_account);
+    let name = settings.provider.to_string();
+    let known = account::load(paths, &name)
+        .ok()
+        .flatten()
+        .filter(|_| !new_account);
     let io = |_| {
         RuneError::new(
             ErrorCode::IoFailure,
@@ -127,6 +133,7 @@ pub fn begin(paths: &Paths, settings: &Settings, new_account: bool) -> Result<Si
         deadline: Instant::now()
             .checked_add(PATIENCE)
             .unwrap_or_else(Instant::now),
+        name,
         known,
         opened: false,
     };
@@ -190,7 +197,7 @@ impl SignIn {
                     ErrorCode::Timeout,
                     "nobody signed in to ChatGPT within 10 minutes",
                 )
-                .with_hint(format!("run `rune connect {NAME}` to try again")));
+                .with_hint(format!("run `rune connect {}` to try again", self.name)));
             }
             let Ok((mut stream, _)) = self.listener.accept() else {
                 std::thread::sleep(POLL);
@@ -206,7 +213,12 @@ impl SignIn {
             let asked = read_request(&mut stream, &host, MAX_REQUEST_BYTES, soon);
             match asked {
                 Ok((path, answer)) if path == CALLBACK_PATH => {
-                    let signed_in = self.settle(paths, &answer, stopped);
+                    let signed_in = self.settle(paths, &answer, stopped).map_err(|err| {
+                        let hint = err.hint().unwrap_or_default();
+                        let named = format!("`rune connect {}`", self.name);
+                        let hint = hint.replace("`rune connect chatgpt`", &named);
+                        err.with_hint(hint)
+                    });
                     reply(
                         &mut stream,
                         "200 OK",
@@ -252,9 +264,9 @@ impl SignIn {
                     ErrorCode::Cancelled,
                     "you did not allow Rune to use your ChatGPT plan",
                 )
-                .with_hint(format!(
-                    "nothing was stored; run `rune connect {NAME}` to try again, or connect a provider with an API key"
-                )));
+                .with_hint(
+                    "nothing was stored; run `rune connect chatgpt` to try again, or connect a provider with an API key",
+                ));
             }
             Some(code) => {
                 let code = if is_code(code) { code } else { "error" };
@@ -331,25 +343,26 @@ impl SignIn {
                 ),
             )
             .with_hint(format!(
-                "nothing was changed; sign in as {} again, or run `rune connect {NAME} --new-account` to use the other account instead",
-                known.name()
+                "nothing was changed; sign in as {} again, or run `rune connect {} --new-account` to use the other account instead",
+                known.name(),
+                self.name
             )));
         }
 
         still_wanted(stopped)?;
         let account = Account::new(client_id.to_owned(), who.sub, email, tokens);
-        let lock = account::lock(paths)?;
-        let before = account::load(paths).ok().flatten();
-        account::save(paths, &account)?;
+        let lock = account::lock(paths, &self.name)?;
+        let before = account::load(paths, &self.name).ok().flatten();
+        account::save(paths, &self.name, &account)?;
         drop(lock);
-        // One account at a time: the tokens of another are not left working.
+        // One account under each name: the tokens of another are not left working.
         if let Some(before) = before
             && before.client_id != account.client_id
             && let Some(tokens) = &before.tokens
         {
             account::revoke(&before.client_id, tokens);
         }
-        Ok(account.name().to_owned())
+        Ok(account::described(paths, &self.name).unwrap_or_default())
     }
 }
 
@@ -377,9 +390,7 @@ fn refused(why: &str) -> RuneError {
         ErrorCode::ProtocolViolation,
         format!("signing in to ChatGPT did not work: {why}"),
     )
-    .with_hint(format!(
-        "nothing was stored; run `rune connect {NAME}` to try again"
-    ))
+    .with_hint("nothing was stored; run `rune connect chatgpt` to try again")
 }
 
 /// Answers the browser with a page of one line.

@@ -104,9 +104,10 @@ impl SessionHost {
         requests: u64,
     ) -> Option<u64> {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
-        // Only a child is served by another provider than the one in use.
-        let elsewhere = (kind == HelperKind::Main
-            && *provider != self.permission_settings.provider)
+        // Only a child is served by another provider than the one in use. What a
+        // named account paid is told apart from the rest in any case.
+        let elsewhere = (rune_core::config::is_account(provider.as_str())
+            || kind == HelperKind::Main && *provider != self.permission_settings.provider)
             .then(|| rune_core::config::provider_key(provider));
         lock_value(&self.costs.totals).record(
             crate::helper_usage::label(kind),
@@ -514,12 +515,13 @@ impl Totals {
         let Served {
             provider, model, ..
         } = *at;
+        let name = match at.elsewhere {
+            Some(provider) => format!("{model} on {provider}"),
+            None => model.to_owned(),
+        };
         match label {
-            Some(label) => self.helper_models.entry(format!("{model} ({label})")),
-            None => self.by_model.entry(match at.elsewhere {
-                Some(provider) => format!("{model} on {provider}"),
-                None => model.to_owned(),
-            }),
+            Some(label) => self.helper_models.entry(format!("{name} ({label})")),
+            None => self.by_model.entry(name),
         }
         .or_default()
         .add(provider, model, usage, cost, requests);

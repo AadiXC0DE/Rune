@@ -520,7 +520,7 @@ fn key_source(settings: &Settings, paths: &Paths) -> (String, String) {
     if crate::chatgpt::signs_in(settings.provider.as_str()) {
         return (
             "your ChatGPT sign-in".to_owned(),
-            "run rune connect chatgpt to sign in again".to_owned(),
+            format!("run rune connect {} to sign in again", settings.provider),
         );
     }
     let exported = rune_net::auth::exported(

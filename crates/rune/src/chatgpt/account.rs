@@ -14,7 +14,7 @@ use rune_core::paths::{self, Paths};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{NAME, Said, get, issuer, now, post};
+use super::{Said, get, issuer, now, post};
 
 /// What requests are allowed to do with the plan. Without it a sign-in only
 /// says who the user is.
@@ -141,9 +141,10 @@ impl Tokens {
 /// Why a sign-in is of no use here.
 pub const NOT_PERMITTED: &str = "Rune was not allowed to use the plan";
 
-/// What the file holds, or nothing when there is none.
-pub fn load(paths: &Paths) -> Result<Option<Account>> {
-    let path = paths.plan_sign_in_file();
+/// What the file of a provider or of a named account there holds, or nothing
+/// when there is none.
+pub fn load(paths: &Paths, name: &str) -> Result<Option<Account>> {
+    let path = paths.plan_sign_in_file(name);
     let Some(text) = paths::read_private(&path, MAX_BYTES)? else {
         return Ok(None);
     };
@@ -156,7 +157,7 @@ pub fn load(paths: &Paths) -> Result<Option<Account>> {
                 format!("the ChatGPT sign-in in {path} cannot be read"),
             )
             .with_hint(format!(
-                "remove {path} and run `rune connect {NAME}` to sign in again"
+                "remove {path} and run `rune connect {name}` to sign in again"
             ))
         })?;
     if let Some(tokens) = &account.tokens {
@@ -165,19 +166,49 @@ pub fn load(paths: &Paths) -> Result<Option<Account>> {
     Ok(Some(account))
 }
 
+/// How the account signed in under a name is named to its user, with another
+/// name it is signed in under too: a browser that remembers one account signs
+/// that one in, whichever was meant.
+#[must_use]
+pub fn described(paths: &Paths, name: &str) -> Option<String> {
+    let account = load(paths, name).ok()??;
+    account.tokens.as_ref()?;
+    let accounts = std::fs::read_dir(paths.plan_accounts_dir()).ok();
+    let others = accounts.into_iter().flatten().filter_map(|entry| {
+        let file = entry.ok()?.file_name().into_string().ok()?;
+        file.strip_suffix(".json").map(str::to_owned)
+    });
+    let same = std::iter::once(super::NAME.to_owned())
+        .chain(others)
+        .filter(|other| other != name)
+        .find(|other| {
+            load(paths, other)
+                .ok()
+                .flatten()
+                .is_some_and(|other| other.tokens.is_some() && other.subject == account.subject)
+        });
+    Some(match same {
+        Some(other) => format!("{}, as {other} is", account.name()),
+        None => account.name().to_owned(),
+    })
+}
+
 /// Holds off every other process that would change the sign-in.
-pub fn lock(paths: &Paths) -> Result<std::fs::File> {
+pub fn lock(paths: &Paths, name: &str) -> Result<std::fs::File> {
     paths::create_dir_private(&paths.state_root)?;
-    paths::lock_private(&paths.plan_sign_in_file().with_extension("lock"))
+    if rune_core::config::is_account(name) {
+        paths::create_dir_private(&paths.plan_accounts_dir())?;
+    }
+    paths::lock_private(&paths.plan_sign_in_file(name).with_extension("lock"))
 }
 
 /// Stores the account whole. A refresh token cannot be asked for twice, so a
 /// file that another program holds for a moment is tried again.
-pub fn save(paths: &Paths, account: &Account) -> Result<()> {
+pub fn save(paths: &Paths, name: &str, account: &Account) -> Result<()> {
     let text = serde_json::to_string(account)?;
     let mut tries = 0_u32;
     loop {
-        match paths::write_private_atomic(&paths.plan_sign_in_file(), &text) {
+        match paths::write_private_atomic(&paths.plan_sign_in_file(name), &text) {
             Err(_) if tries < 10 => {
                 tries = tries.saturating_add(1);
                 std::thread::sleep(Duration::from_millis(100));
@@ -192,7 +223,7 @@ pub fn save(paths: &Paths, account: &Account) -> Result<()> {
 /// machine does not make the two one.
 pub fn host_id(paths: &Paths) -> Result<String> {
     let path: Utf8PathBuf = paths.state_root.join("chatgpt-host");
-    let _lock = lock(paths)?;
+    let _lock = lock(paths, super::NAME)?;
     let known = paths::read_private(&path, 1_024)?
         .map(|text| text.trim().to_owned())
         .filter(|id| id.starts_with("urn:uuid:") && id.len() == 45);
@@ -231,23 +262,23 @@ fn random_uuid(random: &str) -> String {
 
 /// Whether there is a sign-in to use, without asking anyone.
 #[must_use]
-pub fn is_signed_in(paths: &Paths) -> bool {
-    load(paths).is_ok_and(|account| account.is_some_and(|account| account.tokens.is_some()))
+pub fn is_signed_in(paths: &Paths, name: &str) -> bool {
+    load(paths, name).is_ok_and(|account| account.is_some_and(|account| account.tokens.is_some()))
 }
 
-fn signed_out() -> RuneError {
+fn signed_out(name: &str) -> RuneError {
     RuneError::new(
         ErrorCode::AuthenticationRequired,
         "you are not signed in to ChatGPT",
     )
-    .with_hint(format!("run `rune connect {NAME}` to sign in"))
+    .with_hint(format!("run `rune connect {name}` to sign in"))
 }
 
 /// Makes sure that somebody is signed in, without asking the service.
-pub fn check(paths: &Paths) -> Result<()> {
-    match load(paths)? {
+pub fn check(paths: &Paths, name: &str) -> Result<()> {
+    match load(paths, name)? {
         Some(account) if account.tokens.is_some() => Ok(()),
-        _ => Err(signed_out()),
+        _ => Err(signed_out(name)),
     }
 }
 
@@ -257,32 +288,32 @@ pub fn check(paths: &Paths) -> Result<()> {
 ///
 /// Fails when nobody is signed in, when the sign-in no longer works, and when
 /// the service cannot be reached and the token at hand has run out.
-pub fn token(paths: &Paths) -> Result<String> {
+pub fn token(paths: &Paths, name: &str) -> Result<String> {
     let usable = |account: &Account| {
         let tokens = account.tokens.as_ref()?;
         tokens
             .lasts(RENEW_BEFORE_SECONDS)
             .then(|| tokens.access_token.clone())
     };
-    let account = load(paths)?.ok_or_else(signed_out)?;
+    let account = load(paths, name)?.ok_or_else(|| signed_out(name))?;
     if let Some(token) = usable(&account) {
         return Ok(token);
     }
     if account.tokens.is_none() {
-        return Err(signed_out());
+        return Err(signed_out(name));
     }
-    let _lock = lock(paths)?;
+    let _lock = lock(paths, name)?;
     // Another process may have done it while this one waited.
-    let account = load(paths)?.ok_or_else(signed_out)?;
+    let account = load(paths, name)?.ok_or_else(|| signed_out(name))?;
     if let Some(token) = usable(&account) {
         return Ok(token);
     }
-    renew(paths, account)
+    renew(paths, name, account)
 }
 
 /// Gets new tokens for the old ones. The caller holds the lock.
-fn renew(paths: &Paths, mut account: Account) -> Result<String> {
-    let old = account.tokens.take().ok_or_else(signed_out)?;
+fn renew(paths: &Paths, name: &str, mut account: Account) -> Result<String> {
+    let old = account.tokens.take().ok_or_else(|| signed_out(name))?;
     let answer = post(
         &token_url(),
         &[
@@ -297,14 +328,14 @@ fn renew(paths: &Paths, mut account: Account) -> Result<String> {
             Ok(tokens) => {
                 let token = tokens.access_token.clone();
                 account.tokens = Some(tokens);
-                save(paths, &account)?;
+                save(paths, name, &account)?;
                 return Ok(token);
             }
-            Err(why) if why == NOT_PERMITTED => return end(paths, &account, why),
+            Err(why) if why == NOT_PERMITTED => return end(paths, name, &account, why),
             Err(why) => unclear(why),
         },
         Ok(answer) if SPENT.contains(&answer.error_code()) => {
-            return end(paths, &account, "OpenAI ended the sign-in");
+            return end(paths, name, &account, "OpenAI ended the sign-in");
         }
         Ok(answer) if answer.error_code() == "invalid_client" => {
             return Err(RuneError::new(
@@ -312,7 +343,7 @@ fn renew(paths: &Paths, mut account: Account) -> Result<String> {
                 "OpenAI does not know this installation of Rune any more",
             )
             .with_hint(format!(
-                "run `rune connect {NAME} --new-account` to register it again"
+                "run `rune connect {name} --new-account` to register it again"
             )));
         }
         Ok(answer) => unclear(&answer.words()),
@@ -325,13 +356,13 @@ fn renew(paths: &Paths, mut account: Account) -> Result<String> {
 }
 
 /// Forgets tokens that will not work again, and keeps the registration.
-fn end(paths: &Paths, account: &Account, why: &str) -> Result<String> {
-    save(paths, account)?;
+fn end(paths: &Paths, name: &str, account: &Account, why: &str) -> Result<String> {
+    save(paths, name, account)?;
     Err(RuneError::new(
         ErrorCode::AuthenticationRequired,
         format!("you are no longer signed in to ChatGPT: {why}"),
     )
-    .with_hint(format!("run `rune connect {NAME}` to sign in again")))
+    .with_hint(format!("run `rune connect {name}` to sign in again")))
 }
 
 fn unclear(why: &str) -> RuneError {
@@ -359,19 +390,19 @@ pub enum SignedOut {
 
 /// Ends the sign-in at the service and removes its tokens from this machine.
 /// The registration stays, for the next sign-in to the same account.
-pub fn sign_out(paths: &Paths, offline: bool) -> Result<SignedOut> {
-    if !is_signed_in(paths) {
+pub fn sign_out(paths: &Paths, name: &str, offline: bool) -> Result<SignedOut> {
+    if !is_signed_in(paths, name) {
         return Ok(SignedOut::Already);
     }
-    let _lock = lock(paths)?;
-    let Some(mut account) = load(paths)? else {
+    let _lock = lock(paths, name)?;
+    let Some(mut account) = load(paths, name)? else {
         return Ok(SignedOut::Already);
     };
     let Some(tokens) = account.tokens.take() else {
         return Ok(SignedOut::Already);
     };
     let told = !offline && revoke(&account.client_id, &tokens);
-    save(paths, &account)?;
+    save(paths, name, &account)?;
     Ok(if told {
         SignedOut::Everywhere
     } else {

@@ -567,7 +567,7 @@ fn converse(live: Live) -> Result<Ended> {
                     reason = ExitReason::Requested;
                     break;
                 }
-                Step::PickModel | Step::UseModel(_) if !host.setup.is_connected() => {
+                Step::PickModel | Step::UseModel { .. } if !host.setup.is_connected() => {
                     host.setup.open(None);
                 }
                 Step::PickModel => {
@@ -590,8 +590,8 @@ fn converse(live: Live) -> Result<Ended> {
                         retry_next = Some(String::new());
                     }
                 }
-                Step::UseModel(model) => {
-                    let after = model_picker::named_elsewhere(&host, &config, &model);
+                Step::UseModel { model, keep } => {
+                    let after = model_picker::named_elsewhere(&host, &config, &model, keep);
                     if let Some(after) = after {
                         moving = follow(&host, &mut sink, after)?;
                     }
@@ -701,8 +701,8 @@ fn converse(live: Live) -> Result<Ended> {
                 Step::PickModel => {
                     flush_lines(&host, &mut sink, &model_picker::as_lines(&host, &config))?;
                 }
-                Step::UseModel(model) => {
-                    let after = model_picker::named_elsewhere(&host, &config, &model);
+                Step::UseModel { model, keep } => {
+                    let after = model_picker::named_elsewhere(&host, &config, &model, keep);
                     if let Some(after) = after {
                         moving = follow(&host, &mut sink, after)?;
                     } else {
@@ -784,7 +784,7 @@ fn converse(live: Live) -> Result<Ended> {
                         _ => Ok(Action::Continue),
                     }
                 }
-                Step::UseModel(_) => {
+                Step::UseModel { .. } => {
                     let _ = writeln!(sink, "changing the provider needs a terminal; run `rune connect`");
                     Ok(Action::Continue)
                 }

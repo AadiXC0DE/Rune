@@ -28,9 +28,9 @@ pub(super) fn ask(
     let mut signed_in = false;
     loop {
         let (paths, asked) = (config.paths.clone(), target.clone());
-        let doing = ["asking chatgpt for its models...".to_owned()];
+        let doing = [format!("asking {} for its models...", target.provider)];
         let answer = meanwhile(host, reader, out, &doing, move || {
-            let token = account::token(&paths)?;
+            let token = account::token(&paths, asked.provider.as_str())?;
             ask_provider(&asked, &paths, Some(&token))
         })?;
         let refused = match answer {

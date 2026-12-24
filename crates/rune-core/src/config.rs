@@ -15,6 +15,7 @@
 //! user chose. Every resolution records which layer supplied the value so
 //! `rune config --explain` can show it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -292,6 +293,32 @@ pub const OPENAI_PRESET: &str = "openai";
 /// The preset for the same endpoint paid by a ChatGPT plan.
 pub const CHATGPT_PRESET: &str = "chatgpt";
 
+/// Between a provider's name and the name the user gave one of their accounts
+/// there, as in `anthropic@work`.
+///
+/// The provider is part of the name, so whoever reads it, in a log or on another
+/// machine, knows whose account it is without a table of the user's accounts.
+pub const ACCOUNT_SEPARATOR: char = '@';
+
+/// Which provider a name is an account of: `anthropic` for `anthropic@work`.
+/// Any other name is its own.
+///
+/// Everything that depends on who the provider is asks this, and everything
+/// that depends on who pays, such as a key or a total, goes by the whole name.
+#[must_use]
+pub fn account_of(name: &str) -> &str {
+    match name.split_once(ACCOUNT_SEPARATOR) {
+        Some((provider, account)) if !provider.is_empty() && !account.is_empty() => provider,
+        _ => name,
+    }
+}
+
+/// Whether a name is that of a named account, and not of the provider itself.
+#[must_use]
+pub fn is_account(name: &str) -> bool {
+    account_of(name).len() != name.len()
+}
+
 impl Provider {
     /// Returns true when a provider has been connected.
     #[must_use]
@@ -308,11 +335,10 @@ impl Provider {
     /// share.
     #[must_use]
     pub fn dialect(&self) -> &'static str {
-        match self {
-            Self::Anthropic => "anthropic",
-            Self::Responses => "responses",
-            Self::Gemini => "gemini",
-            Self::Named(name) if name == OPENAI_PRESET || name == CHATGPT_PRESET => "responses",
+        match account_of(self.as_str()) {
+            "anthropic" => "anthropic",
+            "gemini" => "gemini",
+            "responses" | OPENAI_PRESET | CHATGPT_PRESET => "responses",
             _ => "chat_completions",
         }
     }
@@ -1047,6 +1073,52 @@ pub struct ProviderSettings {
     pub data_policy: Option<String>,
 }
 
+impl ProviderSettings {
+    /// What an account goes by: its own table, when this is it, over the
+    /// `shared` one of its provider.
+    ///
+    /// What was said about one account alone stays with it: the address it may
+    /// reach over plain HTTP, and the headers that say who is asking.
+    fn for_account(&self, own: bool, shared: Option<&Self>) -> Self {
+        let mut found = if own { self.clone() } else { Self::default() };
+        let Some(shared) = shared.or((!own).then_some(self)) else {
+            return found;
+        };
+        for (key, value) in &shared.compat {
+            let entry = found.compat.entry(key.clone());
+            entry.or_insert_with(|| value.clone());
+        }
+        found.head_timeout_ms = found.head_timeout_ms.or(shared.head_timeout_ms);
+        found.data_policy = found.data_policy.or_else(|| shared.data_policy.clone());
+        let mut headers: Vec<_> = shared
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !names_account(name)
+                    && !found
+                        .headers
+                        .iter()
+                        .any(|(own, _)| own.eq_ignore_ascii_case(name))
+            })
+            .cloned()
+            .collect();
+        headers.append(&mut found.headers);
+        found.headers = headers;
+        found
+    }
+}
+
+/// Whether a header says who is asking or who pays, such as a key, an
+/// organization or a project.
+fn names_account(header: &str) -> bool {
+    let header = header.to_ascii_lowercase();
+    [
+        "auth", "key", "token", "secret", "cookie", "org", "project", "account", "user-id",
+    ]
+    .iter()
+    .any(|part| header.contains(part))
+}
+
 /// A diagnostic produced while loading configuration.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Diagnostic {
@@ -1156,6 +1228,11 @@ pub struct Settings {
     pub network_hosts: Option<Vec<String>>,
     /// The hosts the project file asks for, which grants none.
     pub project_network_hosts: Vec<String>,
+    /// Whether the environment chose another account than the file, whose
+    /// address and key variable still have to be found.
+    pub other_account: bool,
+    /// What a session says of these settings when it starts.
+    pub notices: Vec<String>,
     /// Which sandbox holds commands, as the `sandbox` setting names it.
     pub sandbox: String,
     /// The configured cache directory list, replacing the defaults when set.
@@ -1329,6 +1406,8 @@ impl Default for Settings {
             shell_network: false,
             network_hosts: None,
             project_network_hosts: Vec::new(),
+            other_account: false,
+            notices: Vec::new(),
             sandbox: "auto".to_owned(),
             sandbox_cache_roots: None,
             private_files: Vec::new(),
@@ -1420,12 +1499,21 @@ impl Settings {
     /// The provider's own name is looked up first, then `canonical`, the
     /// preset name it is an alias of, so `[providers.zai]` also applies when
     /// the provider is written `glm`.
+    ///
+    /// A named account has the settings of its provider too, under its own.
     #[must_use]
-    pub fn provider_settings(&self, canonical: &str) -> Option<(&str, &ProviderSettings)> {
-        [self.provider.as_str(), canonical]
+    pub fn provider_settings(&self, canonical: &str) -> Option<(&str, Cow<'_, ProviderSettings>)> {
+        let own = self.provider.as_str();
+        let (name, entry) = [own, canonical]
             .into_iter()
-            .find_map(|name| self.providers.get_key_value(name))
-            .map(|(name, entry)| (name.as_str(), entry))
+            .find_map(|name| self.providers.get_key_value(name))?;
+        let entry = if is_account(own) {
+            let shared = self.providers.get(canonical).filter(|_| name == own);
+            Cow::Owned(entry.for_account(name == own, shared))
+        } else {
+            Cow::Borrowed(entry)
+        };
+        Some((name.as_str(), entry))
     }
 
     /// Returns true when any layer produced a diagnostic.
@@ -3639,6 +3727,17 @@ fn apply_environment(settings: &mut Settings, env: &EnvironmentOverrides) {
                     settings.sources.record("context_window", Layer::User);
                 }
             }
+            // The file has the address and the key of the account it names, and
+            // another one of the same provider would be used with them unseen.
+            if is_account(settings.provider.as_str()) || is_account(provider.as_str()) {
+                settings.base_url = None;
+                settings.api_key_env = None;
+                settings.anonymous = false;
+                for key in ["base_url", "api_key_env", "anonymous"] {
+                    settings.sources.sources.remove(key);
+                }
+                settings.other_account = true;
+            }
         }
         settings.provider = provider;
         settings.sources.record("provider", layer);
@@ -3980,7 +4079,10 @@ pub fn parse_provider(raw: &str) -> Provider {
         "responses" => Provider::Responses,
         "anthropic" => Provider::Anthropic,
         "gemini" | "google" => Provider::Gemini,
-        other => Provider::Named(other.to_owned()),
+        other => Provider::Named(match other.strip_prefix("google@") {
+            Some(account) => format!("gemini{ACCOUNT_SEPARATOR}{account}"),
+            None => other.to_owned(),
+        }),
     }
 }
 

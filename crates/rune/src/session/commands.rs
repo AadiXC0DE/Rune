@@ -231,7 +231,12 @@ impl Conversation<'_> {
             Handled::Aside(None) => note(aside::USAGE.to_owned()),
             Handled::Aside(Some(question)) => self.aside(&question, keys, &mut note),
             Handled::Pin(constraint) => self.pin(constraint, &mut note)?,
-            Handled::Resume(requested) => self.resume(requested, sink, keys, &mut note)?,
+            // Its conversation is not sent to another account unasked.
+            Handled::Resume(requested) => match self.resume(requested, sink, keys, &mut note)? {
+                Some(Ok(model)) => return Ok(Step::UseModel { model, keep: false }),
+                Some(Err(why)) => note(why),
+                None => {}
+            },
             Handled::Rename(title) => {
                 // The input loop and stream observer share one recorder;
                 // its lock serializes every write to the session log.
@@ -252,9 +257,10 @@ impl Conversation<'_> {
                 if !host.setup.is_connected()
                     || model_picker::is_elsewhere(host, config, &model) =>
             {
-                return Ok(Step::UseModel(model));
+                return Ok(Step::UseModel { model, keep: true });
             }
             Handled::SetModel(model) => {
+                let model = model_picker::without_provider(config, &model).to_owned();
                 // Named inline, so no listing describes it; a window no
                 // other source states leaves the one in force.
                 let resolved =
@@ -743,8 +749,9 @@ pub(super) enum Step {
     },
     /// Connect a provider, then maybe send the failed message again.
     Connect(Option<String>),
-    /// Go on with this model, named without the list.
-    UseModel(String),
+    /// Go on with this model, named without the list, and start the next session
+    /// on it too when it is to be kept.
+    UseModel { model: String, keep: bool },
     /// Put back files: undo, undo despite outside changes, or redo.
     Restore(RestoreAsk),
 }

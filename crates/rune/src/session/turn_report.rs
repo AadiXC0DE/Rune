@@ -488,7 +488,9 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
     match recovery {
         Recovery::Retry => Some("enter retries".to_owned()),
         Recovery::Connect(provider) if crate::chatgpt::signs_in(provider) => {
-            Some("/connect chatgpt signs in again; enter sends the message again".to_owned())
+            Some(format!(
+                "/connect {provider} signs in again; enter sends the message again"
+            ))
         }
         Recovery::Account(provider) if crate::chatgpt::signs_in(provider) => {
             Some("/model picks a model of another provider; /connect adds one".to_owned())

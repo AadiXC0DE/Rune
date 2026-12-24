@@ -185,15 +185,17 @@ impl Conversation<'_> {
     }
 
     /// `/resume`: goes over to another session, picked from a list when none is
-    /// named.
+    /// named. Returns what [`crate::accounts::back_to`] says of the account that
+    /// one was with.
     pub(super) fn resume(
         &mut self,
         requested: Option<String>,
         sink: &mut LockedSink,
         keys: &mut Keys<'_>,
         note: &mut dyn FnMut(String),
-    ) -> Result<()> {
+    ) -> Result<Option<std::result::Result<String, String>>> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
+        let mut back = None;
         let chosen = match requested {
             Some(id) => Some(id),
             None if !keys.reader.is_active() => {
@@ -249,6 +251,12 @@ impl Conversation<'_> {
             Some(id) => match open_saved(&config.paths, &id) {
                 Err(err) => note(err),
                 Ok((key, loaded, resumed, state)) => {
+                    // Before it is saved as one of the connection in use.
+                    back = crate::accounts::back_to(
+                        &host.permission_settings,
+                        &config.paths,
+                        &state.id,
+                    );
                     let (past, results) = adopt_session(
                         host,
                         recorder,
@@ -283,7 +291,7 @@ impl Conversation<'_> {
                 }
             },
         }
-        Ok(())
+        Ok(back)
     }
 }
 

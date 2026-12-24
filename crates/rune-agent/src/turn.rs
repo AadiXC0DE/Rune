@@ -2570,8 +2570,14 @@ fn kept_from_cut(err: &rune_net::error::NetError) -> Option<StreamOutcome> {
 }
 
 /// The `dialect:model` a request goes to, recorded with the turn it produces.
+/// With a named account it is `dialect@account:model`.
 fn request_origin(host: &dyn Host) -> String {
-    format!("{}:{}", host.dialect().reasoning_source(), host.model())
+    format!(
+        "{}{}:{}",
+        host.dialect().reasoning_source(),
+        host.endpoint().account,
+        host.model()
+    )
 }
 
 /// Builds the next request from `history` as the loop sends it, before the

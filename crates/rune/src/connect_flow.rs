@@ -14,7 +14,7 @@
 use std::io::Write as _;
 use std::time::Duration;
 
-use rune_core::config::{Layer, Settings};
+use rune_core::config::{ACCOUNT_SEPARATOR, Layer, Settings, is_account};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_core::secrets::token_kind;
@@ -245,16 +245,54 @@ pub fn unknown_provider(name: &str) -> RuneError {
 /// answers to.
 ///
 /// A number is accepted as well as a name, because the list is printed with an
-/// order and reaching for the number is natural.
+/// order and reaching for the number is natural. An account is named as
+/// `anthropic@work`, or as on the command line, `anthropic --as work`.
 #[must_use]
 pub fn resolve_choice(answer: &str) -> Option<&'static KnownProvider> {
     let answer = answer.trim();
+    if let Some((provider, account)) = answer.split_once(" --as ") {
+        return named_account(resolve_choice(provider)?.name, account).ok();
+    }
+    if is_account(answer) {
+        return providers::account(answer);
+    }
     if let Ok(index) = answer.parse::<usize>() {
         return index
             .checked_sub(1)
             .and_then(|position| providers::KNOWN_PROVIDERS.get(position));
     }
     providers::lookup(answer)
+}
+
+/// Returns the entry the account the user calls `account` at a provider is
+/// connected with.
+///
+/// # Errors
+///
+/// Fails for a provider people have no accounts at that Rune knows, and for a
+/// name that is not one word.
+pub fn named_account(provider: &str, account: &str) -> Result<&'static KnownProvider> {
+    let invalid = |why: String| RuneError::invalid_field("--as", why);
+    let known = providers::lookup(provider)
+        .filter(|_| !is_account(provider))
+        .ok_or_else(|| invalid(format!("`{provider}` is not a provider this build knows")))?;
+    let name = format!("{}{ACCOUNT_SEPARATOR}{}", known.name, account.trim());
+    if let Some(entry) = providers::account(&name) {
+        return Ok(entry);
+    }
+    Err(
+        if providers::account(&format!("{}@x", known.name)).is_none() {
+            invalid(format!("{} has no accounts to tell apart", known.name)).with_hint(
+                "give another server a name of its own: `rune connect <name> --url <address>`",
+            )
+        } else {
+            invalid(format!("`{account}` cannot be the name of an account")).with_hint(format!(
+            "use letters, digits, `-`, `_` and `.`, at most {} of them, as in `rune connect {} --as work`",
+            providers::MAX_ACCOUNT_NAME,
+            known.name
+        ))
+        },
+    )
 }
 
 /// Returns the provider name a connection named on the command line writes.
@@ -270,6 +308,7 @@ pub fn connection_name(named: &str) -> String {
     match resolve_choice(named) {
         Some(entry)
             if named.parse::<usize>().is_ok()
+                || is_account(entry.name)
                 || matches!(
                     rune_core::config::parse_provider(named),
                     rune_core::config::Provider::Named(_)
@@ -292,6 +331,9 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
     println!();
     println!("Paste your {label} for {name}.");
     println!("It is stored privately and never printed again.");
+    if let Some(why) = rune_net::auth::exported_for_another(name) {
+        println!("{why}.");
+    }
     if let Some(variable) = variable {
         println!("To read it from ${variable} instead, export it and run this again.");
     }

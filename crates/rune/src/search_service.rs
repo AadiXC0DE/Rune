@@ -282,8 +282,9 @@ pub fn credential_named(
     match named {
         None => Ok(provider),
         Some(name) if name.eq_ignore_ascii_case(&provider) => Ok(provider),
-        // One sign-in, whatever is in use now.
-        Some(name) if crate::chatgpt::signs_in(name) => Ok(rune_net::chatgpt::NAME.to_owned()),
+        Some(name) if crate::chatgpt::signs_in(name) => {
+            Ok(crate::connect_flow::connection_name(name))
+        }
         Some(name) => {
             if let Some(service) = Service::named(name) {
                 return Ok(service.name().to_owned());

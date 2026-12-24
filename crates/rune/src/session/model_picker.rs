@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 use std::sync::{Arc, mpsc};
 
-use rune_core::config::{Effort, Settings, provider_key};
+use rune_core::config::{Effort, Settings, account_of, is_account, provider_key, split_model};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
@@ -528,6 +528,7 @@ pub(super) fn choose(
         &id,
         entry.as_ref(),
         chosen.effort,
+        true,
     )))
 }
 
@@ -799,7 +800,8 @@ fn use_here(
     report_model_choice(host, &mut sink, chosen, saved.err().as_ref())
 }
 
-/// Moves the session to a model of another connected provider.
+/// Moves the session to a model of another connected provider, where the next
+/// one starts too when that is to be kept.
 fn go_elsewhere(
     host: &SessionHost,
     config: &Standing,
@@ -807,6 +809,7 @@ fn go_elsewhere(
     id: &str,
     entry: Option<&ModelMetadata>,
     effort: Option<Effort>,
+    keep: bool,
 ) -> After {
     let selection = crate::connect_flow::selection(target, Some(id.to_owned()));
     let name = &selection.provider;
@@ -823,7 +826,7 @@ fn go_elsewhere(
         other => return other,
     };
     // Saved once the way there is known to work.
-    if let Err(err) = provider_setup::save_selection(&config.paths, &selection) {
+    if keep && let Err(err) = provider_setup::save_selection(&config.paths, &selection) {
         let _ = write!(
             line,
             "; it could not be saved for the next session: {}",
@@ -834,14 +837,22 @@ fn go_elsewhere(
     After::Move(to)
 }
 
-/// The connected provider that is known to serve `model`, when the one in use
-/// is not, with what it said about it.
+/// A model of another provider, with what that one said about it.
+type There = (Settings, String, Option<ModelMetadata>);
+
+/// The other provider a model belongs to: the one it is written with, as in
+/// `anthropic@work::claude`, or the one that is known to serve it when the one in
+/// use is not. An error says why the one it is written with cannot be used.
+///
+/// Another account at the provider in use is only ever named: a model that is
+/// missing here does not change who pays.
 fn elsewhere(
     host: &SessionHost,
     config: &Standing,
     model: &str,
-) -> Option<(Settings, ModelMetadata)> {
+) -> Option<std::result::Result<There, String>> {
     let connections = Connections::load(&config.paths);
+    let current = provider_key(&config.settings.provider);
     let serves = |settings: &Settings| {
         connections
             .models(&provider_key(&settings.provider))
@@ -852,13 +863,66 @@ fn elsewhere(
     if model == host.model_name() || serves(&config.settings).is_some() {
         return None;
     }
-    connections
-        .others(&config.settings, &config.paths)
+    let mut others = connections.others(&config.settings, &config.paths);
+    if let (Some(provider), id) = split_model(model) {
+        let named = crate::other_provider::key(provider);
+        if named == current {
+            return None;
+        }
+        if let Some(at) = others
+            .iter()
+            .position(|other| provider_key(&other.provider) == named)
+        {
+            let target = others.swap_remove(at);
+            let entry = connections
+                .models(&named)
+                .iter()
+                .find(|listed| listed.id == id)
+                .cloned();
+            return Some(Ok((target, id.to_owned(), entry)));
+        }
+        if is_account(&named) || rune_net::providers::lookup(&named).is_some() {
+            return Some(Err(format!(
+                "{named} is not connected; /connect {named} does that"
+            )));
+        }
+    }
+    let mut found: Vec<There> = others
         .into_iter()
-        .find_map(|target| {
-            let entry = serves(&target)?;
-            Some((target, entry))
+        .filter(|target| {
+            let name = provider_key(&target.provider);
+            account_of(&name) != account_of(&current)
         })
+        .filter_map(|target| {
+            let entry = serves(&target)?;
+            Some((target, model.to_owned(), Some(entry)))
+        })
+        .collect();
+    // Of several accounts at the provider it is, the one used last.
+    let whose = |there: &There| account_of(there.0.provider.as_str()).to_owned();
+    if let Some(first) = found.first().map(whose) {
+        found.retain(|there| whose(there) == first);
+        let used = connections.used();
+        found.sort_by_key(|(target, ..)| {
+            let name = provider_key(&target.provider);
+            used.iter()
+                .position(|used| used.provider == name)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    found.into_iter().next().map(Ok)
+}
+
+/// A model without the provider in use, when it is written with that.
+pub(super) fn without_provider<'a>(config: &Standing, model: &'a str) -> &'a str {
+    match split_model(model) {
+        (Some(provider), id)
+            if crate::other_provider::key(provider) == provider_key(&config.settings.provider) =>
+        {
+            id
+        }
+        _ => model,
+    }
 }
 
 /// Whether a model named without the list belongs to another provider.
@@ -867,16 +931,27 @@ pub(super) fn is_elsewhere(host: &SessionHost, config: &Standing, model: &str) -
 }
 
 /// Moves to the connected provider that serves a model named without the list.
-pub(super) fn named_elsewhere(host: &SessionHost, config: &Standing, model: &str) -> Option<After> {
-    let (target, mut entry) = elsewhere(host, config, model)?;
-    provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(&mut entry));
+pub(super) fn named_elsewhere(
+    host: &SessionHost,
+    config: &Standing,
+    model: &str,
+    keep: bool,
+) -> Option<After> {
+    let (target, model, mut entry) = match elsewhere(host, config, model)? {
+        Ok(there) => there,
+        Err(why) => return Some(After::Stay(vec![why])),
+    };
+    if let Some(entry) = &mut entry {
+        provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
+    }
     Some(go_elsewhere(
         host,
         config,
         &target,
-        model,
-        Some(&entry),
+        &model,
+        entry.as_ref(),
         None,
+        keep,
     ))
 }
 

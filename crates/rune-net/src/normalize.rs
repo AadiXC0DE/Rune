@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use crate::compat::Images;
 use crate::message::{ContentPart, Message, Role};
 use crate::provider::RequestPlan;
+use rune_core::config::account_of;
 
 /// Text sent in place of an image to a model that does not accept images.
 pub const IMAGE_OMITTED: &str = "[image omitted: this model does not accept images]";
@@ -68,9 +69,10 @@ fn dialect_of(replay: Option<&str>) -> &'static str {
 /// Whether `origin`, a `dialect:model`, can have written reasoning of this shape.
 #[must_use]
 pub fn may_be_of(replay: Option<&str>, origin: &str) -> bool {
-    match origin.split_once(':') {
-        Some((crate::chatgpt::NAME, _)) => dialect_of(replay) == "responses",
-        Some((source, _)) => dialect_of(replay) == source,
+    let source = origin.split_once(':').map(|(source, _)| account_of(source));
+    match source {
+        Some(crate::chatgpt::NAME) => dialect_of(replay) == "responses",
+        Some(source) => dialect_of(replay) == source,
         None => false,
     }
 }
@@ -94,7 +96,10 @@ fn is_foreign(message: &Message, plan: &RequestPlan, anthropic: bool) -> bool {
     }
     // Thinking is kept across Claude models; the endpoint drops what the new
     // model cannot read.
-    let claude = |o: &str| o.starts_with("anthropic:");
+    let claude = |o: &str| {
+        o.split_once(':')
+            .is_some_and(|(o, _)| account_of(o) == ANTHROPIC)
+    };
     !(anthropic && claude(origin) && claude(&plan.origin))
 }
 

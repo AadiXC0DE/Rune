@@ -139,7 +139,11 @@ impl SessionHost {
         if model.trim().is_empty() {
             return setup::NO_MODEL.to_owned();
         }
-        model
+        // Whose it is matters where there is more than one account.
+        match lock_value(&self.endpoint).account.as_str() {
+            "" => model,
+            account => format!("{model} {account}"),
+        }
     }
 
     /// The requested effort and the level sent for the current model, after

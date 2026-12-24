@@ -117,6 +117,7 @@ pub fn ready(
     if !moved {
         notices.append(&mut tools.notices);
         notices.extend(unapproved_project_rules(&settings));
+        notices.append(&mut settings.notices);
     }
     match start {
         Start::Moved { hooks, client } => {
