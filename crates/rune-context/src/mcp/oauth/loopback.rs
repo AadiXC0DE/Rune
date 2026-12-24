@@ -631,22 +631,7 @@ pub fn challenge(verifier: &str) -> String {
     base64url(&Sha256::digest(verifier.as_bytes()).into())
 }
 fn base64url(bytes: &[u8; 32]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(43);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk[1]; // A 32-byte input has only 3-byte or 2-byte chunks.
-        let c = chunk.get(2).copied().unwrap_or(0);
-        out.push(char::from(ALPHABET[usize::from(a >> 2)]));
-        out.push(char::from(ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))]));
-        out.push(char::from(
-            ALPHABET[usize::from(((b & 15) << 2) | (c >> 6))],
-        ));
-        if chunk.len() == 3 {
-            out.push(char::from(ALPHABET[usize::from(c & 63)]));
-        }
-    }
-    out
+    super::super::stateless::base64(bytes, *b"-_", false)
 }
 /// Encodes one value for a query or a form.
 pub fn encode(value: &str) -> String {

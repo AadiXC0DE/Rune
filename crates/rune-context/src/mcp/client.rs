@@ -26,6 +26,13 @@
 //! asked about this one. A call answered with a job borrows it for each look at
 //! the job, and other calls to the same server run in between.
 //!
+//! Two kinds of servers are spoken to. The older ones begin with a handshake. The
+//! others know none: each request says all there is to know. A handshake is what
+//! a server is offered first, because the older kind may leave anything else
+//! unanswered, and a start would wait for that in vain. One that refuses it is
+//! asked whether it is of the other kind, which is remembered between sessions,
+//! so that later starts begin with the listing itself.
+//!
 //! Two rules keep a broken server from taking the session down with it. Every
 //! operation is bounded, so a hung server cannot hold a turn open: a report of
 //! progress starts the wait anew, and only up to a limit for the whole call. And a
@@ -49,9 +56,12 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::mcp::cache;
 use crate::mcp::config::{ServerConfig, Transport};
+#[cfg(not(target_family = "wasm"))]
+use crate::mcp::http_transport::HangUp;
 use crate::mcp::progress::{self, Reporter};
-use crate::mcp::protocol::{self, Incoming, MAX_FRAME_BYTES};
+use crate::mcp::protocol::{self, Incoming, MAX_FRAME_BYTES, RpcError, STATELESS_VERSION};
 use crate::mcp::schema::{ProjectedTool, Projection, project_page};
+use crate::mcp::stateless::{self, Sign};
 
 /// Method names, kept here so a typo is a compile error rather than a
 /// server-side `method not found`.
@@ -64,6 +74,9 @@ const TOOLS_CALL: &str = "tools/call";
 const TASKS_GET: &str = "tasks/get";
 const TASKS_RESULT: &str = "tasks/result";
 const TASKS_CANCEL: &str = "tasks/cancel";
+
+/// Answers what a job asks, where there is no handshake.
+const TASKS_UPDATE: &str = "tasks/update";
 
 /// The only revision with jobs in it. The next one took them out again, for an
 /// extension that this revision does not know.
@@ -111,6 +124,13 @@ const JOB_GRACE: Duration = Duration::from_secs(1);
 /// Longest until the first look at a job: many are done at once, and the
 /// interval a server asks for is meant for those that are not.
 const FIRST_LOOK: Duration = Duration::from_secs(1);
+
+/// Longest a server that refused a handshake is waited for when it is asked
+/// whether it needs none. It has just answered, so it is up.
+const DISCOVERY: Duration = Duration::from_secs(5);
+
+/// Most often a server may ask for something before it runs one call.
+const MOST_QUESTIONS: usize = 8;
 
 /// How much longer a connection lasts than the wait for it, so that the wait
 /// ends first and says why.
@@ -206,6 +226,9 @@ struct Job {
     local: bool,
     /// The session of the server that started it.
     session: u64,
+    /// Whether its server takes no handshake, whose jobs say by themselves how
+    /// they ended.
+    stateless: bool,
     patience: Patience,
     limit: Option<Instant>,
 }
@@ -431,6 +454,8 @@ struct ServerEntry {
     jobs: Vec<String>,
     /// Whether it takes a request to end a job.
     ends_jobs: bool,
+    /// Whether it proved to take no handshake.
+    stateless: bool,
     warnings: Vec<String>,
     protocol_version: Option<String>,
     credential_expires_at_ms: Option<u64>,
@@ -877,17 +902,26 @@ impl Client {
             let params = json!({ "name": tool, "arguments": arguments });
             let answer = self.call_entry(entry, &params, cancelled, &mut heard)?;
             let patience = entry.patience(&self.limits);
-            let job = progress::job(&answer)
-                .filter(|_| entry.protocol_version.as_deref() == Some(JOBS_VERSION))
-                .map(|job| Job {
+            let version = entry.protocol_version.as_deref();
+            let stateless = version == Some(STATELESS_VERSION);
+            let job = if stateless {
+                (progress::field(&answer, "resultType") == "task").then_some(&answer)
+            } else {
+                progress::job(&answer).filter(|_| version == Some(JOBS_VERSION))
+            };
+            let job = job.map(|state| {
+                let job = Job {
                     server: server.clone(),
                     tool: tool.clone(),
-                    id: progress::field(job, "taskId").to_owned(),
+                    id: progress::field(state, "taskId").to_owned(),
                     local: matches!(entry.config.transport, Transport::Stdio { .. }),
                     session: entry.sessions,
+                    stateless,
                     patience,
                     limit: Instant::now().checked_add(patience.limit),
-                });
+                };
+                (job, state.clone())
+            });
             Ok(Some((server, tool, answer, job)))
         })?;
         let Some((server, tool, mut answer, job)) = found.flatten() else {
@@ -896,8 +930,7 @@ impl Client {
                     .with_hint("list the tools again; a server may have restarted"),
             );
         };
-        if let Some(job) = job {
-            let state = answer.get("task").cloned().unwrap_or_default();
+        if let Some((job, state)) = job {
             answer = self.follow(&job, state, cancelled, &mut heard)?;
         }
         let limit = self.limits.get_usize(LimitName::MaxToolResultBytes);
@@ -961,6 +994,9 @@ impl Client {
         let mut said = String::new();
         let mut look = FIRST_LOOK;
         let mut failed = false;
+        // Whether `state` is the answer to a look, and the questions answered.
+        let mut looked = false;
+        let mut answered: Vec<String> = Vec::new();
         // When the server last answered.
         let mut alive = Instant::now();
         let ended = 'job: loop {
@@ -981,7 +1017,24 @@ impl Client {
             // server gets to ask for it.
             let waits = status == "input_required";
             let done = waits || matches!(status, "completed" | "failed");
-            if !done || failed {
+            // Without a handshake a look says it all: how the job ended, or what
+            // it asks. The answer to the call itself may leave that out.
+            if job.stateless {
+                if let Some(ending) = progress::ending(&state) {
+                    return ending;
+                }
+                if looked && done && !waits {
+                    return Err(job.lost("it says that the job has ended, but not how"));
+                }
+                match self.answer_job(job, &state, &mut answered, cancelled, heard) {
+                    Ok(()) => {}
+                    // It is still asked at the next look.
+                    Err(error) if !job.local && is_passing(&error) => {}
+                    Err(error) if is_passing(&error) => return Err(job.lost(error.message())),
+                    Err(error) => break error,
+                }
+            }
+            if !done || looked && job.stateless || failed {
                 let pause = progress::interval(&state).min(look);
                 let from = Instant::now();
                 while from.elapsed() < pause && !job.deadline_passed() {
@@ -1001,9 +1054,10 @@ impl Client {
                     break too_long(&what, job.patience.limit);
                 }
             }
+            let done = done && !job.stateless;
             let method = if done { TASKS_RESULT } else { TASKS_GET };
             failed = false;
-            match self.ask_about(job, method, job.patience, cancelled, heard) {
+            match self.ask_about(job, method, None, job.patience, cancelled, heard) {
                 Ok(mut answer) if done => {
                     // Its server may leave out what the status says.
                     if status == "failed"
@@ -1015,6 +1069,7 @@ impl Client {
                 }
                 Ok(answer) => {
                     state = answer;
+                    looked = true;
                     alive = Instant::now();
                 }
                 Err(error) if error.code() == ErrorCode::Cancelled => break error,
@@ -1027,7 +1082,7 @@ impl Client {
                 {
                     failed = true;
                 }
-                Err(_) if waits => {
+                Err(_) if waits && done => {
                     break RuneError::new(
                         ErrorCode::Unsupported,
                         format!(
@@ -1045,11 +1100,47 @@ impl Client {
         Err(ended)
     }
 
-    /// Sends one request about a job to the server that runs it.
+    /// Answers what a job asks, each question once.
+    fn answer_job(
+        &self,
+        job: &Job,
+        state: &Value,
+        answered: &mut Vec<String>,
+        cancelled: &dyn Fn() -> bool,
+        heard: &mut Reporter<'_>,
+    ) -> Result<()> {
+        let asked: serde_json::Map<String, Value> = state
+            .get("inputRequests")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !answered.contains(key))
+            .map(|(key, question)| (key.clone(), question.clone()))
+            .collect();
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> = asked.keys().cloned().collect();
+        let asked = Value::Object(asked);
+        self.ask_about(
+            job,
+            TASKS_UPDATE,
+            Some(&asked),
+            job.patience,
+            cancelled,
+            heard,
+        )?;
+        answered.extend(keys);
+        Ok(())
+    }
+
+    /// Sends one request about a job to the server that runs it, with the answers
+    /// to the `questions` of the job.
     fn ask_about(
         &self,
         job: &Job,
         method: &str,
+        questions: Option<&Value>,
         patience: Patience,
         cancelled: &dyn Fn() -> bool,
         heard: &mut Reporter<'_>,
@@ -1069,10 +1160,16 @@ impl Client {
             // healthy one needs to answer.
             let asked = Instant::now();
             let cancelled = || asked.elapsed() > JOB_GRACE && cancelled();
-            let params = json!({ "taskId": job.id });
+            let mut params = json!({ "taskId": job.id });
             let Some(session) = entry.session.as_mut() else {
                 return Err(unavailable(&job.server));
             };
+            if let (Some(questions), Some(params)) = (questions, params.as_object_mut()) {
+                params.insert(
+                    "inputResponses".to_owned(),
+                    session.answers(questions, &job.tool)?,
+                );
+            }
             session.exchange(method, &params, patience, &cancelled, heard)
         })?
         .ok_or_else(|| unavailable(&job.server))
@@ -1095,6 +1192,7 @@ impl Client {
             let _ = self.ask_about(
                 job,
                 TASKS_CANCEL,
+                None,
                 Patience::fixed(JOB_GRACE),
                 &late,
                 &mut Reporter::new(&quiet),
@@ -1339,6 +1437,7 @@ impl ServerEntry {
             tools: Arc::default(),
             jobs: Vec::new(),
             ends_jobs: false,
+            stateless: false,
             warnings: Vec::new(),
             protocol_version: None,
             credential_expires_at_ms: None,
@@ -1521,21 +1620,12 @@ impl ServerEntry {
         limits: &BudgetSet,
         variables: &Arc<dyn Variables>,
     ) -> Result<()> {
-        let mut session = Session::open(&self.config, variables, self.authorizer.clone())?;
-        session.stop_on(self.stop.as_ref());
-        let startup = self.config.startup_timeout();
-        let (version, result) = initialize(&mut session, startup)?;
-        self.protocol_version = Some(version);
-        self.credential_expires_at_ms = result
-            .pointer("/_meta/expires_at_ms")
-            .and_then(Value::as_u64);
-        session.notify(INITIALIZED, None, startup)?;
-        let page = list_tools(
-            &mut session,
-            limits,
-            &self.config.name,
-            self.config.operation_timeout(),
-        )?;
+        let (mut session, mut page, result) = match self.open_remembered(limits, variables)? {
+            Some((session, page)) => (session, page, Value::Null),
+            None => self.open_unknown(limits, variables)?,
+        };
+        let stateless = session.is_stateless();
+        session.mirror(&mut page);
         let mut tools = page.tools;
         let mut warnings = page.warnings;
         // A cache that cannot be written costs the next session its head
@@ -1567,7 +1657,7 @@ impl ServerEntry {
         if !jobs || !can("/requests/tools/call") {
             self.jobs.clear();
         }
-        self.ends_jobs = can("/cancel");
+        self.ends_jobs = stateless || can("/cancel");
         self.sessions = self.sessions.saturating_add(1);
         self.cached = false;
         self.warnings = warnings;
@@ -1575,6 +1665,89 @@ impl ServerEntry {
         self.last_error = None;
         self.last_code = None;
         Ok(())
+    }
+
+    /// Opens a session on which nothing was said yet.
+    fn open_session(&self, variables: &Arc<dyn Variables>) -> Result<Session> {
+        let mut session = Session::open(&self.config, variables, self.authorizer.clone())?;
+        session.stop_on(self.stop.as_ref());
+        Ok(session)
+    }
+
+    /// Opens a session with a server nothing is known of, and lists its tools.
+    /// Returns them with the server's answer to the handshake.
+    fn open_unknown(
+        &mut self,
+        limits: &BudgetSet,
+        variables: &Arc<dyn Variables>,
+    ) -> Result<(Session, Projection, Value)> {
+        let mut session = self.open_session(variables)?;
+        let startup = self.config.startup_timeout();
+        let (version, result) = agree(&mut session, startup)?;
+        self.protocol_version = Some(version);
+        self.credential_expires_at_ms = result
+            .pointer("/_meta/expires_at_ms")
+            .and_then(Value::as_u64);
+        if !session.is_stateless() {
+            session.notify(INITIALIZED, None, startup)?;
+        }
+        let (page, typed) = list_tools(
+            &mut session,
+            limits,
+            &self.config.name,
+            self.config.operation_timeout(),
+        )?;
+        // One that leaves out what tells its answers from those of the older kind
+        // is asked anew each time.
+        if session.is_stateless() && typed {
+            self.remember_stateless(true);
+        }
+        Ok((session, page, result))
+    }
+
+    /// Opens a session with a server remembered as one that takes no handshake,
+    /// by asking for its tools at once. `None` when it is not remembered, or
+    /// turns out to be of the other kind, which is then forgotten.
+    fn open_remembered(
+        &mut self,
+        limits: &BudgetSet,
+        variables: &Arc<dyn Variables>,
+    ) -> Result<Option<(Session, Projection)>> {
+        let kept = |directory: &Utf8PathBuf| cache::is_stateless(directory, &self.config);
+        if !self.stateless && !self.cache.as_ref().is_some_and(kept) {
+            return Ok(None);
+        }
+        let mut session = self.open_session(variables)?;
+        session.set_stateless(true);
+        // The first answer of a local server takes its start as well.
+        let timeout = (self.config.operation_timeout()).max(self.config.startup_timeout());
+        match list_tools(&mut session, limits, &self.config.name, timeout) {
+            Ok((page, true)) => {
+                self.stateless = true;
+                self.protocol_version = Some(STATELESS_VERSION.to_owned());
+                return Ok(Some((session, page)));
+            }
+            Ok(_) => {}
+            // Silence can mean both. This start is over, and the next one asks.
+            Err(error) if error.code() == ErrorCode::Timeout => {
+                self.remember_stateless(false);
+                return Err(error);
+            }
+            Err(error) if !session.doubts(&error) => return Err(error),
+            Err(_) => {}
+        }
+        self.remember_stateless(false);
+        session.shutdown();
+        Ok(None)
+    }
+
+    /// Remembers whether the server takes no handshake. What cannot be written
+    /// costs the next session a question.
+    fn remember_stateless(&mut self, is: bool) {
+        self.stateless = is;
+        if let Some(directory) = &self.cache {
+            let _ = cache::remember_stateless(directory, &self.config, is);
+        }
     }
 
     /// Runs a tool and returns what the server answered: the result, or a job.
@@ -1585,7 +1758,8 @@ impl ServerEntry {
         cancelled: &dyn Fn() -> bool,
         heard: &mut Reporter<'_>,
     ) -> Result<Value> {
-        let patience = self.patience(limits);
+        let mut patience = self.patience(limits);
+        let deadline = Instant::now().checked_add(patience.limit);
         let mut params = params.clone();
         self.unsent = false;
         let Some(session) = self.session.as_mut() else {
@@ -1594,21 +1768,71 @@ impl ServerEntry {
                 format!("server `{}` is not connected", self.config.name),
             ));
         };
-        // An id is used once in a session, so it can name the reports too.
-        heard.token = session.next_id();
-        if let Some(params) = params.as_object_mut() {
-            let tool = params.get("name").and_then(Value::as_str);
-            if tool.is_some_and(|tool| self.jobs.iter().any(|job| job == tool)) {
-                // The job is kept for as long as it is followed.
-                let kept = u64::try_from(patience.limit.min(LONGEST).as_millis());
-                params.insert(
-                    "task".to_owned(),
-                    json!({ "ttl": kept.unwrap_or_default() }),
-                );
-            }
-            params.insert("_meta".to_owned(), json!({ "progressToken": heard.token }));
+        let tool = progress::field(&params, "name").to_owned();
+        if self.jobs.contains(&tool)
+            && let Some(params) = params.as_object_mut()
+        {
+            // The job is kept for as long as it is followed.
+            let kept = u64::try_from(patience.limit.min(LONGEST).as_millis());
+            params.insert(
+                "task".to_owned(),
+                json!({ "ttl": kept.unwrap_or_default() }),
+            );
         }
-        let result = session.exchange(TOOLS_CALL, &params, patience, cancelled, heard);
+        let mut questions = 0_usize;
+        let result = loop {
+            // An id is used once in a session, so it can name the reports too.
+            heard.token = session.next_id();
+            if let Some(params) = params.as_object_mut() {
+                params.insert("_meta".to_owned(), json!({ "progressToken": heard.token }));
+            }
+            let answer = session.exchange(TOOLS_CALL, &params, patience, cancelled, heard);
+            let asked = match &answer {
+                Ok(answer) if session.is_stateless() => answer,
+                _ => break answer,
+            };
+            match progress::field(asked, "resultType") {
+                "" | "complete" => break answer,
+                "task" if !progress::field(asked, "taskId").is_empty() => break answer,
+                "input_required" if questions < MOST_QUESTIONS => {}
+                kind => {
+                    break Err(RuneError::new(
+                        ErrorCode::ProtocolViolation,
+                        format!(
+                            "server `{}` answered `{tool}` with `{}`, which is no result",
+                            self.config.name,
+                            progress::clean(kind)
+                        ),
+                    ));
+                }
+            }
+            // The server runs the call once it is sent again with the answers.
+            questions = questions.saturating_add(1);
+            let answers = asked
+                .get("inputRequests")
+                .map(|asked| session.answers(asked, &tool))
+                .transpose()?;
+            if answers.is_none() {
+                // It asks for nothing but to come back later.
+                let from = Instant::now();
+                while from.elapsed() < FIRST_LOOK {
+                    check_cancelled(Some(cancelled))?;
+                    std::thread::sleep(CANCELLATION_POLL);
+                }
+            }
+            if let Some(params) = params.as_object_mut() {
+                for (name, value) in [
+                    ("inputResponses", answers),
+                    ("requestState", asked.get("requestState").cloned()),
+                ] {
+                    params.remove(name);
+                    if let Some(value) = value {
+                        params.insert(name.to_owned(), value);
+                    }
+                }
+            }
+            patience.limit = remaining(deadline);
+        };
         if let Err(error) = &result {
             self.unsent = session.unsent();
             if self.unsent
@@ -1650,7 +1874,8 @@ impl ServerEntry {
     }
 }
 
-/// Initializes a session, walking down the revision ladder.
+/// Agrees with a server on a revision: in a handshake, walking down the ladder,
+/// or on the one that has none. Returns it with the answer to the handshake.
 ///
 /// The newest revision is requested first. A server that does not recognize it
 /// has two ways to say so: it names the revision it will speak, which is
@@ -1658,7 +1883,12 @@ impl ServerEntry {
 /// is retried with the next revision down. The walk is bounded by the ladder, so
 /// a server that refuses every revision ends in the refusal it gave last rather
 /// than in a retry loop.
-fn initialize(session: &mut Session, startup: Duration) -> Result<(String, Value)> {
+///
+/// A server that takes no handshake says so in its refusal, or is asked: at once
+/// when the refusal hints at it, and otherwise only where nothing else is left to
+/// try, so a server that knows nothing of it is not bothered.
+fn agree(session: &mut Session, startup: Duration) -> Result<(String, Value)> {
+    let without = || (STATELESS_VERSION.to_owned(), Value::Null);
     let mut refusal: Option<RuneError> = None;
     for version in protocol::SUPPORTED_VERSIONS {
         let params = json!({
@@ -1666,22 +1896,76 @@ fn initialize(session: &mut Session, startup: Duration) -> Result<(String, Value
             "capabilities": { "roots": {} },
             "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") },
         });
-        match session.request(INITIALIZE, Some(&params), startup) {
+        let error = match session.request(INITIALIZE, Some(&params), startup) {
             Ok(result) => match negotiate(&result) {
                 Ok(selected) => return Ok((selected, result)),
                 // The server named a revision this client does not speak, so the
                 // next one down is requested instead.
-                Err(error) => refusal = Some(error),
-            },
-            Err(error) => {
-                if !refuses_revision(&error) {
-                    return Err(error);
+                Err(error) => {
+                    refusal = Some(error);
+                    continue;
                 }
-                refusal = Some(error);
+            },
+            Err(error) => error,
+        };
+        let sign = session.refusal().map_or(Sign::None, stateless::sign);
+        if sign == Sign::Certain {
+            session.set_stateless(true);
+            return Ok(without());
+        }
+        let last = !refuses_revision(&error);
+        if last && !session.refused(&error) {
+            return Err(error);
+        }
+        if last || sign == Sign::Likely {
+            let Some(error) = discover(session, startup, error)? else {
+                return Ok(without());
+            };
+            if last {
+                return Err(error);
             }
+            refusal = Some(error);
+        } else {
+            refusal = Some(error);
         }
     }
-    Err(refusal.unwrap_or_else(unsupported_revisions))
+    let refusal = refusal.unwrap_or_else(unsupported_revisions);
+    match discover(session, startup, refusal)? {
+        None => Ok(without()),
+        Some(refusal) => Err(refusal),
+    }
+}
+
+/// Asks a server that refused a handshake whether it takes none. Returns `None`
+/// when that is so, and else the refusal, to go on with. It is the error when
+/// there is no going on.
+fn discover(
+    session: &mut Session,
+    startup: Duration,
+    refusal: RuneError,
+) -> Result<Option<RuneError>> {
+    session.set_stateless(true);
+    if !session.is_stateless() {
+        return Ok(Some(refusal));
+    }
+    let answer = session.request(stateless::DISCOVER, None, startup.min(DISCOVERY));
+    if answer.as_ref().is_ok_and(stateless::is_spoken) {
+        return Ok(None);
+    }
+    session.set_stateless(false);
+    match answer {
+        Err(error)
+            if matches!(
+                error.code(),
+                ErrorCode::AuthenticationRequired | ErrorCode::Cancelled
+            ) =>
+        {
+            Err(error)
+        }
+        // A process that did not answer is gone.
+        Err(_) if session.is_local() && session.refusal().is_none() => Err(refusal),
+        _ => Ok(Some(refusal)),
+    }
 }
 
 /// The error used when no revision on the ladder was accepted.
@@ -1691,7 +1975,7 @@ fn unsupported_revisions() -> RuneError {
         "the server accepted no revision this client speaks",
     )
     .with_hint(format!(
-        "supported revisions are {}",
+        "supported revisions are {STATELESS_VERSION}, {}",
         protocol::SUPPORTED_VERSIONS.join(", ")
     ))
 }
@@ -1704,7 +1988,7 @@ fn unsupported_revisions() -> RuneError {
 fn refuses_revision(error: &RuneError) -> bool {
     matches!(
         error.code(),
-        ErrorCode::InvalidField | ErrorCode::Unsupported
+        ErrorCode::InvalidField | ErrorCode::Unsupported | ErrorCode::UnsupportedVersion
     )
 }
 
@@ -1727,13 +2011,14 @@ fn negotiate(result: &Value) -> Result<String> {
     Ok(version.to_owned())
 }
 
-/// Lists every tool, following `nextCursor` within the search budget.
+/// Lists every tool, following `nextCursor` within the search budget. Says too
+/// whether the answers name their type, which only servers without a handshake do.
 fn list_tools(
     session: &mut Session,
     limits: &BudgetSet,
     server: &str,
     timeout: Duration,
-) -> Result<Projection> {
+) -> Result<(Projection, bool)> {
     let cap = limits.get_usize(LimitName::McpSearchResultBytes);
     let mut page = Projection::default();
     let mut cursor: Option<String> = None;
@@ -1756,6 +2041,7 @@ fn list_tools(
                 LimitName::McpSearchResultBytes.as_str()
             )));
         }
+        let typed = result.get("resultType").is_some();
         let next = project_page(server, &result)?;
         page.tools.extend(next.tools);
         page.jobs.extend(next.jobs);
@@ -1764,9 +2050,10 @@ fn list_tools(
         let Some(next) = result
             .get("nextCursor")
             .and_then(Value::as_str)
-            .filter(|cursor| !cursor.is_empty())
+            // Where there is no handshake, an empty one leads on like any other.
+            .filter(|cursor| !cursor.is_empty() || session.is_stateless())
         else {
-            return Ok(page);
+            return Ok((page, typed));
         };
         if seen.iter().any(|previous| previous == next) {
             return Err(RuneError::new(
@@ -1929,6 +2216,116 @@ impl Session {
         }
     }
 
+    /// Whether the server runs on this machine, as a process of ours.
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Stdio(_))
+    }
+
+    /// Whether the server is spoken to without a handshake.
+    fn is_stateless(&self) -> bool {
+        match self {
+            Self::Stdio(session) => session.stateless,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Http(session) => session.stateless,
+            // This transport was given up before there was such a revision.
+            #[cfg(not(target_family = "wasm"))]
+            Self::Sse(_) => false,
+        }
+    }
+
+    /// Speaks to the server without a handshake from here on, or no longer.
+    fn set_stateless(&mut self, is: bool) {
+        match self {
+            Self::Stdio(session) => session.stateless = is,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Http(session) => session.set_stateless(is),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Sse(_) => {}
+        }
+    }
+
+    /// What the server refused the last request with, when it said so itself.
+    fn refusal(&self) -> Option<&RpcError> {
+        match self {
+            Self::Stdio(session) => session.refusal.as_ref(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Http(session) => session.refusal.as_ref(),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Sse(_) => None,
+        }
+    }
+
+    /// Whether `error` is the server refusing what it was sent, rather than one
+    /// that is out of reach, wants a login or does not answer.
+    fn refused(&self, error: &RuneError) -> bool {
+        error.code() != ErrorCode::AuthenticationRequired
+            && (self.refusal().is_some() || answered_status(error, &["400"]))
+    }
+
+    /// Whether a server that was asked for its tools without a handshake failed
+    /// in a way that says it wants one.
+    fn doubts(&self, error: &RuneError) -> bool {
+        if let Some(refusal) = self.refusal() {
+            return !matches!(
+                refusal.code,
+                stateless::HEADER_MISMATCH | stateless::MISSING_CAPABILITY
+            );
+        }
+        match error.code() {
+            ErrorCode::TransportFailure | ErrorCode::IncompleteStream => self.is_local(),
+            ErrorCode::InvalidField | ErrorCode::ProtocolViolation => true,
+            _ => answered_status(error, &["400", "404", "405"]),
+        }
+    }
+
+    /// Answers what a server asks before it goes on with `tool`. One of this
+    /// machine may ask which folder it works in, and there is nothing else to be
+    /// had.
+    fn answers(&self, asked: &Value, tool: &str) -> Result<Value> {
+        let answer = |method: &str| match self {
+            Self::Stdio(session) if method == "roots/list" => {
+                protocol::answer(method, session.directory.as_deref()).ok()
+            }
+            _ => None,
+        };
+        stateless::answers(asked, answer)
+            .map(Value::Object)
+            .map_err(|method| {
+                RuneError::new(
+                    ErrorCode::Unsupported,
+                    format!("`{tool}` asks for `{method}`, which Rune cannot give"),
+                )
+            })
+    }
+
+    /// Notes which arguments go into headers too, and takes out the tools whose
+    /// wishes for that are not valid.
+    #[cfg_attr(target_family = "wasm", allow(unused_variables, clippy::unused_self))]
+    fn mirror(&mut self, page: &mut Projection) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Self::Http(session) = self
+            && session.stateless
+        {
+            let mut mirrored = BTreeMap::new();
+            let Projection {
+                tools, warnings, ..
+            } = page;
+            tools.retain(|tool| match stateless::mirrored(&tool.input_schema) {
+                Ok(marks) => {
+                    if !marks.is_empty() {
+                        mirrored.insert(tool.server_tool.clone(), marks);
+                    }
+                    true
+                }
+                Err(why) => {
+                    warnings.push(format!("`{}` was skipped: {why}", tool.name));
+                    false
+                }
+            });
+            session.mirrored = Arc::new(mirrored);
+        }
+    }
+
     /// Sends a request and returns its result.
     fn request(
         &mut self,
@@ -1936,6 +2333,13 @@ impl Session {
         params: Option<&Value>,
         timeout: Duration,
     ) -> Result<Value> {
+        let stamped;
+        let params = if self.is_stateless() {
+            stamped = stateless::stamp(params, self.is_local());
+            Some(&stamped)
+        } else {
+            params
+        };
         match self {
             Self::Stdio(session) => session.request(method, params, timeout),
             #[cfg(not(target_family = "wasm"))]
@@ -1966,6 +2370,13 @@ impl Session {
         cancelled: &dyn Fn() -> bool,
         heard: &mut Reporter<'_>,
     ) -> Result<Value> {
+        let stamped;
+        let params = if self.is_stateless() {
+            stamped = stateless::stamp(Some(params), self.is_local());
+            &stamped
+        } else {
+            params
+        };
         match self {
             Self::Stdio(session) => {
                 session.exchange(method, Some(params), patience, Some(cancelled), heard)
@@ -1981,7 +2392,8 @@ impl Session {
     /// that is not waited for once `cancelled` or out of time. It ends with its
     /// answer or once its connection has been silent for long, and its
     /// connection with it. The server is told, as the protocol asks, because a
-    /// closed connection means nothing to it.
+    /// closed connection means nothing to it. To one that takes no handshake it
+    /// does, and there the connection is closed instead.
     #[cfg(not(target_family = "wasm"))]
     fn request_apart(
         &mut self,
@@ -2081,6 +2493,11 @@ impl Session {
     fn give_up_request(&mut self, method: &str, reason: &str) {
         let next = match self {
             Self::Stdio(_) => return,
+            Self::Http(session) if session.stateless => {
+                session.next_id = session.next_id.saturating_add(1);
+                session.hang_up();
+                return;
+            }
             Self::Http(session) => &mut session.next_id,
             Self::Sse(session) => &mut session.next_id,
         };
@@ -2186,6 +2603,10 @@ struct StdioSession {
     next_id: u64,
     /// Whether the last request failed before it was written.
     unsent: bool,
+    /// Whether the server is spoken to without a handshake.
+    stateless: bool,
+    /// What it refused the last request with.
+    refusal: Option<RpcError>,
     /// The end of what the server wrote to its diagnostics stream.
     stderr_tail: StderrTail,
     /// Lines on its output that were not messages.
@@ -2303,6 +2724,8 @@ impl StdioSession {
             tree,
             next_id: 1,
             unsent: false,
+            stateless: false,
+            refusal: None,
             stderr_tail,
             stray: StrayLines::default(),
             stop: None,
@@ -2377,6 +2800,7 @@ impl StdioSession {
     ) -> Result<Value> {
         check_cancelled(cancelled)?;
         self.unsent = false;
+        self.refusal = None;
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         let timeout = patience.silence;
@@ -2421,14 +2845,24 @@ impl StdioSession {
                         Err(_) if !protocol::is_message(&text) => self.stray.note(&text),
                         Err(error) => return Err(error),
                         Ok(Incoming::Response { id: got, outcome }) if got == id => {
-                            return outcome.map_err(response_error);
+                            return outcome.map_err(|refusal| {
+                                self.refusal = Some(refusal.clone());
+                                // Without a handshake the code of a rejected
+                                // credential has no meaning.
+                                if self.stateless {
+                                    refusal.to_rune()
+                                } else {
+                                    response_error(refusal)
+                                }
+                            });
                         }
                         // The server may ask something before it answers; the
-                        // reply goes out under the same deadline.
+                        // reply goes out under the same deadline. Without a
+                        // handshake it asks in its answer, and takes no reply.
                         Ok(Incoming::Request {
                             id: asked,
                             method: asked_for,
-                        }) => {
+                        }) if !self.stateless => {
                             let reply = protocol::reply(
                                 &asked,
                                 protocol::answer(&asked_for, self.directory.as_deref()),
@@ -2780,6 +3214,16 @@ struct HttpSession {
     /// The revision negotiated at initialization, sent with every later
     /// request as the transport requires.
     protocol_version: Option<String>,
+    /// Whether the server is spoken to without a handshake.
+    stateless: bool,
+    /// What it refused the last request with.
+    refusal: Option<RpcError>,
+    /// The arguments each tool wants repeated in headers.
+    mirrored: Arc<BTreeMap<String, Vec<stateless::Mirrored>>>,
+    /// Longest a connection may stay silent.
+    silence: Duration,
+    /// Closes the connections of this session.
+    hang_up: Arc<HangUp>,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2794,10 +3238,11 @@ impl HttpSession {
         bearer_token_env: Option<&str>,
         authorizer: Option<Arc<dyn Authorizer>>,
     ) -> Result<Self> {
+        let (silence, hang_up) = (silence(config), Arc::default());
         Ok(Self {
             server: config.name.clone(),
             url: url.to_owned(),
-            agent: session_agent(config),
+            agent: session_agent(silence, &hang_up),
             headers: pairs(headers),
             header_env: pairs(header_env),
             variables: Arc::clone(variables),
@@ -2807,7 +3252,36 @@ impl HttpSession {
             unsent: false,
             session_id: None,
             protocol_version: None,
+            stateless: false,
+            refusal: None,
+            mirrored: Arc::default(),
+            silence,
+            hang_up,
         })
+    }
+
+    /// Speaks to the server without a handshake from here on, or no longer.
+    fn set_stateless(&mut self, is: bool) {
+        self.stateless = is;
+        self.session_id = None;
+        self.protocol_version = is.then(|| STATELESS_VERSION.to_owned());
+        self.hang_up.watched.store(is, Ordering::SeqCst);
+    }
+
+    /// Closes the connection a request still waits on, and goes on with others.
+    fn hang_up(&mut self) {
+        self.hang_up.now.store(true, Ordering::SeqCst);
+        self.hang_up = Arc::default();
+        self.hang_up.watched.store(true, Ordering::SeqCst);
+        self.agent = session_agent(self.silence, &self.hang_up);
+    }
+
+    /// Notes what the server refused a request with, and returns it as an error.
+    fn note_refusal(&mut self, refusal: RpcError) -> RuneError {
+        self.unsent |= stateless::turned_away(&refusal);
+        let error = refusal.to_rune();
+        self.refusal = Some(refusal);
+        error
     }
 
     /// Sends a request and returns its result.
@@ -2839,8 +3313,14 @@ impl HttpSession {
             self.session_id = None;
             self.protocol_version = None;
         }
-        let response = self.post(&encode(Some(id), method, params), timeout, initializing)?;
-        let (result, rest) = read_reply(response, id, report)?;
+        let headers = match params.filter(|_| self.stateless) {
+            Some(params) => stateless::headers(method, params, &self.mirrored),
+            None => Vec::new(),
+        };
+        let body = encode(Some(id), method, params);
+        let response = self.post(&body, &headers, timeout, initializing)?;
+        let (outcome, rest) = read_reply(response, id, report)?;
+        let result = outcome.map_err(|refusal| self.note_refusal(refusal))?;
         if initializing {
             self.protocol_version = result
                 .get("protocolVersion")
@@ -2852,7 +3332,7 @@ impl HttpSession {
 
     /// Sends a notification and accepts any successful reply.
     fn notify(&mut self, method: &str, params: Option<&Value>, timeout: Duration) -> Result<()> {
-        let response = self.post(&encode(None, method, params), timeout, false)?;
+        let response = self.post(&encode(None, method, params), &[], timeout, false)?;
         read_body(response, MAX_FRAME_BYTES).map(|_| ())
     }
 
@@ -2882,10 +3362,12 @@ impl HttpSession {
     fn post(
         &mut self,
         body: &str,
+        headers: &[(String, String)],
         timeout: Duration,
         initializing: bool,
     ) -> Result<ureq::http::Response<ureq::Body>> {
         self.unsent = false;
+        self.refusal = None;
         let mut refreshed = false;
         let response = loop {
             let mut request = self
@@ -2901,6 +3383,9 @@ impl HttpSession {
             }
             if let Some(version) = &self.protocol_version {
                 request = request.header("mcp-protocol-version", version.as_str());
+            }
+            for (name, value) in headers {
+                request = request.header(name.as_str(), value.as_str());
             }
             request = self.authorize(request)?;
             let response = match request.send(body) {
@@ -2921,9 +3406,6 @@ impl HttpSession {
             }
         };
         let status = response.status().as_u16();
-        if initializing && matches!(status, 404 | 405) && self.offers_legacy_stream(timeout) {
-            return Err(legacy_sse(&self.server));
-        }
         if initializing
             && status < 300
             && let Some(session) = response
@@ -2935,9 +3417,24 @@ impl HttpSession {
             self.session_id = Some(session.to_owned());
         }
         if status >= 400 {
+            let refusal = matches!(status, 400 | 404 | 405)
+                .then(|| read_refusal(response))
+                .flatten();
+            let sign = refusal.as_ref().map_or(Sign::None, stateless::sign);
+            if initializing
+                && matches!(status, 404 | 405)
+                && sign == Sign::None
+                && self.offers_legacy_stream(timeout)
+            {
+                return Err(legacy_sse(&self.server));
+            }
             // A server answers 404 to a request on a session it no longer
             // holds; the request did not run, and a new session takes it.
             self.unsent = !initializing && status == 404;
+            let refused = refusal.map(|refusal| self.note_refusal(refusal));
+            if let Some(error) = refused.filter(|_| self.stateless) {
+                return Err(error);
+            }
             return Err(RuneError::new(
                 ErrorCode::RequestRejected,
                 format!("server `{}` answered {status}", self.server),
@@ -3012,7 +3509,7 @@ impl SseSession {
         Ok(Self {
             server: config.name.clone(),
             url: url.to_owned(),
-            agent: session_agent(config),
+            agent: session_agent(silence(config), &Arc::default()),
             next_id: 1,
         })
     }
@@ -3252,12 +3749,19 @@ pub(super) fn http_agent() -> ureq::Agent {
 /// The agent of one server's session. A call may last as long as its server
 /// reports progress; a connection that stays silent does not.
 #[cfg(not(target_family = "wasm"))]
-fn session_agent(config: &ServerConfig) -> ureq::Agent {
-    let silence = config.operation_timeout().max(config.startup_timeout());
+fn session_agent(silence: Duration, hang_up: &Arc<HangUp>) -> ureq::Agent {
     agent_with(super::http_transport::Connector {
-        silence: Some(silence.saturating_add(MARGIN)),
+        silence: Some(silence),
+        hang_up: Arc::clone(hang_up),
         ..Default::default()
     })
+}
+
+/// Longest a connection to a server may stay silent.
+#[cfg(not(target_family = "wasm"))]
+fn silence(config: &ServerConfig) -> Duration {
+    let silence = config.operation_timeout().max(config.startup_timeout());
+    silence.saturating_add(MARGIN)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -3404,6 +3908,21 @@ fn finish(rest: Option<Rest>) {
     }
 }
 
+/// Longest body of a refused request that is read for what it says.
+#[cfg(not(target_family = "wasm"))]
+const REFUSAL_BYTES: usize = 64 * 1024;
+
+/// What a server says in the body of a refused request, when that is a message
+/// of the protocol.
+#[cfg(not(target_family = "wasm"))]
+fn read_refusal(response: ureq::http::Response<ureq::Body>) -> Option<RpcError> {
+    let kind = response.headers().get("content-type")?;
+    if !kind.as_bytes().starts_with(b"application/json") {
+        return None;
+    }
+    protocol::refusal(&read_body(response, REFUSAL_BYTES).ok()?)
+}
+
 /// Reads the answer to request `id` from a reply: one document, or a stream on
 /// which reports can come before it.
 #[cfg(not(target_family = "wasm"))]
@@ -3411,22 +3930,21 @@ fn read_reply(
     response: ureq::http::Response<ureq::Body>,
     id: u64,
     report: &mut dyn FnMut(Value) -> Result<()>,
-) -> Result<(Value, Option<Rest>)> {
+) -> Result<(std::result::Result<Value, RpcError>, Option<Rest>)> {
     let streamed = response
         .headers()
         .get("content-type")
         .is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
     if !streamed {
         let body = read_body(response, MAX_FRAME_BYTES)?;
-        return Ok((protocol::response_from_body(&body, id)?, None));
+        return Ok((protocol::outcome_from_body(&body, id)?, None));
     }
     let mut stream = BufReader::new(response.into_body().into_reader());
     while let Some(line) = protocol::read_line(&mut stream, MAX_FRAME_BYTES)? {
         let line = String::from_utf8_lossy(&line);
         match protocol::data_line(&line).map(protocol::parse_incoming) {
             Some(Ok(Incoming::Response { id: got, outcome })) if got == id => {
-                let result = outcome.map_err(|error| error.to_rune())?;
-                return Ok((result, Some(stream)));
+                return Ok((outcome, Some(stream)));
             }
             Some(Ok(Incoming::Progress(params))) => report(params)?,
             _ => {}
@@ -3436,7 +3954,7 @@ fn read_reply(
 }
 
 /// Maps a server-reported failure onto the taxonomy.
-fn response_error(error: protocol::RpcError) -> RuneError {
+fn response_error(error: RpcError) -> RuneError {
     if error.code == UNAUTHORIZED_CODE {
         return RuneError::new(ErrorCode::AuthenticationRequired, error.message);
     }
@@ -3467,6 +3985,12 @@ fn never_connected(err: &ureq::Error) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether a remote server answered a request with one of these statuses.
+fn answered_status(error: &RuneError, statuses: &[&str]) -> bool {
+    error.code() == ErrorCode::RequestRejected
+        && (error.detail().observed.as_deref()).is_some_and(|status| statuses.contains(&status))
 }
 
 /// Whether a failure to connect says the server is gone rather than down: its

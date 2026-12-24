@@ -12,6 +12,8 @@
 
 #[path = "long_calls.rs"]
 mod long_calls;
+#[path = "stateless.rs"]
+mod stateless;
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
@@ -83,6 +85,11 @@ fn main() {
         _ => None,
     } {
         serve_long_calls(marker.expect("a log").into(), jobs);
+        return;
+    }
+
+    if scenario == "stateless" {
+        serve_stateless(marker.expect("a folder").into());
         return;
     }
 
@@ -196,6 +203,27 @@ fn serve_long_calls(log: std::path::PathBuf, jobs: bool) {
                 written.and_then(|()| output.flush()).is_ok()
             });
             if after == long_calls::After::Die {
+                std::process::exit(1);
+            }
+        });
+    }
+}
+
+/// Serves the script of the servers with and without a handshake, each request
+/// on a thread of its own.
+fn serve_stateless(directory: std::path::PathBuf) {
+    let script = stateless::Script::new(directory);
+    let mut input = BufReader::new(std::io::stdin().lock());
+    while let Some(frame) = read_frame(&mut input) {
+        let message = script.received(&frame);
+        if message.get("id").is_none() || message.get("method").is_none() {
+            continue;
+        }
+        let script = std::sync::Arc::clone(&script);
+        std::thread::spawn(move || {
+            let say = |message: &Value| send(&mut std::io::stdout().lock(), message);
+            let gone = || script.is_cancelled(&message["id"]);
+            if !script.answer(&message, &say, &gone) {
                 std::process::exit(1);
             }
         });

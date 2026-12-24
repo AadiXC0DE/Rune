@@ -251,6 +251,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   output, so a long build costs one call rather than one per burst of output. A command left
   running as a shell session that ends while nothing waits on it is announced to the model
   once, after its next tool result, with how much of its output is unread.
+- MCP servers that speak only the protocol revision 2026-07-28, which has no handshake, work,
+  over stdio and HTTP, with progress, jobs and logins. There is nothing to configure: servers of
+  the older kind start as before, with the same requests, and a server found to be of the new
+  kind is remembered and started with a single request from then on.
 - A long call to an MCP server shows what the server says of its progress, such as
   `3 of 10: Reading pages`, under its row in the terminal, as an update of the tool call in
   an editor, and as a `tool_progress` record of `rune ask --jsonl`. Such a call may take

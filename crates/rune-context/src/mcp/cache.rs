@@ -5,6 +5,9 @@
 //! cache file is named by a digest of the server's name, transport, command and
 //! URL, so a changed declaration starts afresh. Environment values and headers
 //! never enter the digest or the file: they are where credentials live.
+//!
+//! Beside the listing stands an empty file for a server that speaks the revision
+//! without a handshake, so that the next session does not offer it one first.
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
@@ -49,6 +52,34 @@ pub fn key(config: &ServerConfig) -> String {
             let _ = write!(out, "{byte:02x}");
             out
         })
+}
+
+/// The file whose presence says that a server takes no handshake.
+fn mark(directory: &Utf8Path, config: &ServerConfig) -> Utf8PathBuf {
+    directory.join(format!("{}.stateless", key(config)))
+}
+
+/// Whether a server is remembered as one that takes no handshake.
+#[must_use]
+pub fn is_stateless(directory: &Utf8Path, config: &ServerConfig) -> bool {
+    mark(directory, config).is_file()
+}
+
+/// Remembers whether a server takes no handshake.
+///
+/// # Errors
+///
+/// Fails when the directory or file cannot be written privately, or not removed.
+pub fn remember_stateless(directory: &Utf8Path, config: &ServerConfig, is: bool) -> Result<()> {
+    let mark = mark(directory, config);
+    match (is, mark.is_file()) {
+        (true, false) => {
+            rune_core::paths::create_dir_private(directory)?;
+            rune_core::paths::write_private_atomic(&mark, "")
+        }
+        (false, true) => Ok(std::fs::remove_file(&mark)?),
+        _ => Ok(()),
+    }
 }
 
 /// Writes a server's listing, replacing what was there.

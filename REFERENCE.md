@@ -720,7 +720,8 @@ appear as notices (warnings on standard error in `rune ask`), between turns when
 server fails later; a required server
 failure prevents the session or run from starting.
 Startup and calls use the configured MCP timeouts. Escape or Ctrl-C stops a pending
-call, and the server is told so (`notifications/cancelled`): a stdio server is then ended,
+call, and the server is told so (`notifications/cancelled`, or over HTTP with revision
+2026-07-28 by closing the connection): a stdio server is then ended,
 so that nothing goes on, and starts again with the next call, and a remote one is no
 longer waited for. Exiting the session terminates its server
 process groups with a bounded termination grace. HTTP servers are skipped with
@@ -746,8 +747,28 @@ bounds the whole call, because a broken server can report for ever. An operation
 longer than that limit still holds. Both are entries under `[limits]`. A call that is given
 up is cancelled at the server too.
 
-A tool whose server runs it as a job, a *task* of protocol revision 2025-11-25, is asked
-for as one. Rune looks at the job after a second at most, then at the interval the server
+Rune speaks the protocol revisions 2024-11-05 to 2025-11-25, which begin with a handshake,
+and 2026-07-28, which has none. You configure nothing for that. A server is offered a
+handshake first, so one of the older kind starts as it always did. One that refuses it is
+asked whether it speaks 2026-07-28, which is remembered; its next start takes a single
+request, and if it has changed by then it is offered a handshake again. `rune mcp check`
+shows the revision that is spoken. A server that speaks both kinds is used through the
+handshake. With 2026-07-28:
+
+- Every request names the revision, Rune and its version, and what Rune can do. Over HTTP
+  the headers `Mcp-Method` and `Mcp-Name` repeat a part of it, and so do `Mcp-Param-...`
+  headers for the arguments a tool marks with `x-mcp-header`. A tool that marks them in a
+  way the protocol does not allow is left out, with a warning.
+- A server that asks for something before it runs a call is answered when it wants to know
+  the folder it works in, which only a stdio server is told, and at most eight times for one
+  call. A form to fill in or a question to the model cannot be answered: the call fails and
+  says what was asked for.
+- The tools are listed when a server is connected. Rune does not subscribe to changes of the
+  list, because the tools offered do not change while a session runs.
+
+A tool whose server runs it as a job is followed until the job ends. In revision 2025-11-25
+such a job is a *task* that Rune asks for, in 2026-07-28 the server decides for each call (the
+extension `io.modelcontextprotocol/tasks`). Rune looks at the job after a second at most, then at the interval the server
 asks for, but no more often than twice a second and no less than once a minute, shows what
 the server says of it, and returns the job's result as the result of the call, within
 `mcp_call_limit_ms`. Other calls to the same server run in between. Escape, or the limit,
@@ -757,9 +778,8 @@ ended itself. When a stdio server stops, or a remote one does not answer for
 is lost; it is not started again. A job that needs an answer Rune cannot give, such as a
 form to fill in, is ended and said to. A job belongs to the call that started it: when Rune
 itself is killed the job is left to the server, which drops it after `mcp_call_limit_ms` at
-the latest if it honors that, and a session opened again does not take it up. The model is
-told there that the call was interrupted. The extension that has replaced these jobs in
-revision 2026-07-28 is not supported, as that revision is not.
+the latest if it honors that (in 2026-07-28 the server alone sets that time), and a session opened again does not take it up. The model is
+told there that the call was interrupted.
 
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
@@ -769,7 +789,8 @@ A server that stops during a session is reconnected by the next call. A stdio
 server that has exited is started again before the call is sent, and a call
 that never reached the server (an HTTP connection that was refused, or a 404
 for a session the server no longer holds) is sent again on a new session, which
-lists the tools afresh. A call the server did receive is never sent twice, so a
+lists the tools afresh. So is a call that a server refuses unread, because its headers or
+its revision are out of date. A call the server did receive is never sent twice, so a
 tool cannot run twice: if the server dropped it, that call fails and the next
 one reconnects. `mcp_restart_limit` bounds reconnects in a row, and a call that
 succeeds restores it. A server's tools stay offered while it is down. A server
@@ -784,6 +805,7 @@ never enter the name or the file. A session offers the cached tools until the
 server has answered, and its own listing then replaces the cached one for later
 sessions. When the server does not answer within its startup timeout, a notice says
 so, the cached tools stay offered, and the first call tries it again.
+An empty file `<digest>.stateless` beside the listing says that the server takes no handshake.
 `rune mcp call` refreshes the cache too, while `rune mcp list` and `rune mcp check` neither read nor write it. Removing the directory clears it.
 
 Native Rust hosts can validate OAuth discovery responses with

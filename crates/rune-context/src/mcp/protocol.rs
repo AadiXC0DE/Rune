@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 
+use super::stateless;
+
 /// Largest accepted frame, in bytes.
 ///
 /// Sized for a tool call whose result carries a large document. A frame past
@@ -23,14 +25,18 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// it will speak, and the answer is what this client accepts.
 pub const DEFAULT_VERSION: &str = "2025-11-25";
 
-/// Revisions this client speaks, newest first.
+/// The revision without a handshake: each request stands alone and says which
+/// revision it is written in. It is spoken with servers that refuse a handshake.
+pub const STATELESS_VERSION: &str = "2026-07-28";
+
+/// Revisions this client agrees on in a handshake, newest first.
 ///
 /// A server that selects anything outside this ladder is refused: proceeding on
 /// an unknown revision would mean guessing at a wire shape, and a wire shape is
 /// exactly what must not be guessed.
 pub const SUPPORTED_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Returns true when a revision is one this client speaks.
+/// Returns true when a revision is one this client agrees on in a handshake.
 #[must_use]
 pub fn is_supported(version: &str) -> bool {
     SUPPORTED_VERSIONS.contains(&version)
@@ -86,9 +92,16 @@ impl RpcError {
         let code = match self.code {
             -32601 => ErrorCode::Unsupported,
             -32602 => ErrorCode::InvalidField,
+            stateless::MISSING_CAPABILITY => ErrorCode::Unsupported,
+            stateless::UNSUPPORTED_REVISION => ErrorCode::UnsupportedVersion,
             _ => ErrorCode::RequestRejected,
         };
         let mut error = RuneError::new(code, self.message.clone());
+        if let Some(spoken) = self.data.as_ref().and_then(|data| data.get("supported"))
+            && code == ErrorCode::UnsupportedVersion
+        {
+            error = error.with_observed(spoken.to_string());
+        }
         if let Some(text) = self.data.as_ref().and_then(Value::as_str)
             && !text.is_empty()
         {
@@ -247,20 +260,9 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
         return Ok(Incoming::Ignored);
     };
     if let Some(error) = object.get("error") {
-        let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("the server reported an error without a message")
-            .to_owned();
-        let data = error.get("data").cloned();
         return Ok(Incoming::Response {
             id,
-            outcome: Err(RpcError {
-                code,
-                message,
-                data,
-            }),
+            outcome: Err(rpc_error(error)),
         });
     }
     let Some(result) = object.get("result") else {
@@ -273,6 +275,27 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
         id,
         outcome: Ok(result.clone()),
     })
+}
+
+/// Reads the error object of a response.
+pub(super) fn rpc_error(error: &Value) -> RpcError {
+    RpcError {
+        code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
+        message: error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the server reported an error without a message")
+            .to_owned(),
+        data: error.get("data").cloned(),
+    }
+}
+
+/// The failure in the body of a refused HTTP request, which may name no request.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(super) fn refusal(body: &str) -> Option<RpcError> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body.get("jsonrpc")?;
+    body.get("error").map(rpc_error)
 }
 
 /// Reads one frame, returning `None` at a clean end of input.
@@ -353,14 +376,20 @@ fn frame_io_error(err: std::io::Error) -> RuneError {
 /// A streamable HTTP reply is either one JSON document or a short event stream
 /// whose payloads are the equivalent frames, so both shapes are accepted.
 pub fn response_from_body(body: &str, id: u64) -> Result<Value> {
+    outcome_from_body(body, id)?.map_err(|error| error.to_rune())
+}
+
+/// What [`response_from_body`] returns, with the server's failure as it came.
+pub(super) fn outcome_from_body(
+    body: &str,
+    id: u64,
+) -> Result<std::result::Result<Value, RpcError>> {
     if let Ok(value) = serde_json::from_str::<Value>(body)
         && let Some(object) = value.as_object()
         && object.contains_key("jsonrpc")
     {
         return match parse_incoming(body)? {
-            Incoming::Response { id: got, outcome } if got == id => {
-                outcome.map_err(|e| e.to_rune())
-            }
+            Incoming::Response { id: got, outcome } if got == id => Ok(outcome),
             _ => Err(unmatched(id)),
         };
     }
@@ -372,7 +401,7 @@ pub fn response_from_body(body: &str, id: u64) -> Result<Value> {
             continue;
         };
         if got == id {
-            return outcome.map_err(|error| error.to_rune());
+            return Ok(outcome);
         }
     }
     Err(unmatched(id))
@@ -491,7 +520,7 @@ mod tests {
     fn the_default_version_is_the_newest_supported_one() {
         assert_eq!(SUPPORTED_VERSIONS[0], DEFAULT_VERSION);
         assert!(is_supported("2024-11-05"));
-        assert!(!is_supported("2026-07-28"));
+        assert!(!is_supported(STATELESS_VERSION));
     }
 
     #[test]

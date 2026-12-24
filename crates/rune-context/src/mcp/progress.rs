@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use rune_core::error::Result;
 use serde_json::Value;
 
 /// Shortest time between two lines passed on.
@@ -140,9 +141,27 @@ pub(super) fn job(answer: &Value) -> Option<&Value> {
     (answer.get("content").is_none() && !field(job, "taskId").is_empty()).then_some(job)
 }
 
+/// How a job ended, where its state says that itself: with the result the call
+/// would have had, or with what it failed with.
+pub(super) fn ending(state: &Value) -> Option<Result<Value>> {
+    match field(state, "status") {
+        "completed" => state
+            .get("result")
+            .filter(|result| result.is_object())
+            .map(|result| Ok(result.clone())),
+        "failed" => state
+            .get("error")
+            .filter(|error| error.is_object())
+            .map(|error| Err(super::protocol::rpc_error(error).to_rune())),
+        _ => None,
+    }
+}
+
 /// Time until the next look at a job, as its server asks within our bounds.
 pub(super) fn interval(job: &Value) -> Duration {
-    let asked = job.get("pollInterval").and_then(Value::as_u64);
+    let asked = (["pollInterval", "pollIntervalMs"].iter())
+        .find_map(|name| job.get(name))
+        .and_then(Value::as_u64);
     Duration::from_millis(asked.unwrap_or(UNSAID).clamp(FASTEST, SLOWEST))
 }
 
