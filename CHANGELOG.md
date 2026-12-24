@@ -518,8 +518,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 #### Costs and limits
 
 - A file that a command has just printed whole counts as read, so writing over it is not
-  refused and paid for twice. An edit that a model sends with its list broken off runs as the
-  one replacement it is, and one replacement that changes nothing does not stop the others. In
+  refused and paid for twice. A list of edits that a model writes half as JSON
+  runs as what it says, and one replacement that changes nothing does not stop the others. In
   200 benchmark runs on a small model these three were 14% of the cost.
 - A model that is reminded of an existing test it changed keeps the tests it added.
 - The model is told a test command that can work: `python3` where there is no `python`, the

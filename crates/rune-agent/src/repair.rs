@@ -283,58 +283,109 @@ fn map_alias(alias: &str, value: Value) -> Value {
     Value::Object(object)
 }
 
-/// How a list of edits begins when its first piece of JSON was cut short.
-const BROKEN_EDITS: &str = "[{\"old_string\">";
-
 /// Puts together edits whose list was written half as JSON.
 ///
-/// Some models write a list of one as the text `[{"old_string">` with the text to
-/// replace after it as it is, and the new text beside the list; or the whole list
-/// that way, with `">` where a value begins. Nothing is guessed: the texts are there
-/// whole, and the old ones still have to be found in the file.
+/// Some models write `[{"old_string">` where a value begins, with the text after it as
+/// it is, line breaks and quotes included. Of a list of one the new text often
+/// stands beside the list. Nothing is guessed: every text is there whole, and the old
+/// ones still have to be found in the file.
 fn mend_edits(value: Value, repairs: &mut Vec<String>) -> Value {
     let Value::Object(mut object) = value else {
         return value;
     };
-    let Some(rest) = object
-        .get("edits")
-        .and_then(Value::as_str)
-        .and_then(|text| text.trim_start().strip_prefix(BROKEN_EDITS))
-        .map(str::to_owned)
-    else {
+    let Some(text) = object.get("edits").and_then(Value::as_str) else {
         return Value::Object(object);
     };
-    let whole = object.get("new_string").is_some_and(Value::is_string);
-    if whole && !rest.is_empty() && !object.contains_key("old_string") {
-        object.remove("edits");
-        object.insert("old_string".to_owned(), Value::from(rest));
-        repairs.push("`edits` broke off; it ran as one `old_string` and `new_string`".to_owned());
-    } else if !whole && let Some(edits) = unquoted_edits(&rest) {
+    // A list that is JSON after all is read as such elsewhere.
+    if object.contains_key("old_string") || serde_json::from_str::<Value>(text).is_ok() {
+        return Value::Object(object);
+    }
+    let beside = object.get("new_string").and_then(Value::as_str);
+    if let Some(edits) = half_written_edits(text, beside) {
+        object.remove("new_string");
         object.insert("edits".to_owned(), edits);
         repairs.push("`edits` was no valid JSON".to_owned());
     }
     Value::Object(object)
 }
 
-/// Reads the rest of a list of edits in which every value begins with `">` and
-/// ends with a quote, as it is. One with an escape is left alone: whether a
-/// backslash belongs to the text cannot be told.
-fn unquoted_edits(rest: &str) -> Option<Value> {
-    const NEXT: &str = "\"},{\"old_string\">";
-    const NEW: &str = "\",\"new_string\">";
-
-    let body = rest.trim_end().strip_suffix("\"}]")?;
-    if body.contains('\\') {
-        return None;
+/// Reads a list of edits in which each value begins with `">` and is taken as it is, or
+/// with `": "` and is JSON where that fits. `beside` is the new text of the last one,
+/// when it stands outside the list.
+fn half_written_edits(text: &str, beside: Option<&str>) -> Option<Value> {
+    let text = text.trim();
+    let first = text.strip_prefix("[{\"old_string\"")?;
+    let body = match beside {
+        Some(_) => text,
+        None => text
+            .strip_suffix(']')?
+            .trim_end()
+            .strip_suffix('}')?
+            .strip_suffix('"')?,
+    };
+    let (mut json, mut from) = value_start(first)?;
+    from = from.saturating_add(text.len().saturating_sub(first.len()));
+    let mut texts = Vec::new();
+    loop {
+        let rest = body.get(from..)?;
+        // Old and new take turns, so only the one that is due ends a value.
+        let due = if texts.len() % 2 == 0 { NEW } else { OLD };
+        let next = rest.match_indices('"').find_map(|(at, _)| {
+            let (json, length) = key_after(rest.get(at..)?, due)?;
+            Some((at, json, at.saturating_add(length)))
+        });
+        let end = next.map_or(rest.len(), |(at, ..)| at);
+        let span = rest.get(..end)?;
+        let whole = json
+            .then(|| serde_json::from_str::<String>(&format!("\"{span}\"")).ok())
+            .flatten();
+        texts.push(whole.unwrap_or_else(|| span.to_owned()));
+        let Some((_, value_is_json, start)) = next else {
+            break;
+        };
+        json = value_is_json;
+        from = from.saturating_add(start);
     }
-    body.split(NEXT)
-        .map(|hunk| {
-            let (old, new) = hunk.split_once(NEW)?;
-            let one = !old.is_empty() && !new.contains(NEW) && !hunk.contains("_string\":");
-            one.then(|| serde_json::json!({"old_string": old, "new_string": new}))
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(Value::Array)
+    texts.extend(beside.map(str::to_owned));
+    let paired = texts.len() % 2 == 0 && texts.iter().step_by(2).all(|old| !old.is_empty());
+    paired.then(|| {
+        texts
+            .chunks(2)
+            .filter_map(|pair| match pair {
+                [old, new] => Some(serde_json::json!({"old_string": old, "new_string": new})),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// What stands between the old text of an edit and its new one, and between that
+/// and the next edit, up to where the value begins.
+const NEW: [&str; 2] = ["\",", "\"new_string\""];
+const OLD: [&str; 2] = ["\"},", "{\"old_string\""];
+
+/// Whether `text` goes on with this key, and then whether its value is JSON and how
+/// many bytes stand before it.
+fn key_after(text: &str, [end, key]: [&str; 2]) -> Option<(bool, usize)> {
+    let after = text.strip_prefix(end)?.trim_start().strip_prefix(key)?;
+    let (json, start) = value_start(after)?;
+    Some((
+        json,
+        text.len().saturating_sub(after.len()).saturating_add(start),
+    ))
+}
+
+/// How a value begins after its key: `">` leaves `>`, JSON a colon and a quote.
+fn value_start(text: &str) -> Option<(bool, usize)> {
+    if text.starts_with('>') {
+        return Some((false, 1));
+    }
+    let after = text
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some((true, text.len().saturating_sub(after.len())))
 }
 
 /// Supplies the `shell` action a call left out when its other arguments name it.
@@ -569,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_whose_list_broke_off_runs_as_the_one_it_is() {
+    fn edits_written_half_as_json_run_as_what_they_say() {
         let offered = [ToolSpec {
             name: "edit_file".to_owned(),
             description: String::new(),
@@ -578,33 +629,51 @@ mod tests {
         let ask = |arguments: &Value| {
             resolve("edit_file", &arguments.to_string(), &offered).expect("resolved")
         };
-        let old = "  if (a > 1) {\n    \"quoted\";\n  }";
-        let mended = ask(&json!({
-            "path": "a.ts", "edits": format!("[{{\"old_string\">{old}"), "new_string": "  b;",
-        }));
-        assert_eq!(
-            mended.arguments,
-            json!({"path": "a.ts", "old_string": old, "new_string": "  b;"})
-        );
-        let note = note(&mended).expect("a note");
-        assert!(note.contains("`edits` broke off"), "{note}");
-        let listed = ask(
-            &json!({"path": "a.ts", "edits": "[{\"old_string\">x\",\"new_string\">y(\"z\")\"},{\"old_string\">2\",\"new_string\">3\"}]"}),
-        );
-        assert_eq!(
-            listed.arguments["edits"],
-            json!([
-                {"old_string": "x", "new_string": "y(\"z\")"},
-                {"old_string": "2", "new_string": "3"},
-            ])
-        );
-        assert_eq!(listed.repairs, ["`edits` was no valid JSON"]);
-        // Without both texts, or with two that could be the old one, nothing is made up.
+        let old = "  if (a > 1) {\n    say(\"x\\n\");\n  }";
+        let pair = |old: &str, new: &str| json!({"old_string": old, "new_string": new});
+        for (edits, beside, expected) in [
+            (
+                format!("[{{\"old_string\">{old}"),
+                Some("  b;"),
+                vec![pair(old, "  b;")],
+            ),
+            (
+                format!("[{{\"old_string\">{old}\",\"new_string\">f(\"z\")\"}}, {{\"old_string\">2\", \"new_string\">3\"}}]"),
+                None,
+                vec![pair(old, "f(\"z\")"), pair("2", "3")],
+            ),
+            // Where a value begins as JSON does it is read as such, unless it is none.
+            (
+                "[{\"old_string\">1\",\"new_string\": \"a\\nb\"},{\"old_string\":\"2\",\"new_string\":\"g(\"0\")\"}]".to_owned(),
+                None,
+                vec![pair("1", "a\nb"), pair("2", "g(\"0\")")],
+            ),
+            (
+                "[{\"old_string\">1\",\"new_string\">one\"},{\"old_string\">2".to_owned(),
+                Some("two"),
+                vec![pair("1", "one"), pair("2", "two")],
+            ),
+        ] {
+            let mut arguments = json!({"path": "a.ts", "edits": edits});
+            if let Some(new) = beside {
+                arguments["new_string"] = json!(new);
+            }
+            let mended = ask(&arguments);
+            assert_eq!(
+                mended.arguments,
+                json!({"path": "a.ts", "edits": expected}),
+                "{edits}"
+            );
+            let note = note(&mended).expect("a note");
+            assert!(note.contains("no valid JSON"), "{note}");
+        }
+        // Without every text, or with two that could be the old one, nothing is made up.
         for left in [
             json!({"path": "a.ts", "edits": "[{\"old_string\">x"}),
-            json!({"path": "a.ts", "edits": "[{\"old_string\">x\",\"new_string\">y(\"z\")\"},{\"old_string\">2\\n\",\"new_string\">3\"}]"}),
+            json!({"path": "a.ts", "edits": "[{\"old_string\">x\"}]"}),
             json!({"path": "a.ts", "edits": "[{\"old_string\">", "new_string": "y"}),
             json!({"path": "a.ts", "edits": "[{\"old_string\">x", "old_string": "z", "new_string": "y"}),
+            json!({"path": "a.ts", "edits": "replace x", "new_string": "y"}),
             json!({"path": "a.ts", "edits": [{"old_string": "x", "new_string": "y"}]}),
         ] {
             let kept = ask(&left);
