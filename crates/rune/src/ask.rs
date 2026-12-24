@@ -1292,6 +1292,8 @@ struct AskHost<'a> {
     out_of_time: std::sync::Arc<std::sync::atomic::AtomicBool>,
     incomplete_tool_call: std::sync::atomic::AtomicBool,
     jsonl: bool,
+    /// Whether somebody at a terminal is told what each call did.
+    tells_calls: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
     /// The model's context window, which decides when the run compacts; zero when unknown.
@@ -1535,12 +1537,8 @@ impl AskHost<'_> {
         }
     }
 
-    /// The record of one call for the JSON result.
-    fn report_call(&self, result: &turn::CallResult) -> ToolCallReport {
-        let call = &result.call;
-        let duration = lock(&self.durations)
-            .get_mut(&call.id)
-            .and_then(std::collections::VecDeque::pop_front);
+    /// What a call acts on, without secrets.
+    fn target_of(&self, call: &turn::PreparedCall) -> Option<String> {
         let arguments: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or_default();
         // A rule is about a fetch's host; a reader wants the address.
@@ -1549,12 +1547,36 @@ impl AskHost<'_> {
             .flatten();
         let target = address
             .map(str::to_owned)
-            .or_else(|| self.tool_permission_target(&call.name, &arguments))
-            .map(|target| {
-                let target = rune_net::redact::redact_credentials(&target, &self.secrets());
-                let target = rune_net::redact::redact(&target);
-                cut_at_boundary(target.trim_end(), MAX_TARGET_BYTES).to_owned()
-            });
+            .or_else(|| self.tool_permission_target(&call.name, &arguments))?;
+        let target = rune_net::redact::redact_credentials(&target, &self.secrets());
+        let target = rune_net::redact::redact(&target);
+        Some(cut_at_boundary(target.trim_end(), MAX_TARGET_BYTES).to_owned())
+    }
+
+    /// Says in one line what a call did, in the words of a session of plain
+    /// lines, so a run at a terminal is not silent until its answer.
+    fn tell_call(&self, event: &Event) {
+        let line = match event {
+            Event::ToolFinished {
+                call,
+                output,
+                elapsed,
+            } => {
+                let target = self.target_of(call).unwrap_or_default();
+                crate::session::call_line(&call.name, &target, output, *elapsed)
+            }
+            Event::ToolDenied { call, reason } => crate::session::refusal_line(&call.name, reason),
+            _ => return,
+        };
+        say_quietly(&line);
+    }
+
+    /// The record of one call for the JSON result.
+    fn report_call(&self, result: &turn::CallResult) -> ToolCallReport {
+        let call = &result.call;
+        let duration = lock(&self.durations)
+            .get_mut(&call.id)
+            .and_then(std::collections::VecDeque::pop_front);
         ToolCallReport {
             name: call.name.clone(),
             status: if result.output.is_error {
@@ -1564,7 +1586,7 @@ impl AskHost<'_> {
             },
             action: call_action(&call.arguments),
             id: call.id.clone(),
-            target,
+            target: self.target_of(call),
             duration_ms: duration.filter(|_| result.executed),
             exit_code: result
                 .output
@@ -2213,6 +2235,9 @@ impl Host for AskHost<'_> {
             );
         }
         self.follow_limit(&event);
+        if self.tells_calls {
+            self.tell_call(&event);
+        }
         if let Event::ToolFinished { call, elapsed, .. } = &event {
             lock(&self.durations)
                 .entry(call.id.clone())
@@ -2908,6 +2933,9 @@ pub fn run(
         out_of_time: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         incomplete_tool_call: std::sync::atomic::AtomicBool::new(false),
         jsonl: options.jsonl,
+        tells_calls: !options.jsonl
+            && !options.json
+            && std::io::IsTerminal::is_terminal(&std::io::stderr()),
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
@@ -3570,6 +3598,17 @@ impl LiveLog {
     }
 }
 
+/// Writes a line for a person at a terminal to standard error, dimmed.
+fn say_quietly(line: &str) {
+    let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let (dim, reset) = if plain {
+        ("", "")
+    } else {
+        ("\u{1b}[2m", "\u{1b}[0m")
+    };
+    let _ = writeln!(std::io::stderr().lock(), "{dim}{line}{reset}");
+}
+
 /// Writes a result to the two output streams.
 ///
 /// Markdown goes to standard output and diagnostics to standard error, so a
@@ -3611,13 +3650,7 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
         && let Some(line) = &result.proof
     {
-        let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-        let mut stderr = std::io::stderr().lock();
-        let _ = if plain {
-            writeln!(stderr, "{line}")
-        } else {
-            writeln!(stderr, "[2m{line}[0m")
-        };
+        say_quietly(line);
     }
 
     Ok(code)

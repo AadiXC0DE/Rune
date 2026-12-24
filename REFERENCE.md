@@ -2181,6 +2181,10 @@ was spent along: the limit counts the sessions reached that way together, while
 but a subagent in it stops. An editor session is held to `session_spend_cents` as
 well, checked before each request; the prompt that reaches it ends with that error.
 
+At a terminal, standard error shows one line for each tool call when it ends, in the words
+of `--accessible`: `Tool: done read_file app.py - 12 lines`. There are none in a pipe or with
+`--json` or `--jsonl`, and standard output holds the answer alone.
+
 ### Going on after an interruption
 
 Interactive assistant text is journalled in bounded, durable frames before it is

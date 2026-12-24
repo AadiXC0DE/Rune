@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
+use support::terminal::Place;
 
 struct Ran {
     code: Option<i32>,
@@ -434,4 +435,45 @@ fn one_saved_session_can_be_deleted() {
         assert_eq!(delete(args).code, Some(1), "{args:?}");
     }
     assert!(listed().contains("keep this"));
+}
+
+#[test]
+fn a_run_at_a_terminal_says_what_each_call_did() {
+    let turns = || {
+        vec![
+            Turn::call("r1", "read_file", r#"{"path":"app.py"}"#),
+            Turn::call("r2", "read_file", r#"{"path":"missing.py"}"#),
+            Turn::call("s1", "shell", r#"{"action":"run","command":"echo ran-it"}"#),
+            Turn::text("All read."),
+        ]
+    };
+    let told = [
+        "Tool: done read_file app.py - 2 lines",
+        "Tool: failed read_file missing.py - ",
+        "Notice: refused shell: ",
+    ];
+    let place = Place::new(turns());
+    std::fs::write(place.project().join("app.py"), "one = 1\ntwo = 2\n").expect("file");
+    let asked = ["ask", "--permission-mode", "ask", "read it"];
+    let mut session = place.start(&asked, 140, 40);
+    let screen = session.see("All read.");
+    assert_eq!(session.ended(), Some(0), "{screen}");
+    for line in told {
+        assert_eq!(screen.matches(line).count(), 1, "{line:?} in:\n{screen}");
+    }
+
+    // Nothing of it for a script: not in a pipe, and not beside a JSON result.
+    let place = Place::new(turns());
+    std::fs::write(place.project().join("app.py"), "one = 1\ntwo = 2\n").expect("file");
+    let output = place.run(&asked, "");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "All read.\n");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("read_file"));
+    for format in ["--json", "--jsonl"] {
+        let place = Place::new(turns());
+        let mut session = place.start(&[&asked[..], &[format]].concat(), 140, 60);
+        assert_eq!(session.ended(), Some(0));
+        let screen = session.screen();
+        assert!(!screen.contains("Tool: "), "{format}:\n{screen}");
+        assert!(!screen.contains("Notice: "), "{format}:\n{screen}");
+    }
 }

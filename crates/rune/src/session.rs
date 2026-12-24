@@ -120,6 +120,7 @@ mod undo;
 mod viewer;
 mod warming;
 
+pub(crate) use calls::{call_line, refusal_line};
 pub(crate) use export::call_subject;
 pub use opening::run;
 pub(crate) use past::recorded_change;

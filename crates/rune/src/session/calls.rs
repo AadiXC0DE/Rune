@@ -675,6 +675,30 @@ fn tool_row(
     }
 }
 
+/// The line a session of plain lines has for a finished call, for a run that has
+/// no session.
+pub(crate) fn call_line(
+    name: &str,
+    target: &str,
+    output: &ToolOutput,
+    elapsed: std::time::Duration,
+) -> String {
+    /// The most columns of a command or a path in it.
+    const TARGET: usize = 72;
+    let target = shorten_middle(target.lines().next().unwrap_or_default(), TARGET, true);
+    let row = tool_row(name, &target, output, elapsed, RowGlyphs::Words);
+    format!("Tool: {}", row.plain(true))
+}
+
+/// The same for a call that was not allowed.
+pub(crate) fn refusal_line(name: &str, reason: &str) -> String {
+    /// The most columns of the reason.
+    const REASON: usize = 160;
+    let reason = transcript::sanitize(reason);
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Notice: refused {name}: {}", shorten(&reason, REASON, true))
+}
+
 /// What a command printed, line by line: its result without the command at the
 /// top and what Rune says about it in brackets. Empty for a result that is not
 /// one of a command that ran.

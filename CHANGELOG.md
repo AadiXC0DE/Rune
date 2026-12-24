@@ -806,6 +806,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Scripts and checks
 
+- `rune ask` at a terminal showed nothing until its answer. Each tool call now has one line on
+  standard error when it ends: the tool, what it was about and how it went. Pipes, `--json`,
+  `--jsonl` and standard output are as they were.
 - `rune ask` run by a program that leaves standard input open no longer says that nothing
   arrived on it. It speaks up only when input comes too late to go with the prompt.
 - `rune ask --goal ... --judge` exits 5 when the run ends without reaching the goal, with
