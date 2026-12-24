@@ -61,6 +61,10 @@ impl Conversation<'_> {
             to.with_command_model(of_command);
             return Ok(Step::MoveFirst { to, text });
         }
+        if let Err(err) = lock_value(recorder).takes_more() {
+            keys.reader.replace(&text);
+            return report(host, sink, &error_note(&err));
+        }
         // Enter on an empty draft after a resume continues the turn
         // that stopped; any message sent instead withdraws the offer.
         let offered = lock_value(&host.continue_offer).take();

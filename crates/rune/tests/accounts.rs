@@ -323,6 +323,17 @@ fn each_account_has_its_key_and_everything_else_of_its_provider() {
 fn a_provider_named_in_the_settings_takes_its_key_to_its_own_address() {
     let home = Home::empty();
     home.connect(&["anthropic"], OWN);
+    // An account beside it is used from now on, which is said with the way back.
+    let url = home.server.address();
+    let added = home.typed(
+        &["connect", "anthropic", "--as", "work", "--url", &url],
+        &format!("{WORK}\n"),
+    );
+    let said = text(&added);
+    assert!(said.contains("start on anthropic@work now"), "{said}");
+    assert!(said.contains("config set provider anthropic`"), "{said}");
+    home.works(&["config", "set", "provider", "anthropic"]);
+
     // Another provider at another address, the one in use now.
     let other = vendors();
     let url = format!("{}/v1", other.address());

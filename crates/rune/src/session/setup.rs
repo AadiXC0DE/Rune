@@ -853,13 +853,24 @@ pub(super) fn connect(
         Choice::Unknown(why) => return Ok(After::Card(Some(why))),
     };
 
-    let used = connect_flow::save(
+    let saved = connect_flow::save(
         &target,
         &config.paths,
         key.as_ref(),
         None,
         Some(model.clone()),
-    )?;
+    );
+    let used = match saved {
+        Ok(used) => used,
+        Err(err) => {
+            let hint = err
+                .hint()
+                .map(|hint| format!("; {hint}"))
+                .unwrap_or_default();
+            let why = format!("{name} was not saved: {}{hint}", err.message());
+            return Ok(After::Card(Some(why)));
+        }
+    };
     let listed = match &answer {
         Some(Answer::Listed(catalog)) => {
             crate::connections::remember_models(&config.paths, &target, &catalog.models);

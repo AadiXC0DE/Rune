@@ -349,6 +349,10 @@ impl SessionStore {
         paths::create_dir_private(&paths.sessions_dir())?;
 
         let dir = paths.session_dir(id);
+        Self::create_in(&dir, id).map_err(|error| not_written(&dir, error))
+    }
+
+    fn create_in(dir: &Utf8Path, id: &SessionId) -> Result<Self> {
         let events = dir.join(EVENTS_FILE);
         if events.exists() {
             return Err(RuneError::new(
@@ -358,8 +362,8 @@ impl SessionStore {
             .with_hint("open the session to resume it"));
         }
 
-        paths::create_dir_private(&dir)?;
-        Self::open_with_deadline(&dir, LOCK_DEADLINE_MS)
+        paths::create_dir_private(dir)?;
+        Self::open_with_deadline(dir, LOCK_DEADLINE_MS)
     }
 
     /// Opens an existing session directory and takes the writer lock.
@@ -537,11 +541,11 @@ impl SessionStore {
             RuneError::new(
                 error.code(),
                 format!(
-                    "session `{}` event {seq} is durable, but metadata refresh failed: {error}; repair session.json after fixing the filesystem, or reopen the session; do not retry this event",
-                    self.id
+                    "session `{}` is saved up to event {seq}, and {} takes no more: {error}",
+                    self.id, self.dir
                 ),
             )
-            .with_hint("fix the metadata path, then rebuild metadata or reopen the session")
+            .with_hint("make room on that disk, or allow writing there, before you go on")
         })
     }
 
@@ -581,7 +585,13 @@ impl SessionStore {
             self.activity.follow(Turn::Begins);
         }
         let file = &self.log;
-        (&*file).write_all(&bytes)?;
+        if let Err(error) = (&*file).write_all(&bytes) {
+            // What fitted of it would stand in the middle of the log.
+            if let Ok(log) = OpenOptions::new().write(true).open(self.events_path()) {
+                let _ = log.set_len(projection.log_bytes);
+            }
+            return Err(not_written(&self.dir, error.into()));
+        }
         if boundary == Some(Turn::Ended) {
             self.activity.follow(Turn::Ended);
         }
@@ -592,7 +602,8 @@ impl SessionStore {
                 metadata_warning: None,
             });
         }
-        file.sync_data()?;
+        file.sync_data()
+            .map_err(|error| not_written(&self.dir, error.into()))?;
         *projection = staged;
 
         // Refreshed after every durable append. Until replacement completes,
@@ -944,6 +955,19 @@ fn remove(dir: &Utf8Path, id: &SessionId) -> Result<()> {
     Ok(())
 }
 
+/// Says where something could not be written. An error of the system alone names no
+/// place.
+fn not_written(dir: &Utf8Path, error: RuneError) -> RuneError {
+    if !error.is_from_io() {
+        return error;
+    }
+    RuneError::new(
+        error.code(),
+        format!("{dir} takes no more: {}", error.message()),
+    )
+    .with_hint("make room on that disk, or allow writing there; `rune -c` then goes on")
+}
+
 /// Builds the error reported when the writer lock cannot be taken.
 fn locked_error(dir: &Utf8Path, id: &SessionId) -> RuneError {
     let holder = std::fs::read_to_string(dir.join(HOLDER_FILE))
@@ -960,10 +984,10 @@ fn locked_error(dir: &Utf8Path, id: &SessionId) -> RuneError {
 
     RuneError::new(
         ErrorCode::Locked,
-        format!("session `{id}` is locked by {by}, directory {dir}"),
+        format!("session `{id}` is open elsewhere, in {by}, directory {dir}"),
     )
     .with_observed(holder.map_or_else(|| "unknown".to_owned(), |holder| holder.pid.to_string()))
-    .with_hint("wait for the writer to finish, or read the session without the lock")
+    .with_hint("go on there or close it; `rune` alone starts a new conversation")
 }
 
 /// Returns the session identifier encoded in a directory name.
@@ -1591,17 +1615,16 @@ mod tests {
             assert!(
                 warning
                     .message()
-                    .contains(&format!("event {seq} is durable"))
+                    .contains(&format!("saved up to event {seq}"))
             );
-            assert!(warning.message().contains("metadata refresh failed"));
-            assert!(warning.message().contains("do not retry this event"));
+            assert!(warning.message().contains(store.dir().as_str()));
             assert!(
                 warning
                     .detail()
                     .hint
                     .as_deref()
                     .expect("hint")
-                    .contains("rebuild")
+                    .contains("make room")
             );
             let read = load_read_only(store.dir()).expect("replay despite metadata failure");
             assert_eq!(read.len(), index + 1);

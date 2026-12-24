@@ -186,6 +186,8 @@ pub struct Recorder {
     live: LiveTurn,
     journal_error: Option<RuneError>,
     metadata_warning: std::cell::RefCell<Option<RuneError>>,
+    /// Whether the last write left something undone, so that the next may fail whole.
+    no_room: std::cell::Cell<bool>,
     /// Initial estimate and its source, populated only when resuming.
     resumed_context: (u64, Option<&'static str>),
 }
@@ -247,6 +249,7 @@ impl Recorder {
             live: LiveTurn::default(),
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
+            no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
         })
     }
@@ -254,10 +257,31 @@ impl Recorder {
     /// Records an event while keeping projection warnings out of journal errors.
     fn append(&self, event: SessionEvent) -> Result<()> {
         let report = self.store.append(event)?;
+        self.no_room.set(report.metadata_warning.is_some());
         // Keep one warning while a projection remains unavailable, even if
         // many streamed deltas were synced. A later successful refresh repairs
         // the summary and clears the pending warning.
         *self.metadata_warning.borrow_mut() = report.metadata_warning;
+        Ok(())
+    }
+
+    /// Tells whether the next message can be saved, before it is taken from the prompt.
+    /// Looks only when the last write had trouble.
+    pub fn takes_more(&self) -> Result<()> {
+        if self.no_room.get()
+            && let Err(error) = self.store.rebuild_metadata()
+        {
+            return Err(RuneError::new(
+                error.code(),
+                format!(
+                    "not sent, as this conversation cannot be saved: {} takes no more ({})",
+                    self.store.dir(),
+                    error.message()
+                ),
+            )
+            .with_hint("make room on that disk and press enter again"));
+        }
+        self.no_room.set(false);
         Ok(())
     }
 
@@ -335,6 +359,7 @@ impl Recorder {
             live: LiveTurn::default(),
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
+            no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
         }
     }
@@ -1817,8 +1842,11 @@ mod tests {
             .user_message("durable")
             .expect("record despite projection failure");
         assert!(recorder.metadata_warning.borrow().is_some());
+        let refused = recorder.takes_more().expect_err("no room");
+        assert!(refused.message().contains("not sent"), "{refused}");
 
         std::fs::remove_dir(&metadata).expect("unblock projection");
+        recorder.takes_more().expect("room again");
         recorder.set_title("repaired").expect("record and refresh");
         assert!(recorder.take_metadata_warning().is_none());
         assert_eq!(recorder.store.read().expect("replay").len(), 2);

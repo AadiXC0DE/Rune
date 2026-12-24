@@ -825,6 +825,29 @@ pub fn read_private_shared(path: &Utf8Path, max_bytes: u64) -> Result<Option<Str
     read_regular(path, max_bytes, verify_mode_bits)
 }
 
+/// Takes the rights to read a file from everybody but its owner.
+///
+/// For a file its owner wrote with an editor, which others can read then. One that
+/// others can write may hold what they wrote: that is left for
+/// [`read_private`] to refuse.
+#[cfg(unix)]
+pub fn stop_sharing(path: &Utf8Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o022 == 0 && meta.mode() & 0o077 != 0 {
+        set_mode(path, meta.mode() & 0o700)?;
+    }
+    Ok(())
+}
+
+/// Nothing to do on platforms without POSIX modes.
+#[cfg(not(unix))]
+pub fn stop_sharing(_path: &Utf8Path) -> Result<()> {
+    Ok(())
+}
+
 /// Reads a file after verifying it is a regular, single-linked, private file.
 pub fn read_private(path: &Utf8Path, max_bytes: u64) -> Result<Option<String>> {
     read_regular(path, max_bytes, verify_mode)

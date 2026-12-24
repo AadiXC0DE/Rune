@@ -1695,6 +1695,19 @@ fn run_connect(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         connect_flow::report(&connected);
+        // Said, because an account added beside another reads like one more and not
+        // like the one that pays from now on.
+        if settings.source_of("provider") == Layer::User
+            && !config::is_same(
+                &settings.provider,
+                &config::parse_provider(&connected.provider),
+            )
+        {
+            println!(
+                "New sessions start on {} now; `rune config set provider {}` goes back.",
+                connected.provider, settings.provider
+            );
+        }
     }
     Ok(ExitCode::from(EXIT_OK))
 }

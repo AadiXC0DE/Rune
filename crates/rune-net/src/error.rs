@@ -456,7 +456,8 @@ impl NetError {
             };
             (FailureKind::ModelNotFound, Some(hint))
         } else if client_error {
-            (FailureKind::InvalidRequest, None)
+            let hint = has(NO_TOOLS).then_some(NO_TOOLS_HINT);
+            (FailureKind::InvalidRequest, hint)
         } else {
             (FailureKind::ProviderError, None)
         };
@@ -481,6 +482,15 @@ impl NetError {
     }
 }
 
+/// How servers say that a model was not made for tools.
+const NO_TOOLS: &[&str] = &[
+    "does not support tools",
+    "does not support tool",
+    "does not support function calling",
+    "tools are not supported",
+    "tool use is not supported",
+];
+const NO_TOOLS_HINT: &str = "this model cannot use tools, and Rune needs them to read and change files; choose another with /model or `--model`";
 const OVERFLOW_HINT: &str = "the conversation is longer than this model accepts";
 const BODY_TOO_LARGE_HINT: &str = "the request body is larger than the endpoint accepts; remove large attachments or output from the conversation";
 const QUOTA_HINT: &str = "the account behind this key is out of credit or quota; add credit on the provider's billing page, or run `rune connect` to use another provider";
@@ -1278,6 +1288,11 @@ mod tests {
         }
         let other = NetError::classify_status(400, r#"{"error":{"message":"bad field"}}"#);
         assert!(!is_refusal(&other.to_rune_error()));
+        assert_eq!(other.hint(), None);
+        let no_tools = r#"{"error":{"message":"m does not support tools"}}"#;
+        let no_tools = NetError::classify_status(400, no_tools);
+        assert_eq!(no_tools.hint(), Some(NO_TOOLS_HINT));
+        assert!(!no_tools.is_retryable());
         assert_eq!(
             refusal_words(Some("a\u{1b}[2Jb")),
             "the provider refused this request on policy grounds (category: a[2Jb)"

@@ -111,7 +111,7 @@ machine.
   a second model reviews the others, and what it does not clear is put to you. A command
   that publishes, or destroys what undo cannot bring back, is always put to you. Edits to
   files that run on their own, such as git hooks and CI workflows, are reviewed too. In
-  `ask` mode every command is put to you. `rune permissions --explain` shows which rule decided and where it came from.
+  `ask` mode every command is put to you. `rune permissions --explain shell:'git push'` shows which rule decided and where it came from.
 - **Works with any provider.** Anthropic, OpenAI, Gemini, DeepSeek, Kimi, GLM,
   MiniMax, Mistral, xAI, Groq, OpenRouter, Vercel, OpenCode, and any
   OpenAI-compatible endpoint, including Ollama, llama.cpp and LM Studio.

@@ -226,6 +226,7 @@ where
     let lock_path = lock_path_for(path);
     let _lock = Lock::acquire(&lock_path)?;
 
+    paths::stop_sharing(path)?;
     let previous = paths::read_private(path, MAX_BYTES)?;
     let replacement = edit(previous.as_deref())?;
 
@@ -537,6 +538,27 @@ mod tests {
         .expect_err("edit failure");
         assert_eq!(err.code(), ErrorCode::InvalidState);
         write(&path, "{}\n", None).expect("write after edit failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_by_hand_is_taken_and_one_others_can_write_is_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().expect("tempdir");
+        let path = settings_path(&dir);
+        let mode = |mode| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        };
+        let add = || update(&path, |text| Ok(format!("{}x", text.unwrap_or_default())));
+        std::fs::write(&path, "by hand").expect("write");
+        mode(0o644);
+        add().expect("taken");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "by handx");
+        let now = std::fs::metadata(&path).expect("file").permissions().mode();
+        assert_eq!(now & 0o777, 0o600);
+        mode(0o664);
+        let refused = add().expect_err("refused");
+        assert_eq!(refused.code(), ErrorCode::UnsafePath);
     }
 
     #[cfg(unix)]

@@ -1025,6 +1025,22 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- Nothing is called verified any more that no test looked at: a script in a folder of tests
+  counted as the test suite whatever it did, and so did a test runner asked for its version.
+- A certificate that is not accepted, as behind a company proxy or with a wrong clock, and a
+  proxy that wants a password were taken for a broken connection and tried ten times. They
+  are explained at once, with what to do.
+- On a full disk a session ended and lost the message. The message stays in the prompt, and
+  the folder is named.
+- `/undo` said that no turn changed files when the first checkpoint of a large project had come
+  too late. It says that this turn cannot be taken back. The first edit now waits up to 15
+  seconds for the checkpoint and says why.
+- `rune connect anthropic --as work` says that new sessions start on that account, and how to go
+  back.
+- A model that cannot use tools is explained, with how to choose another.
+- A session that is open in another window says so, and that `rune` alone starts a new one.
+- On Linux and macOS a settings file written with an editor could not be changed by Rune, which
+  ended a session that had just taken a key.
 - `rune ask --jsonl` no longer fails a run that went well because its answer has more than
   about 340 KB. The last record held it three times.
 - A tool of an MCP server without a description, which the protocol allows, no longer stops

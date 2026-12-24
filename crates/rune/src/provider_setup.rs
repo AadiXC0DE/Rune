@@ -68,6 +68,10 @@ pub fn own_address(name: &str, usual: &str) -> String {
 pub fn require_base_url(settings: &Settings) -> Result<String> {
     settings.require_valid_user_config()?;
     configured_base_url(settings).ok_or_else(|| {
+        if !settings.provider.is_configured() {
+            return RuneError::new(ErrorCode::InvalidConfiguration, "no provider is connected")
+                .with_hint("run `rune connect` to set one up");
+        }
         RuneError::new(
             ErrorCode::InvalidConfiguration,
             format!(

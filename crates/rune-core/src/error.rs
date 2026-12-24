@@ -436,6 +436,14 @@ impl std::error::Error for RuneError {
 /// Result alias used across the workspace.
 pub type Result<T, E = RuneError> = std::result::Result<T, E>;
 
+impl RuneError {
+    /// Whether the system reported this and nobody added a word to it.
+    #[must_use]
+    pub const fn is_from_io(&self) -> bool {
+        self.io_source.is_some()
+    }
+}
+
 impl From<std::io::Error> for RuneError {
     fn from(err: std::io::Error) -> Self {
         let code = match err.kind() {

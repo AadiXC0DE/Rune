@@ -79,10 +79,8 @@ fn a_metadata_write_failure_keeps_showing_durable_text_and_reports_repair() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(output.contains("is durable"));
-    assert!(output.contains("metadata refresh failed"), "{output:?}");
+    assert!(output.contains("is saved up to event"), "{output:?}");
     assert!(output.starts_with("warning: "), "{output:?}");
-    assert!(output.contains("do not retry this event"));
     assert!(
         recorder
             .lock()
