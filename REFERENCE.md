@@ -2209,7 +2209,8 @@ sent, and commands, hooks, servers and your editor do not get it.
 
 Interactive resume replays the saved exchanges above the composer before you
 type, with the rows they had while they ran: each call with its outcome, the lines an
-edit, a patch or a new file changed, and the short notes of Rune. The status row shows how
+edit, a patch or a new file changed, and the short notes of Rune. A call you denied is
+named with what you said about it. The status row shows how
 full the context window is, as `ctx 12%`, or the tokens used where the window is not
 known. `/context` and `/status` say how that is known: `/status` tells
 `provider-reported` counts from estimates. Fresh sessions and responses without complete token usage use a

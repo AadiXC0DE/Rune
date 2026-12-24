@@ -4,7 +4,7 @@
 //! The log says who wrote what, so a note of Rune is never taken for the words
 //! of the user, and what only the model was told is not shown at all.
 
-use rune_agent::turn::PreparedCall;
+use rune_agent::turn::{self, PreparedCall};
 use rune_session::event::{NotePlacement, SessionEvent};
 use rune_session::store::SessionState;
 use rune_term::transcript::Entry;
@@ -55,7 +55,7 @@ pub(super) fn read(state: &SessionState) -> Vec<Past> {
             SessionEvent::UserMessage { text } => {
                 whole = false;
                 // Logs of earlier versions hold notes among the messages.
-                if rune_agent::turn::is_harness_note(text) {
+                if turn::is_harness_note(text) {
                     past.extend(note(text));
                 } else {
                     asked = Some(past.len());
@@ -183,7 +183,7 @@ fn called<'a>(
 
 /// What was seen of a note to the model, if anything.
 fn note(text: &str) -> Option<Past> {
-    if let Some(shown) = rune_agent::turn::note_shown(text) {
+    if let Some(shown) = turn::note_shown(text) {
         return Some(Past::Said(Entry::notice(shown)));
     }
     if crate::continue_turn::is_note(text) {
@@ -271,6 +271,23 @@ pub(super) fn entries(past: &[Past]) -> Vec<Entry> {
         .collect()
 }
 
+/// Why a call was not allowed, with the file of a patch it was about.
+fn refusal<'a>(name: &str, text: &'a str) -> Option<(&'a str, Option<&'a str>)> {
+    if let Some(reason) = text.strip_prefix(&format!("`{name}` was refused by policy: ")) {
+        return Some((reason, None));
+    }
+    let (what, reason) = text.split_once(" was not approved: ")?;
+    let path = what
+        .strip_prefix("patch path `")
+        .and_then(|path| path.strip_suffix('`'));
+    let known = matches!(
+        what,
+        "private-network access" | "running outside the sandbox"
+    );
+    // What else was not approved is told by the row of the call.
+    (is_users_own(reason) && (known || path.is_some())).then_some((reason, path))
+}
+
 impl SessionHost {
     /// The rows a saved session is shown with: those its turns had while they
     /// ran.
@@ -320,12 +337,15 @@ impl SessionHost {
         {
             return self.plan_lines(&update);
         }
-        let refused = format!("`{}` was refused by policy: ", call.name);
         if output.is_error
-            && let Some(reason) = output.text.strip_prefix(&refused)
+            && let Some((reason, path)) = refusal(&call.name, &output.text)
         {
             let row = if is_users_own(reason) {
-                denial_of(reason)
+                let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+                let target = path.map(str::to_owned).or_else(|| {
+                    turn::permission_target_for(&self.registry, &call.name, &arguments)
+                });
+                denial_of(reason, &call.name, target.as_deref(), self.ascii)
             } else {
                 Some(format!("refused {}: {reason}", call.name))
             };
@@ -431,13 +451,70 @@ mod tests {
             rows(events),
             [
                 "\u{258c} go",
-                "[denied: use make]",
+                "[denied: ls (use make)]",
                 "[refused shell: deny: matched `shell ls` at the user layer]",
                 "\u{2717} shell ls",
                 "interrupted",
                 "error: the stream closed",
             ]
         );
+    }
+
+    #[test]
+    fn a_denial_names_what_was_denied() {
+        let denied = "; the user denied this";
+        let patch = serde_json::json!({
+            "input": "*** Begin Patch\n*** Update File: b.py\n@@\n-old\n+new\n*** End Patch"
+        })
+        .to_string();
+        let long = format!(r#"{{"action":"run","command":"echo {}"}}"#, "x".repeat(400));
+        let calls = [
+            (
+                "shell",
+                r#"{"action":"run","command":"npm install left-pad"}"#,
+                format!("`shell` was refused by policy: ask: x{denied} command"),
+                "[denied: npm install left-pad]",
+            ),
+            (
+                "shell",
+                r#"{"action":"run","command":"cd a\nrm b"}"#,
+                format!("`shell` was refused by policy: ask: x{denied} command and said: no"),
+                "[denied: cd a<0a>rm b (no)]",
+            ),
+            (
+                "edit_file",
+                r#"{"path":"app.py","old_string":"a","new_string":"b"}"#,
+                format!("`edit_file` was refused by policy: ask: x{denied} change"),
+                "[denied: edit_file app.py]",
+            ),
+            (
+                "apply_patch",
+                &patch,
+                format!("patch path `b.py` was not approved: ask: x{denied} change"),
+                "[denied: apply_patch b.py]",
+            ),
+            (
+                "shell",
+                r#"{"action":"run","command":"make"}"#,
+                format!("running outside the sandbox was not approved: it can{denied} call"),
+                "[denied: make]",
+            ),
+            (
+                "mcp_notes_add",
+                "{}",
+                format!("`mcp_notes_add` was refused by policy: ask: x{denied} call"),
+                "[denied: mcp_notes_add]",
+            ),
+        ];
+        for (name, arguments, output, row) in calls {
+            assert_eq!(
+                rows(did("a", name, arguments, false, &output).into()),
+                [row]
+            );
+        }
+        let output = format!("`shell` was refused by policy: ask: x{denied} command");
+        let shown = rows(did("a", "shell", &long, false, &output).into()).join("");
+        assert!(shown.contains('\u{2026}') && shown.len() < 200, "{shown}");
     }
 
     #[test]

@@ -594,6 +594,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - What you tell Rune while it works stays in the conversation, where the model got it. It
   stood above the prompt until then and was nowhere afterwards, so it looked ignored. The
   transcript under Ctrl-O shows your words without the marks the model gets with them.
+- A session opened again says what you denied: `denied: npm install left-pad (use no
+  packages)`. It said `denied` alone, since the question before it is not shown again.
+  Sessions saved by earlier versions show it too.
 - A session with a recent Claude model goes on after its instructions or tools changed, by
   `/reload` or a server that connected late. These models take their own reasoning back only
   behind the text it was written for, and every message after such a change ended with

@@ -267,3 +267,38 @@ fn a_line_typed_ahead_without_a_screen_is_shown_once() {
         assert_eq!(shown.matches("use tabs please").count(), 1, "{shown}");
     }
 }
+
+#[test]
+fn the_next_day_says_what_was_denied() {
+    let place = Place::new(vec![
+        Turn::call(
+            "n1",
+            "shell",
+            r#"{"action":"run","command":"npm install left-pad"}"#,
+        ),
+        Turn::text("Not installed."),
+    ]);
+    let mut first = place.start(&["--permission-mode", "ask"], 100, 50);
+    first.see("session ");
+    first.submit("install it");
+    first.see("deny and say what to do instead");
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    first.press("\t");
+    first.see("tell the model");
+    first.press("use no packages");
+    first.see("use no packages");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    first.press("\r");
+    first.see("Not installed.");
+    turn_ends(&mut first);
+    first.submit("/quit");
+    first.see("saved; rune -c goes on here");
+    first.ended();
+
+    let mut again = place.start(&["-c"], 100, 50);
+    let screen = again.see("Not installed.");
+    assert!(
+        screen.contains("[denied: npm install left-pad (use no packages)]"),
+        "{screen}"
+    );
+}

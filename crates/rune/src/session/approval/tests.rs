@@ -1434,11 +1434,11 @@ fn a_reason_is_put_to_the_user_in_ordinary_words() {
 #[test]
 fn what_the_user_did_themselves_is_told_from_a_refusal() {
     for (reason, own, row) in [
-        ("r; the user denied this command", true, Some("denied")),
+        ("r; the user denied this command", true, Some("denied: ls")),
         (
             "r; the user denied this change and said: no; not here",
             true,
-            Some("denied: no; not here"),
+            Some("denied: ls (no; not here)"),
         ),
         ("r; approval was cancelled", true, None),
         ("held by the safety reviewer: r", false, None),
@@ -1446,7 +1446,8 @@ fn what_the_user_did_themselves_is_told_from_a_refusal() {
     ] {
         assert_eq!(is_users_own(reason), own, "{reason}");
         if own {
-            assert_eq!(denial_of(reason).as_deref(), row, "{reason}");
+            let shown = denial_of(reason, "shell", Some("ls"), false);
+            assert_eq!(shown.as_deref(), row, "{reason}");
         }
     }
 }
