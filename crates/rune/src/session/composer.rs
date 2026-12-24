@@ -18,6 +18,7 @@ use super::completing::{
     CommandCandidate, CommandValues, command_values, completion_matches, completion_rows,
     matching_values, open_completion, value_key, value_query, value_rows,
 };
+use super::line::typed_line;
 use super::mentions::{
     INDEX_POLL, Mentions, line_range_block, mention_key, mention_rows, mentions,
     path_completion_rows, path_key, split_line_range,
@@ -680,7 +681,7 @@ pub(super) fn idle_key(
             if text.is_empty() {
                 return Idle::Stay;
             }
-            Idle::Submit(Input::parse(&text))
+            Idle::Submit(typed_line(&text))
         }
         // An empty line is the only thing there is to leave behind, so
         // interrupting it means leaving the session.

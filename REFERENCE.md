@@ -1485,7 +1485,7 @@ with the keys.
 | `/cost`, `/budget [dollars\|off]` | what the session has spent, and its limit |
 | `/status`, `/statusline [field]` | show the setup; turn a field of the status row on or off for this session |
 | `/theme [name]`, `/terminal-setup` | colours; make Shift-Enter insert a newline |
-| `/help`, `/quit` | commands and keys; leave |
+| `/help`, `/quit` | commands and keys; leave. `exit`, `quit` or `:q` alone at the prompt leaves too |
 
 ### Keys
 

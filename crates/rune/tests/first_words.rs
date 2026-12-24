@@ -241,3 +241,74 @@ fn a_name_nobody_listed_is_asked_about_before_it_is_the_model() {
     session.press("\r");
     session.see("model set to hello2");
 }
+
+#[test]
+fn a_word_that_leaves_other_programs_leaves_this_one_too() {
+    let place = Place::new(vec![Turn::text("Hello.")]);
+    for word in ["exit", "quit", ":q"] {
+        let mut session = place.start(&[], 100, 30);
+        session.see("/ commands");
+        session.submit(word);
+        assert_eq!(session.ended(), Some(0), "{word}");
+        for arguments in [&["--accessible"][..], &[]] {
+            let output = place.run(arguments, &format!("{word}\nhello\n"));
+            assert!(output.status.success(), "{word}: {output:?}");
+        }
+    }
+    assert_eq!(place.provider.request_count(), 0);
+    // With anything beside it, and outside a session, it is a message.
+    let output = place.run(&["ask", "exit"], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(place.provider.request_count(), 1);
+}
+
+#[test]
+fn a_queued_word_is_a_message_like_any_other() {
+    let place = Place::new(vec![
+        Turn::call(
+            "s1",
+            "shell",
+            r#"{"action":"run","command":"echo SLOW; sleep 5"}"#,
+        ),
+        Turn::text("Ran it."),
+        Turn::text("Exit what?"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("Running echo SLOW");
+    // Not told to the turn that runs either.
+    session.submit("/plan_model");
+    session.see("rune config set plan_model <value>");
+    session.press("exit");
+    session.see("> exit");
+    // Right behind the letters it would be a part of what was pasted.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    session.press("\t");
+    session.see("queued 1: exit");
+    session.see("Exit what?");
+    let sent = place.provider.requests();
+    assert!(
+        sent.iter()
+            .all(|request| !request.body.contains("/plan_model"))
+    );
+    assert!(sent.iter().any(|request| request.body.contains("exit")));
+}
+
+#[test]
+fn a_setting_typed_with_a_slash_is_not_sent() {
+    let place = Place::new(vec![Turn::text("Never.")]);
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("/plan_model");
+    session.see("rune config set plan_model <value>");
+    for arguments in [&["--accessible"][..], &[]] {
+        let output = place.run(arguments, "/plan_model\n/temperature\n");
+        let shown = String::from_utf8_lossy(&output.stdout);
+        for name in ["plan_model", "temperature"] {
+            let how = format!("rune config set {name} <value>");
+            assert!(shown.contains(&how), "{shown}");
+        }
+    }
+    assert_eq!(place.provider.request_count(), 0);
+}

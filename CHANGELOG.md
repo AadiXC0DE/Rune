@@ -772,6 +772,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Settings and flags that had no effect
 
+- `exit`, `quit` and `:q`, alone at the prompt of a session, went to the model as a message
+  you paid for. They leave the session. So did the name of a setting with a slash, such as
+  `/plan_model`: you are told how to set it, and nothing is sent.
 - Words a command does not take are refused: `rune limits set` and `rune sessions frob` ran
   without them. So are `rune sessions --limit` outside 1 to 100, which was cut, and
   `rune config set theme` with a theme that does not exist.

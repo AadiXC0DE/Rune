@@ -311,7 +311,9 @@ pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String 
         .take(3)
         .map(|(_, known)| format!("/{known}"))
         .collect();
-    if names.is_empty() {
+    if let Some(words) = setting(&format!("/{name}")).filter(|_| names.is_empty()) {
+        words
+    } else if names.is_empty() {
         format!("unknown command `/{name}`; try /help")
     } else {
         format!(
@@ -319,6 +321,26 @@ pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String 
             names.join(" or ")
         )
     }
+}
+
+/// How to change the setting a line names with a slash and nothing else, such as
+/// `/plan_model`, or `None` for any other line and for a name that is a command.
+#[must_use]
+pub fn setting(line: &str) -> Option<String> {
+    use rune_core::config::{SCALAR_KEYS, USER_KEYS};
+    let name = line.trim().strip_prefix('/')?.replace('-', "_");
+    // `/models` is taken for `/model`.
+    if !USER_KEYS.contains(&name.as_str()) || find(&name).is_some() || name == "models" {
+        return None;
+    }
+    let how = if SCALAR_KEYS.contains(&name.as_str()) {
+        format!("rune config set {name} <value>")
+    } else {
+        "rune config edit".to_owned()
+    };
+    Some(format!(
+        "{name} is a setting, not a command; `{how}` in a shell sets it for new sessions"
+    ))
 }
 
 /// Returns the command with this name, when there is one.
@@ -579,5 +601,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_setting_typed_like_a_command_is_told_how_to_be_set() {
+        let one = setting("/plan_model").expect("a setting");
+        assert!(
+            one.contains("`rune config set plan_model <value>`"),
+            "{one}"
+        );
+        assert_eq!(setting(" /plan-model "), Some(one));
+        let list = setting("/mcp_servers").expect("a setting");
+        assert!(list.contains("`rune config edit`"), "{list}");
+        for other in [
+            "plan_model",
+            "/plan_model is not read",
+            "/theme",
+            "/models",
+            "/usr/bin",
+            "/",
+        ] {
+            assert_eq!(setting(other), None, "{other}");
+        }
+        assert!(unknown("temperature", std::iter::empty()).contains("is a setting"));
     }
 }

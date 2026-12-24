@@ -29,7 +29,7 @@ use super::commands::{
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
-use super::text::styled;
+use super::text::{output_lines, styled};
 use super::viewer::view_transcript;
 use super::{SessionHost, lock_value};
 
@@ -509,6 +509,12 @@ pub(super) fn run_steerable<T: Send>(
                         }
                         TurnCommandKind::Steer => {}
                     }
+                }
+                if let Some(words) = rune_term::commands::setting(&text) {
+                    reader.clear();
+                    host.commit_lines(&output_lines(words.as_bytes()));
+                    host.draw_stream_with("", 0);
+                    return;
                 }
                 let message = Queued::of(reader, text.clone());
                 reader.clear();

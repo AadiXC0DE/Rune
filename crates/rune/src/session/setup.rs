@@ -27,6 +27,7 @@ use super::completing::menu_window;
 use super::composer::{
     draft_images, draw_prompt, next_key, prompt_marker, suspend_session, take_submission,
 };
+use super::line::typed_line;
 use super::pickers::{confirm_choice, run_picker};
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
@@ -502,10 +503,8 @@ fn whole_key(reader: &mut rune_term::input::KeyReader, key: KeyAction) -> KeyAct
 /// Keeps the draft as a message to send later and offers what it waits for: a
 /// provider, or a model of the one there is. A command in the draft is run.
 fn hold_draft(host: &SessionHost, reader: &rune_term::input::KeyReader) -> CardKey {
-    if !matches!(
-        Input::parse(reader.expanded_line().trim()),
-        Input::Prompt(_)
-    ) {
+    let input = typed_line(reader.expanded_line().trim());
+    if !matches!(input, Input::Prompt(_)) || !needs_connection(&input) {
         return CardKey::Unused;
     }
     host.setup.hold(reader.line(), false);
@@ -529,7 +528,7 @@ pub(super) fn pick_model() -> Input {
 /// Whether an input can do nothing without a provider to send to.
 pub(super) fn needs_connection(input: &Input) -> bool {
     match input {
-        Input::Prompt(_) => true,
+        Input::Prompt(text) => rune_term::commands::setting(text).is_none(),
         Input::Command { name, arguments } => match name.as_str() {
             "init" | "retry" => true,
             "compact" => arguments.trim() != "preview",
@@ -1277,7 +1276,15 @@ mod tests {
         for text in ["fix the bug", "/init", "/retry", "/compact"] {
             assert!(needs_connection(&Input::parse(text)), "{text}");
         }
-        for text in ["/help", "/compact preview", "!ls", "# a note", "/theme", ""] {
+        for text in [
+            "/help",
+            "/compact preview",
+            "!ls",
+            "# a note",
+            "/theme",
+            "/plan_model",
+            "",
+        ] {
             assert!(!needs_connection(&Input::parse(text)), "{text}");
         }
     }

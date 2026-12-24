@@ -52,7 +52,7 @@ use composer::{Drafts, await_submission};
 use context_meter::Meter;
 use costs::Costs;
 use hooks::SessionEnd;
-use line::{Conversation, Keys};
+use line::{Conversation, Keys, leaving, typed_line};
 use opening::NewerRelease;
 use pickers::confirm_choice;
 use plan_block::PlanBlock;
@@ -672,7 +672,7 @@ fn converse(live: Live) -> Result<Ended> {
                     ])));
                     continue;
                 }
-                Input::parse(&line)
+                typed_line(&line)
             };
             if !host.can_send() && setup::needs_connection(&input) {
                 if let Input::Prompt(text) = &input
@@ -750,7 +750,7 @@ fn converse(live: Live) -> Result<Ended> {
                 stream: Arc::clone(&out),
             };
             match talk.handle(
-                input,
+                leaving(input),
                 &mut sink,
                 &mut Keys {
                     reader: &mut reader,
