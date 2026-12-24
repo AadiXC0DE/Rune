@@ -200,7 +200,7 @@ fn title_and_later_prompt_fragments_preserve_workspace_and_child_exclusions() {
 }
 
 #[test]
-fn filtering_precedes_the_listing_cap_and_pages_matching_sessions_once_in_activity_order() {
+fn a_search_pages_matching_sessions_once_in_activity_order() {
     let fixture = Fixture::new();
     fixture.session(
         "searchpage01",
@@ -236,10 +236,20 @@ fn filtering_precedes_the_listing_cap_and_pages_matching_sessions_once_in_activi
     assert_eq!(ids(&second), ["searchpage01"]);
     assert!(second["next"].is_null());
     let ordinary = fixture.json(&["--limit", "100"]);
-    assert_eq!(ids(&ordinary).len(), 50, "ordinary listing cap changed");
+    assert_eq!(ids(&ordinary).len(), 58);
+    // Pages lead to the oldest one.
+    let mut seen = 0;
+    let mut page = fixture.json(&["--limit", "20"]);
+    loop {
+        seen += ids(&page).len();
+        let Some(cursor) = page["next"].as_str().map(str::to_owned) else {
+            break;
+        };
+        page = fixture.json(&["--limit", "20", "--cursor", &cursor]);
+    }
+    assert_eq!(seen, 58);
 
-    // The cap is for reading. An older session can still be named, and what
-    // removes old ones finds them all.
+    // What removes old ones finds them all.
     let pruned = fixture.json(&["prune", "--older-than", "1", "--dry-run"]);
     assert_eq!(pruned["removed"].as_array().map(Vec::len), Some(58));
 }

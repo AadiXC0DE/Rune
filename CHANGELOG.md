@@ -549,6 +549,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- `rune sessions --limit` gives up to 100 sessions and its pages lead to the oldest. Both
+  ended at the 50 used last.
 - `/diff` shows what commands changed too, and still knows a session's changes after you
   come back to it. It listed only the files the file tools had changed in this run. Without
   checkpoints that is still so, and it says it.

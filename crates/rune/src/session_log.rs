@@ -20,7 +20,8 @@ use rune_session::live::{Glance, Status, look};
 use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_session::tree::{Node, Tree};
 
-/// Most sessions listed in one command, not counting those under way.
+/// Most sessions in a list that comes without pages, such as that of `/resume`,
+/// not counting those under way.
 pub const LIST_LIMIT: usize = 50;
 
 /// Longest derived title, in characters.
@@ -821,7 +822,7 @@ pub fn page(
     cursor: Option<&str>,
 ) -> Result<Page> {
     // Rows after a cursor need the ones before it, to find it among them.
-    let most = cursor.map_or(limit.clamp(1, LIST_LIMIT), |_| LIST_LIMIT);
+    let most = cursor.map_or(limit.clamp(1, MAX_PAGE), |_| usize::MAX);
     let mut rows = list_matching(paths, scope, None, Wanted::Newest(most));
     crate::overview::waiting_first(&mut rows);
     paginate(rows, limit, cursor)
@@ -830,7 +831,7 @@ pub fn page(
 /// Searches titles and recorded messages by a case-insensitive literal fragment.
 ///
 /// Workspace and child-session exclusions are the same as for an ordinary
-/// listing. Matching precedes the listing cap and pagination.
+/// listing. Matching precedes pagination.
 pub fn search_page(
     paths: &Paths,
     scope: Option<&Utf8Path>,
@@ -843,7 +844,7 @@ pub fn search_page(
             .with_hint("pass a title or user-message fragment"));
     }
     let query = query.to_lowercase();
-    let found = list_matching(paths, scope, Some(&query), Wanted::Newest(LIST_LIMIT));
+    let found = list_matching(paths, scope, Some(&query), Wanted::Newest(usize::MAX));
     paginate(found, limit, cursor)
 }
 
@@ -2658,7 +2659,7 @@ mod tests {
         }
         // The one that was busy was written to last.
         assert_eq!(seen[0], ids[0]);
-        assert_eq!(seen[1..], newest[..LIST_LIMIT - 1]);
+        assert_eq!(seen[1..], newest[..ids.len() - 1]);
     }
 
     #[test]
