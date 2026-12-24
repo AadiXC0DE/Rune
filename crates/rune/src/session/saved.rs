@@ -425,9 +425,7 @@ pub(super) fn open_saved(
     if !paths.session_dir(&id).exists() {
         return Err(unknown());
     }
-    let (recorder, history) = session_log::load(paths, &id)
-        .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
-    let state = session_log::inspect(paths, &id)
+    let (recorder, history, state) = session_log::load(paths, &id)
         .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
     Ok((id, recorder, history, state))
 }

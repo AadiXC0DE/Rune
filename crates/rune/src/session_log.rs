@@ -293,12 +293,17 @@ impl Recorder {
 
     /// Opens an existing session, preparing to append to it.
     pub fn open(paths: &Paths, id: &SessionId) -> Result<Self> {
-        let store = SessionStore::open(&paths.session_dir(id))?;
+        let (store, state) = SessionStore::open_and_read(&paths.session_dir(id))?;
+        Ok(Self::on(store, &state))
+    }
+
+    /// A recorder that goes on with an opened session, given what its log holds.
+    fn on(store: SessionStore, state: &SessionState) -> Self {
         let turn = store.turns();
         let mut objective = None;
         let mut objective_budget = None;
         let mut objective_tokens = 0_u64;
-        for frame in &store.read()?.events {
+        for frame in &state.events {
             match &frame.event {
                 SessionEvent::ObjectiveSet { objective: text } => {
                     objective = Some(text.clone());
@@ -319,7 +324,7 @@ impl Recorder {
                 _ => {}
             }
         }
-        Ok(Self {
+        Self {
             store,
             objective,
             objective_budget,
@@ -330,7 +335,7 @@ impl Recorder {
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
             resumed_context: (0, None),
-        })
+        }
     }
 
     /// Returns the initial context estimate and its source for a resumed log.
@@ -1169,14 +1174,19 @@ pub fn detail_json(state: &SessionState) -> serde_json::Value {
 
 /// Reads one session's state.
 pub fn inspect(paths: &Paths, id: &SessionId) -> Result<SessionState> {
+    load_read_only(&existing_dir(paths, id)?)
+}
+
+/// The directory of a session that is stored.
+fn existing_dir(paths: &Paths, id: &SessionId) -> Result<Utf8PathBuf> {
     let dir = paths.session_dir(id);
-    if !dir.exists() {
-        return Err(
-            RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
-                .with_hint("run `rune sessions` to see what is stored"),
-        );
+    if dir.exists() {
+        return Ok(dir);
     }
-    load_read_only(&dir)
+    Err(
+        RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
+            .with_hint("run `rune sessions` to see what is stored"),
+    )
 }
 
 /// Returns the most recent session in a workspace that the user said something
@@ -1187,30 +1197,40 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
         .find(|row| row.first_prompt.is_some())
 }
 
-/// Reads a stored session into a conversation.
+/// Opens a session that is to go on, with what its log holds. The log is read
+/// once, and whoever needs something from it takes it from there.
 ///
-/// A child session is refused: it ran with its parent's authority, and resuming
-/// it on its own would run it with whatever authority this process has.
-pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
-    let dir = paths.session_dir(id);
-    if !dir.exists() {
-        return Err(
-            RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
-                .with_hint("list sessions to see what is stored"),
-        );
-    }
-
-    let state = load_read_only(&dir)?;
-    if let Some(parent) = &state.parent {
-        return Err(RuneError::new(
+/// A child session is refused: it ran with its parent's authority, and going on
+/// with it would run it with whatever authority this process has.
+pub fn open_to_go_on(paths: &Paths, id: &SessionId) -> Result<(SessionStore, SessionState)> {
+    let dir = existing_dir(paths, id)?;
+    let refusal = |state: &SessionState| {
+        let parent = state.parent.as_ref()?;
+        let error = RuneError::new(
             ErrorCode::Unsupported,
             format!("session `{id}` is a child of `{parent}` and cannot be resumed"),
-        )
-        .with_hint("resume the session that created it"));
+        );
+        Some(error.with_hint("resume the session that created it"))
+    };
+    match SessionStore::open_and_read(&dir) {
+        Ok((store, state)) => match refusal(&state) {
+            Some(refused) => Err(refused),
+            None => Ok((store, state)),
+        },
+        // One that runs is held by its parent, but that is not why it is refused.
+        Err(err) => Err(load_read_only(&dir)
+            .ok()
+            .and_then(|state| refusal(&state))
+            .unwrap_or(err)),
     }
+}
+
+/// Reads a stored session into a conversation, with what its log holds.
+pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History, SessionState)> {
+    let (store, state) = open_to_go_on(paths, id)?;
     let mut history = history_from(&state);
-    history.name_answers(&rune_session::origin::of_unnamed(&dir));
-    let mut recorder = Recorder::open(paths, id)?;
+    history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
+    let mut recorder = Recorder::on(store, &state);
     // Usage is per request, and per turn in the logs of earlier versions. It is
     // an estimate, not an exact current request count. Never sum repeated conversation input.
     let saved = state
@@ -1234,7 +1254,7 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History)> {
     } else {
         (0, None)
     };
-    Ok((recorder, history))
+    Ok((recorder, history, state))
 }
 
 /// Encodes one history message, its text as the terminal showed it: without
@@ -1549,7 +1569,7 @@ mod tests {
         let branch = SessionId::generate();
         rune_session::fork::fork(&paths, &id, &branch, boundary).expect("fork");
         for saved in [id, branch] {
-            let (_, history) = load(&paths, &saved).expect("resume");
+            let (_, history, _) = load(&paths, &saved).expect("resume");
             history.validate().expect("paired history");
             let mut plan = RequestPlan::new("gemini-fixture");
             plan.messages = history.to_messages();
@@ -1590,7 +1610,7 @@ mod tests {
         });
         recorder.turn(&completed).expect("save legacy format");
         drop(recorder);
-        let (_, history) = load(&paths, &id).expect("resume");
+        let (_, history, _) = load(&paths, &id).expect("resume");
         let mut plan = RequestPlan::new("gemini-fixture");
         plan.messages = history.to_messages();
         let request = rune_net::gemini::Gemini
@@ -1656,7 +1676,7 @@ mod tests {
             ]
         );
         let fork = recorder.fork_before(&paths, 1).expect("fork");
-        let (forked, history) = load(&paths, &fork).expect("load the fork");
+        let (forked, history, _) = load(&paths, &fork).expect("load the fork");
         assert_eq!(listed(&forked), vec![(0, "one".to_owned(), Some(1))]);
         assert_eq!(history.turns().len(), 2);
         assert_eq!(listed(&recorder).len(), 4);
@@ -1677,7 +1697,7 @@ mod tests {
         recorder.user_message("hello").expect("message");
         let branch = recorder.fork(&paths).expect("fork");
         assert_ne!(branch, id);
-        let (_, history) = load(&paths, &branch).expect("resume the branch");
+        let (_, history, _) = load(&paths, &branch).expect("resume the branch");
         assert_eq!(history.turns().len(), 1);
         Recorder::open(&paths, &branch).expect("the branch is writable");
     }
@@ -1717,7 +1737,7 @@ mod tests {
         }
         rune_session::fork::fork(&paths, &source, &branch, rune_core::id::EventSeq(5))
             .expect("fork");
-        let (mut recorder, history) = load(&paths, &branch).expect("resume fork");
+        let (mut recorder, history, _) = load(&paths, &branch).expect("resume fork");
         history.validate().expect("tool pair is sendable");
         assert_eq!(history.pinned_constraints(), &["keep exact text"]);
         assert_eq!(history.len(), 3);
@@ -1727,7 +1747,7 @@ mod tests {
         recorder.user_message("branch continuation").expect("user");
         recorder.turn(&outcome("branch answer")).expect("next turn");
         drop(recorder);
-        let (recorder, history) = load(&paths, &branch).expect("reopen");
+        let (recorder, history, _) = load(&paths, &branch).expect("reopen");
         history.validate().expect("continued history is sendable");
         assert_eq!(recorder.turn, 2);
         let source_state = store.read().expect("source");
@@ -1830,7 +1850,7 @@ mod tests {
             .expect("log")
             .write_all(b"{\"schema\":1,\"seq\":")
             .expect("torn frame");
-        let (mut recorder, history) = load(&paths, &key).expect("recovered");
+        let (mut recorder, history, _) = load(&paths, &key).expect("recovered");
         assert_eq!(history.to_messages()[1].text(), text);
         recorder.user_message("continue").expect("continued prompt");
         recorder.begin_turn().expect("next turn");
@@ -1873,7 +1893,7 @@ mod tests {
                 }
             }
             drop(recorder);
-            let (recorder, _) = load(&paths, &key).expect("resumed");
+            let (recorder, _, _) = load(&paths, &key).expect("resumed");
             let expected = match usage {
                 Some((input, output)) => (input.saturating_add(output), Some("saved usage")),
                 None => (2, Some("history bytes")),
@@ -1888,7 +1908,7 @@ mod tests {
         let paths = paths(Utf8Path::from_path(dir.path()).expect("utf8"));
         let key = id("sessionctx02");
         drop(Recorder::create(&paths, &key).expect("created"));
-        let (recorder, _) = load(&paths, &key).expect("resumed");
+        let (recorder, _, _) = load(&paths, &key).expect("resumed");
         assert_eq!(recorder.resumed_context(), (0, None));
     }
 
@@ -1904,7 +1924,7 @@ mod tests {
         recorder.turn(&outcome("two files")).expect("wrote");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("loaded");
+        let (_, history, _) = load(&paths, &key).expect("loaded");
         assert_eq!(history.turns().len(), 2);
         assert_eq!(history.turns()[0].text(), "what changed?");
         assert_eq!(history.turns()[1].text(), "two files");
@@ -1975,7 +1995,7 @@ mod tests {
             recorder.cancelled_turn(partial).expect("cancelled");
             drop(recorder);
 
-            let (mut recorder, history) = load(&paths, &key).expect("resumed");
+            let (mut recorder, history, _) = load(&paths, &key).expect("resumed");
             history.validate().expect("valid replay");
             assert_eq!(history.len(), if partial.is_empty() { 1 } else { 2 });
             if !partial.is_empty() {
@@ -2038,7 +2058,7 @@ mod tests {
             recorder.failed_turn(partial, &error).expect("failed");
             drop(recorder);
 
-            let (mut recorder, history) = load(&paths, &key).expect("resumed");
+            let (mut recorder, history, _) = load(&paths, &key).expect("resumed");
             history.validate().expect("valid replay");
             assert_eq!(history.len(), if partial.is_empty() { 1 } else { 2 });
             if !partial.is_empty() {
@@ -2148,14 +2168,14 @@ mod tests {
             .expect("wrote");
         drop(recorder);
 
-        let (resumed, history) = load(&paths, &key).expect("loaded");
+        let (resumed, history, _) = load(&paths, &key).expect("loaded");
         history
             .validate()
             .expect("the replayed conversation is sendable");
         resumed.user_message("carry on").expect("wrote");
         drop(resumed);
 
-        let (_, history) = load(&paths, &key).expect("loaded again");
+        let (_, history, _) = load(&paths, &key).expect("loaded again");
         history.validate().expect("later turns are still sendable");
         let results: Vec<(String, &str, bool)> = history.turns()[2]
             .parts
@@ -2215,7 +2235,7 @@ mod tests {
             .expect("wrote the second turn");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("loaded");
+        let (_, history, _) = load(&paths, &key).expect("loaded");
         let turns = history.turns();
         // The user message, the assistant turn holding both calls, the results,
         // and the final assistant message.
@@ -2326,7 +2346,7 @@ mod tests {
         assert_eq!(diagnostic["message"], "missing");
         assert_eq!(diagnostic["detail"]["hint"], "try other.txt");
 
-        let (_, history) = load(&paths, &key).expect("replay");
+        let (_, history, _) = load(&paths, &key).expect("replay");
         history.validate().expect("replayed failure has an answer");
         assert!(history.turns().iter().flat_map(|turn| &turn.parts).any(|part| {
             matches!(part, ContentPart::ToolResult { content, is_error: true, .. } if content == &expected)
@@ -2345,7 +2365,7 @@ mod tests {
         recorder.turn(&outcome("first")).expect("wrote");
         drop(recorder);
 
-        let (mut recorder, _) = load(&paths, &key).expect("loaded");
+        let (mut recorder, _, _) = load(&paths, &key).expect("loaded");
         recorder.user_message("two").expect("wrote");
         recorder.turn(&outcome("second")).expect("wrote");
         drop(recorder);
@@ -3061,7 +3081,7 @@ mod tests {
         // The process dies here: no results for c2 and no outcome.
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         history.validate().expect("a valid conversation");
         let turns = history.turns();
         assert_eq!(turns.len(), 5, "{turns:?}");
@@ -3138,7 +3158,7 @@ mod tests {
             .cancelled_turn("reading half of the next")
             .expect("cancelled");
         drop(recorder);
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         let texts: Vec<String> = history
             .turns()
             .iter()
@@ -3234,7 +3254,7 @@ mod tests {
         recorder.turn(&outcome("fine")).expect("turn");
         drop(recorder);
 
-        let (_, resumed) = load(&paths, &key).expect("load");
+        let (_, resumed, _) = load(&paths, &key).expect("load");
         assert_eq!(resumed.to_messages(), live.to_messages());
         assert_eq!(
             serde_json::to_string(&resumed.to_messages()).expect("resumed"),
@@ -3271,7 +3291,7 @@ mod tests {
         recorder.turn(&read).expect("turn");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         assert!(history.is_delivered("rules:a&b/AGENTS.md"));
         assert!(!history.is_delivered("rules:b/AGENTS.md"));
     }
@@ -3294,7 +3314,7 @@ mod tests {
         recorder.turn(&outcome("two")).expect("turn");
         drop(recorder);
 
-        let (_, history) = load(&paths, &key).expect("load");
+        let (_, history, _) = load(&paths, &key).expect("load");
         let texts: Vec<String> = history.turns().iter().map(rune_agent::Turn::text).collect();
         assert_eq!(texts, ["first", "one", "second", "two"]);
     }
@@ -3325,7 +3345,7 @@ mod tests {
         }
         std::fs::remove_file(recorder.store.metadata_path()).expect("remove projection");
         drop(recorder);
-        let (_, history) = load(&paths, &id).expect("restart");
+        let (_, history, _) = load(&paths, &id).expect("restart");
         assert_eq!(history.pinned_constraints(), constraints);
         assert_eq!(history.len(), 1, "pins do not become summarizable turns");
         assert_eq!(history.turns()[0].text(), "an ordinary prompt");
@@ -3366,7 +3386,7 @@ mod tests {
         std::fs::remove_file(recorder.store.metadata_path()).expect("remove projection");
         drop(recorder);
 
-        let (recorder, history) = load(&paths, &id).expect("restart");
+        let (recorder, history, _) = load(&paths, &id).expect("restart");
         assert_eq!(recorder.objective(), Some(objective));
         assert_eq!(history.len(), 1);
         assert_eq!(history.turns()[0].text(), "Set a goal to fix this");

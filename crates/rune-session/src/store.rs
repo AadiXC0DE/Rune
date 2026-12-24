@@ -289,6 +289,16 @@ impl SessionStore {
     /// fragment instead would merge it with the new frame and turn one damaged
     /// line into a log that can no longer be read at all.
     pub fn open_with_deadline(dir: &Utf8Path, deadline_ms: u64) -> Result<Self> {
+        Ok(Self::open_reading(dir, deadline_ms)?.0)
+    }
+
+    /// Opens an existing session as [`Self::open`] does and returns what its log
+    /// holds, which has to be read for that, so nobody has to read it again.
+    pub fn open_and_read(dir: &Utf8Path) -> Result<(Self, SessionState)> {
+        Self::open_reading(dir, LOCK_DEADLINE_MS)
+    }
+
+    fn open_reading(dir: &Utf8Path, deadline_ms: u64) -> Result<(Self, SessionState)> {
         let id = id_from_dir(dir)?;
         let (lock, took_over, activity) = acquire_lock(dir, &id, deadline_ms)?;
 
@@ -296,8 +306,8 @@ impl SessionStore {
         if !log_path.exists() {
             paths::write_private(&log_path, "")?;
         }
-        let state = load_read_only(dir)?;
-        let bytes = match state.truncated_at {
+        let mut state = load_read_only(dir)?;
+        let bytes = match state.truncated_at.take() {
             Some(offset) => {
                 let file = OpenOptions::new().write(true).open(&log_path)?;
                 file.set_len(offset)?;
@@ -328,7 +338,7 @@ impl SessionStore {
             }),
         };
         store.rebuild_metadata()?;
-        Ok(store)
+        Ok((store, state))
     }
 
     /// Returns the session identifier.

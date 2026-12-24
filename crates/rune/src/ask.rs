@@ -170,15 +170,7 @@ impl Resumed {
     /// Opens the session. With `unfinished` its last turn is what is continued,
     /// and one that cannot be is refused.
     fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
-        if let Some(parent) = crate::session_log::inspect(paths, id)?.parent {
-            return Err(RuneError::new(
-                ErrorCode::Unsupported,
-                format!("session `{id}` is a child of `{parent}` and cannot be continued"),
-            )
-            .with_hint("continue the session that created it"));
-        }
-        let store = SessionStore::open(&paths.session_dir(id))?;
-        let state = store.read()?;
+        let (store, state) = crate::session_log::open_to_go_on(paths, id)?;
         let mut history = crate::session_log::history_from(&state);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.freeze_pins();
@@ -3757,7 +3749,7 @@ mod tests {
         }
         log.finish(None).expect("finish");
         drop(log);
-        let (_, restored) = crate::session_log::load(&paths, &saved).expect("resume");
+        let (_, restored, _) = crate::session_log::load(&paths, &saved).expect("resume");
         restored.validate().expect("history");
         let mut plan = RequestPlan::new("gemini-fixture");
         plan.messages = restored.to_messages();
