@@ -269,7 +269,7 @@ fn helpers_and_subagents_are_priced_by_the_size_of_their_requests() {
                 1 => call(
                     1,
                     "shell",
-                    &json!({"action": "run", "command": "echo x >> f0.txt"}),
+                    &json!({"action": "run", "command": "echo x >> f0.dat"}),
                     &short(),
                 ),
                 _ => Reply::chat(&["Answered."], &short()),
@@ -277,6 +277,8 @@ fn helpers_and_subagents_are_priced_by_the_size_of_their_requests() {
         }),
         "review_model = 'm'\npermission_mode = 'auto'\n",
     );
+    // One that was there before, so no undo covers the command that changes it.
+    home.write("project/f0.dat", "file 0");
     let shown = home.session("begin the work\n/btw what is it?\n/cost\n/quit\n");
     assert_eq!(home.chats(), 7, "{shown}");
     let total = dollars(SHORT * 4 + LONG * 3);

@@ -395,7 +395,7 @@ fn undo_and_redo_give_back_the_bytes_whatever_the_attributes_say() {
 fn redo_can_go_over_changes_made_outside() {
     let project = Project::new();
     let write = |text: &str| {
-        let arguments = json!({"path": "draft.txt", "content": text}).to_string();
+        let arguments = json!({"path": "draft.py", "content": text}).to_string();
         [
             Turn::call(text, "write_file", &arguments),
             Turn::text("done"),
@@ -408,7 +408,7 @@ fn redo_can_go_over_changes_made_outside() {
         "One.\nTwo.\n/undo\n/quit\n",
     );
     assert_eq!(
-        project.read("draft.txt").as_deref(),
+        project.read("draft.py").as_deref(),
         Some(b"first".as_slice())
     );
     std::fs::write(project.path("notes.txt"), "from another editor\n").expect("file");
@@ -420,7 +420,7 @@ fn redo_can_go_over_changes_made_outside() {
     assert!(shown.contains("run /redo confirm"), "{shown}");
     assert!(!shown.contains("/undo confirm"), "{shown}");
     assert_eq!(
-        project.read("draft.txt").as_deref(),
+        project.read("draft.py").as_deref(),
         Some(b"first".as_slice())
     );
 
@@ -431,7 +431,7 @@ fn redo_can_go_over_changes_made_outside() {
         "{shown}"
     );
     assert_eq!(
-        project.read("draft.txt").as_deref(),
+        project.read("draft.py").as_deref(),
         Some(b"second".as_slice())
     );
 }

@@ -5700,7 +5700,7 @@ fn a_known_output_ceiling_is_requested_only_where_the_dialect_needs_one() {
 fn an_unchecked_change_is_sent_back_once_for_verification() {
     for (reminders, expected_requests) in [(1, 3), (0, 2)] {
         let endpoint = MockEndpoint::start(vec![
-            Script::tool_call("w", "write_file", "{\"path\":\"a.txt\",\"content\":\"x\"}"),
+            Script::tool_call("w", "write_file", "{\"path\":\"a.dat\",\"content\":\"x\"}"),
             Script::text("Done."),
             Script::text("Nothing here can run a check."),
         ]);
@@ -5710,7 +5710,7 @@ fn an_unchecked_change_is_sent_back_once_for_verification() {
                 description: "Write a file.".to_owned(),
                 input_schema: serde_json::json!({"type": "object"}),
             }])
-            .with_tool_response(ToolOutput::success("Wrote `a.txt` (new file, 1 line)"));
+            .with_tool_response(ToolOutput::success("Wrote `a.dat` (new file, 1 line)"));
         host.limits
             .set(
                 rune_core::LimitName::VerificationReminders,

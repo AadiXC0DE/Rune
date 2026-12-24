@@ -2081,7 +2081,7 @@ fn files_a_tool_changed_are_asked_about_as_in_every_host() {
         ],
         PermissionMode::Ask,
     );
-    let written = harness.root.path().join("workspace").join("ticket.txt");
+    let written = harness.root.path().join("workspace").join("ticket.dat");
     let opened = open_with_tools(&mut harness, &host_tool_list());
     let session = opened["result"]["sessionId"]
         .as_str()

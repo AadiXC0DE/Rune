@@ -92,16 +92,16 @@ impl Project {
         git(&work, &["init", "-q"]);
         for (name, text) in [
             (".gitignore", "target/\n"),
-            ("one.txt", "one\n"),
-            ("two.txt", "two\n"),
-            ("secrets/key.txt", "KEY\n"),
+            ("one.dat", "one\n"),
+            ("two.dat", "two\n"),
+            ("secrets/key.dat", "KEY\n"),
         ] {
             write(&work.join(name), text);
         }
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-qm", "FIRST-COMMIT"]);
-        write(&work.join("one.txt"), "one, edited by the user\n");
-        write(&work.join("notes.txt"), "untracked\n");
+        write(&work.join("one.dat"), "one, edited by the user\n");
+        write(&work.join("notes.dat"), "untracked\n");
         let state = dir.path().join("state");
         std::fs::create_dir(&state).expect("state");
         #[cfg(unix)]
@@ -295,16 +295,16 @@ fn a_child_changes_files_in_its_copy_and_they_come_back_as_one_undoable_change()
             call(
                 "edit_file",
                 &json!({
-                    "path": "one.txt",
+                    "path": "one.dat",
                     "old_string": "one, edited by the user",
                     "new_string": "one, edited by both",
                 }),
             ),
         ),
-        child("ALPHA", writes("made/new.txt", "new\n")),
+        child("ALPHA", writes("made/new.dat", "new\n")),
         child(
             "ALPHA",
-            shell("rm two.txt && mkdir target && echo x > target/out"),
+            shell("rm two.dat && mkdir target && echo x > target/out"),
         ),
         child("ALPHA", Turn::text("all changed")),
         // It changed files, so it is asked once to check them as any agent is.
@@ -317,17 +317,17 @@ fn a_child_changes_files_in_its_copy_and_they_come_back_as_one_undoable_change()
     assert!(result.contains("all changed"), "{result}");
     assert!(
         result.contains(
-            "Its changes are in the project now. 3 files: made/new.txt (new), one.txt, \
-             two.txt (deleted)."
+            "Its changes are in the project now. 3 files: made/new.dat (new), one.dat, \
+             two.dat (deleted)."
         ),
         "{result}"
     );
     assert_eq!(
-        project.read("one.txt").as_deref(),
+        project.read("one.dat").as_deref(),
         Some("one, edited by both\n")
     );
-    assert_eq!(project.read("made/new.txt").as_deref(), Some("new\n"));
-    assert_eq!(project.read("two.txt"), None);
+    assert_eq!(project.read("made/new.dat").as_deref(), Some("new\n"));
+    assert_eq!(project.read("two.dat"), None);
     assert_eq!(project.read("target/out"), None);
     assert_eq!(
         std::fs::read(project.path(".git/index")).expect("index"),
@@ -358,11 +358,11 @@ fn a_child_changes_files_in_its_copy_and_they_come_back_as_one_undoable_change()
     );
     assert!(restored.status.success(), "{restored:?}");
     assert_eq!(
-        project.read("one.txt").as_deref(),
+        project.read("one.dat").as_deref(),
         Some("one, edited by the user\n")
     );
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
-    assert_eq!(project.read("made/new.txt"), None);
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
+    assert_eq!(project.read("made/new.dat"), None);
 }
 
 #[test]
@@ -370,8 +370,8 @@ fn a_parent_is_told_that_what_a_child_committed_is_gone() {
     let commit = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qam SECOND";
     for (first, told) in [
         (
-            edits("two.txt", "two", "two, fixed"),
-            "Its changes are in the project now. 1 file: two.txt. Its commits were made in its \
+            edits("two.dat", "two", "two, fixed"),
+            "Its changes are in the project now. 1 file: two.dat. Its commits were made in its \
              copy and are gone with it",
         ),
         // The edit the user had not committed is all there was to commit.
@@ -415,7 +415,7 @@ fn a_child_reads_only_unless_the_call_says_otherwise() {
             ("plain", json!({"task": "ALPHA look"})),
             ("no", json!({"task": "BETA look", "write": false})),
         ]),
-        child("ALPHA", writes("one.txt", "BAD\n")),
+        child("ALPHA", writes("one.dat", "BAD\n")),
         child("ALPHA", Turn::text("looked")),
         child("BETA", Turn::text("looked")),
         Turn::text("done"),
@@ -427,7 +427,7 @@ fn a_child_reads_only_unless_the_call_says_otherwise() {
         assert!(!offered.contains(&"shell"), "{offered:?}");
     }
     assert_eq!(
-        project.read("one.txt").as_deref(),
+        project.read("one.dat").as_deref(),
         Some("one, edited by the user\n")
     );
     assert_eq!(run.json()["changed_files"], 0);
@@ -443,8 +443,8 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
             ("a", json!({"task": "ALPHA change", "write": true})),
             ("b", json!({"task": "BETA change", "write": true})),
         ]),
-        child("ALPHA", writes("alpha.txt", "alpha\n")),
-        child("BETA", writes("beta.txt", "beta\n")),
+        child("ALPHA", writes("alpha.dat", "alpha\n")),
+        child("BETA", writes("beta.dat", "beta\n")),
         child("ALPHA", shell("git log --oneline")),
         child("BETA", shell("ls")),
         child("ALPHA", Turn::text("alpha done")),
@@ -455,12 +455,12 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
     turns.extend(finish());
     let run = project.ask(turns);
     assert_eq!(
-        project.read("alpha.txt").as_deref(),
+        project.read("alpha.dat").as_deref(),
         Some("alpha\n"),
         "{}",
         run.stderr()
     );
-    assert_eq!(project.read("beta.txt").as_deref(), Some("beta\n"));
+    assert_eq!(project.read("beta.dat").as_deref(), Some("beta\n"));
     assert_eq!(run.json()["changed_files"], 2);
     // The project's history is there, in the sandbox as well.
     let all: String = run.requests.iter().map(ToString::to_string).collect();
@@ -468,7 +468,7 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
     for body in &run.requests {
         let text = body.to_string();
         if text.contains(":\"ALPHA change") {
-            assert!(!text.contains("beta.txt"), "{text}");
+            assert!(!text.contains("beta.dat"), "{text}");
         }
     }
 
@@ -477,8 +477,8 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
             ("a", json!({"task": "ALPHA change", "write": true})),
             ("b", json!({"task": "BETA change", "write": true})),
         ]),
-        child("ALPHA", edits("two.txt", "two", "by alpha")),
-        child("BETA", edits("two.txt", "two", "by beta")),
+        child("ALPHA", edits("two.dat", "two", "by alpha")),
+        child("BETA", edits("two.dat", "two", "by beta")),
         child("ALPHA", Turn::text("alpha done")),
         child("ALPHA", Turn::text("alpha done")),
         child("BETA", Turn::text("beta done")),
@@ -492,7 +492,7 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
         .filter(|text| {
             text.contains(
                 "Nothing was brought back to the project: the project changed these files \
-                 meanwhile: two.txt.",
+                 meanwhile: two.dat.",
             )
         })
         .collect();
@@ -500,8 +500,8 @@ fn two_children_write_at_once_and_the_second_to_change_a_file_is_told() {
     // The other's version is whole, and the one left out is where it says.
     let kept = project.copies();
     assert_eq!(kept.len(), 1, "{kept:?}");
-    let left = std::fs::read_to_string(kept[0].join("two.txt")).expect("kept");
-    let there = project.read("two.txt").expect("two.txt");
+    let left = std::fs::read_to_string(kept[0].join("two.dat")).expect("kept");
+    let there = project.read("two.dat").expect("two.dat");
     let mut both = [left.as_str(), there.as_str()];
     both.sort_unstable();
     assert_eq!(both, ["by alpha\n", "by beta\n"]);
@@ -515,9 +515,9 @@ fn a_project_that_changed_meanwhile_gets_nothing_and_no_half_written_file() {
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child(
             "ALPHA",
-            edits("one.txt", "one, edited by the user", "by the child"),
+            edits("one.dat", "one, edited by the user", "by the child"),
         ),
-        child("ALPHA", edits("two.txt", "two", "by the child")),
+        child("ALPHA", edits("two.dat", "two", "by the child")),
         child("ALPHA", pause()),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
@@ -527,11 +527,11 @@ fn a_project_that_changed_meanwhile_gets_nothing_and_no_half_written_file() {
         turns,
         &[&FREE[..], &["ask", "--json", "go"]].concat(),
         "",
-        || write(&project.path("one.txt"), "by the user\n"),
+        || write(&project.path("one.dat"), "by the user\n"),
     );
     let result = run.result("start");
     assert!(
-        result.contains("the project changed these files meanwhile: one.txt."),
+        result.contains("the project changed these files meanwhile: one.dat."),
         "{result}"
     );
     let kept = project.copies();
@@ -540,10 +540,10 @@ fn a_project_that_changed_meanwhile_gets_nothing_and_no_half_written_file() {
     let named = named.display().to_string().replace("\\\\?\\", "");
     assert!(result.contains(&named), "{result}\n{named}");
     assert_eq!(
-        project.read("one.txt").as_deref().map(str::trim_end),
+        project.read("one.dat").as_deref().map(str::trim_end),
         Some("by the user")
     );
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
     assert_eq!(run.json()["changed_files"], 0);
 }
 
@@ -553,7 +553,7 @@ fn a_child_stopped_at_its_step_limit_keeps_its_changes_out_and_says_where() {
     project.configure("[limits]\nmax_agent_steps = 3\n");
     let run = project.ask(vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
-        child("ALPHA", edits("two.txt", "two", "half done")),
+        child("ALPHA", edits("two.dat", "two", "half done")),
         child("ALPHA", Turn::text("not finished")),
         Turn::text("done"),
     ]);
@@ -563,14 +563,14 @@ fn a_child_stopped_at_its_step_limit_keeps_its_changes_out_and_says_where() {
         "{result}"
     );
     assert!(
-        result.contains("Its changes were not brought back. 1 file: two.txt."),
+        result.contains("Its changes were not brought back. 1 file: two.dat."),
         "{result}"
     );
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
     let kept = project.copies();
     assert_eq!(kept.len(), 1);
     assert_eq!(
-        std::fs::read_to_string(kept[0].join("two.txt")).expect("kept"),
+        std::fs::read_to_string(kept[0].join("two.dat")).expect("kept"),
         "half done\n"
     );
 }
@@ -584,7 +584,7 @@ fn a_stopped_child_that_is_continued_to_read_keeps_its_changes_out() {
         "start",
         json!({"task": "ALPHA change", "write": true}),
     )])];
-    turns.push(child("ALPHA", edits("two.txt", "two", "half done")));
+    turns.push(child("ALPHA", edits("two.dat", "two", "half done")));
     for _ in 0..3 {
         turns.push(child("ALPHA", call("glob_files", &json!({"pattern": "*"}))));
     }
@@ -601,7 +601,7 @@ fn a_stopped_child_that_is_continued_to_read_keeps_its_changes_out() {
     let second = run.result("ask");
     assert!(second.contains("the other half"), "{second}");
     assert!(!second.contains("in the project now"), "{second}");
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
     assert_eq!(project.copies().len(), 1);
 }
 
@@ -617,12 +617,12 @@ fn a_path_the_rules_refuse_is_refused_in_the_copy_and_on_the_way_back() {
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child(
             "ALPHA",
-            call("read_file", &json!({"path": "secrets/key.txt"})),
+            call("read_file", &json!({"path": "secrets/key.dat"})),
         ),
-        child("ALPHA", writes("secrets/key.txt", "BAD\n")),
+        child("ALPHA", writes("secrets/key.dat", "BAD\n")),
         child(
             "ALPHA",
-            shell("echo BAD > secrets/new.txt && echo fine > two.txt"),
+            shell("echo BAD > secrets/new.dat && echo fine > two.dat"),
         ),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
@@ -665,12 +665,12 @@ fn a_path_the_rules_refuse_is_refused_in_the_copy_and_on_the_way_back() {
     );
     let result = run.result("start");
     assert!(
-        result.contains("a rule refuses these files: secrets/new.txt."),
+        result.contains("a rule refuses these files: secrets/new.dat."),
         "{result}"
     );
-    assert_eq!(project.read("secrets/key.txt").as_deref(), Some("KEY\n"));
-    assert_eq!(project.read("secrets/new.txt"), None);
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.read("secrets/key.dat").as_deref(), Some("KEY\n"));
+    assert_eq!(project.read("secrets/new.dat"), None);
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
 }
 
 #[test]
@@ -694,9 +694,9 @@ fn in_a_session_undo_takes_a_childs_changes_back_and_plan_mode_starts_none() {
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child(
             "ALPHA",
-            edits("one.txt", "one, edited by the user", "by the child"),
+            edits("one.dat", "one, edited by the user", "by the child"),
         ),
-        child("ALPHA", writes("new.txt", "by the child\n")),
+        child("ALPHA", writes("new.dat", "by the child\n")),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
     ];
@@ -712,10 +712,10 @@ fn in_a_session_undo_takes_a_childs_changes_back_and_plan_mode_starts_none() {
     assert!(shown.contains("2 files changed"), "{shown}");
     assert!(shown.contains("by the child"), "{shown}");
     assert_eq!(
-        project.read("one.txt").as_deref(),
+        project.read("one.dat").as_deref(),
         Some("one, edited by the user\n")
     );
-    assert_eq!(project.read("new.txt"), None);
+    assert_eq!(project.read("new.dat"), None);
 
     let run = project.run(
         vec![
@@ -737,7 +737,7 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
     let run = project.run(
         vec![
             start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
-            child("ALPHA", edits("two.txt", "two", "half done")),
+            child("ALPHA", edits("two.dat", "two", "half done")),
             child("ALPHA", shell("sleep 120")),
         ],
         &[&FREE[..], &["ask", "--json", "--timeout", "20", "go"]].concat(),
@@ -745,11 +745,11 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(90));
     assert_eq!(run.json()["stop_reason"], "time_limit", "{}", run.stdout());
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
     let kept = project.copies();
     assert_eq!(kept.len(), 1);
     assert_eq!(
-        std::fs::read_to_string(kept[0].join("two.txt")).expect("kept"),
+        std::fs::read_to_string(kept[0].join("two.dat")).expect("kept"),
         "half done\n"
     );
     let stderr = run.stderr();
@@ -757,7 +757,7 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
         stderr.contains("Its changes were not brought back"),
         "{stderr}"
     );
-    assert!(stderr.contains("two.txt"), "{stderr}");
+    assert!(stderr.contains("two.dat"), "{stderr}");
     // The report on the installation names it.
     let doctor = project.rune("http://127.0.0.1:9/v1", &["doctor"], "");
     let report = String::from_utf8_lossy(&doctor.stdout).into_owned();
@@ -780,11 +780,11 @@ fn a_run_that_ends_midway_stops_the_child_and_says_where_its_changes_are() {
 #[test]
 fn a_path_into_the_project_means_the_childs_copy_of_it() {
     let project = Project::new();
-    let named = project.path("two.txt").display().to_string();
+    let named = project.path("two.dat").display().to_string();
     let mut turns = vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child("ALPHA", edits(&named, "two", "by the child")),
-        child("ALPHA", shell("cat two.txt")),
+        child("ALPHA", shell("cat two.dat")),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
     ];
@@ -792,11 +792,11 @@ fn a_path_into_the_project_means_the_childs_copy_of_it() {
     let run = project.ask(turns);
     // Only what is changed in the copy is told to come back.
     assert!(
-        run.result("start").contains("1 file: two.txt."),
+        run.result("start").contains("1 file: two.dat."),
         "{}",
         run.result("start")
     );
-    assert_eq!(project.read("two.txt").as_deref(), Some("by the child\n"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("by the child\n"));
 }
 
 #[test]
@@ -808,9 +808,9 @@ fn in_auto_mode_a_child_may_remove_files_in_its_copy_and_its_edits_are_reviewed(
     };
     let mut turns = vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
-        child("ALPHA", shell("rm two.txt notes.txt")),
+        child("ALPHA", shell("rm two.dat notes.dat")),
         // In its copy, which is in the home directory. It needs no review.
-        child("ALPHA", shell("cat ../files/one.txt")),
+        child("ALPHA", shell("cat ../files/one.dat")),
         child("ALPHA", shell("no-such-program --now")),
         child("ALPHA", Turn::text("removed")),
         child("ALPHA", Turn::text("removed")),
@@ -831,11 +831,11 @@ fn in_auto_mode_a_child_may_remove_files_in_its_copy_and_its_edits_are_reviewed(
     );
     let result = run.result("start");
     assert!(
-        result.contains("2 files: notes.txt (deleted), two.txt (deleted)."),
+        result.contains("2 files: notes.dat (deleted), two.dat (deleted)."),
         "{result}\n{}",
         run.stderr()
     );
-    assert_eq!(project.read("two.txt"), None);
+    assert_eq!(project.read("two.dat"), None);
     // The reviewer is told what the user wrote, never what the agent asked of
     // its child. A sandbox that holds the command leaves nothing to review.
     let reviews: Vec<String> = run
@@ -870,7 +870,7 @@ fn a_link_made_in_the_copy_does_not_get_round_a_rule() {
         vec![
             start(&[("start", json!({"task": "ALPHA look", "write": true}))]),
             child("ALPHA", shell("ln -s secrets open")),
-            child("ALPHA", call("read_file", &json!({"path": "open/key.txt"}))),
+            child("ALPHA", call("read_file", &json!({"path": "open/key.dat"}))),
             child("ALPHA", shell("rm open")),
             child("ALPHA", Turn::text("looked")),
             Turn::text("done"),
@@ -887,7 +887,7 @@ fn a_link_made_in_the_copy_does_not_get_round_a_rule() {
     );
     let all: String = run.requests.iter().map(ToString::to_string).collect();
     assert!(
-        all.contains("the project's rules refuse it: secrets/key.txt"),
+        all.contains("the project's rules refuse it: secrets/key.dat"),
         "{all}"
     );
     assert!(!all.contains("KEY\\n"), "{all}");
@@ -897,7 +897,7 @@ fn a_link_made_in_the_copy_does_not_get_round_a_rule() {
 fn hooks_of_a_childs_calls_run_in_its_copy() {
     let project = Project::new();
     let script = project.dir.path().join("hook.py");
-    let seen = project.dir.path().join("seen.txt");
+    let seen = project.dir.path().join("seen.dat");
     std::fs::write(
         &script,
         "import os, sys\nwith open(sys.argv[1], 'a') as seen:\n    seen.write(os.getcwd() + '|')\n",
@@ -909,7 +909,7 @@ fn hooks_of_a_childs_calls_run_in_its_copy() {
     ));
     let mut turns = vec![
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
-        child("ALPHA", writes("new.txt", "new")),
+        child("ALPHA", writes("new.dat", "new")),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
     ];
@@ -928,15 +928,15 @@ fn a_continued_child_remembers_and_can_settle_a_conflict() {
     let project = Project::new();
     let mut turns = vec![
         start(&[("first", json!({"task": "ALPHA change", "write": true}))]),
-        child("ALPHA", edits("two.txt", "two", "by the child")),
+        child("ALPHA", edits("two.dat", "two", "by the child")),
         child("ALPHA", pause()),
         child("ALPHA", Turn::text("FIRST-ANSWER")),
         start(&[(
             "second",
             json!({"task": "SETTLE it", "continue": "child-1"}),
         )]),
-        child("SETTLE", shell("cat .git/rune-project/two.txt")),
-        child("SETTLE", edits("two.txt", "by the child", "by both")),
+        child("SETTLE", shell("cat .git/rune-project/two.dat")),
+        child("SETTLE", edits("two.dat", "by the child", "by both")),
         child("SETTLE", Turn::text("settled")),
         child("SETTLE", Turn::text("settled")),
         start(&[(
@@ -950,15 +950,15 @@ fn a_continued_child_remembers_and_can_settle_a_conflict() {
         turns,
         &[&FREE[..], &["ask", "--json", "go"]].concat(),
         "",
-        || write(&project.path("two.txt"), "by the user\n"),
+        || write(&project.path("two.dat"), "by the user\n"),
     );
     let first = run.result("first");
     assert!(first.contains("Nothing was brought back"), "{first}");
     assert!(first.contains("continue it to settle this"), "{first}");
     let second = run.result("second");
     assert!(second.starts_with("child child-1: settled"), "{second}");
-    assert!(second.contains("1 file: two.txt."), "{second}");
-    assert_eq!(project.read("two.txt").as_deref(), Some("by both\n"));
+    assert!(second.contains("1 file: two.dat."), "{second}");
+    assert_eq!(project.read("two.dat").as_deref(), Some("by both\n"));
     assert_eq!(project.copies(), Vec::<PathBuf>::new());
 
     let bodies = |key: &str| -> Vec<&Value> {
@@ -980,7 +980,7 @@ fn a_continued_child_remembers_and_can_settle_a_conflict() {
     assert!(
         after[0]
             .to_string()
-            .contains("The project changed files that you changed too: two.txt."),
+            .contains("The project changed files that you changed too: two.dat."),
         "{}",
         after[0]
     );
@@ -1041,11 +1041,11 @@ fn a_background_child_returns_at_a_step_and_no_earlier_message_changes() {
             "start",
             json!({"task": "ALPHA change", "write": true, "background": true}),
         )]),
-        child("ALPHA", edits("two.txt", "two", "by the child")),
+        child("ALPHA", edits("two.dat", "two", "by the child")),
         child("ALPHA", later(Turn::text("ALPHA-ANSWER"), 1500)),
         child("ALPHA", Turn::text("ALPHA-ANSWER")),
         // The parent goes on, and has nothing left to do before the child has.
-        Turn::call("own", "write_file", r#"{"path":"own.txt","content":"own"}"#),
+        Turn::call("own", "write_file", r#"{"path":"own.dat","content":"own"}"#),
         Turn::text("my part is done"),
     ];
     turns.extend(finish());
@@ -1064,14 +1064,14 @@ fn a_background_child_returns_at_a_step_and_no_earlier_message_changes() {
         .collect();
     assert_eq!(arrived.len(), 1, "{arrived:?}");
     assert!(arrived[0].contains("ALPHA-ANSWER"), "{arrived:?}");
-    assert!(arrived[0].contains("1 file: two.txt."), "{arrived:?}");
+    assert!(arrived[0].contains("1 file: two.dat."), "{arrived:?}");
     // Every request begins with all that the one before it said.
     for pair in requests.windows(2) {
         assert!(pair[1].len() > pair[0].len());
         assert_eq!(&pair[1][..pair[0].len()], &pair[0][..]);
     }
-    assert_eq!(project.read("two.txt").as_deref(), Some("by the child\n"));
-    assert_eq!(project.read("own.txt").as_deref(), Some("own"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("by the child\n"));
+    assert_eq!(project.read("own.dat").as_deref(), Some("own"));
     let json = run.json();
     assert_eq!(json["changed_files"], 2, "{json}");
     assert_eq!(json["verification"], "unverified", "{json}");
@@ -1141,7 +1141,7 @@ fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
         child(
             "ALPHA",
             Turn {
-                tool_calls: [edits("two.txt", "two", "half done"), shell(ENDLESS)]
+                tool_calls: [edits("two.dat", "two", "half done"), shell(ENDLESS)]
                     .into_iter()
                     .flat_map(|turn| turn.tool_calls)
                     .enumerate()
@@ -1173,11 +1173,11 @@ fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
         stderr.contains("Its changes were not brought back"),
         "{stderr}"
     );
-    assert_eq!(project.read("two.txt").as_deref(), Some("two\n"));
+    assert_eq!(project.read("two.dat").as_deref(), Some("two\n"));
     let kept = project.copies();
     assert_eq!(kept.len(), 1);
     assert_eq!(
-        std::fs::read_to_string(kept[0].join("two.txt")).expect("kept"),
+        std::fs::read_to_string(kept[0].join("two.dat")).expect("kept"),
         "half done\n"
     );
 }
@@ -1192,7 +1192,7 @@ fn the_next_turn_of_a_session_hears_of_the_child_the_last_one_left_and_goes_on_w
                 "start",
                 json!({"task": "ALPHA change", "write": true, "background": true}),
             )]),
-            child("ALPHA", edits("two.txt", "two", "by the child")),
+            child("ALPHA", edits("two.dat", "two", "by the child")),
             child("ALPHA", shell(ENDLESS)),
             shell(WAIT),
             Turn::text("out of steps"),
@@ -1218,8 +1218,8 @@ fn the_next_turn_of_a_session_hears_of_the_child_the_last_one_left_and_goes_on_w
     );
     assert!(told.contains("continue it to finish them"), "{told}");
     let more = run.result("more");
-    assert!(more.contains("1 file: two.txt."), "{more}");
-    assert_eq!(project.read("two.txt").as_deref(), Some("by the child\n"));
+    assert!(more.contains("1 file: two.dat."), "{more}");
+    assert_eq!(project.read("two.dat").as_deref(), Some("by the child\n"));
     assert_eq!(project.copies(), Vec::<PathBuf>::new());
 }
 
@@ -1282,7 +1282,7 @@ fn a_file_at_a_private_place_never_comes_back() {
         start(&[("start", json!({"task": "ALPHA change", "write": true}))]),
         child(
             "ALPHA",
-            shell("mkdir keys && echo made > keys/prod.pem && echo x > new.txt"),
+            shell("mkdir keys && echo made > keys/prod.pem && echo x > new.dat"),
         ),
         child("ALPHA", Turn::text("changed")),
         child("ALPHA", Turn::text("changed")),
@@ -1298,7 +1298,7 @@ fn a_file_at_a_private_place_never_comes_back() {
         project.read("keys/prod.pem").as_deref(),
         Some("TOP-PRIVATE\n")
     );
-    assert_eq!(project.read("new.txt"), None);
+    assert_eq!(project.read("new.dat"), None);
 }
 
 #[test]

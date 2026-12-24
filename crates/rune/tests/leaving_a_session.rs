@@ -156,12 +156,12 @@ fn instructions(body: &str) -> String {
 fn undo_leaves_the_files_of_the_conversation_before() {
     for leave in ["/new", "/fork", "/rewind 1 conversation"] {
         let fixture = Fixture::new();
-        fixture.write("kept.txt", "zero\n");
+        fixture.write("kept.dat", "zero\n");
         let turns = [
-            writes("x.txt", "x\n"),
-            replaces("kept.txt", "one\n"),
-            writes("y.txt", "y\n"),
-            replaces("kept.txt", "two\n"),
+            writes("x.dat", "x\n"),
+            replaces("kept.dat", "one\n"),
+            writes("y.dat", "y\n"),
+            replaces("kept.dat", "two\n"),
         ]
         .concat();
         let (shown, _) = fixture.run(
@@ -177,14 +177,14 @@ fn undo_leaves_the_files_of_the_conversation_before() {
                 "/undo",
             ],
         );
-        assert_eq!(fixture.read("y.txt"), None, "{leave}: {shown}");
+        assert_eq!(fixture.read("y.dat"), None, "{leave}: {shown}");
         assert_eq!(
-            fixture.read("x.txt").as_deref(),
+            fixture.read("x.dat").as_deref(),
             Some("x\n"),
             "{leave}: {shown}"
         );
         assert_eq!(
-            fixture.read("kept.txt").as_deref(),
+            fixture.read("kept.dat").as_deref(),
             Some("one\n"),
             "{leave}: {shown}"
         );
@@ -195,17 +195,17 @@ fn undo_leaves_the_files_of_the_conversation_before() {
 #[test]
 fn undo_in_a_session_opened_again_takes_back_its_own_files() {
     let fixture = Fixture::new();
-    fixture.run(&[], writes("x.txt", "x\n"), &["make x"]);
+    fixture.run(&[], writes("x.dat", "x\n"), &["make x"]);
     let first = fixture.sessions()[0].clone();
     let resume = format!("/resume {first}");
     // From another session, and what it changes from then on is saved with it.
-    let turns = [writes("y.txt", "y\n"), writes("z.txt", "z\n")].concat();
+    let turns = [writes("y.dat", "y\n"), writes("z.dat", "z\n")].concat();
     let (shown, _) = fixture.run(&[], turns, &["make y", &resume, "/undo", "make z"]);
-    assert_eq!(fixture.read("x.txt"), None, "{shown}");
-    assert_eq!(fixture.read("y.txt").as_deref(), Some("y\n"), "{shown}");
+    assert_eq!(fixture.read("x.dat"), None, "{shown}");
+    assert_eq!(fixture.read("y.dat").as_deref(), Some("y\n"), "{shown}");
     let (shown, _) = fixture.run(&["resume", &first], Vec::new(), &["/undo"]);
-    assert_eq!(fixture.read("z.txt"), None, "{shown}");
-    assert_eq!(fixture.read("y.txt").as_deref(), Some("y\n"), "{shown}");
+    assert_eq!(fixture.read("z.dat"), None, "{shown}");
+    assert_eq!(fixture.read("y.dat").as_deref(), Some("y\n"), "{shown}");
 }
 
 #[test]
@@ -436,11 +436,11 @@ fn files_stay_when_the_conversation_cannot_go_back() {
     ]);
     let (shown, _) = fixture.run(
         &["resume", id.as_str()],
-        writes("x.txt", "x\n"),
+        writes("x.dat", "x\n"),
         &["make x", "/rewind 1 both"],
     );
     assert!(shown.contains("could not rewind"), "{shown}");
-    assert_eq!(fixture.read("x.txt").as_deref(), Some("x\n"), "{shown}");
+    assert_eq!(fixture.read("x.dat").as_deref(), Some("x\n"), "{shown}");
     assert_eq!(fixture.sessions().len(), 1, "{shown}");
 }
 

@@ -220,9 +220,9 @@ fn exists(path: &Path) -> bool {
 fn the_files_alone_go_back_and_redo_brings_them_back() {
     for redo in [false, true] {
         let fixture = Fixture::new();
-        let mut turns = makes("x.txt");
+        let mut turns = makes("x.dat");
         turns.push(Turn::text("Talked."));
-        turns.extend(makes("y.txt"));
+        turns.extend(makes("y.dat"));
         turns.push(Turn::text("Went on."));
         let mut lines = vec![
             "make x",
@@ -241,12 +241,12 @@ fn the_files_alone_go_back_and_redo_brings_them_back() {
             "2. talk\n",
             "3. make x (changed files)",
             "restored the workspace to before turn 2",
-            "deleted y.txt",
+            "deleted y.dat",
         ] {
             assert!(stdout.contains(row), "missing {row:?} in\n{stdout}");
         }
-        assert!(exists(&fixture.file("x.txt")), "{stdout}");
-        assert_eq!(exists(&fixture.file("y.txt")), redo, "{stdout}");
+        assert!(exists(&fixture.file("x.dat")), "{stdout}");
+        assert_eq!(exists(&fixture.file("y.dat")), redo, "{stdout}");
         // The conversation stays, and the model hears of the files.
         assert!(!stdout.contains("forked into session"), "{stdout}");
         assert!(last.contains("make y"), "{last}");
@@ -260,8 +260,8 @@ fn the_files_alone_go_back_and_redo_brings_them_back() {
 #[test]
 fn both_go_back_and_the_message_is_shown_again() {
     let fixture = Fixture::new();
-    let mut turns = makes("x.txt");
-    turns.extend(makes("y.txt"));
+    let mut turns = makes("x.dat");
+    turns.extend(makes("y.dat"));
     turns.push(Turn::text("Went on."));
     let (stdout, last) = fixture.run(turns, &["make x", "make y", "/rewind 1 both", "next"]);
     assert!(stdout.contains("that message was:"), "{stdout}");
@@ -269,8 +269,8 @@ fn both_go_back_and_the_message_is_shown_again() {
         stdout.contains("/redo there brings the files back"),
         "{stdout}"
     );
-    assert!(!exists(&fixture.file("y.txt")), "{stdout}");
-    assert!(exists(&fixture.file("x.txt")), "{stdout}");
+    assert!(!exists(&fixture.file("y.dat")), "{stdout}");
+    assert!(exists(&fixture.file("x.dat")), "{stdout}");
     assert!(
         last.contains(r#""make x""#) && !last.contains(r#""make y""#),
         "{last}"
@@ -287,11 +287,11 @@ fn undo_takes_back_only_what_this_conversation_changed() {
     // Turn numbers repeat in a branch and start over in a new session.
     for leave in ["/rewind 1 conversation", "/new"] {
         let fixture = Fixture::new();
-        let mut turns = makes("x.txt");
-        turns.extend(makes("y.txt"));
+        let mut turns = makes("x.dat");
+        turns.extend(makes("y.dat"));
         let (stdout, _) = fixture.run(turns, &["make x", leave, "make y", "/undo"]);
-        assert!(!exists(&fixture.file("y.txt")), "{leave}:\n{stdout}");
-        assert!(exists(&fixture.file("x.txt")), "{leave}:\n{stdout}");
+        assert!(!exists(&fixture.file("y.dat")), "{leave}:\n{stdout}");
+        assert!(exists(&fixture.file("x.dat")), "{leave}:\n{stdout}");
     }
 }
 
@@ -309,13 +309,13 @@ fn files_changed_outside_the_session_go_only_when_confirmed() {
         if confirmed {
             lines.push("/rewind 1 files confirm");
         }
-        let (stdout, _) = fixture.run(makes("x.txt"), &lines);
+        let (stdout, _) = fixture.run(makes("x.dat"), &lines);
         assert!(
             stdout.contains("these files changed outside this session"),
             "{stdout}"
         );
         assert!(stdout.contains("add confirm to restore anyway"), "{stdout}");
-        assert_eq!(exists(&fixture.file("x.txt")), !confirmed, "{stdout}");
+        assert_eq!(exists(&fixture.file("x.dat")), !confirmed, "{stdout}");
         assert_eq!(exists(&fixture.file("outside.txt")), !confirmed, "{stdout}");
     }
 }
@@ -324,7 +324,7 @@ fn files_changed_outside_the_session_go_only_when_confirmed() {
 fn a_wrong_number_or_word_changes_nothing() {
     let fixture = Fixture::new();
     let (stdout, _) = fixture.run(
-        makes("x.txt"),
+        makes("x.dat"),
         &["/rewind 1", "make x", "/rewind 2 files", "/rewind 1 code"],
     );
     assert!(stdout.contains("nothing to rewind yet"), "{stdout}");
@@ -333,5 +333,5 @@ fn a_wrong_number_or_word_changes_nothing() {
         "{stdout}"
     );
     assert!(stdout.contains("usage: /rewind"), "{stdout}");
-    assert!(exists(&fixture.file("x.txt")), "{stdout}");
+    assert!(exists(&fixture.file("x.dat")), "{stdout}");
 }

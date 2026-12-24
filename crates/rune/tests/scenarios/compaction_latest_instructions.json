@@ -104,15 +104,12 @@
     },
     {
       "text": "All six files were read."
-    },
-    {
-      "text": "No check applies."
     }
   ],
   "expect": {
     "exit_code": 0,
     "prefix_rewrites": 1,
-    "final_output": "All six files were read.\n\nNo check applies.",
+    "final_output": "All six files were read.",
     "any_request_contains": [
       "<conversation-checkpoint>"
     ],

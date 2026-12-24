@@ -1529,6 +1529,7 @@ both are parts of `input_tokens`.
 A turn that changed a file and then stops with no command run since the last
 change is asked once to check it, by running a test, build or other command, or
 to say why it cannot. A plain read such as `cat` or `git diff` is not a check.
+Prose (`.md`, `.rst`, `.txt` that no tool reads) and lock files ask for none.
 The reminder costs one model step and no other request; set
 `verification_reminders = 0` in `[limits]` to turn it off. The turn's answer
 (`final_output`, and what `rune ask` prints) is then the one given before the
@@ -1541,7 +1542,8 @@ suite or say which tests it did not run. JSON reports `verification` as
 `verified` (a whole-suite check passed after the last change), `partial` (only
 a filtered check did), `checked` (another command succeeded), `failed`,
 `unverified`, `unknown` when a command may have changed files that were not
-seen, or `not_applicable` when nothing changed. `verification_facts`
+seen, or `not_applicable` when nothing changed that a check looks at.
+`verification_facts`
 says what the verdict rests on: `check` is the latest check after the last change
 (`command`, `exit_code`, `passed`, and `scope`, `full` or `filtered`), and
 `unchecked_files` lists the files changed after the latest check ran. A person reads

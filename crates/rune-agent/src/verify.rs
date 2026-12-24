@@ -11,7 +11,8 @@ use crate::turn::{CallResult, PreparedCall};
 /// Whether a turn checked its own change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Verification {
-    /// The turn changed no file.
+    /// The turn changed no file, or only files no check looks at: prose and
+    /// lock files.
     NotApplicable,
     /// A command may have changed files and the comparison that would tell
     /// could not promise to see them all.
@@ -52,10 +53,19 @@ impl Verification {
     /// other than a plain read that exited 0 after the change counts as
     /// checked, though never as verified. A pass followed by a command whose
     /// changes could not be seen is unknown, as is a turn whose only commands
-    /// were such.
+    /// were such. After a change to nothing but prose or lock files a check that
+    /// ran still counts, and none is missed.
     #[must_use]
     pub fn of(calls: &[CallResult]) -> Self {
-        let Some(start) = checks_start(calls) else {
+        let found = checks_start(calls).filter(|&start| {
+            calls.iter().any(needs_check)
+                || calls
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .any(|(index, call)| check_record(index, call).is_some())
+        });
+        let Some(start) = found else {
             let unseen = |call: &CallResult| gap(call).is_some();
             return if calls.iter().any(unseen) {
                 Self::Unknown
@@ -131,6 +141,7 @@ pub struct CheckSummary {
     pub last_check: Option<CheckRecord>,
     /// Paths changed after the latest check of the turn ran, or every changed
     /// path when no check ran; empty when a check came after the last change.
+    /// Prose and lock files are left out: no check looks at them.
     pub unchecked_files: Vec<String>,
     /// Notes the harness added because a check kept failing, 0 or 1.
     pub stall_notes: u32,
@@ -179,11 +190,48 @@ fn gap(call: &CallResult) -> Option<Gap> {
     call.output.changes.as_ref()?.gap
 }
 
+/// Whether a file is only read by people or written by a package manager, so that
+/// no check would show whether a change to it is right.
+fn is_unchecked_kind(path: &str) -> bool {
+    /// Text files that a build or an installer reads.
+    const READ_BY_TOOLS: &[&str] = &["cmakelists", "constraints", "requirements"];
+    /// Lock files whose names do not end in `.lock`.
+    const LOCKS: &[&str] = &[
+        "bun.lockb",
+        "go.sum",
+        "npm-shrinkwrap.json",
+        "package-lock.json",
+        "packages.lock.json",
+        "pnpm-lock.yaml",
+    ];
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
+    match extension {
+        // A text file among tests is what a test compares with.
+        "md" | "markdown" | "rst" | "txt" => {
+            !is_test_path(path) && !READ_BY_TOOLS.iter().any(|tool| stem.starts_with(tool))
+        }
+        "lock" => true,
+        _ => LOCKS.contains(&name.as_str()),
+    }
+}
+
+/// Whether a call changed something that a check could look at.
+fn needs_check(call: &CallResult) -> bool {
+    let paths = changed_paths(call);
+    // A change whose file is not known may be to anything.
+    is_change(call) && (paths.is_empty() || !paths.iter().all(|path| is_unchecked_kind(path)))
+}
+
 /// Where the checks that saw the turn's last change begin: the call after it,
 /// or the call itself when its command went on to run a check. None when
-/// nothing changed.
+/// nothing changed. A change to prose or a lock file moves it only when nothing
+/// else changed.
 fn checks_start(calls: &[CallResult]) -> Option<usize> {
-    let last = calls.iter().rposition(is_change)?;
+    let last = calls
+        .iter()
+        .rposition(needs_check)
+        .or_else(|| calls.iter().rposition(is_change))?;
     let checked = calls.get(last).is_some_and(checks_own_change);
     Some(last.saturating_add(usize::from(!checked)))
 }
@@ -192,7 +240,11 @@ fn checks_start(calls: &[CallResult]) -> Option<usize> {
 /// failure and then did nothing that usually changes files. The check most likely
 /// saw the change, which is enough not to ask for another.
 fn checks_among_changes(calls: &[CallResult]) -> bool {
-    let Some((index, call)) = calls.iter().enumerate().rfind(|(_, call)| is_change(call)) else {
+    let Some((index, call)) = calls
+        .iter()
+        .enumerate()
+        .rfind(|(_, call)| needs_check(call))
+    else {
         return false;
     };
     let passed = call.output.check.as_ref().is_some_and(|check| {
@@ -499,7 +551,13 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
             let covered = calls.get(record.index).is_none_or(checks_own_change);
             record.index.saturating_add(usize::from(covered))
         });
-    let unchecked_files = distinct(calls.iter().skip(latest_check).flat_map(changed_paths));
+    let unchecked_files = distinct(
+        calls
+            .iter()
+            .skip(latest_check)
+            .flat_map(changed_paths)
+            .filter(|path| !is_unchecked_kind(path)),
+    );
     CheckSummary {
         tests_modified: changed_files.iter().any(|path| is_test_path(path)),
         changed_files,
@@ -1003,5 +1061,54 @@ mod tests {
             ToolOutput::success("renamed"),
         );
         assert_eq!(changed_paths(&renamed), vec!["a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn a_change_to_prose_or_a_lock_file_asks_for_no_check() {
+        for path in [
+            "README.md",
+            "docs/guide.rst",
+            "notes.txt",
+            "Cargo.lock",
+            "web/package-lock.json",
+            "go.sum",
+        ] {
+            let calls = [edit(path)];
+            assert_eq!(
+                Verification::of(&calls),
+                Verification::NotApplicable,
+                "{path}"
+            );
+            let summary = summarize(&calls, false);
+            assert_eq!(summary.changed_files, [path]);
+            assert!(summary.unchecked_files.is_empty(), "{path}");
+        }
+        for path in [
+            "app.py",
+            "requirements-dev.txt",
+            "CMakeLists.txt",
+            "tests/expected/out.txt",
+            "package.json",
+        ] {
+            assert_eq!(
+                Verification::of(&[edit(path)]),
+                Verification::Unverified,
+                "{path}"
+            );
+        }
+        // Code beside prose is still to be checked, and only it is named.
+        let mixed = [edit("app.py"), edit("README.md")];
+        assert_eq!(Verification::of(&mixed), Verification::Unverified);
+        assert_eq!(summarize(&mixed, false).unchecked_files, ["app.py"]);
+        // Prose written after a check takes nothing from it.
+        let after = [
+            edit("app.py"),
+            run("cargo test", 0, Some(0)),
+            edit("README.md"),
+        ];
+        assert_eq!(Verification::of(&after), Verification::Verified);
+        // A check that ran all the same is not passed over.
+        let failed = [edit("README.md"), run("cargo test", 101, Some(1))];
+        assert_eq!(Verification::of(&failed), Verification::Failed);
     }
 }

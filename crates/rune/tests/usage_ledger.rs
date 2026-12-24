@@ -108,9 +108,9 @@ fn millionths(value: &Value) -> i64 {
 fn a_run_is_counted_as_its_own_report_says() {
     let home = Home::new();
     // Only a command that adds to a file that is there is reviewed everywhere.
-    std::fs::write(home.work().join("mark.txt"), "").expect("file");
+    std::fs::write(home.work().join("mark.dat"), "").expect("file");
     let provider = ScriptedProvider::start(vec![
-        shell("reviewed", "echo x >> mark.txt"),
+        shell("reviewed", "echo x >> mark.dat"),
         Turn::text("clear"),
         Turn::call(
             "child",
