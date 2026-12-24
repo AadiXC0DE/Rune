@@ -1950,6 +1950,13 @@ pub fn authority(url: &str) -> &str {
 #[cfg(not(target_family = "wasm"))]
 fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
     let said = redact::redact(&err.to_string());
+    let host = authority(url);
+    if let Some((message, hint)) = refused_on_the_way(err, &said, host) {
+        return NetError::new(FailureKind::Network, message)
+            .with_platform(said)
+            .with_hint(hint)
+            .with_should_retry(false);
+    }
     let (kind, connected) = match err {
         ureq::Error::HostNotFound => (FailureKind::Unreachable, false),
         ureq::Error::ConnectionFailed => (FailureKind::Network, false),
@@ -1965,14 +1972,64 @@ fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
         ureq::Error::RedirectFailed => return NetError::new(FailureKind::InvalidRequest, said),
         _ => return NetError::new(FailureKind::Network, said),
     };
-    let host = authority(url);
     if connected {
         return NetError::new(kind, format!("the connection to {host} broke")).with_platform(said);
     }
     NetError::new(kind, format!("cannot reach {host}"))
         .with_platform(said)
         .never_connected()
-        .with_hint("check the network, the address, and the proxy if you use one")
+        .with_hint(UNREACHED_HINT)
+}
+
+/// What to do when nothing says why an endpoint was not reached.
+pub const UNREACHED_HINT: &str = "check the network, the address, and the proxy if you use one";
+
+/// What went wrong and what to do when the connection was refused for what it is: the
+/// certificate of the endpoint, or the proxy before it. Trying again changes nothing.
+#[cfg(not(target_family = "wasm"))]
+fn refused_on_the_way(err: &ureq::Error, said: &str, host: &str) -> Option<(String, &'static str)> {
+    if let ureq::Error::ConnectProxyFailed(_) = err {
+        return if said.contains("407") {
+            Some((
+                format!("the proxy on the way to {host} wants a name and a password"),
+                "put them into the variable that names the proxy, as in \
+                 HTTPS_PROXY=http://name:password@proxy.example:8080",
+            ))
+        } else if said.contains("403") {
+            Some((
+                format!("the proxy refuses connections to {host}"),
+                "ask who runs the proxy to allow this host, or name it in NO_PROXY",
+            ))
+        } else {
+            None
+        };
+    }
+    let said = said.to_lowercase();
+    let (_, why) = said.split_once("invalid peer certificate")?;
+    let has = |words: &[&str]| words.iter().any(|word| why.contains(word));
+    Some(if has(&["expired", "not valid yet", "notvalidyet"]) {
+        (
+            format!("the certificate of {host} is not valid today"),
+            "check the date and time of this computer; if they are right, the certificate has \
+                 run out",
+        )
+    } else if has(&["not valid for", "notvalidforname"]) {
+        (
+            format!("the certificate {host} shows is for another name"),
+            "check the address",
+        )
+    } else if has(&["unknownissuer", "unknown issuer"]) {
+        (
+            format!("the certificate of {host} is from an authority this computer does not know"),
+            "a company proxy or a server of your own can be the reason: name the file with its \
+                 certificate in SSL_CERT_FILE",
+        )
+    } else {
+        (
+            format!("the certificate of {host} is not accepted"),
+            "check the address; `rune doctor` shows which certificates are trusted",
+        )
+    })
 }
 
 /// The current time, for reading a `Retry-After` date or pricing a request.
@@ -3139,6 +3196,55 @@ mod tests {
     /// Whatever kept a connection from being made is said with the host and in
     /// plain words; the platform's own text is in the detail.
     #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn what_the_way_refuses_is_explained_and_not_tried_again() {
+        let url = "https://api.example.com/v1";
+        let io = |said: &str| ureq::Error::Io(std::io::Error::other(said.to_owned()));
+        let proxy = |said: &str| ureq::Error::ConnectProxyFailed(said.to_owned());
+        for (error, said, hint) in [
+            (
+                io("invalid peer certificate: UnknownIssuer"),
+                "from an authority",
+                "SSL_CERT_FILE",
+            ),
+            (
+                io("invalid peer certificate: certificate expired: verification time 5 (UNIX)"),
+                "not valid today",
+                "date and time",
+            ),
+            (
+                io("invalid peer certificate: certificate not valid for name \"a.b\""),
+                "another name",
+                "address",
+            ),
+            (
+                io("invalid peer certificate: BadSignature"),
+                "not accepted",
+                "rune doctor",
+            ),
+            (
+                proxy("proxy server responded 407/407"),
+                "wants a name and a password",
+                "HTTPS_PROXY=",
+            ),
+            (
+                proxy("proxy server responded 403/Forbidden"),
+                "refuses connections to api.example.com",
+                "NO_PROXY",
+            ),
+        ] {
+            let failed = classify_transport_error(&error, url);
+            assert!(failed.message().contains(said), "{failed}");
+            assert!(
+                failed.hint().is_some_and(|own| own.contains(hint)),
+                "{failed:?}"
+            );
+            assert_eq!(failed.should_retry(), Some(false), "{failed}");
+        }
+        let busy = classify_transport_error(&proxy("proxy server responded 503/busy"), url);
+        assert_eq!(busy.should_retry(), None);
+    }
+
     #[test]
     fn a_failed_connection_names_the_host_in_plain_words() {
         use std::io::{Error, ErrorKind};
