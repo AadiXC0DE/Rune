@@ -275,9 +275,9 @@ pub fn reach(settings: &mut Settings, paths: &Paths) {
     }
 }
 
-/// Takes the reviewer's, the summarizer's and the image model out of the settings
-/// when their provider does not serve them, and returns a line for each, to tell
-/// the user.
+/// Takes the reviewer's, the summarizer's, the image and the subagents' model out
+/// of the settings when their provider does not serve them, and returns a line for
+/// each, to tell the user.
 ///
 /// They are named once, for the provider in use then, and stay in the file when
 /// the user moves on: elsewhere each request to one would fail. After a move
@@ -292,7 +292,9 @@ pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) 
     let lists =
         |name: &str, model: &str| known.models(name).iter().any(|listed| listed.id == model);
     let foreign = |model: &str| {
-        !lists(&provider, model)
+        // One that names its provider stays with it.
+        rune_core::config::split_model(model).0.is_none()
+            && !lists(&provider, model)
             && (moved
                 || (!known.models(&provider).is_empty()
                     && known.providers.keys().any(|name| lists(name, model))))
@@ -313,6 +315,11 @@ pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) 
             "vision_model",
             &mut settings.vision_model,
             "images are not described",
+        ),
+        (
+            "child_model",
+            &mut settings.child_model,
+            "subagents run on the session's model",
         ),
     ] {
         if let Some(model) = value.take_if(|model| foreign(model)) {

@@ -192,6 +192,12 @@ impl AutoReview {
         if let Some(reason) = self.routine(call) {
             return Verdict::Routine(reason.to_owned());
         }
+        // A call names one only when it would go to a provider nobody chose.
+        if let ("subagent", Some(model)) = (call.tool, call.target) {
+            return Verdict::Person(format!(
+                "it would send the work to a provider you did not choose for subagents: {model}"
+            ));
+        }
         if call.tool == "shell" {
             let dialect = Dialect::of(&rune_exec::shell().0);
             match settle_line(call, dialect, &|| {
@@ -296,6 +302,7 @@ impl AutoReview {
     fn routine(&self, call: &OpenCall<'_>) -> Option<&'static str> {
         let text = |key: &str| call.arguments.get(key).and_then(serde_json::Value::as_str);
         let reason = match call.tool {
+            "subagent" if call.target.is_some() => return None,
             tool if always_routine(tool).is_some() => always_routine(tool)?,
             "shell"
                 if text("action") == Some("stop")

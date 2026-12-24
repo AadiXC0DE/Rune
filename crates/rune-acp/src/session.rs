@@ -18,7 +18,7 @@ use rune_agent::history::History;
 use rune_agent::steering::SteeringQueue;
 use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
-use rune_core::config::{Effort, PermissionMode};
+use rune_core::config::{Effort, MODEL_SEPARATOR, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
@@ -938,6 +938,8 @@ pub fn tool_title(name: &str, target: Option<&str>) -> String {
         _ => "Running",
     };
     match target {
+        // It names one only to ask where the work may go.
+        Some(model) if name == "subagent" => format!("Running a subagent on {model}"),
         Some(target) => format!("{verb} {target}"),
         None => format!("{verb} {name}"),
     }
@@ -1303,15 +1305,12 @@ pub fn available_commands_update(
     )
 }
 
-/// Between a provider's name and a model in the value of the model option.
-const PROVIDER_SEPARATOR: &str = "::";
-
 /// Splits a value of the model option into the provider it names, when
 /// `choices` has it, and the model.
 #[must_use]
 pub fn split_model<'a>(value: &'a str, choices: &[ModelChoice]) -> (Option<&'a str>, &'a str) {
-    match value.trim().split_once(PROVIDER_SEPARATOR) {
-        Some((provider, model)) if choices.iter().any(|choice| choice.provider == provider) => {
+    match rune_core::config::split_model(value) {
+        (Some(provider), model) if choices.iter().any(|choice| choice.provider == provider) => {
             (Some(provider), model)
         }
         _ => (None, value.trim()),
@@ -1328,7 +1327,7 @@ pub fn config_options(config: &SessionConfig, choices: &[ModelChoice]) -> Value 
         .iter()
         .any(|choice| Some(&choice.provider) != config.provider.as_ref());
     let value = |provider: Option<&String>, model: &str| match provider {
-        Some(provider) if several => format!("{provider}{PROVIDER_SEPARATOR}{model}"),
+        Some(provider) if several => format!("{provider}{MODEL_SEPARATOR}{model}"),
         _ => model.to_owned(),
     };
     let current = value(config.provider.as_ref(), &config.model);

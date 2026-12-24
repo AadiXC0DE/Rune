@@ -412,7 +412,8 @@ all of them:
   conversation there. Reasoning the earlier model wrote is not sent to it. When the
   conversation is longer than the new model can read, the earlier model summarizes it
   first, with your next message, and that request is counted at its own price.
-- `review_model`, `compaction_model` and `vision_model` are used where the provider is
+- `review_model`, `compaction_model`, `vision_model` and a `child_model` that names no
+  provider are used where the provider is
   known to serve them. After a move, one it did not list is set aside and named. So is
   one left over from an earlier provider when a session, an editor or `rune ask` starts.
 - The choice applies at once and is saved, per provider, for the next session.
@@ -1659,6 +1660,7 @@ the table says otherwise:
 | `exit_code`, `model`, `effort`, `steps`, `session_id` | always there; `session_id` is empty for a run that was not saved |
 | `resolved_provider` | the provider behind a gateway, `null` when it did not say |
 | `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`; `helper_usage` has the part of each helper |
+| `subagent_usage` | the part of subagents: for each `provider` and `model` its `requests`, `usage` and `cost_usd`; absent without one |
 | `cost_usd` | the cost, as text; left out when any part of it is unknown |
 | `unpriced_requests`, `plan_requests` | requests without a known price, and those a ChatGPT plan covers |
 | `tool_calls` | every call, as above; `repaired_calls` counts those that ran after their arguments were repaired |
@@ -1851,7 +1853,8 @@ was stopped, and for a request that broke off once the provider had said what it
 used. A record covers the requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
-does not rewrite or lock the ledger. `rune usage --json` remains a summary.
+does not rewrite or lock the ledger. `rune usage --json` remains a summary: `by_helper`,
+`by_model`, and `by_provider` with the models of each.
 
 `rune session fork <last|id> --at <seq>` creates an independent saved branch
 through the selected event, inclusive. Use sequence positions from `session
@@ -2411,6 +2414,7 @@ described nowhere else here:
 | `provider_order` | a list | upstream providers to prefer behind OpenRouter and Vercel AI Gateway, in order |
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
 | `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |
+| `child_model`, `child_effort` | the session's | the model and effort of [subagents](#children-on-another-model); `provider::model` names one of another provider |
 | `checkpoints` | `true`, `false` | record the project at each turn of a session, so that `/undo` covers commands too |
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
@@ -2510,7 +2514,9 @@ it every tool is offered. An unknown key is reported and ignored. `rune --agent
 such as `--model` still wins over the profile's value. In a session, `/agent`
 lists the profiles and `/agent <name>` switches to one: the model, effort and
 permission mode change as their own commands would change them, the advertised
-tools narrow to the list, and the model is told of the switch in an update. The
+tools narrow to the list, and the model is told of the switch in an update. A `model`
+of another provider, `provider::model`, is for subagents: a session is started with such
+a profile only on that provider. The
 body goes after the instructions the session opened with, so choosing a profile
 leaves the cached front of the prompt as it was. A project profile cannot ask
 for `full-access` unless you approved it with `rune projects approve`, and in an approved
@@ -2540,6 +2546,49 @@ on. A child stopped by a limit or a failure returns what it has said so far and
 the calls it made, with the reason. Child messages and nested delegation are
 unavailable. The terminal, `rune ask` and editor sessions can start children; the
 SDK, the C library and the browser build do not offer the tool.
+
+#### Children on another model
+
+A child runs on the session's model until you choose another. An expensive model then
+need not read files itself:
+
+```toml
+child_model = "deepseek::deepseek-flash"    # or "deepseek-flash", on deepseek itself
+child_effort = "low"                        # optional
+```
+
+`RUNE_CHILD_MODEL` and `RUNE_CHILD_EFFORT`, or `--child-model` and `--child-effort`,
+do the same for one run. `provider::model` is how an editor's list of models writes it as
+well. The most specific choice wins: `model` and `effort` in the call, then those of the
+[agent profile](#agent-profiles), then these settings, then the session's own. An effort
+the model does not take becomes the nearest one it does.
+
+Setting it starts no child by itself. The agent is told in its tools which model children
+run on, that finding and reading are worth handing over, and that edits, short reads and
+judgment are not. Without the setting requests are what they were. A child costs
+requests of its own, so it pays off for long reading and not for a file or two.
+
+- **The other provider's own.** The requests of a child there have that provider's key,
+  address, format, headers and `data_policy`, and keep to its window, prices, timeout and
+  prompt cache. `RUNE_CONTEXT_WINDOW`, `RUNE_MAX_OUTPUT_TOKENS` and fast mode are meant for
+  the session's model and do not reach it. What the child reads goes to that provider.
+- **Connected first.** The provider has to be connected with `rune connect`, or be a preset
+  whose key is exported. If it is not, Rune says so at the start. A child that cannot run
+  there, because of that, an unknown model or offline mode, is not started and sends
+  nothing: the agent is told why, and how to run it on the session's model instead. Rune
+  never does that by itself, since it costs more than you chose. A model Rune does not know
+  there is first looked up in that provider's list.
+- **Your choice alone.** `.rune.toml` cannot set it, and a profile of the project cannot name
+  another provider. A call that names a provider you have not chosen for the session or for
+  children asks you, in `auto` mode too; `rune ask` refuses it. A rule for `subagent` with
+  `match = "deepseek::*"` allows it, and so does `full-access`.
+- **Shown.** The list of children, their lines and the result name the model and provider.
+  `/cost` has a row such as `deepseek-flash on deepseek`, `rune usage` names the provider when
+  there is more than one, and `rune ask --json` has `subagent_usage`. A spending limit counts
+  the session and its children together.
+
+A child that is continued stays on the model and provider it started with, whatever is
+set by then. Background children and children that change files work the same way there.
 
 #### Children that change files
 
@@ -2591,7 +2640,8 @@ project changed since is taken over, a file both sides changed stays as the chil
 it, and the project's version of that file is put under `.git/rune-project/` in the
 copy for the child to work in. Its changes then come back like any others. The last
 eight children are kept, for as long as the process runs and the session is open.
-When the session moves to another provider they go along, on the model it moved to.
+When the session moves to another provider they go along, on the model it moved to; one
+that ran on a provider of its own stays there.
 
 #### Children in the background
 
@@ -2624,13 +2674,15 @@ instructions and a tool ceiling; they cannot configure executable hooks or polic
 
 An agent profile works as a role under the same name. Its body is the role's
 instructions, its `tools` list the ceiling (absent keeps every inherited tool),
-and its `model` and `effort` apply when the call names none; a child stays
+and its `model` and `effort` apply when the call names none; in a profile of your own the
+model may be one of [another provider](#children-on-another-model). A child stays
 read-only whatever its permission mode says. When `reviewer.md` and
 `reviewer.json` both exist, the profile is used and a notice names both files.
 
 While children run, the status row shows `N agents` and Ctrl-X (the rebindable
 `agents` key) opens a list of the turn's children with each one's name, state,
-elapsed time, tokens and task. Enter shows the chosen child's transcript, kept
+elapsed time, tokens, model when that is not the session's, and task. Enter shows the
+chosen child's transcript, kept
 current while it works; `k` stops that child alone, and the parent hears that
 it was stopped; `s` sends it one line of steering, read at its next step. An
 approval a child raises names it in the prompt. Accessible output has no chip
@@ -2950,7 +3002,8 @@ and refuses instead.
 
 These run without a review, unless a rule you or the project wrote asks about
 them: loading a skill Rune discovered, stopping a command the session started,
-starting a subagent (each of its own actions is decided like any other), and
+starting a subagent (each of its own actions is decided like any other) unless the call
+names a provider [you did not choose](#children-on-another-model), and
 fetching an address exactly as you wrote it in your message. So do the commands below.
 
 #### What runs without a review

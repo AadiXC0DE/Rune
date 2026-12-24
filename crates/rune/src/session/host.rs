@@ -403,8 +403,17 @@ impl Host for SessionHost {
         Some(self)
     }
 
-    fn record_child_usage(&self, model: &str, usage: &rune_net::stream::Usage) {
-        self.charge(HelperKind::Main, model, usage, 1);
+    fn record_child_usage(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+    ) {
+        let provider = provider.map_or_else(
+            || self.permission_settings.provider.clone(),
+            rune_core::config::parse_provider,
+        );
+        self.charge_at(&provider, HelperKind::Main, model, usage, 1);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()

@@ -104,8 +104,13 @@ impl SessionHost {
         requests: u64,
     ) -> Option<u64> {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
+        // Only a child is served by another provider than the one in use.
+        let elsewhere = (kind == HelperKind::Main
+            && *provider != self.permission_settings.provider)
+            .then(|| rune_core::config::provider_key(provider));
         lock_value(&self.costs.totals).record(
             crate::helper_usage::label(kind),
+            elsewhere.as_deref(),
             provider.as_str(),
             model,
             usage,
@@ -459,13 +464,15 @@ impl Totals {
     }
 
     /// Adds one turn's usage, or one helper's under its label, to the totals and
-    /// to the row of the model that served it.
+    /// to the row of the model that served it, which names the provider when it
+    /// was served `elsewhere`.
     ///
     /// A provider that reports no count leaves that field as it was rather than
     /// adding zero, so an absent figure does not look like a measured zero.
     fn record(
         &mut self,
         label: Option<&'static str>,
+        elsewhere: Option<&str>,
         provider: &str,
         model: &str,
         usage: &rune_net::stream::Usage,
@@ -473,7 +480,10 @@ impl Totals {
     ) {
         match label {
             Some(label) => self.helper_models.entry(format!("{model} ({label})")),
-            None => self.by_model.entry(model.to_owned()),
+            None => self.by_model.entry(match elsewhere {
+                Some(provider) => format!("{model} on {provider}"),
+                None => model.to_owned(),
+            }),
         }
         .or_default()
         .add(provider, model, usage, cost);
@@ -521,7 +531,7 @@ mod tests {
                 output_tokens,
                 ..rune_net::stream::Usage::default()
             };
-            totals.record(None, "p", "m", &usage, None);
+            totals.record(None, None, "p", "m", &usage, None);
         }
         let rendered = render_cost(&test_info_with(totals));
         assert!(
@@ -585,9 +595,23 @@ mod tests {
             output_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(Some("image analysis"), "p", "m", &usage, Some(1_500_000));
-        totals.record(Some("image analysis"), "p", "m", &usage, Some(500_000));
-        totals.record(Some("permission review"), "p", "m", &usage, None);
+        totals.record(
+            Some("image analysis"),
+            None,
+            "p",
+            "m",
+            &usage,
+            Some(1_500_000),
+        );
+        totals.record(
+            Some("image analysis"),
+            None,
+            "p",
+            "m",
+            &usage,
+            Some(500_000),
+        );
+        totals.record(Some("permission review"), None, "p", "m", &usage, None);
         let cost = totals.cost();
         assert_eq!((cost.known, cost.unpriced), (Some(2_000_000), 1));
         assert_eq!(totals.requests, 3);
@@ -624,6 +648,7 @@ mod tests {
         let review = |cost| {
             lock_value(&host.costs.totals).record(
                 Some("permission review"),
+                None,
                 "p",
                 "m",
                 &usage,
@@ -634,7 +659,7 @@ mod tests {
         let tiny = host.status_line_in(200, None);
         assert!(tiny.contains("<$0.0001"), "{tiny}");
         // The answer has no price yet, so what the reviewer cost is only a part.
-        host.record_child_usage("unpriced", &usage);
+        host.record_child_usage(None, "unpriced", &usage);
         let part = host.status_line_in(200, None);
         assert!(!part.contains('$'), "{part}");
         review(1_960);
@@ -652,15 +677,20 @@ mod tests {
             reasoning_tokens: Some(20),
             ..rune_net::stream::Usage::default()
         };
-        for model in ["alpha", "beta"] {
-            totals.record(None, "p", model, &usage, None);
+        for (elsewhere, provider, model) in [
+            (None, "p", "alpha"),
+            (None, "p", "beta"),
+            (Some("q"), "q", "alpha"),
+        ] {
+            totals.record(None, elsewhere, provider, model, &usage, None);
         }
-        totals.record(Some("permission review"), "p", "small", &usage, None);
+        totals.record(Some("permission review"), None, "p", "small", &usage, None);
         let rendered = render_cost(&test_info_with(totals));
         assert_eq!(
             rendered,
-            "cost unknown this session (3 requests, 3.0k in, 300 out)\n  \
+            "cost unknown this session (4 requests, 4.0k in, 400 out)\n  \
              alpha   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n  \
+             alpha on q   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n  \
              beta   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown\n\
              helpers\n  \
              small (permission review)   1 req   in 1.0k  cached 500 (50%)  out 100  reasoning 20   cost unknown"
@@ -674,7 +704,7 @@ mod tests {
             input_tokens: Some(10),
             ..rune_net::stream::Usage::default()
         };
-        totals.record(None, "p", "alpha", &usage, Some(250_000));
+        totals.record(None, None, "p", "alpha", &usage, Some(250_000));
         let mut info = test_info_with(totals);
         info.spend_limit = Some(1_000_000);
         let rendered = render_cost(&info);

@@ -818,6 +818,10 @@ pub struct JsonResult {
     /// The part of `usage` each helper accounts for, by name. Absent when none ran.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub helper_usage: std::collections::BTreeMap<String, UsageReport>,
+    /// The part of `usage` the run's subagents account for, by the model they ran
+    /// on. Absent when none made a request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subagent_usage: Vec<ChildReport>,
     /// Tool calls requested by the provider, in order.
     pub tool_calls: Vec<ToolCallReport>,
     /// Tool calls that ran after their name or arguments were repaired.
@@ -891,6 +895,57 @@ pub struct JsonResult {
     /// Structured failure context, present only when nonempty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<ErrorDetail>,
+}
+
+/// What the subagents on one model used.
+#[derive(Clone, Debug, Serialize)]
+pub struct ChildReport {
+    /// The provider that served it.
+    pub provider: String,
+    /// The model.
+    pub model: String,
+    /// Requests made.
+    pub requests: u64,
+    /// Token counts, as in the run's `usage`.
+    pub usage: UsageReport,
+    /// As the run's `cost_usd`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<String>,
+}
+
+/// Sums what the subagents on one model used.
+#[derive(Default)]
+struct ChildSpend {
+    requests: u64,
+    usage: Usage,
+    spent: Tally,
+}
+
+impl ChildSpend {
+    fn add(
+        &mut self,
+        provider: &str,
+        model: &str,
+        usage: &Usage,
+        prices: &crate::spend::PriceBook,
+    ) {
+        self.requests = self.requests.saturating_add(1);
+        self.usage = self.usage.merge_sum(*usage);
+        let cost = prices.cost_now(provider, model, usage);
+        self.spent.add(provider, model, usage, cost);
+    }
+
+    fn report(&self, provider: &str, model: &str, prices: &crate::spend::PriceBook) -> ChildReport {
+        let mut spent = self.spent.clone();
+        spent.settle(|provider, model, usage, at| prices.cost(provider, model, usage, at));
+        ChildReport {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            requests: self.requests,
+            usage: UsageReport::from(&self.usage),
+            cost_usd: spent.cost().whole().map(rune_net::models_dev::dollars),
+        }
+    }
 }
 
 /// Counts of what the harness did during a run.
@@ -1031,6 +1086,7 @@ impl JsonResult {
             steps: 0,
             usage: UsageReport::default(),
             helper_usage: std::collections::BTreeMap::new(),
+            subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
             narration: Vec::new(),
@@ -1247,6 +1303,8 @@ struct AskHost<'a> {
     /// Tokens of the run's children and of requests that broke off, reported
     /// with the run's own.
     beside: std::sync::Mutex<Usage>,
+    /// What the run's children used, by the provider and the model.
+    children: std::sync::Mutex<std::collections::BTreeMap<(String, String), ChildSpend>>,
     /// The run's step limit, when it is bounded.
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
@@ -1635,14 +1693,20 @@ impl AskHost<'_> {
     /// Writes what the main model used so far to the ledger.
     fn record_main_usage(&self) {
         let (usage, requests) = self.main_usage.take();
-        self.record_in_ledger(&self.settings.model, &usage, requests);
+        let settings = self.settings;
+        self.record_in_ledger(&settings.provider, &settings.model, &usage, requests);
     }
 
     /// Writes requests made for the user to the ledger, priced like the run.
     ///
     /// A ledger write must not end a run, so a failure is only reported.
-    fn record_in_ledger(&self, model: &str, usage: &Usage, requests: u64) {
-        let provider = &self.settings.provider;
+    fn record_in_ledger(
+        &self,
+        provider: &rune_core::config::Provider,
+        model: &str,
+        usage: &Usage,
+        requests: u64,
+    ) {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             self.paths,
@@ -1659,18 +1723,22 @@ impl AskHost<'_> {
 
     /// Adds one request's estimated cost to the run's spend and returns it.
     fn add_spend(&self, model: &str, usage: &Usage) -> Option<u64> {
-        let provider = self.settings.provider.as_str();
+        self.add_spend_at(self.settings.provider.as_str(), model, usage)
+    }
+
+    /// [`Self::add_spend`], for a request `provider` served.
+    fn add_spend_at(&self, provider: &str, model: &str, usage: &Usage) -> Option<u64> {
         let cost = self.prices.cost_now(provider, model, usage);
         lock(&self.spent).add(provider, model, usage, cost);
         cost
     }
 
     /// Counts a request that is not among those of the turn's outcome.
-    fn count_beside(&self, model: &str, usage: &Usage) {
+    fn count_beside(&self, provider: &rune_core::config::Provider, model: &str, usage: &Usage) {
         let mut total = lock(&self.beside);
         *total = total.merge_sum(*usage);
         drop(total);
-        self.add_spend(model, usage);
+        self.add_spend_at(provider.as_str(), model, usage);
         self.log(|log| log.usage(usage));
     }
 
@@ -1880,14 +1948,22 @@ impl Host for AskHost<'_> {
         self.step_cap.map(|cap| cap.saturating_sub(taken))
     }
 
-    fn record_child_usage(&self, model: &str, usage: &Usage) {
-        self.record_in_ledger(model, usage, 1);
-        self.count_beside(model, usage);
+    fn record_child_usage(&self, provider: Option<&str>, model: &str, usage: &Usage) {
+        let provider = provider.map_or_else(
+            || self.settings.provider.clone(),
+            rune_core::config::parse_provider,
+        );
+        self.record_in_ledger(&provider, model, usage, 1);
+        lock(&self.children)
+            .entry((provider.to_string(), model.to_owned()))
+            .or_default()
+            .add(provider.as_str(), model, usage, &self.prices);
+        self.count_beside(&provider, model, usage);
     }
 
     fn request_cut(&self, usage: &Usage) {
         self.main_usage.add(*usage);
-        self.count_beside(&self.settings.model, usage);
+        self.count_beside(&self.settings.provider, &self.settings.model, usage);
     }
 
     fn check_spending(&self) -> Result<()> {
@@ -2758,6 +2834,7 @@ pub fn run(
         main_usage: crate::helper_usage::MainUsage::default(),
         helper_spend: std::sync::Mutex::new(HelperSpend::default()),
         beside: std::sync::Mutex::new(Usage::default()),
+        children: std::sync::Mutex::default(),
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
         prices,
@@ -3036,6 +3113,10 @@ pub fn run(
         steps: outcome.steps,
         usage: UsageReport::from(&usage),
         helper_usage: helpers.report(),
+        subagent_usage: lock(&host.children)
+            .iter()
+            .map(|((provider, model), spend)| spend.report(provider, model, &host.prices))
+            .collect(),
         tool_calls,
         repaired_calls: outcome.repaired_calls,
         narration,
@@ -3843,6 +3924,7 @@ mod tests {
             steps: 1,
             usage: UsageReport::default(),
             helper_usage: std::collections::BTreeMap::new(),
+            subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
             narration: Vec::new(),

@@ -15,6 +15,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Providers and models
 
+- Subagents can run on a cheaper model, also at another connected provider:
+  `child_model = "deepseek::deepseek-flash"`, with `child_effort`, as variables, as
+  `--child-model` and `--child-effort`, in an agent profile of yours, or for one call. A
+  child there uses that provider's own key, limits, prices and data policy. The agent is told
+  what is worth handing over, the list of subagents, `/cost`, `rune usage` and `--json` name
+  the model and provider, and a spending limit counts both. A provider that is not connected
+  or a model it does not list is said before anything is sent. Nothing changes until you set it.
 - `data_policy = "no-retention"` or `"no-training"` under `[providers.openrouter]` or
   `[providers.vercel]` keeps every request, those of reviews, summaries and subagents too,
   with providers behind the gateway that do not keep it or do not train on it. Where nobody

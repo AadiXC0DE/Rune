@@ -72,11 +72,15 @@ pub(super) fn set_agent(
         Ok(profile) => profile,
         Err(err) => return format!("agent profile unchanged: {}", error_note(&err)),
     };
+    let model = match crate::agent_profiles::session_model(&profile, settings) {
+        Ok(model) => model,
+        Err(err) => return format!("agent profile unchanged: {}", error_note(&err)),
+    };
     let mut lines = vec![format!("agent profile set to {}", profile.name)];
     if let Some(notice) = profile.unknown_notice() {
         lines.push(format!("warning: {notice}"));
     }
-    if let Some(model) = &profile.model {
+    if let Some(model) = model {
         let resolved = crate::model_limits::resolve(settings, paths, model, None);
         host.set_model(model, resolved.context_window, resolved.max_output);
         lock_value(&host.model_vision).take();

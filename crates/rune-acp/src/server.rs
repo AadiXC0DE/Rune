@@ -2817,8 +2817,8 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         rune_agent::retry::RetryPolicy::interactive(max_attempts)
     }
 
-    fn record_child_usage(&self, model: &str, usage: &Usage) {
-        self.count(HelperKind::Main, None, model, usage);
+    fn record_child_usage(&self, provider: Option<&str>, model: &str, usage: &Usage) {
+        self.count(HelperKind::Main, provider, model, usage);
         self.log_usage(usage);
     }
 

@@ -122,6 +122,16 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
         "level",
         "Override the reasoning effort: auto, none, minimal, low, medium, high, xhigh, max.",
     ),
+    option(
+        "--child-model",
+        "id",
+        "Run subagents on this model for this process; provider::id names one of another provider.",
+    ),
+    option(
+        "--child-effort",
+        "level",
+        "Reasoning effort of subagents for this process.",
+    ),
     flag(
         "--fast",
         "Request fast mode where the provider supports it.",

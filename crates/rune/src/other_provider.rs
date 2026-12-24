@@ -1,18 +1,28 @@
 //! Sending to another provider than the one in use.
 //!
-//! A session that moves starts here: the key, the address, the shape of requests and the limits of a
+//! A session that moves and a child that runs elsewhere than its parent both
+//! start here: the key, the address, the shape of requests and the limits of a
 //! provider come from one [`Settings`] value that describes that provider, so
 //! none of them can be another's.
 
-use rune_core::config::Settings;
-use rune_core::error::Result;
+use rune_core::config::{Settings, parse_provider, provider_key};
+use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
+use rune_net::compat::DataSwitch;
 use rune_net::provider::Provider;
 use rune_net::transport::Endpoint;
 
+use crate::connections::{Connections, either};
 use crate::model_limits::ModelLimits;
-use crate::provider_setup;
+use crate::provider_setup::{self, CompatSource};
+
+/// How long a provider may take to list its models before a request to one is
+/// sent without having seen the list.
+const LISTING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many models an error names.
+const NAMED_MODELS: usize = 5;
 
 /// A provider with one of its models, ready to be sent to.
 pub struct Connection {
@@ -20,6 +30,8 @@ pub struct Connection {
     pub settings: Settings,
     pub endpoint: Endpoint,
     pub dialect: Box<dyn Provider>,
+    /// How requests are shaped, per model.
+    pub compat: CompatSource,
     pub limits: ModelLimits,
     /// Whether the model takes images, when the provider said.
     pub vision: Option<bool>,
@@ -32,10 +44,20 @@ impl Connection {
         Ok(Self {
             endpoint: endpoint(&settings, paths)?,
             dialect: provider_setup::dialect_for(&settings.provider),
+            compat: CompatSource::from_settings(&settings),
             limits: crate::model_limits::resolve(&settings, paths, &settings.model, listed),
             vision: known_vision(listed),
             settings,
         })
+    }
+
+    /// The model and where it runs, as a person reads it.
+    pub fn name(&self) -> String {
+        format!(
+            "{} on {}",
+            self.settings.model,
+            provider_key(&self.settings.provider)
+        )
     }
 }
 
@@ -59,4 +81,134 @@ pub fn known_vision(model: Option<&ModelMetadata>) -> Option<bool> {
         .map(|model| model.capabilities)
         .filter(|capabilities| *capabilities != rune_net::catalog::Capabilities::unknown())
         .map(|capabilities| capabilities.vision)
+}
+
+/// Why nothing can be sent to `provider` now, when it cannot be.
+pub fn problem(settings: &Settings, paths: &Paths, provider: &str) -> Option<RuneError> {
+    find(settings, paths, provider).err()
+}
+
+/// The settings of another provider that can be used now, without a model.
+///
+/// One the user names needs no more than its key: it does not have to be
+/// connected first when that key is exported.
+fn find(settings: &Settings, paths: &Paths, provider: &str) -> Result<Settings> {
+    let target = Connections::load(paths)
+        .usable(settings, paths, provider)
+        .ok_or_else(|| {
+            RuneError::new(
+                ErrorCode::AuthenticationRequired,
+                format!("{provider} is not connected"),
+            )
+            .with_hint(format!("run `rune connect {provider}`"))
+        })?;
+    let here = provider_setup::configured_base_url(&target)
+        .is_some_and(|url| rune_net::transport::is_loopback_url(&url));
+    if settings.offline && !here {
+        return Err(RuneError::new(
+            ErrorCode::Unsupported,
+            format!("{provider} cannot be reached in offline mode"),
+        ));
+    }
+    Ok(target)
+}
+
+/// Opens the way to `model` of another provider for work the session hands over.
+///
+/// What was chosen for the session's own provider stays behind: its window and
+/// output overrides, fast mode, and helper models this one does not list.
+pub fn connect(
+    settings: &Settings,
+    paths: &Paths,
+    provider: &str,
+    model: &str,
+) -> Result<Connection> {
+    let mut target = find(settings, paths, provider)?;
+    model.clone_into(&mut target.model);
+    target.context_window_override = None;
+    target.max_output_override = None;
+    target.fast_mode = false;
+    // The levels of another model; what the request asks for is set beside it.
+    target.effort = rune_core::config::Effort::Auto;
+    let shape = provider_setup::compat_for(&target, model)?.endpoint;
+    if shape.data_switch == DataSwitch::None {
+        // No gateway, so nothing there chooses among upstream providers.
+        target.provider_order.clear();
+        target.provider_strict = false;
+    }
+    let _ = crate::connections::keep_served_helpers(&mut target, paths, true);
+    let listed = served(&target, paths)?;
+    Connection::open(target, paths, listed.as_ref())
+}
+
+/// Checks that the provider of `settings` serves their model, and returns it as
+/// it was listed.
+///
+/// Known from the configuration, the last listing or the published catalog, it
+/// is taken without a question. Otherwise the provider is asked for its list,
+/// before it is sent any work. One that does not list its models is taken at its
+/// word when the request comes.
+pub fn served(settings: &Settings, paths: &Paths) -> Result<Option<ModelMetadata>> {
+    let model = settings.model.trim();
+    let provider = provider_key(&settings.provider);
+    if model.is_empty() {
+        return Err(RuneError::invalid_field(
+            "model",
+            format!("no model of {provider} is named"),
+        ));
+    }
+    let known = Connections::load(paths);
+    let listed = |models: &[ModelMetadata]| {
+        // A gateway takes a variant of a model it lists, as in `vendor/name:free`.
+        let is_it = |entry: &&ModelMetadata| {
+            model
+                .strip_prefix(entry.id.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+        };
+        let mut entry = models.iter().find(is_it).cloned()?;
+        provider_setup::enrich_from_cache(settings, paths, std::slice::from_mut(&mut entry));
+        Some(entry)
+    };
+    if let Some(entry) = listed(known.models(&provider)) {
+        return Ok(Some(entry));
+    }
+    let declared = settings
+        .configured_models
+        .get(&provider)
+        .is_some_and(|entry| entry.id() == model);
+    if declared || provider_setup::published(settings, paths, model).is_some() {
+        return Ok(None);
+    }
+    let Ok(catalog) = provider_setup::fetch_catalog_quickly(settings, paths, LISTING_WAIT) else {
+        return Ok(None);
+    };
+    if catalog.models.is_empty() {
+        return Ok(None);
+    }
+    if known.has(&provider) {
+        crate::connections::remember_models(paths, settings, &catalog.models);
+    }
+    if let Some(entry) = listed(&catalog.models) {
+        return Ok(Some(entry));
+    }
+    let mut names: Vec<String> = catalog
+        .models
+        .iter()
+        .take(NAMED_MODELS)
+        .map(|entry| entry.id.clone())
+        .collect();
+    let more = catalog.models.len().saturating_sub(names.len());
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
+    Err(RuneError::new(
+        ErrorCode::NotFound,
+        format!("{provider} does not list a model `{model}`"),
+    )
+    .with_hint(format!("it lists {}", either(&names))))
+}
+
+/// The settings key of a provider as a person wrote its name.
+pub fn key(name: &str) -> String {
+    provider_key(&parse_provider(name))
 }

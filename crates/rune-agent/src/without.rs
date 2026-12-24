@@ -140,7 +140,7 @@ macro_rules! host_without {
         fn request_cut(&self, _usage: &$crate::without::Usage) {}
     };
     (@ record_child_usage) => {
-        fn record_child_usage(&self, _model: &str, _usage: &$crate::without::Usage) {}
+        fn record_child_usage(&self, _provider: Option<&str>, _model: &str, _usage: &$crate::without::Usage) {}
     };
     (@ late_work) => {
         fn late_work(&self) -> Option<&dyn $crate::turn::LateWork> {

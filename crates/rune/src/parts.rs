@@ -111,6 +111,9 @@ pub fn ready(
     let helper_usage = HelperUsage::default();
     let mut tools = Tools::load(place, &mut settings, &helper_usage)?;
     let mut servers = Panel::new(None, Vec::new());
+    if tools.subagent.is_some() {
+        notices.extend(crate::subagent::model_problem(&settings, paths));
+    }
     if !moved {
         notices.append(&mut tools.notices);
         notices.extend(unapproved_project_rules(&settings));

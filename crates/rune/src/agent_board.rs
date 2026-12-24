@@ -76,19 +76,25 @@ pub struct AgentRow {
     pub elapsed: Duration,
     /// Input and output tokens its requests used.
     pub tokens: u64,
+    /// Its model and provider, when they are not the session's.
+    pub runs_on: Option<String>,
 }
 
 impl AgentRow {
-    /// `name  state  elapsed  tokens  task`, with the task cut to `width`.
+    /// `name  state  elapsed  tokens  model  task`, with the task cut to `width`.
     #[must_use]
     pub fn text(&self, width: usize) -> String {
-        let head = format!(
+        let mut head = format!(
             "{}  {}  {}  {}",
             self.name,
             self.state.label(),
             elapsed_text(self.elapsed),
             token_text(self.tokens)
         );
+        if let Some(runs_on) = &self.runs_on {
+            head.push_str("  ");
+            head.push_str(runs_on);
+        }
         let room = width
             .saturating_sub(rune_term::width::str_width(&head))
             .saturating_sub(2);
@@ -107,12 +113,14 @@ impl AgentRow {
     /// The accessible line for a child that ended.
     #[must_use]
     pub fn ended_notice(&self) -> String {
+        let runs_on = self.runs_on.as_ref();
         format!(
-            "agent {} {} ({}, {})",
+            "agent {} {} ({}, {}{})",
             self.name,
             self.state.ended(),
             elapsed_text(self.elapsed),
-            token_text(self.tokens)
+            token_text(self.tokens),
+            runs_on.map_or(String::new(), |runs_on| format!(", {runs_on}"))
         )
     }
 }
@@ -163,6 +171,7 @@ struct Agent {
     started: Instant,
     ended: Option<Instant>,
     tokens: u64,
+    runs_on: Option<String>,
     entries: VecDeque<Entry>,
     bytes: usize,
     /// Raised by every change to the transcript, so a viewer knows to redraw.
@@ -185,6 +194,7 @@ impl Agent {
                 .unwrap_or(now)
                 .saturating_duration_since(self.started),
             tokens: self.tokens,
+            runs_on: self.runs_on.clone(),
         }
     }
 
@@ -282,6 +292,7 @@ impl Board {
             started: Instant::now(),
             ended: None,
             tokens: 0,
+            runs_on: None,
             entries: VecDeque::new(),
             bytes: 0,
             version: 0,
@@ -289,6 +300,11 @@ impl Board {
             cancellation,
             steering,
         });
+    }
+
+    /// Names the model and provider of a child that does not run on the session's.
+    pub fn set_runs_on(&self, seq: u64, runs_on: &str) {
+        self.with(seq, |agent| agent.runs_on = Some(runs_on.to_owned()));
     }
 
     /// Appends streamed text, extending the newest entry while the speaker is
@@ -603,6 +619,7 @@ mod tests {
             state: AgentState::Running,
             elapsed: Duration::from_secs(75),
             tokens: 3_400,
+            runs_on: None,
         };
         assert_eq!(
             row.text(200),
@@ -619,10 +636,22 @@ mod tests {
         assert_eq!(
             AgentRow {
                 state: AgentState::Failed,
-                ..row
+                ..row.clone()
             }
             .ended_notice(),
             "agent reviewer-3 failed (1m15s, 3.4k tokens)"
+        );
+        let elsewhere = AgentRow {
+            runs_on: Some("small on second".to_owned()),
+            ..row
+        };
+        assert_eq!(
+            elsewhere.text(70),
+            "reviewer-3  running  1m15s  3.4k tokens  small on second  review th..."
+        );
+        assert_eq!(
+            elsewhere.ended_notice(),
+            "agent reviewer-3 finished (1m15s, 3.4k tokens, small on second)"
         );
         assert_eq!(elapsed_text(Duration::from_secs(3_725)), "1h02m");
     }

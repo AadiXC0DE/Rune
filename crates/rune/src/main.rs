@@ -340,20 +340,15 @@ fn settings_for(
     let mut settings = load_settings(paths, workspace, &env)?;
     let launch = Launch {
         provider: None,
-        model: None,
+        // Named, so that the one of an agent profile, which was written for
+        // another provider, is not looked at.
+        model: chosen.model.clone(),
         ..launch.clone()
     };
     apply_flags(&launch, paths, workspace, &mut settings)?;
     settings.base_url.clone_from(&chosen.base_url);
     settings.api_key_env.clone_from(&chosen.api_key_env);
     settings.anonymous = chosen.anonymous;
-    // An agent profile names a model for the provider it was written for.
-    if let Some(model) = &chosen.model
-        && settings.model != *model
-    {
-        settings.model.clone_from(model);
-        settings.context_window = None;
-    }
     Ok(settings)
 }
 

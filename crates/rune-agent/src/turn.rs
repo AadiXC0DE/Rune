@@ -626,7 +626,9 @@ pub trait Host {
     fn host_refused(&self, host: &str, arguments: &serde_json::Value) -> HostAnswer;
 
     /// Records delegated provider usage without adding child conversation events.
-    fn record_child_usage(&self, model: &str, usage: &Usage);
+    /// `provider` names the one that served it when that is another than the one
+    /// in use.
+    fn record_child_usage(&self, provider: Option<&str>, model: &str, usage: &Usage);
 
     /// Refuses more spending once this host's limit is reached. A subagent asks
     /// its parent before each of its own requests; a host checks its own turns

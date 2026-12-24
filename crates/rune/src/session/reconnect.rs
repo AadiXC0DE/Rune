@@ -119,6 +119,8 @@ pub(super) fn destination(
         settings,
         endpoint,
         dialect,
+        // The session's parts have their own.
+        compat: _,
         limits,
         vision,
     } = Connection::open(settings, &config.paths, listed)?;

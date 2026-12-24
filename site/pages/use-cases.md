@@ -22,6 +22,21 @@ A run stopped by a limit exits 3 and still reports what it did. In `auto` mode a
 decides goes to a reviewer model that clears or holds it, and a command that destroys data is never
 cleared that way.
 
+## A cheaper model for the reading
+
+An expensive model does not have to read every file itself. With one setting its subagents run on a
+cheaper model, of the same provider or of another one you connected:
+
+```toml
+child_model = "deepseek::deepseek-flash"
+```
+
+`rune ask --child-model claude-haiku-5-5 "..."` does it for one run. The agent is told to hand over
+finding and reading and to keep the edits. What a subagent reads goes to the provider you named,
+with that provider's own key. `/cost`, `rune usage` and `--json` show what each model cost, and
+`--max-cost` counts both. It helps on work with much to read; on a short one a subagent costs more
+than it saves. Without the setting nothing changes.
+
 ## Reading what a run did
 
 `--json` reports the steps, the tokens and cost, every tool call with what it acted on, how long it
