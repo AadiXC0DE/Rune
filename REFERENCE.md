@@ -3604,7 +3604,10 @@ The `model` option lists the models of every connected provider as they were las
 listed, those used last first. With more than one provider its values read
 `provider::model`. Choosing one of another provider continues the conversation there
 from the next prompt, as `/model` does in the terminal; while a turn runs it is refused
-with `data.code` `turn_running`. The choice is kept with the session and does not change
+with `data.code` `turn_running`. `session/options` answers with the options a session in a
+folder would start with, or a saved one would go on with, and opens nothing;
+`configOptions` in `session/new`, `session/load` and `session/resume` sets them at once,
+and what cannot be set stays as it is. The choice is kept with the session and does not change
 your configuration.
 
 Started before any provider is connected, `rune acp` still answers: the

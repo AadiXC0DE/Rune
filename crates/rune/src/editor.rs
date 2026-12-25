@@ -61,6 +61,27 @@ pub fn open(
     provider: Option<&str>,
     client: Abilities,
 ) -> Result<ServerConfig> {
+    let start = Start::Session(load, client);
+    begin(load, paths, workspace, provider, &start)
+}
+
+/// Builds the same for a look at its models and modes. It starts no server.
+pub fn preview(
+    load: &Load,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    provider: Option<&str>,
+) -> Result<ServerConfig> {
+    begin(load, paths, workspace, provider, &Start::Connection)
+}
+
+fn begin(
+    load: &Load,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    provider: Option<&str>,
+    start: &Start<'_>,
+) -> Result<ServerConfig> {
     let mut settings = load(workspace, None)?;
     let mut missing = None;
     if let Some(provider) = provider.filter(|name| *name != provider_key(&settings.provider)) {
@@ -72,7 +93,7 @@ pub fn open(
             None => missing = Some(provider),
         }
     }
-    let config = configure(&settings, paths, workspace, &Start::Session(load, client))?;
+    let config = configure(&settings, paths, workspace, start)?;
     if let (Some(provider), Some(extras)) = (missing, &config.extras) {
         extras.add_notice(format!(
             "this session was on {provider}, which is not connected now; it goes on with {} on {}",
@@ -253,6 +274,7 @@ pub fn configure(
         allow_unsandboxed: context.allow_unsandboxed,
         cache_roots: context.cache_roots,
         session_setup: None,
+        session_preview: None,
         extras: Some(Arc::new(session)),
         login: true,
     })

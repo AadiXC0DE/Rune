@@ -3650,6 +3650,12 @@ fn run_acp(
 
     let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
     config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
+    config.session_preview = Some({
+        let (paths, load) = (paths.clone(), std::sync::Arc::clone(&load));
+        std::sync::Arc::new(move |workspace, provider, _| {
+            editor::preview(&load, &paths, workspace, provider)
+        })
+    });
     config.session_setup = Some({
         let paths = paths.clone();
         std::sync::Arc::new(move |workspace, provider, client| {

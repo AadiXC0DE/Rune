@@ -591,6 +591,13 @@ impl Sessions {
         Ok((workspace, provider))
     }
 
+    /// Returns what a saved session would start with over `defaults`, without
+    /// opening it.
+    pub(crate) fn would_start_with(&self, defaults: &Defaults, id: &str) -> Result<SessionConfig> {
+        let state = load_read_only(&self.dir_of(id)?)?;
+        Ok(goes_on_with(defaults, &state))
+    }
+
     /// The directory of a saved session, when there is one.
     pub(crate) fn dir_of(&self, id: &str) -> Result<Utf8PathBuf> {
         let dir = self.paths.session_dir(&id.parse()?);
@@ -640,23 +647,7 @@ impl Sessions {
             Some(log) => log,
             None => SessionStore::open_and_read(&dir)?,
         };
-        let mut config = defaults.config.clone();
-        if let Some(choice) = last_choice(&state.events) {
-            config.effort = choice.effort;
-            // Another provider does not serve it.
-            if choice.provider.is_none() || choice.provider == config.provider {
-                config.model.clone_from(&choice.model);
-            }
-            let (mode, _) = config.mode.go_on(choice.mode.as_deref());
-            // One given for this run is not loosened by what was saved.
-            config.mode = if config.mode_chosen {
-                mode.min(config.mode)
-            } else {
-                mode
-            };
-            config.mode_chosen |= choice.mode.is_some();
-            config.planning = choice.planning;
-        }
+        let config = goes_on_with(defaults, &state);
         let mut history = history_from_events(&state.events);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.validate().map_err(|err| {
@@ -1073,6 +1064,28 @@ fn effective_roots(defaults: &Defaults, additional_roots: Vec<Utf8PathBuf>) -> V
         }
     }
     roots
+}
+
+/// What a saved session goes on with: what it was left on, over `defaults`.
+fn goes_on_with(defaults: &Defaults, state: &SessionState) -> SessionConfig {
+    let mut config = defaults.config.clone();
+    if let Some(choice) = last_choice(&state.events) {
+        config.effort = choice.effort;
+        // Another provider does not serve it.
+        if choice.provider.is_none() || choice.provider == config.provider {
+            config.model.clone_from(&choice.model);
+        }
+        let (mode, _) = config.mode.go_on(choice.mode.as_deref());
+        // One given for this run is not loosened by what was saved.
+        config.mode = if config.mode_chosen {
+            mode.min(config.mode)
+        } else {
+            mode
+        };
+        config.mode_chosen |= choice.mode.is_some();
+        config.planning = choice.planning;
+    }
+    config
 }
 
 /// Returns what a log says the session was left on.

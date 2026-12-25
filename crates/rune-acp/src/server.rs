@@ -241,6 +241,9 @@ pub struct ServerConfig {
     /// Builds the configuration of each session from its folder. Without it
     /// every session shares this one.
     pub session_setup: Option<SessionSetup>,
+    /// Builds the same to read what a session there would start with. It starts
+    /// nothing, and no session comes of it.
+    pub session_preview: Option<SessionSetup>,
     /// What the program that embeds the server adds to the session this
     /// configuration is for.
     pub extras: Option<Arc<dyn Extras>>,
@@ -331,6 +334,7 @@ impl ServerConfig {
             allow_unsandboxed: cfg!(windows),
             cache_roots: Vec::new(),
             session_setup: None,
+            session_preview: None,
             extras: None,
             login: false,
         })
@@ -870,6 +874,7 @@ impl<W: Write + Send + 'static> Server<W> {
             | "session/close"
             | "session/delete"
             | "session/list"
+            | "session/options"
             | "session/set_config_option"
             | "session/set_mode"
             | "session/set_title"
@@ -896,6 +901,7 @@ impl<W: Write + Send + 'static> Server<W> {
             "session/close" => self.close_session(params).map(Some),
             "session/delete" => self.delete_session(params).map(Some),
             "session/list" => self.list_sessions(params).map(Some),
+            "session/options" => self.session_options(params).map(Some),
             "session/set_config_option" => self.set_config_option(params).map(Some),
             "session/set_mode" => self.set_mode(params).map(Some),
             "session/set_title" => self.set_title(params).map(Some),
@@ -954,6 +960,7 @@ impl<W: Write + Send + 'static> Server<W> {
     /// Answers `session/new`.
     fn new_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
         let roots = additional_roots(params)?;
+        let chosen = initial_options(params)?;
         let workspace = optional_string(params, "cwd")?
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
         require_folder(&workspace, "cwd")?;
@@ -970,15 +977,68 @@ impl<W: Write + Send + 'static> Server<W> {
         sessions
             .set_host_tools(&id, host_tools)
             .map_err(|err| RpcError::from_rune(&err))?;
-        let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-        let opened = json!({
-            "sessionId": id,
-            "modes": modes(session.config()),
-            "configOptions": setup.options(session.config()),
-        });
         drop(sessions);
         self.keep_setup(&id, &setup, false);
+        // It moves to another provider only when nothing else holds it.
+        drop(setup);
+        self.start_with(&id, &chosen);
+        let mut opened = self.session_state(&id)?;
+        opened["sessionId"] = id.into();
         Ok(opened)
+    }
+
+    /// Sets what the client chose for a session as it is opened. What cannot be set is
+    /// left as it is: the client sees what became of it in the answer.
+    fn start_with(&self, id: &str, chosen: &[(String, String)]) {
+        for (option, value) in chosen {
+            if let Err(err) = self.choose(id, option, value) {
+                self.note(format_args!(
+                    "session `{id}` starts without {option} `{value}`: {}",
+                    err.message
+                ));
+            }
+        }
+    }
+
+    /// Answers `session/options`: what a session in this folder would start with, or
+    /// what a saved one would go on with. Nothing is opened or started for it.
+    fn session_options(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        additional_roots(params)?;
+        let workspace = Utf8PathBuf::from(string_field(params, "cwd")?);
+        require_folder(&workspace, "cwd")?;
+        let id = optional_string(params, "sessionId")?;
+        if let Some(id) = &id
+            && self.lock_sessions()?.get(id).is_ok()
+        {
+            return self.session_state(id);
+        }
+        let provider = match &id {
+            Some(id) => {
+                self.lock_sessions()?
+                    .stored(id)
+                    .map_err(|err| RpcError::from_rune(&err))?
+                    .1
+            }
+            None => None,
+        };
+        let setup = match &self.config.session_preview {
+            Some(build) => build(&workspace, provider.as_deref(), self.abilities())
+                .map(|config| Arc::new(Setup::new(config)))
+                .map_err(|err| RpcError::from_rune(&err))?,
+            None => Arc::clone(&self.config),
+        };
+        let defaults = setup.defaults();
+        let config = match &id {
+            Some(id) => self
+                .lock_sessions()?
+                .would_start_with(&defaults, id)
+                .map_err(|err| RpcError::from_rune(&err))?,
+            None => defaults.config,
+        };
+        Ok(json!({
+            "modes": modes(&config),
+            "configOptions": setup.options(&config),
+        }))
     }
 
     /// Answers `session/load`, which replays the stored conversation first, and
@@ -990,6 +1050,7 @@ impl<W: Write + Send + 'static> Server<W> {
     ) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
+        let chosen = initial_options(params)?;
         let named = optional_string(params, "cwd")?.map(Utf8PathBuf::from);
         if let Some(named) = &named {
             require_folder(named, "cwd")?;
@@ -1049,9 +1110,11 @@ impl<W: Write + Send + 'static> Server<W> {
             updates
         };
         self.keep_setup(&id, &setup, true);
+        drop(setup);
         for update in updates {
             self.send(&Message::Notification(update));
         }
+        self.start_with(&id, &chosen);
         self.session_state(&id)
     }
 
@@ -1360,19 +1423,31 @@ impl<W: Write + Send + 'static> Server<W> {
     fn set_config_option(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let option = string_field(params, "configId")?;
-        let mut value = string_field(params, "value")?;
-        if option == "mode" {
-            return Ok(json!({ "configOptions": self.change_mode(&id, &value)? }));
+        let options = self.choose(&id, &option, &string_field(params, "value")?)?;
+        match option.as_str() {
+            "mode" => self.announce_mode(&id),
+            // Another provider may have something to say.
+            "model" => self.say_notices(&id),
+            _ => {}
         }
-        let setup = self.setup(&id);
+        Ok(json!({ "configOptions": options }))
+    }
+
+    /// Sets an option of a session and returns all of them. Tells the client nothing.
+    fn choose(&self, id: &str, option: &str, value: &str) -> std::result::Result<Value, RpcError> {
+        if option == "mode" {
+            return self.change_mode(id, value);
+        }
+        let setup = self.setup(id);
+        let mut value = value;
         if option == "model" {
             let choices = setup.choices();
-            let (mut provider, mut model) = split_model(&value, &choices);
+            let (mut provider, mut model) = split_model(value, &choices);
             // Of a provider without a list of models, or one that is not connected. As
             // the name of a model it would go to the provider in use, with its key.
             if provider.is_none()
                 && setup.extras.is_some()
-                && let (Some(named), rest) = rune_core::config::split_model(&value)
+                && let (Some(named), rest) = rune_core::config::split_model(value)
                 && (setup.provider.as_deref() == Some(named) || is_provider(named))
             {
                 (provider, model) = (Some(named), rest);
@@ -1380,23 +1455,21 @@ impl<W: Write + Send + 'static> Server<W> {
             // The earlier model can still read all of a conversation that is too
             // long for the next one.
             self.lock_sessions()?
-                .leave_model(&id, |config, images| setup.earlier(config, images));
+                .leave_model(id, |config, images| setup.earlier(config, images));
             if let Some(provider) = provider.filter(|name| setup.provider.as_deref() != Some(name))
             {
                 drop(setup);
-                self.move_session(&id, provider, model)?;
-                let state = self.session_state(&id)?;
-                self.say_notices(&id);
-                return Ok(json!({ "configOptions": state["configOptions"] }));
+                self.move_session(id, provider, model)?;
+                return Ok(self.session_state(id)?["configOptions"].take());
             }
-            value = model.to_owned();
+            value = model;
         }
         let mut sessions = self.lock_sessions()?;
         sessions
-            .set_config_option(&id, &option, &value)
+            .set_config_option(id, option, value)
             .map_err(|err| RpcError::from_rune(&err))?;
-        let session = sessions.get(&id).map_err(|err| RpcError::from_rune(&err))?;
-        Ok(json!({ "configOptions": setup.options(session.config()) }))
+        let session = sessions.get(id).map_err(|err| RpcError::from_rune(&err))?;
+        Ok(setup.options(session.config()))
     }
 
     /// Puts a session on a model of another provider. The conversation, its log
@@ -1595,27 +1668,31 @@ impl<W: Write + Send + 'static> Server<W> {
     fn set_mode(&self, params: &Value) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let options = self.change_mode(&id, &string_field(params, "modeId")?)?;
+        self.announce_mode(&id);
         self.send(&Message::Notification(config_option_update(&id, &options)));
         Ok(json!({}))
     }
 
-    /// Changes a session's mode, announces the one now in force and returns the
-    /// options with it.
+    /// Changes a session's mode and returns the options with it.
     fn change_mode(&self, id: &str, mode: &str) -> std::result::Result<Value, RpcError> {
         let setup = self.setup(id);
-        let (update, options) = {
-            let mut sessions = self.lock_sessions()?;
-            sessions
-                .set_mode(id, mode)
-                .map_err(|err| RpcError::from_rune(&err))?;
-            let session = sessions.get(id).map_err(|err| RpcError::from_rune(&err))?;
-            (
-                current_mode_update(id, session.config()),
-                setup.options(session.config()),
-            )
-        };
-        self.send(&Message::Notification(update));
-        Ok(options)
+        let mut sessions = self.lock_sessions()?;
+        sessions
+            .set_mode(id, mode)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        let session = sessions.get(id).map_err(|err| RpcError::from_rune(&err))?;
+        Ok(setup.options(session.config()))
+    }
+
+    /// Tells the client the mode a session is in now.
+    fn announce_mode(&self, id: &str) {
+        let update = self.lock_sessions().ok().and_then(|sessions| {
+            let session = sessions.get(id).ok()?;
+            Some(current_mode_update(id, session.config()))
+        });
+        if let Some(update) = update {
+            self.send(&Message::Notification(update));
+        }
     }
 
     /// Returns the custom commands a session's prompts can start with.
@@ -1988,6 +2065,7 @@ pub(crate) fn welcome(images: bool, auth_methods: &Value) -> Value {
                 "close": {},
                 "delete": {},
                 "list": {},
+                "options": {},
                 "resume": {},
                 "title": {},
             },
@@ -4261,6 +4339,40 @@ fn additional_roots(params: &Value) -> std::result::Result<Vec<Utf8PathBuf>, Rpc
         roots.push(path);
     }
     Ok(roots)
+}
+
+/// Reads the options a session is to start with, by their identifiers.
+///
+/// One of a kind Rune does not have is left out, since the client may know more kinds.
+fn initial_options(params: &Value) -> std::result::Result<Vec<(String, String)>, RpcError> {
+    const FIELD: &str = "configOptions";
+    let wrong = |why: &str| RpcError::from_rune(&RuneError::invalid_field(FIELD, why));
+    let Some(given) = params.get(FIELD).filter(|given| !given.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let given = given
+        .as_array()
+        .ok_or_else(|| wrong("must be an array of options with their values"))?;
+    let mut seen = SortedSet::new();
+    let mut chosen = Vec::new();
+    for entry in given {
+        let id = entry
+            .get("configId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| wrong("must name the `configId` of each option"))?;
+        if !seen.insert(id.to_owned()) {
+            return Err(wrong("must name each option once"));
+        }
+        let is_switch = entry.get("type").and_then(Value::as_str) == Some("boolean");
+        match entry.get("value") {
+            Some(Value::String(value)) if !is_switch => {
+                chosen.push((id.to_owned(), value.clone()));
+            }
+            Some(Value::Bool(_)) if is_switch => {}
+            _ => return Err(wrong("must give each option a value of its type")),
+        }
+    }
+    Ok(chosen)
 }
 
 /// Rejects a folder nothing can work in. One that is not there would be made by

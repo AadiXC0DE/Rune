@@ -3570,3 +3570,68 @@ fn a_client_names_a_session_and_withdraws_a_prompt() {
         assert_eq!(refused["error"]["code"], -32002, "{method}: {refused}");
     }
 }
+
+#[test]
+fn a_session_starts_with_the_options_the_client_chose() {
+    let mut harness = Harness::start(vec![Script::text("fine")], PermissionMode::Ask);
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    let current = |answer: &Value| -> Vec<Value> {
+        let options = answer["result"]["configOptions"].as_array();
+        let options = options.unwrap_or_else(|| panic!("no options: {answer}"));
+        options
+            .iter()
+            .map(|option| option["currentValue"].clone())
+            .collect()
+    };
+    // To show before there is a session, which this makes none of.
+    let before = client.call(2, "session/options", &json!({"cwd": cwd}));
+    assert_eq!(current(&before), ["test/model", "auto", "ask"]);
+    let listed = client.call(3, "session/list", &json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]));
+
+    // One that is unknown and one that is not allowed are left out.
+    let opened = client.call(
+        4,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "configOptions": [
+            {"configId": "model", "value": "other/model"},
+            {"configId": "effort", "value": "enormous"},
+            {"configId": "mode", "value": "plan"},
+            {"configId": "colour", "value": "red"},
+            {"configId": "fast", "type": "boolean", "value": true},
+        ]}),
+    );
+    assert_eq!(current(&opened), ["other/model", "auto", "plan"]);
+    assert_eq!(opened["result"]["modes"]["currentModeId"], "plan");
+    // The client does not know the session before the answer.
+    assert!(client.updates("current_mode_update").is_empty());
+
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    client.call(5, "session/close", &json!({"sessionId": session}));
+    let named = json!({"cwd": cwd, "sessionId": session});
+    let saved = client.call(6, "session/options", &named);
+    assert_eq!(current(&saved), ["other/model", "auto", "plan"]);
+    let mut resumed = named.clone();
+    resumed["mcpServers"] = json!([]);
+    resumed["configOptions"] = json!([{"configId": "effort", "value": "high"}]);
+    let resumed = client.call(7, "session/resume", &resumed);
+    assert_eq!(current(&resumed), ["other/model", "high", "plan"]);
+
+    let twice =
+        json!([{"configId": "mode", "value": "ask"}, {"configId": "mode", "value": "auto"}]);
+    for (id, options) in [
+        (8, json!("model")),
+        (9, json!([{"value": "x"}])),
+        (10, json!([{"configId": "mode", "value": true}])),
+        (11, twice),
+    ] {
+        let params = json!({"cwd": cwd, "mcpServers": [], "configOptions": options});
+        let refused = client.call(id, "session/new", &params);
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
+}

@@ -183,6 +183,7 @@ const fn leaves_out(config: &ServerConfig) {
         requests: _,
         // Every session has the settings the library was opened with.
         session_setup: _,
+        session_preview: _,
         // The program starts no command that could sign in.
         login: _,
         // Commands keep to the workspace, the minimal environment and no network.

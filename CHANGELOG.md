@@ -265,6 +265,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editors and libraries
 
+- An editor can show the models, efforts and modes before a session is opened
+  (`session/options`) and start or reopen one with those it chose (`configOptions`), in
+  one step.
 - While a long conversation is summarized, an editor that can show it (`session.compaction`)
   is told so with `compaction_update`. It showed nothing for as long as that took.
 - An editor can rename a session (`session/set_title`), an open one as well as a saved one,

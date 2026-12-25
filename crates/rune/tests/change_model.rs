@@ -508,3 +508,29 @@ fn every_connected_provider_is_listed_and_its_key_removed_by_name() {
     let (mistyped, said) = auth(&["logout", "opnai"]);
     assert!(!mistyped, "{said}");
 }
+
+/// An editor shows the models before the first prompt and starts in the one it
+/// remembers, whichever connected provider serves it.
+#[test]
+fn an_editor_starts_a_session_on_the_model_it_chose() {
+    let (first, second) = (server(0), server(0));
+    let home = Home::new(&first, &second, "");
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    let folder = home.root.path().join("project");
+    let offered = editor.call(2, "session/options", &json!({"cwd": folder}));
+    let models = offered["configOptions"][0]["options"].to_string();
+    assert!(models.contains("second::small"), "{models}");
+    let opened = editor.call(
+        3,
+        "session/new",
+        &json!({"cwd": folder, "mcpServers": [], "configOptions": [
+            {"configId": "model", "value": "second::small"},
+        ]}),
+    );
+    assert_eq!(opened["configOptions"][0]["currentValue"], "second::small");
+    editor.prompt(4, &opened["sessionId"]);
+    drop(editor);
+    assert_eq!((chats(&first).len(), chats(&second).len()), (0, 1));
+}
