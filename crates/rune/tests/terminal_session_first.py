@@ -585,6 +585,10 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             connected("groq", alpha.url, "key-alpha")
             connected("mistral", beta.url, "key-beta")
             assert alpha.listings == ["Bearer key-alpha"], alpha.listings
+            if scenario == "effort":
+                # Of the models there only those with a known name take a level.
+                with config_file.open("a") as config_text:
+                    config_text.write('[providers.mistral.compat]\nthinking_format = "reasoning_effort"\n')
             small = {"cols": 32, "rows": 10} if scenario == "list-narrow" else {}
             loose = {"RUNE_PERMISSION_MODE": "full-access", "RUNE_ALLOW_UNSANDBOXED": "true"}
             start(**small, **(loose if scenario == "keeps" else {}))

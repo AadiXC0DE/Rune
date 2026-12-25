@@ -445,7 +445,7 @@ mod tests {
         assert!(
             fetch.requests.lock().expect("requests")[0]
                 .to_string()
-                .contains("<transcript>")
+                .contains("Write a checkpoint of the conversation")
         );
         assert_eq!(plan.messages, history.to_messages());
         assert!(

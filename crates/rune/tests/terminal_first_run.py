@@ -169,8 +169,8 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         walk(child, master, transcript, "more")
         begin = len(transcript)
         os.write(master, b"\r")
-        wait_for(child, master, transcript, "\x1b[?25h", begin)
-        walk(child, master, transcript, "your own server")
+        # The mark stands on it when the longer list opens.
+        wait_for(child, master, transcript, "> your own server", begin)
         os.write(master, b"\r")
         wait_for(child, master, transcript, "address of the service, as in https://host/v1")
         url = f"http://127.0.0.1:{port}/v1"

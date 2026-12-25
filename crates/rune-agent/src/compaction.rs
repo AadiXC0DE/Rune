@@ -1125,7 +1125,7 @@ fn make_room(
         // It fits, and goes as it is for as long as it does.
         if !signed
             && estimate.total_tokens() <= estimate.capacity
-            && kept.input_tokens >= ceiling.saturating_mul(17) / 20
+            && nearly_all(cut_at, history, request, host)?
         {
             return Ok((pruned, encoded, estimate));
         }
@@ -1218,6 +1218,27 @@ fn turns_before(history: &History, cut_at: Option<u64>) -> usize {
     turns
         .take_while(|turn| turn.seq < cut_at.unwrap_or(0))
         .count()
+}
+
+/// Whether the turns from `cut_at` on, with the instructions and tools, are nearly all of
+/// the request. Both are estimated: what a provider counted would be compared with a guess.
+fn nearly_all(
+    cut_at: Option<u64>,
+    history: &History,
+    request: &RequestPlan,
+    host: &dyn Host,
+) -> Result<bool> {
+    let Some(cut_at) = cut_at else {
+        return Ok(true);
+    };
+    let tokens = |request: &RequestPlan| {
+        crate::tokens::measure(host.dialect(), request).map(|measure| measure.text_tokens)
+    };
+    let mut kept = history.clone();
+    kept.keep_from(cut_at);
+    let mut part = request.clone();
+    part.messages = kept.to_messages();
+    Ok(tokens(&part)? >= tokens(request)?.saturating_mul(17) / 20)
 }
 
 /// Estimates the request with only the turns from `cut_at` on, or all of them.
@@ -3257,6 +3278,7 @@ data: [DONE]
         anthropic: bool,
         journal: std::sync::Mutex<Vec<JournalEntry>>,
         tail: u64,
+        trigger: Option<BudgetSet>,
         /// The provider and model it stands for, and the effort of the session.
         of: (&'static str, &'static str, rune_core::config::Effort),
     }
@@ -3275,6 +3297,7 @@ data: [DONE]
                 anthropic: false,
                 journal: std::sync::Mutex::new(Vec::new()),
                 tail: 0,
+                trigger: None,
                 of: ("chat_completions", "test", rune_core::config::Effort::Auto),
             }
         }
@@ -3356,6 +3379,9 @@ data: [DONE]
 
         // The fixture history is short, so only the newest exchange is kept.
         fn limits(&self) -> BudgetSet {
+            if let Some(limits) = &self.trigger {
+                return limits.clone();
+            }
             let mut limits = BudgetSet::new();
             limits
                 .set(
@@ -4010,6 +4036,26 @@ data: [DONE]
             );
         }
         assert!(summaries > 5, "{summaries}");
+    }
+
+    /// The instructions and tools alone are most of such a trigger.
+    #[test]
+    fn a_low_trigger_still_shortens_a_long_conversation() {
+        let mut host = SummaryHost::new();
+        host.window = Some(64_000);
+        let mut limits = host.limits();
+        let name = LimitName::CompactionTriggerPercent;
+        limits
+            .set(name, Budget::Bounded(10), Layer::User)
+            .expect("trigger");
+        host.trigger = Some(limits);
+        let mut history = bulky_history(12, 1_024, 2_048);
+        let mut request = request_for(&host, &history);
+        request.instructions = "Keep to the rules of the project. ".repeat(600);
+        let fetch = SummaryFetch::default();
+        let made = auto_compact(&mut history, &mut request, &host, &fetch, Window(64_000));
+        assert!(made.expect("room was made").is_some());
+        assert!(history.len() < 6 && fetch.requests() == 1);
     }
 
     /// The provider has the conversation in its cache and not the message.

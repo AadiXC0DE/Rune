@@ -77,14 +77,15 @@ with tempfile.TemporaryDirectory(prefix="rune-help-overlay-") as directory:
         start = len(transcript)
         os.write(master, b"?")
         wait_for("\x1b[?1049h", start)
-        wait_for("first of all", start)
+        # The page is drawn word by word.
+        wait_for("shift+enter/ctrl+j/alt+enter", start)
         settle()
         start = len(transcript)
         os.write(master, b"q")
+        # The terminal shows again what was there before the page, and nothing is drawn anew.
         wait_for("\x1b[?1049l", start)
-        wait_for("/ commands", start)
         settle()
-        # The page is gone and the draft is still empty.
+        # The draft is still empty.
         start = len(transcript)
         os.write(master, b"/help\r")
         wait_for("\x1b[?1049h", start)

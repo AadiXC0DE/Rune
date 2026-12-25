@@ -1368,6 +1368,7 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A message with a line such as `</message>` in it, as in pasted XML, lost what stood after that
   line at the second summary.
 - A server that calls its stream of events a page is read all the same.
+- The list of models offered the arrows for the effort of a model that takes none.
 - A resumed session was paid for in full where Rune had repaired a tool call: the call came back
   as the model had written it, not as it had been sent. Claude models refused their own signed
   reasoning then, and it was dropped. In a conversation of ten messages this happened twice.

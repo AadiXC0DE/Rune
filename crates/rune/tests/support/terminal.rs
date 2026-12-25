@@ -204,7 +204,15 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) & 255)
         child: Child,
         output: Receiver<Vec<u8>>,
         grid: Grid,
+        /// The first screen, while a second one is shown over it.
+        under: Option<Grid>,
+        /// The start of a sequence whose end has not arrived.
+        kept: Vec<u8>,
     }
+
+    /// Shows a second screen, and gives the first one back.
+    const SECOND: &[u8] = b"\x1b[?1049h";
+    const FIRST: &[u8] = b"\x1b[?1049l";
 
     impl Relayed {
         pub fn spawn(
@@ -238,6 +246,8 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) & 255)
                 child,
                 output,
                 grid: Grid::new(cols, rows).expect("grid"),
+                under: None,
+                kept: Vec::new(),
             }
         }
 
@@ -248,9 +258,29 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) & 255)
         }
 
         pub fn screen(&mut self) -> String {
-            for drawn in self.output.try_iter() {
-                self.grid.feed(&drawn).expect("the screen is drawn");
+            self.kept.extend(self.output.try_iter().flatten());
+            loop {
+                let find = |sign: &[u8]| self.kept.windows(sign.len()).position(|at| at == sign);
+                let (second, first) = (find(SECOND), find(FIRST));
+                let Some(at) = second.into_iter().chain(first).min() else {
+                    break;
+                };
+                self.grid
+                    .feed(&self.kept[..at])
+                    .expect("the screen is drawn");
+                if second == Some(at) {
+                    self.under = Some(self.grid.clone());
+                } else if let Some(under) = self.under.take() {
+                    self.grid = under;
+                }
+                self.kept.drain(..at.saturating_add(SECOND.len()));
             }
+            let whole = (1..SECOND.len())
+                .rev()
+                .find(|part| self.kept.ends_with(&SECOND[..*part]))
+                .map_or(self.kept.len(), |part| self.kept.len().saturating_sub(part));
+            let drawn: Vec<u8> = self.kept.drain(..whole).collect();
+            self.grid.feed(&drawn).expect("the screen is drawn");
             self.grid.text()
         }
 
