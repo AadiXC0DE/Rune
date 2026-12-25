@@ -1040,17 +1040,22 @@ documentation describes:
 | `vercel` | `x-session-id` | `providerOptions.gateway.caching = "auto"`, and `provider_order` beside it | estimated |
 | `opencode`, `opencode-go` | `x-opencode-session` | none | charged amount |
 
-The session header keeps a conversation with the upstream provider that holds its
-prompt cache. Its value is a hash of the session's name: the same for the whole
-session, also when it is resumed, different for every other session and for each
-subagent. Where a gateway reports what it charged, that is the cost Rune shows,
-records and holds a limit against, and so is what xAI reports; anywhere else the cost
-is estimated from the published prices. Where writing to the prompt cache costs more and
-the provider does not say how much was written, everything it did not read counts as written,
-so that the estimate is not below the bill. A request made with your own vendor key through OpenRouter counts
-what the vendor charges as well. The settings `gateway_caching`, `billed_cost` and
-`cache_control` under `[providers.<name>.compat]` change this for one provider, and
-`rune models --explain` shows what applies.
+The session header keeps a conversation with the upstream provider that holds its prompt
+cache. Its value is a hash of the session's name: the same for the whole session, also
+when it is resumed, different for every other session and for each subagent. Where a
+gateway reports what it charged, that is the cost Rune shows, records and holds a limit
+against, and so is what xAI reports; anywhere else the cost is estimated from the
+published prices. Where writing to the prompt cache costs more and the provider does not
+say how much was written, everything it did not read counts as written, so that the
+estimate is not below the bill. A request made with your own vendor key through
+OpenRouter counts what the vendor charges as well.
+
+Claude behind OpenRouter is also sent `cache_control` for the whole request, which keeps
+the end of the conversation in the cache while the model works with tools. OpenAI, xAI,
+Moonshot, Mistral and OpenRouter get a `prompt_cache_key`, a hash of the instructions
+and the tools, which sends requests that begin alike to the same cache. The settings
+`gateway_caching`, `billed_cost` and `cache_control` under `[providers.<name>.compat]`
+change this for one provider, and `rune models --explain` shows what applies.
 
 OpenAI is sent Rune's instructions, `AGENTS.md` among them, as the first message of the
 conversation when the model is GPT-6.2 or later or has a name without a version. Its

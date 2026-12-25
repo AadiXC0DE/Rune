@@ -154,6 +154,8 @@ named_enum! {
         None => "none",
         /// Anthropic `cache_control` markers.
         Anthropic => "anthropic",
+        /// The same, and the one field that keeps to the end of the conversation.
+        Automatic => "automatic",
     }
 }
 
@@ -692,6 +694,12 @@ fn vercel(compat: &mut EndpointCompat) {
     compat.data_switch = DataSwitch::Vercel;
 }
 
+/// Claude behind this gateway: one field marks the end of the conversation
+/// wherever it is.
+fn automatic_markers(compat: &mut EndpointCompat) {
+    compat.cache_control = CacheMarkers::Automatic;
+}
+
 fn anthropic_markers(compat: &mut EndpointCompat) {
     compat.cache_control = CacheMarkers::Anthropic;
 }
@@ -705,6 +713,7 @@ fn moonshot(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::ReasoningContent;
     compat.reasoning_always = true;
     compat.schema_rules = SchemaRules::Moonshot;
+    compat.prompt_cache_key = true;
 }
 
 fn gemini_schemas(compat: &mut EndpointCompat) {
@@ -740,6 +749,7 @@ fn mistral(compat: &mut EndpointCompat) {
 fn mistral_api(compat: &mut EndpointCompat) {
     mistral(compat);
     compat.reasoning_replay = ReasoningReplay::ContentParts;
+    compat.prompt_cache_key = true;
 }
 
 fn claude(compat: &mut EndpointCompat) {
@@ -802,7 +812,12 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Host("openrouter.ai"), openrouter),
     on(
         Key::HostAndModelPrefix("openrouter.ai", "anthropic/"),
-        anthropic_markers,
+        automatic_markers,
+    ),
+    // As it names the newest model of a kind.
+    on(
+        Key::HostAndModelPrefix("openrouter.ai", "~anthropic/"),
+        automatic_markers,
     ),
     on(
         Key::HostAndModels("openrouter.ai", OPENROUTER_MARKED),
@@ -1928,7 +1943,8 @@ mod tests {
         ("openrouter", None, "qwen/qwen3-coder", "thinking_format", "openrouter"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "reasoning_replay", "reasoning_details"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "prompt_cache_key", "true"),
-        ("chat_completions", ROUTER, "anthropic/claude-sonnet-5-5", "cache_control", "anthropic"),
+        ("chat_completions", ROUTER, "anthropic/claude-sonnet-5-5", "cache_control", "automatic"),
+        ("openrouter", ROUTER, "~anthropic/claude-sonnet-latest", "cache_control", "automatic"),
         ("openrouter", ROUTER, "qwen/qwen3-max", "cache_control", "anthropic"),
         // A dated snapshot takes no markers.
         ("openrouter", ROUTER, "qwen/qwen3.5-plus-02-15", "cache_control", "none"),
@@ -1961,6 +1977,9 @@ mod tests {
         ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen3-coder", "thinking_format", "qwen_enable"),
         ("llamacpp", None, "qwen3-coder", "thinking_format", "chat_template"),
         ("mistral", None, "devstral-medium", "tool_call_id", "alnum9"),
+        // Its own address keeps thinking in the content, also of another vendor's model.
+        ("mistral", None, "zai-glm-5-3", "reasoning_replay", "content_parts"),
+        ("chat_completions", GENERIC, "mistral-large-latest", "reasoning_replay", "none"),
         ("chat_completions", Some("https://api.mistral.ai/v1"), "my-model", "assistant_after_tool_result", "true"),
         ("chat_completions", Some("https://api.mistral.ai/v1"), "my-model", "thinking_format", "none"),
         ("chat_completions", GENERIC, "mistral-large-latest", "tool_call_id", "alnum9"),

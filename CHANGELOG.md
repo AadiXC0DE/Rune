@@ -546,6 +546,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - An answer that Z.ai or DeepSeek broke off was taken for a finished one, with half a
   sentence and exit code 0. It is asked for again, and one Z.ai stopped as sensitive is
   reported as refused.
+- Claude through OpenRouter paid the full price again for every tool result at each step,
+  as long as it called tools without a word in between. The cache now moves on with them,
+  for the Qwen and DeepSeek models that need markers there too.
+- Kimi and Mistral are sent the key they ask for to find a conversation in their cache
+  again.
 
 #### Costs and limits
 

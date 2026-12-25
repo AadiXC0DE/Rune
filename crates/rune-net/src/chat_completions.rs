@@ -240,7 +240,7 @@ impl Provider for ChatCompletions {
             );
         }
 
-        if compat.cache_control == CacheMarkers::Anthropic
+        if compat.cache_control != CacheMarkers::None
             && plan.cache_markers != MarkerPolicy::None
             && let Some(messages) = body
                 .get_mut("messages")
@@ -251,13 +251,23 @@ impl Provider for ChatCompletions {
             } else {
                 &mut messages[..]
             };
-            mark_cache_breakpoints(marked, !plan.instructions.is_empty());
+            let automatic = compat.cache_control == CacheMarkers::Automatic;
+            mark_cache_breakpoints(marked, !plan.instructions.is_empty(), !automatic);
             if let [stable, rest] = plan.system_blocks()[..] {
                 let marker = serde_json::json!({ "type": "ephemeral" });
                 messages[0]["content"] = serde_json::json!([
                     { "type": "text", "text": stable, "cache_control": marker },
                     { "type": "text", "text": rest, "cache_control": marker },
                 ]);
+            }
+            // The gateway puts this one on the last block, whatever that is. A
+            // request beside the conversation reads the cache through it as well
+            // and writes its own few lines.
+            if automatic {
+                body.insert(
+                    "cache_control".to_owned(),
+                    serde_json::json!({ "type": "ephemeral" }),
+                );
             }
         }
 
@@ -266,8 +276,9 @@ impl Provider for ChatCompletions {
 }
 
 /// Marks the system message and the newest user or assistant message that has
-/// text as prompt cache breakpoints. Tool messages are never marked.
-fn mark_cache_breakpoints(messages: &mut [serde_json::Value], has_system: bool) {
+/// text as prompt cache breakpoints, and with `results` a newer tool message, or
+/// a model that calls tool after tool would pay for all of them again each time.
+fn mark_cache_breakpoints(messages: &mut [serde_json::Value], has_system: bool, results: bool) {
     let is_text = |part: &serde_json::Value| {
         part.get("type").and_then(serde_json::Value::as_str) == Some("text")
     };
@@ -282,19 +293,19 @@ fn mark_cache_breakpoints(messages: &mut [serde_json::Value], has_system: bool) 
         }),
         _ => false,
     };
-    let newest = messages
-        .iter()
-        .enumerate()
-        .skip(usize::from(has_system))
-        .rev()
-        .find(|(_, message)| {
-            matches!(
-                message.get("role").and_then(serde_json::Value::as_str),
-                Some("user" | "assistant")
-            ) && has_text(message)
-        })
-        .map(|(index, _)| index);
-    for index in has_system.then_some(0).into_iter().chain(newest) {
+    let newest = |tool: bool| {
+        messages
+            .iter()
+            .enumerate()
+            .skip(usize::from(has_system))
+            .rev()
+            .find(|(_, message)| (message["role"] == "tool") == tool && has_text(message))
+            .map(|(index, _)| index)
+    };
+    let said = newest(false);
+    let result = newest(true).filter(|index| results && Some(*index) > said);
+    let system = has_system.then_some(0);
+    for index in system.into_iter().chain(said).chain(result) {
         let Some(content) = messages
             .get_mut(index)
             .and_then(|message| message.get_mut("content"))
@@ -3291,6 +3302,99 @@ mod tests {
         assert_eq!(parts[2]["text"], "second");
         assert_eq!(parts[2]["cache_control"], marker);
         assert_eq!(body["messages"][4]["content"], "thanks");
+    }
+
+    /// The request after `steps` calls the model made one by one without a word,
+    /// as `model` is sent it at OpenRouter.
+    fn silent_steps(model: &str, steps: usize, markers: MarkerPolicy) -> serde_json::Value {
+        let mut plan = plan_with_user("read them all");
+        let url = Some("https://openrouter.ai/api/v1");
+        (plan.compat, plan.traits) = crate::compat::resolve("openrouter", url, model);
+        plan.cache_markers = markers;
+        for step in 0..steps {
+            let id = ToolCallId::new(format!("call_{step}")).expect("id");
+            plan.messages
+                .push(Message::assistant(vec![ContentPart::ToolCall {
+                    id: id.clone(),
+                    name: "read_file".to_owned(),
+                    arguments: "{}".to_owned(),
+                }]));
+            plan.messages.push(Message {
+                role: Role::Tool,
+                parts: vec![ContentPart::ToolResult {
+                    id,
+                    name: "read_file".to_owned(),
+                    content: format!("file {step}"),
+                    is_error: false,
+                }],
+                replay: None,
+                origin: None,
+                effort: None,
+            });
+        }
+        if markers == MarkerPolicy::SharedPrefix {
+            plan.messages.push(Message::user("what is that?"));
+        }
+        ChatCompletions.build_request(&plan).expect("build")
+    }
+
+    #[test]
+    fn the_cache_moves_on_while_a_model_only_calls_tools() {
+        let marker = serde_json::json!({ "type": "ephemeral" });
+        let marked = |body: &serde_json::Value| -> Vec<usize> {
+            let messages = body["messages"].as_array().expect("messages");
+            (0..messages.len())
+                .filter(|index| messages[*index].to_string().contains("cache_control"))
+                .collect()
+        };
+        // Claude has a field for the end of the conversation.
+        let claude = "anthropic/claude-sonnet-5.5";
+        let body = silent_steps(claude, 3, MarkerPolicy::Full);
+        assert_eq!(body["cache_control"], marker);
+        assert_eq!(marked(&body), [0, 1]);
+        let body = silent_steps(claude, 3, MarkerPolicy::SharedPrefix);
+        assert_eq!(body["cache_control"], marker);
+        let body = silent_steps(claude, 3, MarkerPolicy::None);
+        assert!(!body.to_string().contains("cache_control"), "{body}");
+
+        // The others take a marker on the content of the newest result.
+        let qwen = "qwen/qwen3-coder-plus";
+        let body = silent_steps(qwen, 3, MarkerPolicy::Full);
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(marked(&body), [0, 1, 7]);
+        assert_eq!(
+            body["messages"][7]["content"],
+            serde_json::json!([{ "type": "text", "text": "file 2", "cache_control": marker }])
+        );
+        // A question on the side reads up to there and marks nothing of its own.
+        let body = silent_steps(qwen, 3, MarkerPolicy::SharedPrefix);
+        assert_eq!(marked(&body), [0, 1, 7]);
+
+        // One that caches by itself is sent none.
+        let body = silent_steps("google/gemini-3.8-flash", 3, MarkerPolicy::Full);
+        assert!(!body.to_string().contains("cache_control"), "{body}");
+    }
+
+    #[test]
+    fn a_cache_key_goes_to_every_vendor_that_routes_by_one() {
+        for (preset, model, sent) in [
+            ("moonshot", "kimi-k3.1-pro", true),
+            ("mistral", "mistral-large-latest", true),
+            ("xai", "grok-4.7", true),
+            ("openrouter", "openai/gpt-6.1-sol", true),
+            ("deepseek", "deepseek-flash", false),
+            ("zai", "glm-5.3", false),
+            ("groq", "moonshotai/kimi-k2", false),
+        ] {
+            let mut plan = plan_with_user("hi");
+            (plan.compat, plan.traits) = crate::compat::resolve(preset, None, model);
+            plan.cache_key = Some("rune-key".to_owned());
+            let body = ChatCompletions.build_request(&plan).expect("build");
+            let key = body
+                .get("prompt_cache_key")
+                .is_some_and(|key| key == "rune-key");
+            assert_eq!(key, sent, "{preset}");
+        }
     }
 
     #[test]
