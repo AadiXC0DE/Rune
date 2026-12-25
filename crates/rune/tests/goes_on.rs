@@ -81,6 +81,7 @@ impl Home {
             .env("RUNE_PROVIDER", "chat_completions")
             .env("RUNE_BASE_URL", self.server.address())
             .env("OPENAI_API_KEY", "fixture-key")
+            .env("RUNE_ALLOW_UNSANDBOXED", "1")
             .current_dir(root.join("work"))
             .args(arguments);
         command
