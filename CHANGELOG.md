@@ -4,12 +4,16 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
-`rune` opens a session at once and lets you connect a provider from inside it: a key in
-your shell, a model server on your machine, or a ChatGPT plan. `/model` goes on with
-another provider's model in the same conversation. In `auto`, commands that undo can take
-back run without a question, and undo gives back what a command did to your files. On
-Windows 11 commands can run in a sandbox, off until you turn it on. Runs can go on in the
-background, and secrets Rune recognizes are masked before a model sees them.
+## 0.2.0
+
+`rune` opens a session at once and lets you connect a provider from inside it: a key in your
+shell, a model server on your machine, or a ChatGPT plan. `/model` goes on with another
+provider's model in the same conversation. In `auto`, commands that undo can take back run
+without a question, and undo gives back what a command did to your files. On Windows 11
+commands can run in a sandbox, off until you turn it on. Runs can go on in the background,
+secrets Rune recognizes are masked before a model sees them, and a conversation goes on
+however long it gets. What the same work costs with Rune and with three other agents, and
+where Rune loses, is measured run by run: https://rune.heyaadi.com/benchmarks.html
 
 ### Added
 

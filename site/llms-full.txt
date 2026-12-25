@@ -1,10 +1,8 @@
-This page describes the next version. For the one the installer gives you, read the reference of v0.1.18: https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md
-
 <!-- https://rune.heyaadi.com/docs/index.html -->
 
 # Documentation
 
-The reference pages are generated from `rune reference --json` of the development version, so they describe what the binary does. The guides are written by hand in `site/pages`.
+The reference pages are generated from `rune reference --json` of rune 0.2.0, so they describe what the binary does. The guides are written by hand in `site/pages`.
 
 - [Commands](commands.html): Every command and flag the binary accepts.
 - [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.

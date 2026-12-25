@@ -3,10 +3,6 @@
 [![CI](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml/badge.svg)](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<!-- next version -->
-> This page describes the next version. For the one the installer gives you, read the [README of v0.1.18](https://github.com/AadiXC0DE/Rune/blob/v0.1.18/README.md).
-<!-- /next version -->
-
 <!-- A recording of a real session goes here, made by scripts/record-first-fix.py:
 ![A terminal session: Rune runs a failing test, changes one file, and the test passes.](assets/first-fix.gif)
 *One real session, waiting time cut. Model, time and cost are in the last frame.* -->
@@ -154,7 +150,7 @@ The same on the web, with every setting, key and provider:
 
 ## Status
 
-Version 0.1 and under active development. It is usable for daily work, and
+Version 0.2 and under active development. It is usable for daily work, and
 the command line and configuration may still change between releases.
 
 ## Contributing

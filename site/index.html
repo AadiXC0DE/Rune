@@ -574,8 +574,7 @@
           </div>
         </div>
         <p class="sr" aria-live="polite" id="copy-status"></p>
-        <!-- next version --><p class="fineprint">This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/README.md">README of v0.1.18</a>.</p><!-- /next version -->
-        <p class="fineprint rise">Apache-2.0. Version 0.1, under active development.</p>
+        <p class="fineprint rise">Apache-2.0. Version 0.2, under active development.</p>
       </div>
       <figure class="glyph" aria-hidden="true">
         <canvas id="glyph"></canvas>
@@ -587,7 +586,7 @@
     <div class="wrap">
       <div>
         <h2>Budgets</h2>
-        <p class="aside">Checked on every pull request; the build fails when one is exceeded. The size is from the build of 25 December 2026. The other values are from 7 December 2026.</p>
+        <p class="aside">Checked on every pull request; the build fails when one is exceeded. The size is from the build of 25 December 2026. So are the other values, measured on Linux.</p>
         <details class="how">
           <summary>How it is measured</summary>
           <p>Every pull request builds the static Linux binary as a release does and checks it against an 8 MiB size ceiling, and every published binary is checked again when it is released. It also checks startup work ceilings of 2 ms for <code>--version</code> and <code>--help</code>. Work uses the baseline-subtracted minimum-of-31, clamped to zero: the baseline is system <code>true</code> on Unix and an empty Rust executable on Windows. If no baseline is available, the budget fails because startup work ceilings cannot be enforced. Budget output also reports raw process latency minimum, median and p95. It assembles the system prompt from the checkout and checks it against a 6 KiB per-turn ceiling.</p>
@@ -595,10 +594,10 @@
         <p class="aside"><a href="benchmarks.html">Rune beside three other agents</a>: four rounds, every run, and where Rune loses.</p>
       </div>
       <dl>
-        <div><dt>Binary, static Linux</dt><dd><span class="value">7.47<small>MiB</small></span><div class="meter"><i style="--v:93.4%"></i></div><span class="ceiling">ceiling 8 MiB</span></dd></div>
-        <div><dt>Startup work, version</dt><dd><span class="value">0.67<small>ms</small></span><div class="meter"><i style="--v:33.5%"></i></div><span class="ceiling">ceiling 2 ms</span></dd></div>
-        <div><dt>System prompt, per turn</dt><dd><span class="value">4.69<small>KiB</small></span><div class="meter"><i style="--v:78.1%"></i></div><span class="ceiling">ceiling 6 KiB</span></dd></div>
-        <div><dt>Tool schemas, 16 tools</dt><dd><span class="value">8.80<small>KiB</small></span><div class="meter"><i style="--v:97.7%"></i></div><span class="ceiling">ceiling 9 KiB</span></dd></div>
+        <div><dt>Binary, static Linux</dt><dd><span class="value">7.54<small>MiB</small></span><div class="meter"><i style="--v:94.3%"></i></div><span class="ceiling">ceiling 8 MiB</span></dd></div>
+        <div><dt>Startup work, version</dt><dd><span class="value">0.12<small>ms</small></span><div class="meter"><i style="--v:6%"></i></div><span class="ceiling">ceiling 2 ms</span></dd></div>
+        <div><dt>System prompt, per turn</dt><dd><span class="value">4.90<small>KiB</small></span><div class="meter"><i style="--v:81.7%"></i></div><span class="ceiling">ceiling 6 KiB</span></dd></div>
+        <div><dt>Tool schemas, 16 tools</dt><dd><span class="value">8.84<small>KiB</small></span><div class="meter"><i style="--v:98.2%"></i></div><span class="ceiling">ceiling 9 KiB</span></dd></div>
       </dl>
     </div>
   </div>
