@@ -818,6 +818,9 @@ pub fn write_log_atomic(dir: &Utf8Path, frames: &[EventFrame]) -> Result<()> {
         file.sync_all()?;
     }
     std::fs::rename(&temp, &target)?;
+    // It told of the log before. One of the same size, written in the same step of the
+    // clock, would be taken for that.
+    let _ = std::fs::remove_file(dir.join(METADATA_FILE));
     Ok(())
 }
 
@@ -1501,6 +1504,22 @@ mod tests {
         );
         let (read, told) = counted(|| read_metadata(&dir).expect("metadata"));
         assert_eq!((read, told.title.as_deref()), (0, Some("six")));
+    }
+
+    #[test]
+    fn a_log_rewritten_at_once_with_the_same_size_is_read_again() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        let dir = store.dir().to_path_buf();
+        drop(store);
+        for title in ["one", "two", "six", "ten"] {
+            let event = SessionEvent::TitleSet {
+                title: title.to_owned(),
+            };
+            write_log_atomic(&dir, &[EventFrame::new(EventSeq(1), 1, event)]).expect("log");
+            let told = read_metadata(&dir).expect("metadata");
+            assert_eq!(told.title.as_deref(), Some(title));
+        }
     }
 
     #[test]

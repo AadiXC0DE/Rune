@@ -1739,7 +1739,7 @@ mod tests {
                 .metadata_warning
                 .expect("warning")
                 .message()
-                .contains("is durable")
+                .contains("is saved up to event")
         );
         let state = load_read_only(&dir).expect("read authority");
         assert_eq!(state.last_seq(), Some(seq));
