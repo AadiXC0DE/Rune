@@ -1207,7 +1207,7 @@ impl<W: Write + Send + 'static> Server<W> {
         if let Ok(mut guard) = self.pending.lock() {
             guard.remove(&id);
         }
-        if matches!(answer, ClientAnswer::TimedOut) {
+        if matches!(answer, ClientAnswer::TimedOut | ClientAnswer::Cancelled) {
             self.send(&Message::Notification(Notification::new(
                 "$/cancel_request",
                 json!({ "requestId": id }),

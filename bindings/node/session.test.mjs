@@ -275,6 +275,27 @@ test("steering reaches a running turn", async (t) => {
   assert.match(JSON.stringify(provider.requests.at(-1).messages), /also mention the release/);
 });
 
+test("a tool is told when its turn is stopped", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ toolCalls: [{ id: "c1", name: "deploy", arguments: {} }] }]);
+  let session;
+  let told;
+  const aborted = new Promise((done) => {
+    told = done;
+  });
+  const deploy = tool({
+    name: "deploy",
+    description: "Deploy the site.",
+    execute: (_args, { signal }) => {
+      signal.addEventListener("abort", () => told("told"));
+      session.cancel();
+      return aborted;
+    },
+  });
+  session = await rune.session({ cwd: workspace, tools: [deploy] });
+  assert.equal((await session.prompt("deploy")).stopReason, "cancelled");
+  assert.equal(await aborted, "told");
+});
+
 test("a prompt after the program ended is refused", async (t) => {
   const { rune, workspace } = await fixture(t, [{ text: "one" }]);
   const session = await rune.session({ cwd: workspace });

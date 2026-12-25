@@ -3693,7 +3693,8 @@ A call arrives as `{"sessionId", "name", "arguments"}` and is answered with
 `{"content": [{"type": "text", "text": "..."}], "isError": false}`; an error
 answer, `isError: true`, one of more than 8 MiB, the largest message Rune takes,
 or no answer within 300 seconds reaches the model as a
-failed call, and cancelling the turn stops the wait. A name must be 1 to 64
+failed call. Cancelling the turn stops the wait, and the request is withdrawn with
+`$/cancel_request` and its `requestId`, so the tool can stop too. A name must be 1 to 64
 letters, digits, `_` or `-` and may not repeat a built-in or MCP tool; a session
 takes at most 64 tools. The program defined the tool, so a call needs no
 approval unless the tool sets `requiresApproval: true`, which sends each call

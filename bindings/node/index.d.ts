@@ -337,8 +337,11 @@ export interface ToolDefinition {
   readOnly?: boolean;
   /** Sends each call through `approve` first. */
   requiresApproval?: boolean;
-  /** Returns the result; a non-string is sent as JSON, and a throw is a failed call. */
-  execute(args: Record<string, unknown>): unknown | Promise<unknown>;
+  /**
+   * Returns the result; a non-string is sent as JSON, and a throw is a failed call.
+   * `signal` aborts when the user stops the turn: nobody waits for the result then.
+   */
+  execute(args: Record<string, unknown>, call: { signal: AbortSignal }): unknown | Promise<unknown>;
 }
 
 /** Checks a tool definition and returns it. @throws {TypeError} When it is malformed. */

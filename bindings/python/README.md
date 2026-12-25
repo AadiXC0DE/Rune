@@ -41,6 +41,8 @@ The handler runs in this process when the model calls the tool. What it returns
 is the result; an exception it raises becomes a failed call with the exception's
 message. `read_only=True` lets the tool run in plan mode and beside other reads;
 `requires_approval=True` sends each call through the approval callback first.
+A handler that works long takes `cancel_event()` when it starts and returns once that is
+set, which happens when the user stops the turn.
 
 ## Streaming, steering, approvals
 

@@ -83,6 +83,8 @@ class RuneProcess {
     this.nextId = 1;
     this.pending = new Map();
     this.sessions = new Map();
+    // What Rune asked of this program and waits for, by the id of the request.
+    this.asked = new Map();
     this.stderr = "";
     this.closed = false;
     // Why the program is gone, once it is: nothing sent to it is answered.
@@ -225,6 +227,10 @@ class RuneProcess {
       this.answer(frame.id, frame.method, params);
       return;
     }
+    if (frame.method === "$/cancel_request") {
+      this.asked.get(params.requestId)?.abort();
+      return;
+    }
     if (frame.method === "session/update") {
       const session = this.sessions.get(params.sessionId);
       const update = params.update ?? {};
@@ -234,12 +240,14 @@ class RuneProcess {
 
   async answer(id, method, params) {
     let line;
+    const controller = new AbortController();
+    this.asked.set(id, controller);
     try {
       const session = this.sessions.get(params.sessionId);
       let result;
       if (method === "_rune/tool/call") {
         if (!session) throw new Error("the call names no session this program opened");
-        result = await session.runTool(params.name, params.arguments ?? {});
+        result = await session.runTool(params.name, params.arguments ?? {}, controller.signal);
       } else if (method === "session/request_permission") {
         result = session
           ? await session.permission(params)
@@ -256,6 +264,8 @@ class RuneProcess {
     } catch (error) {
       const said = { code: -32603, message: String(error?.message ?? error) };
       line = JSON.stringify({ jsonrpc: "2.0", id, error: said });
+    } finally {
+      this.asked.delete(id);
     }
     this.write(line);
   }
@@ -409,13 +419,13 @@ class Session {
     this.rune.sessions.delete(this.id);
   }
 
-  async runTool(name, args) {
+  async runTool(name, args, signal) {
     const definition = this.tools.get(name);
     if (!definition) {
       return failed(`no tool named ${name}`);
     }
     try {
-      const value = await definition.execute(args);
+      const value = await definition.execute(args, { signal });
       const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
       return { content: [{ type: "text", text }], isError: false };
     } catch (error) {

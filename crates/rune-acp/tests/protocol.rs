@@ -3402,3 +3402,33 @@ fn a_read_only_tool_of_the_client_is_asked_each_time() {
     client.call(3, "session/prompt", &prompt(&session, "wait for the build"));
     assert_eq!(client.tool_calls.len(), 3);
 }
+
+#[test]
+fn a_tool_of_the_client_is_told_that_the_turn_was_stopped() {
+    let mut harness = Harness::start(
+        vec![Script::tool_call("c1", "deploy", "{}")],
+        PermissionMode::Ask,
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    client.tool_answer = None;
+    let opened = client.call(
+        2,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "_meta": {"rune": {"tools": [
+            {"name": "deploy", "description": "Deploy the site."}
+        ]}}}),
+    );
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    client.request(3, "session/prompt", &prompt(&session, "deploy"));
+    let asked = client.update_until(|frame| frame["method"] == "_rune/tool/call");
+    client.notify("session/cancel", &json!({"sessionId": session}));
+    let withdrawn = client.update_until(|frame| frame["method"] == "$/cancel_request");
+    assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
+    let stopped = client.response(3);
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+}

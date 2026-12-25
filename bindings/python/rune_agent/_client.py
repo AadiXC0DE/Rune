@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
-from ._tools import Tool, _failure
+from ._tools import _CALL, Tool, _failure
 
 PROTOCOL_VERSION = 1
 
@@ -133,6 +133,8 @@ class Rune:
         self._write_lock = threading.Lock()
         self._pending: Dict[int, "queue.Queue[Dict[str, Any]]"] = {}
         self._sessions: Dict[str, "Session"] = {}
+        # What Rune asked of this program and waits for, by the id of the request.
+        self._asked: Dict[Any, threading.Event] = {}
         self._workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rune-tool")
         self._stderr: List[str] = []
         self._closed = False
@@ -301,7 +303,16 @@ class Rune:
             return
         params = frame.get("params") or {}
         if "id" in frame:
-            self._workers.submit(self._answer, frame["id"], method, params)
+            cancelled = threading.Event()
+            with self._lock:
+                self._asked[frame["id"]] = cancelled
+            self._workers.submit(self._answer, frame["id"], method, params, cancelled)
+            return
+        if method == "$/cancel_request":
+            with self._lock:
+                withdrawn = self._asked.get(params.get("requestId"))
+            if withdrawn is not None:
+                withdrawn.set()
             return
         if method == "session/update":
             session = self._session(params.get("sessionId"))
@@ -310,7 +321,10 @@ class Rune:
                 kind = _KINDS.get(update.get("sessionUpdate", ""), "other")
                 session._events.put(("event", Event(kind, update)))
 
-    def _answer(self, identifier: Any, method: str, params: Dict[str, Any]) -> None:
+    def _answer(
+        self, identifier: Any, method: str, params: Dict[str, Any], cancelled: threading.Event
+    ) -> None:
+        _CALL.event = cancelled
         try:
             result = self._handle(method, params)
             line = _encoded({"jsonrpc": "2.0", "id": identifier, "result": result})
@@ -320,6 +334,10 @@ class Rune:
         except BaseException as error:  # noqa: BLE001 - the server is always answered
             said = {"code": -32603, "message": str(error) or type(error).__name__}
             line = _encoded({"jsonrpc": "2.0", "id": identifier, "error": said})
+        finally:
+            _CALL.event = None
+            with self._lock:
+                self._asked.pop(identifier, None)
         try:
             self._write(line)
         except RuneError:

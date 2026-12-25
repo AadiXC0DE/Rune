@@ -1198,6 +1198,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- A tool of a program is told that the user stopped the turn, with `$/cancel_request` over
+  the protocol, `cancel_event()` in Python and a `signal` in Node. It worked on for as
+  long as it took. An open question and an approval are withdrawn the same way.
 - A read-only tool of a program, over the protocol, in the Rust SDK or in the browser, was
   asked only every second time when the model called it again with the same arguments: the
   model was told that nothing had changed, which Rune cannot know. It is asked each time.

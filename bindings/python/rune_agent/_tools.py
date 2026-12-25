@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import inspect
 import re
+import threading
 import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+#: What the thread of a tool call knows of that call.
+_CALL = threading.local()
+
+
+def cancel_event() -> threading.Event:
+    """An event that is set when the turn that called the running tool is stopped.
+
+    A tool that works long asks for it when it starts, looks at ``is_set()`` now and
+    then, or waits with ``wait(seconds)`` in place of a sleep, and returns once it is
+    set. Nobody waits for its result then. Outside a tool the event is never set.
+    """
+    return getattr(_CALL, "event", None) or threading.Event()
+
 
 _SCALARS = {
     str: "string",

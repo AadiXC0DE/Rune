@@ -14,7 +14,7 @@ from typing import List, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from rune_agent import Rune, RuneError, schema_of, tool  # noqa: E402
+from rune_agent import Rune, RuneError, cancel_event, schema_of, tool  # noqa: E402
 from scripted_provider import ScriptedProvider  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -230,6 +230,27 @@ class SessionTests(unittest.TestCase):
         worker.join(15)
         self.assertEqual(outcome[0], "end_turn")
         self.assertIn("also mention the release", str(fixture.provider.requests[-1]["messages"]))
+
+    def test_a_tool_is_told_when_its_turn_is_stopped(self) -> None:
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "deploy", "arguments": {}}]},
+        ])
+        started, told = threading.Event(), threading.Event()
+
+        @tool
+        def deploy() -> str:
+            """Deploy the site."""
+            cancelled = cancel_event()
+            started.set()
+            if cancelled.wait(20):
+                told.set()
+            return "stopped"
+
+        session = fixture.rune.session(str(fixture.workspace), tools=[deploy])
+        threading.Thread(target=lambda: started.wait(20) and session.cancel()).start()
+        self.assertEqual(session.prompt("deploy").stop_reason, "cancelled")
+        self.assertTrue(told.wait(10), "the tool worked on")
+        self.assertFalse(cancel_event().is_set())
 
     def leave_a_turn(self, leave) -> None:
         """Runs a turn whose tool never ends, has `leave` go, and prompts again."""
