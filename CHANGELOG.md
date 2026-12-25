@@ -674,6 +674,15 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
   session, which is `rune -c`. `rune help` lists the three.
 
+#### Installing and reading about it
+
+- The Windows installer, piped into `iex`, left `$ErrorActionPreference` at `Stop` in the
+  window it ran in, where the next error then ended the whole line.
+- The reference says at its beginning where instruction files, long conversations, goals,
+  models for smaller work and screen readers are described, and begins each section with the
+  usual case. The troubleshooting page answers what people come with, and links inside a
+  sentence work on the site. `examples/first-fix` has the commands for PowerShell.
+
 #### The screen
 
 - `?` lists every key in the viewer, one to a row and those you need first at the top. It

@@ -3841,7 +3841,7 @@ fn run_config_action(
         "edit" => config_edit::edit(&user),
         other => Err(
             RuneError::invalid_field("config", format!("`{other}` is not a subcommand"))
-                .with_hint("use get, set, unset, path, or edit"),
+                .with_hint("`rune config` alone lists everything; use get, set, unset, path, or edit for the rest"),
         ),
     }
 }

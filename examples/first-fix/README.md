@@ -11,6 +11,16 @@ python3 -m unittest                                  # test_every_cent_is_paid f
 rune "fix the failing test"
 ```
 
+In Windows PowerShell:
+
+```powershell
+git clone --depth 1 https://github.com/AadiXC0DE/Rune
+Copy-Item -Recurse Rune/examples/first-fix first-fix; cd first-fix
+git init -q; git add -A; git commit -qm start
+python -m unittest
+rune "fix the failing test"
+```
+
 What you see, in this order:
 
 1. The first time, a short list of model providers. Choose one; the sentence is kept and sent then.

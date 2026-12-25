@@ -21,9 +21,16 @@ Contents:
   [a server on your network](#a-server-elsewhere-on-your-network),
   [the providers](#providers)
 - [Using it](#use): [writing a prompt](#writing-a-prompt),
-  [session commands](#session-commands), [keys](#keys), [saved sessions](#saved-sessions),
+  [session commands](#session-commands), [keys](#keys),
+  [saved sessions](#saved-sessions),
+  [going on after an interruption](#going-on-after-an-interruption),
   [undoing](#undoing), [cost and limits](#cost-and-limits),
+  [long conversations](#long-conversations) (`/compact`),
+  [objectives](#objectives-plans-and-approvals) (`/goal`),
   [custom commands](#custom-commands)
+- Telling it about your project: [instruction files](#instruction-files-and-the-repository-map)
+  (`AGENTS.md`), for all your projects too
+- [Colours, ASCII and screen readers](#screen-readers-ascii-and-colours)
 - Scripts and CI: [`rune ask`](#one-answer-rune-ask), [headless runs](#headless-runs),
   [reviews](#reviews), [in a container](#running-in-a-container)
 - What may happen without you: [permissions](#permissions),
@@ -32,10 +39,13 @@ Contents:
 - [The sandbox](#the-sandbox): [Linux](#linux-sandbox), [Windows](#windows-sandbox),
   [hosts commands may reach](#hosts-commands-may-reach)
 - [Configuration](#configuration): [more settings](#more-settings),
-  [variables](#environment-variables), [agent profiles](#agent-profiles)
+  [variables](#environment-variables), [agent profiles](#agent-profiles),
+  [models for smaller work](#sampling-images-and-helper-models), such as reviews, summaries
+  and subagents (the screen and the text also call these children)
 - Extending it: [MCP servers](#mcp-servers) and
   [their declarations](#mcp-server-declarations), [skills](#skills), [hooks](#hooks),
-  [command tools](#command-tools), [embedding](#embedding)
+  [command tools](#command-tools), [embedding](#embedding),
+  [T3 Code, Paseo and Zed](#t3-code-paseo-and-zed)
 - [What leaves this machine](#what-leaves-this-machine) and
   [offline mode](#offline-enforcement-boundary)
 - For people who work on Rune: [unsafe code](#unsafe-code-boundaries),
@@ -334,7 +344,8 @@ something to say about the choice, `note`.
 An exported key is used before a stored one, until it is refused and you give another
 in its place, in `rune connect` or with `/connect NAME`. The stored key is then used for
 that provider while the variable is still set, in every session and run, and
-`rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable.
+`rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable. Stored
+keys are in `credentials.json` in the state folder, which only you can read.
 `--key-env VARIABLE` names the variable to read the key from, and keeps it as
 `api_key_env`.
 
@@ -941,6 +952,12 @@ feeds, and of a progress line drawn over itself only the last state. Text that u
 carriage returns in another way is kept as printed.
 
 ### Sampling, images and helper models
+
+Smaller work can go to smaller models: `review_model` for the
+[safety review](#safety-review), `compaction_model` for summaries of a
+[long conversation](#long-conversations), `child_model` for subagents, `vision_model` for
+images and `plan_model` for planning. Without them the provider's own choice reviews and the
+model of the session does the rest.
 
 Models whose vendors publish sampling values get them: Qwen, Gemini, GLM 4.6
 and later, and MiniMax. Set `temperature` (0 to 2) in the user configuration
@@ -1572,6 +1589,14 @@ action each belongs to. Those used most:
 | Ctrl-V, Alt-V | attach the image on the clipboard; Windows Terminal keeps Ctrl-V for itself |
 | Ctrl-C | clear the prompt; when it is empty stop the turn, or leave on a second press |
 
+To change a key, name its action in `keys.toml` in the configuration directory, with one
+key or a list. An action named there loses its usual keys:
+
+```toml
+queue = "ctrl+q"
+newline = ["shift+enter", "ctrl+j"]
+```
+
 ### Reading what changed
 
 `/diff` opens every file the session changed, commands included, in the order they are
@@ -1597,14 +1622,6 @@ repository, or with `checkpoints = false`, only what the file tools changed is k
 review says so above the list, as it does when a snapshot came late or is still being
 written, or when more than 1,000 files changed. With `--accessible` or without keys the same changes are
 printed in the same order.
-
-To change a key, name its action in `keys.toml` in the configuration directory, with one
-key or a list. An action named there loses its usual keys:
-
-```toml
-queue = "ctrl+q"
-newline = ["shift+enter", "ctrl+j"]
-```
 
 ### Instruction files and the repository map
 
@@ -2327,7 +2344,8 @@ request. Prompts are remembered and recallable with
 ### Custom commands
 
 Custom slash commands live in `.rune/commands/*.md` in a repository,
-so a team can ship a workflow with the code. Discovered project and user commands
+so a team can ship a workflow with the code, and your own for every project in
+`commands/*.md` beside your `config.toml`. Discovered project and user commands
 appear alongside builtins in slash-command completion, with descriptions and
 argument hints. Up/Down selects a candidate; Tab or Enter completes a partial
 name. Enter on the complete name shows its expanded prompt for review.
@@ -2402,16 +2420,21 @@ automatically. Pins remain user content and count toward request capacity.
 
 ### Undoing
 
+In a git repository `/undo` takes back the last turn that changed files, one turn each
+time, and `/redo` brings it forward again. It goes through the session's checkpoints, which
+hold what commands changed too, and lists each file with what happens to it: `delete` for a
+file the turn created, `restore` with the lines that come back and go for one it
+changed or deleted.
+
+Without a git repository `/undo` restores each file that a file tool changed to its state
+before this session first changed it, all of them at once, and removes the files the session
+created. What commands change is not tracked there, and there is no `/redo`.
+
 Use `/undo preview` to see affected file paths and diffs from current contents
 to the bytes `/undo` would restore. It leaves files and the mutation journal
-unchanged and works offline. `/undo` restores each recorded file to its state
-before this session first changed it, removing files the session created.
+unchanged and works offline.
 Renames show both paths. Binary files show a difference notice and byte counts;
-files that cannot be read show a per-file error.
-In a git repository undo goes through the session's checkpoints, which hold what
-commands changed too, and lists each file with what happens to it: `delete` for a
-file the turn created, `restore` with the lines that come back and go for one it
-changed or deleted. Outside one, what commands change is not tracked. A file you saved
+files that cannot be read show a per-file error. A file you saved
 between two changes of the session goes back to that first, and with another `/undo` to
 before the session changed it. One that changed after the session's last change to it is
 named, and only `/undo confirm` replaces it, for good. A session
@@ -3484,6 +3507,17 @@ timeout_ms = 5000
 | `tools` | Tool names a `pre_tool` or `post_tool` hook applies to; absent means all |
 
 Hooks run as you, outside the sandbox, with a minimal environment.
+
+To run a formatter after each edit, give a `post_tool` hook the tools that edit. The program
+finds the file under `arguments.path` of what it reads:
+
+```toml
+[[hooks]]
+event = "post_tool"
+name = "format"
+argv = ["/usr/local/bin/format-edited-file"]
+tools = ["edit_file", "write_file"]
+```
 
 Each hook gets one JSON object on standard input, at most 256 KiB, and
 `RUNE_HOOK_EVENT` set to the event name. The object has `event`, `session_id`

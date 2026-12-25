@@ -112,6 +112,19 @@ const HABITS: &[(&[&str], &str)] = &[
         "run `rune sessions` to list saved sessions",
     ),
     (&["init"], "type /init in a session"),
+    (
+        &[
+            "agents.md",
+            "claude.md",
+            "hooks",
+            "hook",
+            "spend",
+            "budget",
+            "sandboxing",
+            "docs",
+        ],
+        "it is described in the reference: https://rune.heyaadi.com/docs/ and REFERENCE.md in the repository",
+    ),
 ];
 
 /// Says what to run instead of a word that is not a command: the one that

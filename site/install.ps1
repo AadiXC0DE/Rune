@@ -8,6 +8,10 @@
 # $env:RUNE_INSTALL_FORCE=1 (replace another program called rune in that
 # directory) and $env:RUNE_NO_MODIFY_PATH=1 (print the PATH command instead of
 # adding the directory to the user's PATH).
+#
+# The script runs in a block of its own: piped into iex, what it sets would otherwise
+# stay set in the window it was started in.
+& {
 $ErrorActionPreference = 'Stop'
 
 # Run as a file, a failure exits 1. Piped into iex, exit would close the
@@ -140,3 +144,4 @@ if (($env:RUNE_NO_MODIFY_PATH -ne '1') -and ((($env:Path -split ';') | ForEach-O
 }
 Write-Output 'next: rune'
 Write-Output 'uninstall: rune uninstall'
+}

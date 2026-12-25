@@ -50,14 +50,14 @@ name = &quot;phone&quot;
 argv = [&quot;python3&quot;, &quot;/path/to/rune/examples/hooks/notify.py&quot;, &quot;--ntfy&quot;, &quot;a-long-random-topic&quot;]</pre>
 <p>Install the ntfy app and subscribe to the same topic. Whoever knows the topic can read the notices, which may name the command that waits, so choose a name nobody guesses. With a server of your own, add <code>&quot;--ntfy-server&quot;</code> and its address.</p>
 <h2>What has been tried</h2>
-<p>Nobody has run Rune in any of the three applications yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune&#39;s tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please [open an issue](https://github.com/AadiXC0DE/Rune/issues).</p>
+<p>Nobody has run Rune in any of the three applications yet. The parts of T3 Code, Paseo and Zed that talk to an agent were read in their public source on 24 December 2026, and Rune&#39;s tests send the messages found there: a whole T3 Code conversation, with a question, an approval, a stop and a restart, and what Paseo and Zed do differently. The steps inside each application come from its own documentation. If one of them does not work for you, please <a href="https://github.com/AadiXC0DE/Rune/issues">open an issue</a>.</p>
 <h2>Before you start</h2>
 <p>On the computer that holds your code:</p>
 <p>1. Install Rune and connect a provider in a terminal: <code>rune connect</code>. 2. Check that it answers: <code>rune ask &quot;say hello&quot;</code>. 3. Find out where it is, for an application that does not find it by its name: <code>which rune</code>, or <code>where.exe rune</code> on Windows. Give the application that path as the command.</p>
 <p>An application starts Rune in your project&#39;s folder, with the settings, rules, skills and MCP servers a session in the terminal has there.</p>
 <h2>T3 Code</h2>
 <p>1. Open Settings, then Providers, then Add provider, and choose Show more. 2. Under Local ACP command enter <code>rune</code> as the executable and <code>acp</code> as its one argument, and a name such as Rune. 3. Start a thread and choose a model of Rune. The mode and the reasoning effort are among the options of the model.</p>
-<p>T3 Code answers some approvals by itself, by the permission mode of the thread: in Auto and Full access all of them, in Auto-accept edits the changes inside the folder. Rune&#39;s own rules and its reviewer decide first what is asked at all. For the phone, follow [Remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) in T3 Code&#39;s documentation.</p>
+<p>T3 Code answers some approvals by itself, by the permission mode of the thread: in Auto and Full access all of them, in Auto-accept edits the changes inside the folder. Rune&#39;s own rules and its reviewer decide first what is asked at all. For the phone, follow <a href="https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md">Remote access</a> in T3 Code&#39;s documentation.</p>
 <h2>Paseo</h2>
 <p>1. Add Rune to <code>~/.paseo/config.json</code>:</p>
 <pre>{

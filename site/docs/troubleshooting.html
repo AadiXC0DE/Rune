@@ -32,6 +32,20 @@
 <main class="wrap">
 <p>This page describes the next version. For the one the installer gives you, read the <a href="https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md">reference of v0.1.18</a>.</p>
 <h1>Troubleshooting</h1>
+<p>What people come here with, and what to do about it.</p>
+<div class="table"><table>
+<thead><tr><th>What you see</th><th>What to do</th></tr></thead>
+<tbody>
+<tr><td><code>rune</code>: command not found, or not recognized</td><td>Open a new terminal: the installer changed <code>PATH</code> for new ones. If it is still not found, run the installer again and read its last lines, which name the folder.</td></tr>
+<tr><td>401, or the provider refused the key</td><td><code>/connect NAME</code> in a session, or <code>rune connect NAME</code> in a shell, takes another key. The line names the variable when the key came from one.</td></tr>
+<tr><td>429, a limit or no credit</td><td><code>/model</code> goes on with the same conversation at another provider you have connected. A short limit is waited out.</td></tr>
+<tr><td>It forgot my model</td><td>A flag or a <code>RUNE_*</code> variable comes before what was chosen. <code>rune config --explain</code> says where each value is from.</td></tr>
+<tr><td>My conversation is gone</td><td><code>rune -c</code> looks in this folder only. <code>rune sessions --all</code> lists those of every folder.</td></tr>
+<tr><td>It asks about a command each time, or never</td><td><code>rune permissions --explain shell:&#39;git push&#39;</code> names the rule that decided. <code>/permissions</code> shows the mode and your rules.</td></tr>
+<tr><td>It does not start, or ends at once</td><td><code>rune doctor</code> checks this machine. After a crash <code>last-crash.txt</code> in the state folder says what happened.</td></tr>
+</tbody>
+</table></div>
+<h2>What rune doctor checks</h2>
 <p><code>rune doctor</code> runs these checks in this order and prints <code>ok</code>, <code>warning</code>, <code>problem</code> or <code>skipped</code> for each, with a fix for anything wrong.</p>
 <div class="table"><table>
 <thead><tr><th>Check</th><th>Looks at</th><th>Fix</th></tr></thead>

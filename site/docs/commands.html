@@ -236,7 +236,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune usage [--period &lt;24h|7d|30d&gt;] [--json] | rune usage export [--period &lt;24h|7d|30d&gt;]</code></h3>
+<h3><code>rune usage [--period &lt;24h|7d|30d&gt;] [--by &lt;day|folder|session&gt;] [--json] | rune usage export [--period &lt;24h|7d|30d&gt;]</code></h3>
 <p>Report or export token usage recorded on this machine</p>
 <ul>
   <li><code>cost</code>: Same as <code>rune usage</code>; reports token usage recorded on this machine.</li>
@@ -245,6 +245,7 @@
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
 <tr><td><code>--period &lt;span&gt;</code></td><td>One of 24h, 7d, or 30d. Export defaults to all retained records.</td></tr>
+<tr><td><code>--by &lt;what&gt;</code></td><td>Split the report by day, folder or session, 30 days back unless --period says otherwise.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON. Export always emits ordered JSONL usage records.</td></tr>
 </tbody>
 </table></div>
@@ -305,11 +306,12 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune permissions [--explain &lt;target&gt; | --simulate &lt;file&gt;] [--json]</code></h3>
+<h3><code>rune permissions [--all | --explain &lt;target&gt; | --simulate &lt;file&gt;] [--json]</code></h3>
 <p>Show the permission mode and rules</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
 <tbody>
+<tr><td><code>--all</code></td><td>List the built-in rules too. JSON always has them.</td></tr>
 <tr><td><code>--explain &lt;target&gt;</code></td><td>Explain one tool:target action, such as shell:pwd. JSON includes the outcome, deciding rule and layer.</td></tr>
 <tr><td><code>--simulate &lt;file&gt;</code></td><td>Dry-run a JSON array of {tool, target} calls in order, without execution or approval writes.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
@@ -334,7 +336,7 @@
 </tbody>
 </table></div>
 <h3><code>rune config [--explain] [--json] | rune config get &lt;key&gt; [--json] | rune config set &lt;key&gt; &lt;value&gt; | rune config unset &lt;key&gt; | rune config path [--json] | rune config edit</code></h3>
-<p>Show, read or change the configuration and where each value came from</p>
+<p>List, read or change the configuration and where each value came from</p>
 <ul>
   <li><code>settings</code>: Same as <code>rune config</code>; shows resolved configuration and value sources.</li>
 </ul>
