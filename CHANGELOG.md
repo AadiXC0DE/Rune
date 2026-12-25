@@ -538,6 +538,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - On Mistral the first piece of every answer was lost, and an answer of one word was lost
   whole, because models that think send the start of an answer inside a list. It is read,
   the thinking is shown, and it goes back with the conversation as Mistral asks.
+- What Grok thinks was not counted, so a run could be shown, and held to `--max-cost` and
+  `/budget`, at a tenth of its price. It is counted, and where the answer says what was
+  charged, that is the cost.
+- `--fast` was shown at the ordinary price. It has its own, twice that for most models,
+  unless OpenAI answered in the ordinary tier, as it can under load.
 
 #### Costs and limits
 

@@ -61,6 +61,12 @@ impl Provider for Responses {
         Box::new(Reducer::new())
     }
 
+    fn reducer_for(&self, plan: &RequestPlan) -> Box<dyn StreamReducer> {
+        let mut reducer = Reducer::new();
+        reducer.fast = plan.fast_mode;
+        Box::new(reducer)
+    }
+
     fn replay_is_signed(&self, replay: &str) -> bool {
         let Ok(serde_json::Value::Array(items)) = serde_json::from_str(replay) else {
             return false;
@@ -351,6 +357,9 @@ pub struct Reducer {
     reasoning: Vec<serde_json::Value>,
     content: String,
     usage: Usage,
+    /// Whether the answer is charged as fast: what was asked for, until the
+    /// answer names the tier it was given, which can be the ordinary one.
+    fast: bool,
     terminal: Option<FinishReason>,
     completed: bool,
     event_count: usize,
@@ -375,6 +384,7 @@ impl Reducer {
             reasoning: Vec::new(),
             content: String::new(),
             usage: Usage::default(),
+            fast: false,
             terminal: None,
             completed: false,
             event_count: 0,
@@ -683,7 +693,10 @@ impl Reducer {
         usage: &serde_json::Value,
         out: &mut Vec<crate::stream::ProviderEvent>,
     ) {
-        let parsed = parse_usage(usage);
+        let parsed = Usage {
+            fast: self.fast,
+            ..parse_usage(usage)
+        };
         self.usage = self.usage.merge_max(parsed);
         out.push(crate::stream::ProviderEvent::Usage(parsed));
     }
@@ -692,6 +705,12 @@ impl Reducer {
     fn apply_terminal(&mut self, value: &serde_json::Value, kind: &str) -> Result<()> {
         let response = value.get("response");
 
+        if let Some(tier) = response
+            .and_then(|response| response.get("service_tier"))
+            .and_then(serde_json::Value::as_str)
+        {
+            self.fast = matches!(tier, "priority" | "fast");
+        }
         if let Some(usage) = response.and_then(|response| response.get("usage")) {
             let parsed = parse_usage(usage);
             self.usage = self.usage.merge_max(parsed);
@@ -807,7 +826,10 @@ impl StreamReducer for Reducer {
     }
 
     fn usage(&self) -> Usage {
-        self.usage
+        Usage {
+            fast: self.fast,
+            ..self.usage
+        }
     }
 
     fn replay(&self) -> Option<String> {
@@ -953,6 +975,32 @@ mod tests {
         plan.fast_mode = true;
         let body = Responses.build_request(&plan).expect("build");
         assert_eq!(body["service_tier"], "priority");
+    }
+
+    #[test]
+    fn an_answer_is_charged_as_the_tier_it_was_given() {
+        let fast = |asked: bool, tier: Option<&str>| {
+            let mut plan = plan_with_user("hi");
+            plan.fast_mode = asked;
+            let mut reducer = Responses.reducer_for(&plan);
+            let mut response =
+                serde_json::json!({ "status": "completed", "usage": { "input_tokens": 1 } });
+            if let Some(tier) = tier {
+                response["service_tier"] = serde_json::json!(tier);
+            }
+            let frame = serde_json::json!({ "type": "response.completed", "response": response });
+            reducer
+                .apply(Some(&frame.to_string()), &mut Vec::new())
+                .expect("applied");
+            reducer.usage().fast
+        };
+        assert!(fast(true, Some("priority")) && fast(true, Some("fast")));
+        // Under load a request is answered, and charged, as an ordinary one.
+        assert!(!fast(true, Some("default")));
+        // A project can make it the default for requests that do not ask.
+        assert!(fast(false, Some("priority")));
+        // An endpoint that does not say gave what was asked for.
+        assert!(fast(true, None) && !fast(false, None));
     }
 
     #[test]

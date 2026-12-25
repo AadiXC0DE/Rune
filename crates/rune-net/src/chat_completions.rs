@@ -1574,11 +1574,33 @@ impl StreamReducer for Reducer {
 }
 
 /// Reads a usage object.
+///
+/// Grok counts what it thought apart from `completion_tokens` and bills it all the
+/// same: its reference shows 32 and 9 tokens, 94 of reasoning, and 135 in total. The
+/// others hold it in that count. The total tells which it is; more reasoning than
+/// output can only be apart from it. No key was at hand to see it in a real answer,
+/// so where it could be either, the reading that charges more is taken.
 fn parse_usage(value: &serde_json::Value) -> Usage {
     let field = |name: &str| value.get(name).and_then(serde_json::Value::as_u64);
+    let reasoning = value
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(serde_json::Value::as_u64);
+    let output = field("completion_tokens").map(|counted| {
+        let thought = reasoning.unwrap_or_default();
+        let apart = if thought > counted {
+            thought
+        } else {
+            let known = field("prompt_tokens")
+                .unwrap_or_default()
+                .saturating_add(counted);
+            let total = field("total_tokens").unwrap_or_default();
+            total.saturating_sub(known).min(thought)
+        };
+        counted.saturating_add(apart)
+    });
     Usage {
         input_tokens: field("prompt_tokens"),
-        output_tokens: field("completion_tokens"),
+        output_tokens: output,
         // DeepSeek reports hits at the top level; its `prompt_tokens` already
         // counts them.
         cache_read_tokens: value
@@ -1590,15 +1612,14 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
             .get("prompt_tokens_details")
             .and_then(|details| details.get("cache_write_tokens"))
             .and_then(serde_json::Value::as_u64),
-        reasoning_tokens: value
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .and_then(serde_json::Value::as_u64),
+        reasoning_tokens: reasoning,
         ..Usage::default()
     }
 }
 
-/// Reads what a gateway says a request cost, in millionths of a dollar.
+/// Reads what a provider says a request cost, in millionths of a dollar.
+///
+/// Grok says it in ticks, ten thousand of which are such a millionth.
 ///
 /// OpenRouter's `cost` is only its own share when the user's key for the vendor
 /// was used, so what the vendor charges is added then.
@@ -1608,7 +1629,11 @@ fn billed_micros(usage: &serde_json::Value) -> Option<u64> {
             .as_f64()
             .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
     };
-    let mut total = dollars(usage.get("cost")?)?;
+    let Some(cost) = usage.get("cost") else {
+        let ticks = usage.get("cost_in_usd_ticks")?.as_u64()?;
+        return Some(ticks.div_ceil(10_000));
+    };
+    let mut total = dollars(cost)?;
     if usage.get("is_byok").and_then(serde_json::Value::as_bool) == Some(true) {
         total += dollars(usage.pointer("/cost_details/upstream_inference_cost")?)?;
     }
@@ -2698,6 +2723,32 @@ mod tests {
             "[DONE]",
         ]);
         assert_eq!(reducer.finish().expect("finished"), FinishReason::MaxTokens);
+    }
+
+    #[test]
+    fn reasoning_counted_apart_from_the_output_is_added_to_it() {
+        let read = |total: Option<u64>, output: u64, reasoning: u64| {
+            let mut usage = serde_json::json!({
+                "prompt_tokens": 32,
+                "completion_tokens": output,
+                "completion_tokens_details": { "reasoning_tokens": reasoning },
+            });
+            if let Some(total) = total {
+                usage["total_tokens"] = serde_json::json!(total);
+            }
+            parse_usage(&usage).output_tokens
+        };
+        // As Grok's reference shows it, and where little was thought.
+        assert_eq!(read(Some(135), 9, 94), Some(103));
+        assert_eq!(read(Some(144), 100, 12), Some(112));
+        // More reasoning than output is apart from it whatever else is said.
+        assert_eq!(read(None, 9, 94), Some(103));
+        // Everybody else counts it as part of the output.
+        assert_eq!(read(Some(132), 100, 40), Some(100));
+        assert_eq!(read(None, 100, 40), Some(100));
+        // A total that holds something else adds no more than was thought.
+        assert_eq!(read(Some(9_000), 100, 40), Some(140));
+        assert_eq!(read(Some(9_000), 100, 0), Some(100));
     }
 
     #[test]

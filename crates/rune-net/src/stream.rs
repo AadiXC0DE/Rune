@@ -94,6 +94,9 @@ pub struct Usage {
     /// the size of a request, which a sum no longer tells.
     #[serde(skip)]
     pub summed: bool,
+    /// Whether the request was answered in fast mode, which has a price of its own.
+    #[serde(skip)]
+    pub fast: bool,
 }
 
 impl Usage {
@@ -132,6 +135,7 @@ impl Usage {
             billed_micros: max(self.billed_micros, other.billed_micros),
             priced_micros: max(self.priced_micros, other.priced_micros),
             summed: self.summed || other.summed,
+            fast: self.fast || other.fast,
         }
     }
 
@@ -164,6 +168,7 @@ impl Usage {
             billed_micros: amount(self.billed_micros, other.billed_micros),
             priced_micros: amount(self.priced_micros, other.priced_micros),
             summed: self.summed || other.summed || !(self.is_empty() || other.is_empty()),
+            fast: self.fast || other.fast,
         }
     }
 }

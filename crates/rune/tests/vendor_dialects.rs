@@ -128,3 +128,69 @@ fn an_answer_that_begins_inside_a_list_of_parts_is_read_whole() {
         ])
     );
 }
+
+#[test]
+fn what_grok_thinks_is_part_of_what_a_run_costs() {
+    let answers = |usage: Value| {
+        RouteServer::start(move |asked| match asked.method.as_str() {
+            "GET" => Reply::missing(),
+            _ => chat(
+                &[json!({"role":"assistant","content":"303."})],
+                "stop",
+                &usage,
+            ),
+        })
+    };
+    // In the shape of the vendor's reference: the total holds the reasoning and
+    // `completion_tokens` does not.
+    let mut usage = json!({
+        "prompt_tokens": 32_000, "completion_tokens": 9, "total_tokens": 126_009,
+        "prompt_tokens_details": {"cached_tokens": 6_000},
+        "completion_tokens_details": {"reasoning_tokens": 94_000}
+    });
+    let server = answers(usage.clone());
+    let result = Home::new().ask(&server, "xai", "grok-4.7", &[]);
+    assert_eq!(result["usage"]["output_tokens"], 94_009, "{result}");
+    // 26,000 at $2, 6,000 at $0.50 and 94,009 at $6 per million tokens.
+    assert_eq!(result["cost_usd"], "0.619054", "{result}");
+
+    // What it says it charged is the cost, to the ten thousandth of a millionth.
+    usage["cost_in_usd_ticks"] = json!(6_210_540_001_u64);
+    let server = answers(usage);
+    let result = Home::new().ask(&server, "xai", "grok-4.7", &["--max-cost", "0.60"]);
+    assert_eq!(result["cost_usd"], "0.621055", "{result}");
+}
+
+/// A Responses stream that says `text`, answered in `tier`.
+fn responds(text: &str, tier: &str) -> Reply {
+    let item = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":text,"annotations":[]}]});
+    Reply::events(&[
+        json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,
+            "content_index":0,"delta":text}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":"r","status":"completed",
+            "service_tier":tier,"output":[item],"usage":{
+                "input_tokens":1000,"output_tokens":100,"total_tokens":1100,
+                "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}}),
+    ])
+}
+
+#[test]
+fn fast_mode_costs_what_the_tier_of_the_answer_costs() {
+    let cost = |tier: &'static str, more: &[&str]| {
+        let server = RouteServer::start(move |asked| match asked.method.as_str() {
+            "GET" => Reply::missing(),
+            _ => responds("Done.", tier),
+        });
+        let result = Home::new().ask(&server, "openai", "gpt-6.1-sol", more);
+        let sent = posts(&server);
+        assert_eq!(sent[0].get("service_tier").is_some(), !more.is_empty());
+        result["cost_usd"].as_str().expect("a price").to_owned()
+    };
+    // 1,000 in at $2 and 100 out at $10 per million tokens.
+    assert_eq!(cost("default", &[]), "0.003000");
+    assert_eq!(cost("priority", &["--fast"]), "0.006000");
+    // Under load it falls back to the ordinary tier and its price.
+    assert_eq!(cost("default", &["--fast"]), "0.003000");
+}

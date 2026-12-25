@@ -1044,8 +1044,10 @@ The session header keeps a conversation with the upstream provider that holds it
 prompt cache. Its value is a hash of the session's name: the same for the whole
 session, also when it is resumed, different for every other session and for each
 subagent. Where a gateway reports what it charged, that is the cost Rune shows,
-records and holds a limit against; anywhere else the cost is estimated from the
-published prices. A request made with your own vendor key through OpenRouter counts
+records and holds a limit against, and so is what xAI reports; anywhere else the cost
+is estimated from the published prices. Where writing to the prompt cache costs more and
+the provider does not say how much was written, everything it did not read counts as written,
+so that the estimate is not below the bill. A request made with your own vendor key through OpenRouter counts
 what the vendor charges as well. The settings `gateway_caching`, `billed_cost` and
 `cache_control` under `[providers.<name>.compat]` change this for one provider, and
 `rune models --explain` shows what applies.
@@ -2760,7 +2762,7 @@ described nowhere else here:
 
 | Setting | Values, the default first | What it does |
 | --- | --- | --- |
-| `fast_mode` | `false`, `true` | ask for the provider's fast mode, as `--fast` does |
+| `fast_mode` | `false`, `true` | ask for the provider's fast mode, as `--fast` does; it has a higher price, which is the one shown |
 | `provider_order` | a list | upstream providers to prefer behind OpenRouter and Vercel AI Gateway, in order |
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
 | `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |

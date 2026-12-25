@@ -718,6 +718,7 @@ fn minimax(compat: &mut EndpointCompat) {
 
 fn xai(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
+    compat.billed_cost = true;
     compat.output_schema = true;
 }
 
