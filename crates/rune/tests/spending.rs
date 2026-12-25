@@ -44,9 +44,14 @@ fn chats(server: &RouteServer) -> Vec<Asked> {
 
 /// Types these lines into a session that was saved before.
 fn resumed(home: &Home, id: &str, lines: &str) -> String {
-    let mut child = home
-        .command()
-        .args(["--accessible", "resume", id])
+    let mut command = home.command();
+    command.args(["--accessible", "resume", id]);
+    shown_for(&mut command, lines)
+}
+
+/// What a session of plain lines shows for these.
+fn shown_for(command: &mut std::process::Command, lines: &str) -> String {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,15 +130,12 @@ fn a_limit_counts_what_was_spent_before_a_rewind_and_a_new_session_starts_it_aga
     // What is shown belongs to the branch: its one message, with its price.
     assert_eq!(
         shown
-            .matches("spent $0.301000 this session (1 turn, 1 request,")
+            .matches("spent $0.30 this session (1 turn, 1 request,")
             .count(),
         2,
         "{shown}"
     );
-    assert!(
-        shown.contains("spend limit $0.500000; spent $0.602000"),
-        "{shown}"
-    );
+    assert!(shown.contains("spend limit $0.50; spent $0.60"), "{shown}");
     assert!(
         shown.contains("no requests have been made in this session yet"),
         "{shown}"
@@ -158,10 +160,10 @@ fn a_limit_counts_what_was_spent_before_another_session_was_opened() {
         &other,
         &format!("one\ntwo\n/resume {earlier}\nthree\n/resume {other}\n/cost\n/quit\n"),
     );
-    assert_eq!(chats(&first).len(), before + 2, "{shown}");
-    // Back in the first one, what this process counted there is still known.
+    // What it cost before it was opened counts, so the second message is refused.
+    assert_eq!(chats(&first).len(), before + 1, "{shown}");
     assert!(
-        shown.contains("spent at least $0.602000 this session (3 turns, 3 requests,"),
+        shown.contains("spent $0.60 this session (3 turns, 2 requests,"),
         "{shown}"
     );
 
@@ -172,7 +174,125 @@ fn a_limit_counts_what_was_spent_before_another_session_was_opened() {
         &other,
         &format!("one\ntwo\n/new\nthree\n/resume {other}\nfour\n/quit\n"),
     );
-    assert_eq!(chats(&first).len(), before + 5, "{shown}");
+    assert_eq!(chats(&first).len(), before + 2, "{shown}");
+}
+
+#[test]
+fn a_session_opened_again_has_the_limit_and_the_cost_it_was_left_with() {
+    let first = dear();
+    let home = Home::new(&first, &first, "");
+    let shown = home.session("/budget 0.50\none\n/cost\n/quit\n");
+    let id = sessions(&home)[0].clone();
+    let costs = |shown: &str| -> Vec<String> {
+        shown
+            .lines()
+            .skip_while(|line| !line.contains(" this session ("))
+            .take(3)
+            .map(str::to_owned)
+            .collect()
+    };
+    let before = costs(&shown);
+    assert!(before[0].contains("spent $0.30 this session"), "{shown}");
+    assert!(before[2].contains("budget $0.50: $0.20 left"), "{shown}");
+
+    let shown = resumed(&home, &id, "/cost\ntwo\nthree\n/quit\n");
+    assert_eq!(costs(&shown), before, "{shown}");
+    assert!(
+        shown.contains("this session goes on with large, auto, spend limit $0.50"),
+        "{shown}"
+    );
+    assert_eq!(chats(&first).len(), 2, "{shown}");
+    assert!(
+        shown.contains("this session has spent about $0.60, which reaches its $0.50 limit"),
+        "{shown}"
+    );
+
+    // Removing it lasts as well, and a branch takes both along.
+    let shown = resumed(&home, &id, "/fork\nfour\n/budget off\nfour\n/quit\n");
+    assert_eq!(chats(&first).len(), 3, "{shown}");
+    let branch = sessions(&home)
+        .into_iter()
+        .find(|session| *session != id)
+        .expect("a branch");
+    let shown = resumed(&home, &branch, "/budget\n/quit\n");
+    assert!(shown.contains("no spend limit; spent $0.90"), "{shown}");
+}
+
+#[test]
+fn an_editor_is_held_to_what_a_session_spent_before() {
+    let first = dear();
+    let home = Home::new(&first, &first, "");
+    home.session("/budget 0.50\none\ntwo\n/quit\n");
+    assert_eq!(chats(&first).len(), 2);
+    let project = home.root.path().join("project");
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    editor.open(&project);
+    let id = sessions(&home)
+        .into_iter()
+        .find(|id| {
+            let dir = home.root.path().join("state/sessions").join(id);
+            let dir = camino::Utf8PathBuf::from_path_buf(dir).expect("utf8");
+            rune_session::load_read_only(&dir).is_ok_and(|state| state.usage.input_tokens > 0)
+        })
+        .expect("the session");
+    editor.load(&json!(id), &project);
+    let text = json!([{"type": "text", "text": "three"}]);
+    let params = json!({"sessionId": id, "prompt": text});
+    let answer = editor.answer_to(5, "session/prompt", &params);
+    let error = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(error.contains("which reaches its $0.50 limit"), "{answer}");
+    assert_eq!(chats(&first).len(), 2);
+}
+
+#[test]
+fn a_limit_that_cannot_be_kept_is_said_to_be_none() {
+    let does_nothing = "the spending limit does nothing while no price is known for ";
+    let first = dear();
+    let unlisted = |home: &Home, lines: &str| {
+        let mut command = home.command();
+        command.env("RUNE_MODEL", "unlisted").arg("--accessible");
+        shown_for(&mut command, lines)
+    };
+    let home = Home::new(&first, &first, "");
+    let shown = unlisted(&home, "/budget 0.05\none\n/quit\n");
+    assert!(
+        shown.contains(&format!(
+            "{does_nothing}unlisted; declare one under [models.first] in config.toml"
+        )),
+        "{shown}"
+    );
+    assert_eq!(shown.matches(does_nothing).count(), 1, "{shown}");
+
+    let home = Home::new(&first, &first, LIMIT);
+    let shown = unlisted(&home, "one\n/quit\n");
+    assert_eq!(shown.matches(does_nothing).count(), 1, "{shown}");
+    let mut ask = home.command();
+    ask.env("RUNE_MODEL", "unlisted").args(["ask", "hello"]);
+    let output = ask.output().expect("ask");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert_eq!(said.matches(does_nothing).count(), 1, "{said}");
+
+    // One that can be kept is not spoken of, until another model is taken.
+    let home = Home::new(&first, &first, LIMIT);
+    let shown = home.session("one\n/quit\n");
+    assert!(!shown.contains(does_nothing), "{shown}");
+    let shown = home.session("/model unlisted\ntwo\n/quit\n");
+    assert_eq!(shown.matches(does_nothing).count(), 1, "{shown}");
+}
+
+#[test]
+fn an_amount_is_written_the_same_way_everywhere() {
+    let first = dear();
+    let home = Home::new(&first, &first, "");
+    let shown = home.session("one\n/cost\n/quit\n");
+    let usage = home.command().arg("usage").output().expect("usage");
+    let usage = String::from_utf8_lossy(&usage.stdout).into_owned();
+    assert!(usage.contains("Cost:     $0.30\n"), "{usage}");
+    assert!(usage.contains(", cost $0.30\n"), "{usage}");
+    assert!(shown.contains("spent $0.30 this session"), "{shown}");
 }
 
 #[test]
@@ -242,7 +362,7 @@ fn a_turn_that_failed_is_counted_when_its_session_is_opened_again() {
         assert_eq!(logged(&home), (700, 7), "{host}");
         let shown = resumed(&home, &sessions(&home)[0], "/cost\n/quit\n");
         assert!(
-            shown.contains("cost unknown this session (1 turn, 1 request, 700 in, 7 out)"),
+            shown.contains("spent $0.0071 this session (1 turn, 1 request, 700 in, 7 out)"),
             "{host}: {shown}"
         );
     }

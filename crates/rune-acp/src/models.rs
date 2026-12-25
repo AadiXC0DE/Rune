@@ -56,6 +56,10 @@ pub trait Models: Send + Sync {
     /// reaches the network.
     fn settle(&self, _place: Place<'_>, _spent: &mut Tally) {}
 
+    /// Adds what a stored session had cost before it was opened, as far as a record of
+    /// spending has it: a limit counts the session, not the connection.
+    fn recall(&self, _session: &str, _spent: &mut Tally) {}
+
     /// Returns the window a server of the user's own loaded the model of `host`
     /// with. The one question here that may reach the network, asked when a
     /// request is about to go there anyway.

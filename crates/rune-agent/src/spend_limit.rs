@@ -2,6 +2,7 @@
 
 use rune_core::budget::LimitName;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_net::cost::short_dollars;
 
 /// Refuses another request once `spent` reaches `limit` (both in millionths of
 /// a dollar).
@@ -13,9 +14,9 @@ pub fn check(spent: Option<u64>, limit: Option<u64>, scope: &str) -> Result<()> 
         (Some(spent), Some(limit)) if spent >= limit => Err(RuneError::new(
             ErrorCode::LimitExceeded,
             format!(
-                "this {scope} has spent about ${}, which reaches its ${} limit",
-                rune_net::models_dev::dollars(spent),
-                rune_net::models_dev::dollars(limit)
+                "this {scope} has spent about {}, which reaches its {} limit",
+                short_dollars(spent),
+                short_dollars(limit)
             ),
         )
         .with_invariant(LimitName::SessionSpendCents.as_str())),
@@ -42,7 +43,7 @@ mod tests {
         );
         assert!(
             err.message()
-                .starts_with("this run has spent about $0.000100"),
+                .starts_with("this run has spent about $0.0001"),
             "{err}"
         );
     }

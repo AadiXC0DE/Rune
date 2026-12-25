@@ -1,4 +1,4 @@
-//! What this process has spent in each session it was in.
+//! What was spent in each session this process was in.
 //!
 //! `/cost` shows the session on screen, whose totals [`Totals`] hold. The limit
 //! counts money instead, and money stays spent when the conversation goes back
@@ -23,8 +23,10 @@ struct Shown {
 /// The money and the totals of the sessions this process was in.
 #[derive(Default, Debug)]
 pub(super) struct Spending {
-    /// What each session cost here.
+    /// What each session cost.
     sessions: SortedMap<String, Tally>,
+    /// Requests of a saved session that nothing says the cost of.
+    unknown: SortedMap<String, u64>,
     /// The sessions that count against one limit, the current ones last.
     groups: Vec<SortedSet<String>>,
     /// The totals each turn of the session on screen began with.
@@ -37,6 +39,17 @@ impl Spending {
     pub(super) fn tally(&mut self, session: &str) -> &mut Tally {
         self.join(session);
         self.sessions.entry(session.to_owned()).or_default()
+    }
+
+    /// Counts what a saved session had cost before it was opened here, of which
+    /// `unknown` requests have no record.
+    pub(super) fn recall(&mut self, session: &str, tally: Tally, unknown: u64) {
+        let known = self.tally(session);
+        // What is written down holds what was spent here too, unless it could not be.
+        if tally.cost().known >= known.cost().known {
+            *known = tally;
+        }
+        self.unknown.insert(session.to_owned(), unknown);
     }
 
     /// Prices what had no price when it was made.
@@ -52,8 +65,14 @@ impl Spending {
             .last()
             .into_iter()
             .flatten()
-            .filter_map(|session| self.sessions.get(session))
-            .fold(Cost::default(), |cost, tally| cost.plus(tally.cost()))
+            .map(|session| {
+                let known = self.sessions.get(session).map(Tally::cost);
+                known.unwrap_or_default().plus(Cost {
+                    unpriced: self.unknown.get(session).copied().unwrap_or_default(),
+                    ..Cost::default()
+                })
+            })
+            .fold(Cost::default(), Cost::plus)
     }
 
     /// Notes what the session on screen had come to when `turn` began.

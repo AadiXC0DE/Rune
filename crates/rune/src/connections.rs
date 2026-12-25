@@ -364,7 +364,13 @@ pub fn keep_served_helpers(settings: &mut Settings, paths: &Paths, moved: bool) 
             ));
         }
     }
-    lines.extend(crate::chatgpt::spend_limit_note(settings));
+    let limit = rune_core::budget::LimitName::SessionSpendCents;
+    if settings.limits.get(limit).value().is_some() && !settings.model.is_empty() {
+        lines.extend(crate::chatgpt::spend_limit_note(settings).or_else(|| {
+            crate::spend::PriceBook::new(settings, paths)
+                .limit_note(settings.provider.as_str(), &settings.model)
+        }));
+    }
     lines
 }
 

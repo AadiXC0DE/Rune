@@ -300,7 +300,7 @@ fn a_summary_costs_what_the_provider_that_wrote_it_asks() {
     assert_eq!((provider, model), (json!("first"), json!("large")));
     assert!((cost - 0.301).abs() < 1e-9, "{cost}");
     // Seven steps and the summary there, one answer here.
-    assert!(shown.contains("spent $2.438100 this session"), "{shown}");
+    assert!(shown.contains("spent $2.44 this session"), "{shown}");
 }
 
 #[test]

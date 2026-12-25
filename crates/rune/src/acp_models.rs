@@ -81,6 +81,20 @@ impl Models for ConfiguredModels {
         spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
     }
 
+    fn recall(&self, session: &str, spent: &mut Tally) {
+        for record in crate::helper_usage::of_sessions(&self.paths, &[session.to_owned()]) {
+            spent.add_all(
+                record.provider.as_deref().unwrap_or_default(),
+                &record.model,
+                &crate::helper_usage::usage_of(&record),
+                self.prices.cost_of(&record),
+                record.request_count,
+            );
+        }
+        // They are not of the next answer.
+        let _ = spent.take_tokens();
+    }
+
     fn served_window(
         &self,
         host: &dyn rune_agent::turn::Host,

@@ -2250,9 +2250,15 @@ for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
 `/budget off`, or `/new` starts a session. `/rewind`, `/fork` and `/resume` take what
 was spent along: the limit counts the sessions reached that way together, while
-`/cost` shows the one on screen. The turn that crosses the limit finishes,
-but a subagent in it stops. An editor session is held to `session_spend_cents` as
-well, checked before each request; the prompt that reaches it ends with that error.
+`/cost` shows the one on screen. A session that is opened again goes on with the limit
+`/budget` gave it and with what it has cost, which the ledger of `rune usage` keeps for
+35 days once it has grown past 1 MB. The turn that crosses the limit finishes,
+but a subagent in it stops. An editor session is held to the same limit, checked before
+each request; the prompt that reaches it ends with that error. A limit does nothing for
+a model without a known price: Rune says so when the limit is set, when a session or
+`rune ask` starts with such a model and when one is chosen, and `rune ask --max-cost`
+refuses to start. There is no limit per day or month; `rune usage --by day` shows what
+was spent.
 
 At a terminal, standard error shows one line for each tool call when it ends, in the words
 of `--accessible`: `Tool: done read_file app.py - 12 lines`. There are none in a pipe or with

@@ -12,7 +12,6 @@ use rune_term::footer::UiState;
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Display, Entry};
 
-use super::costs::Totals;
 use super::line::{Conversation, Keys};
 use super::past::{self, Past};
 use super::screen::{LockedSink, flush_lines};
@@ -478,6 +477,7 @@ pub(super) fn adopt_session(
         next,
         same_files,
     );
+    let known = known.unwrap_or_else(|| host.recall_spending(state));
     resumed.freeze_pins();
     let results = attach_results(&mut resumed, paths, key);
     *history = resumed;
@@ -488,7 +488,7 @@ pub(super) fn adopt_session(
     host.transcript_history_len
         .store(history.len(), std::sync::atomic::Ordering::Relaxed);
     *lock_value(&host.transcript) = past::entries(&past);
-    *lock_value(&host.costs.totals) = known.unwrap_or_else(|| Totals::from_saved(state));
+    *lock_value(&host.costs.totals) = known;
     host.follow_session(paths, key, same_files);
     host.leave_conversation(same_files);
     host.reopen_prefix(paths, key);

@@ -898,7 +898,7 @@ struct Meter {
 }
 
 /// One line telling the model where the run stands:
-/// `[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.0123 | 1.4 min`.
+/// `[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.01 | 1.4 min`.
 /// A count the provider did not report is left out rather than guessed.
 fn meter_line(meter: &Meter) -> String {
     let mut parts = vec![format!("[run] step {}", meter.step)];
@@ -5601,7 +5601,7 @@ mod tests {
         };
         assert_eq!(
             meter_line(&full),
-            "[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.0123 | 1.4 min"
+            "[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.01 | 1.4 min"
         );
         let bare = Meter {
             step: 1,

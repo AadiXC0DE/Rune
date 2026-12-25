@@ -180,6 +180,12 @@ fn dollars(micros: u64) -> String {
     rune_net::models_dev::dollars(micros)
 }
 
+/// The same amount as a person is shown it.
+fn shown_as(dollars: &str) -> String {
+    let dollars: f64 = dollars.parse().expect("an amount");
+    rune_net::cost::short_dollars((dollars * 1_000_000.0).round() as u64)
+}
+
 #[test]
 fn each_request_is_priced_by_its_own_size_however_rune_runs() {
     let total = dollars(SHORT * 2 + LONG);
@@ -206,7 +212,7 @@ fn each_request_is_priced_by_its_own_size_however_rune_runs() {
     let terminal = Home::listed(reading(2), "");
     let shown = terminal.session("go\n/cost\n/quit\n");
     assert!(
-        shown.contains(&format!("spent ${total} this session")),
+        shown.contains(&format!("spent {} this session", shown_as(&total))),
         "{shown}"
     );
     assert_eq!(terminal.ledger(), total.as_str());
@@ -234,7 +240,7 @@ fn a_spending_limit_stops_on_the_higher_price() {
     let limit = "limits = { session_spend_cents = 25 }";
     let terminal = Home::listed(reading(2), limit);
     let shown = terminal.session("go\nagain\n/quit\n");
-    assert!(shown.contains("reaches its $0.250000 limit"), "{shown}");
+    assert!(shown.contains("reaches its $0.25 limit"), "{shown}");
     assert_eq!(terminal.chats(), 3, "{shown}");
 
     let edited = Home::listed(reading(8), limit);
@@ -283,7 +289,7 @@ fn helpers_and_subagents_are_priced_by_the_size_of_their_requests() {
     assert_eq!(home.chats(), 7, "{shown}");
     let total = dollars(SHORT * 4 + LONG * 3);
     assert!(
-        shown.contains(&format!("spent ${total} this session")),
+        shown.contains(&format!("spent {} this session", shown_as(&total))),
         "{total}: {shown}"
     );
     assert_eq!(home.ledger(), total.as_str());
@@ -329,7 +335,7 @@ fn a_summary_is_priced_by_the_size_of_each_request_it_took() {
         let others = home.chats() - summaries;
         let total = dollars(summaries as u64 * each + others as u64 * 1_000);
         assert!(
-            shown.contains(&format!("spent ${total} this session")),
+            shown.contains(&format!("spent {} this session", shown_as(&total))),
             "{summaries} of {each} and {others}, {total}: {shown}"
         );
         assert_eq!(home.ledger(), total.as_str());

@@ -645,6 +645,14 @@ background, and secrets Rune recognizes are masked before a model sees them.
   request. They are now the first message of the conversation there, which the
   documentation names as the way to have them cached, with an API key and on a ChatGPT
   plan. Older models and other services with the same API get what they got before.
+- A session that was opened again started its spending limit from nothing and forgot the one
+  `/budget` had set, so three visits could spend it three times. It goes on with the limit
+  and with what it has cost, in the terminal and in editors, and `/cost` shows the same
+  amounts as before you left.
+- A spending limit does nothing while no price is known for the model. Rune now says so when
+  you set one, when a session or `rune ask` starts with such a model and when you choose one.
+- An amount is written the same way everywhere, `$0.17`, with more digits only below a cent.
+  There were four ways, one of them without the dollar sign.
 
 #### Sessions and undo
 

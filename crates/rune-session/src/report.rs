@@ -643,9 +643,16 @@ fn render_tokens(tokens: &TokenTotals) -> String {
 
 /// Renders a cost, saying how much of it is unknown and what a plan covers.
 fn render_cost(cost: Option<&str>, unpriced: u64, covered: u64) -> String {
+    let cost = cost.map(|cost| {
+        let dollars: Option<f64> = cost.parse().ok();
+        dollars.map_or_else(
+            || format!("${cost}"),
+            |dollars| rune_net::cost::short_dollars((dollars * 1_000_000.0).round() as u64),
+        )
+    });
     let priced = match (cost, unpriced) {
         (None, 0) if covered > 0 => return rune_net::chatgpt::COVERED.to_owned(),
-        (Some(cost), 0) => cost.to_owned(),
+        (Some(cost), 0) => cost,
         (Some(cost), _) => format!("at least {cost} ({unpriced} requests unknown)"),
         (None, 0) => "not reported".to_owned(),
         (None, _) => "unknown".to_owned(),
@@ -852,7 +859,7 @@ mod tests {
         let both = summarize(&[covered, priced], Period::Last24Hours, now);
         assert!(
             render_text(&both)
-                .contains("Cost:     0.25 (1 more requests covered by your ChatGPT plan)")
+                .contains("Cost:     $0.25 (1 more requests covered by your ChatGPT plan)")
         );
     }
 
@@ -946,7 +953,7 @@ mod tests {
 
         let text = render_text(&summary);
         assert!(text.contains("Cost:     unknown"), "{text}");
-        assert!(!text.contains("Cost:     0"), "{text}");
+        assert!(!text.contains("Cost:     $0"), "{text}");
     }
 
     #[test]
@@ -960,7 +967,7 @@ mod tests {
         let json = to_json(&summary);
         assert_eq!(json.get("total_cost"), Some(&json!("0")));
         assert!(
-            render_text(&summary).contains("Cost:     0"),
+            render_text(&summary).contains("Cost:     $0\n"),
             "{}",
             render_text(&summary)
         );
@@ -1171,7 +1178,7 @@ mod tests {
         assert!(json["by_model"]["a"].get("unpriced_requests").is_none());
         let text = render_text(&summary);
         assert!(
-            text.contains("Cost:     at least 0.25 (1 requests unknown)"),
+            text.contains("Cost:     at least $0.25 (1 requests unknown)"),
             "{text}"
         );
         assert!(
@@ -1241,7 +1248,7 @@ mod tests {
         assert!(text.contains("alpha: 1 requests"), "{text}");
         assert!(text.contains("input 0"), "{text}");
         assert!(text.contains("output 7"), "{text}");
-        assert!(text.contains("Cost:     0.25"), "{text}");
+        assert!(text.contains("Cost:     $0.25"), "{text}");
         assert!(text.contains("permission_review"), "{text}");
     }
 

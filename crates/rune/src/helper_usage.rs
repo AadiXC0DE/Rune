@@ -104,6 +104,42 @@ pub fn append_to_ledger(
     Ledger::from_paths(paths).append(&record).map(|_| ())
 }
 
+/// Returns what the ledger has of these sessions, oldest first. A line that cannot be
+/// read says nothing, as in a report.
+#[must_use]
+pub fn of_sessions(paths: &Paths, sessions: &[String]) -> Vec<UsageRecord> {
+    let ledger = Ledger::from_paths(paths);
+    let limit = rune_core::budget::EMERGENCY_CEILING_BYTES;
+    let Ok(Some(text)) = rune_core::paths::read_private(ledger.path(), limit) else {
+        return Vec::new();
+    };
+    // Only the lines that name one of them are worth reading as records.
+    let named = |line: &&str| sessions.iter().any(|session| line.contains(&**session));
+    text.lines()
+        .filter(named)
+        .filter_map(|line| UsageRecord::decode(line).ok())
+        .filter(|record| {
+            let session = record.session.as_ref();
+            session.is_some_and(|session| sessions.contains(session))
+        })
+        .collect()
+}
+
+/// Returns the usage a record of the ledger holds.
+#[must_use]
+pub fn usage_of(record: &UsageRecord) -> Usage {
+    Usage {
+        input_tokens: record.input_tokens,
+        output_tokens: record.output_tokens,
+        cache_read_tokens: record.cache_read_tokens,
+        cache_write_tokens: record.cache_write_tokens,
+        reasoning_tokens: record.reasoning_tokens,
+        // Of a summary, two requests can be counted as one.
+        summed: record.request_count != 1 || record.helper == HelperKind::Compaction,
+        ..Usage::default()
+    }
+}
+
 /// Requests that share a record of the ledger at most. Each on its own would fill it
 /// ten times as fast.
 const REQUESTS_TOGETHER: u64 = 10;

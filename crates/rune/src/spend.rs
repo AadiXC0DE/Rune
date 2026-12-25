@@ -9,7 +9,7 @@ use rune_core::config::Settings;
 use rune_core::paths::Paths;
 use rune_net::models_dev::Prices;
 use rune_net::stream::Usage;
-use rune_session::usage::{HelperKind, UsageRecord};
+use rune_session::usage::UsageRecord;
 
 /// What each model costs at the provider that serves it.
 ///
@@ -69,6 +69,39 @@ impl PriceBook {
         rune_net::models_dev::cost_of(self.prices(provider, model), usage, at)
     }
 
+    /// Returns what a request in the ledger cost, in millionths of a dollar: what was
+    /// written down for it, or what it comes to at the prices known by now.
+    pub fn cost_of(&self, record: &UsageRecord) -> Option<u64> {
+        if let Some(cost) = &record.total_cost {
+            return micros(cost);
+        }
+        let at = Timestamp::from_millisecond(record.created_at_ms).unwrap_or_default();
+        self.cost(
+            record.provider.as_deref()?,
+            &record.model,
+            &crate::helper_usage::usage_of(record),
+            at,
+        )
+    }
+
+    /// Says that a spending limit does nothing for a model, when no price is known
+    /// for it and what serves it does not say what it charged.
+    pub fn limit_note(&self, provider: &str, model: &str) -> Option<String> {
+        if rune_net::chatgpt::is_plan(provider) || self.prices(provider, model).is_some() {
+            return None;
+        }
+        let mut settings = self.settings.clone();
+        settings.provider = rune_core::config::parse_provider(provider);
+        let billed = crate::provider_setup::compat_for(&settings, model)
+            .is_ok_and(|compat| compat.endpoint.billed_cost);
+        (!billed).then(|| {
+            format!(
+                "the spending limit does nothing while no price is known for {model}; declare one under [models.{}] in config.toml",
+                rune_core::config::provider_key(&settings.provider)
+            )
+        })
+    }
+
     /// Returns what a request that just ended cost.
     pub fn cost_now(&self, provider: &str, model: &str, usage: &Usage) -> Option<u64> {
         self.cost(provider, model, usage, rune_net::transport::now_timestamp())
@@ -82,22 +115,15 @@ pub fn price_records(records: &mut [UsageRecord], settings: &Settings, paths: &P
         .iter_mut()
         .filter(|record| record.total_cost.is_none())
     {
-        let Some(provider) = record.provider.clone() else {
-            continue;
-        };
-        let usage = Usage {
-            input_tokens: record.input_tokens,
-            output_tokens: record.output_tokens,
-            cache_read_tokens: record.cache_read_tokens,
-            cache_write_tokens: record.cache_write_tokens,
-            reasoning_tokens: record.reasoning_tokens,
-            // Of a summary, two requests can be counted as one.
-            summed: record.request_count != 1 || record.helper == HelperKind::Compaction,
-            ..Usage::default()
-        };
-        let at = Timestamp::from_millisecond(record.created_at_ms).unwrap_or_default();
-        record.total_cost = book
-            .cost(&provider, &record.model, &usage, at)
-            .map(rune_net::models_dev::dollars);
+        record.total_cost = book.cost_of(record).map(rune_net::models_dev::dollars);
     }
+}
+
+/// Reads an amount of dollars as millionths of one. Nothing for what is no amount.
+#[must_use]
+pub fn micros(dollars: &str) -> Option<u64> {
+    let dollars: f64 = dollars.parse().ok()?;
+    (0.0..1e9)
+        .contains(&dollars)
+        .then(|| (dollars * 1_000_000.0).round() as u64)
 }

@@ -1101,6 +1101,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 sessions.open(&defaults, &id, opening).map(|()| Vec::new())
             };
             let updates = opened.map_err(|err| RpcError::from_rune(&err))?;
+            Self::count_before(&sessions, &setup, &id);
             sessions
                 .set_mcp(&id, mcp)
                 .map_err(|err| RpcError::from_rune(&err))?;
@@ -1116,6 +1117,17 @@ impl<W: Write + Send + 'static> Server<W> {
         }
         self.start_with(&id, &chosen);
         self.session_state(&id)
+    }
+
+    /// Counts what a stored session had cost before it was opened here.
+    fn count_before(sessions: &Sessions, setup: &Setup, id: &str) {
+        if let Some(models) = &setup.models
+            && let Ok(session) = sessions.get(id)
+            && let Ok(mut spent) = session.spent.lock()
+            && spent.cost() == rune_net::cost::Cost::default()
+        {
+            models.recall(id, &mut spent);
+        }
     }
 
     /// Builds the setup of a session in `workspace`, before anything is locked:
@@ -3815,7 +3827,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     fn check_spending(&self) -> Result<()> {
         let limits = &self.setup.limits;
         let limit = limits.get(LimitName::SessionSpendCents).value();
-        let limit = limit.map(|cents| cents.saturating_mul(10_000));
+        let limit = match self.config.spend_limit {
+            Some(set) => Some(set).filter(|micros| *micros > 0),
+            None => limit.map(|cents| cents.saturating_mul(10_000)),
+        };
         rune_agent::spend_limit::check(self.spent().cost().known, limit, "session")
             .map_err(|err| err.with_hint("raise session_spend_cents, or start a new session"))
     }

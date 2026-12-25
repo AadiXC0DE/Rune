@@ -121,6 +121,9 @@ impl Conversation<'_> {
         }
         host.show_checkpoint_notices();
         host.show_hook_notices();
+        if let Some(note) = host.new_limit_note() {
+            host.checkpoint_notice(note);
+        }
         let steered = if let Some(input) = keys.lines.as_deref_mut() {
             run_turn_accessible(self.history, host, input)
         } else {

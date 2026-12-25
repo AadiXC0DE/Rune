@@ -217,7 +217,7 @@ pub(super) fn summary_segments(
         return None;
     }
     if let Some(cost) = cost {
-        push!(6, format!("${}", rune_net::models_dev::dollars(cost)), None);
+        push!(6, rune_net::cost::short_dollars(cost), None);
     }
     if let Some(elapsed) = elapsed {
         push!(5, format_elapsed(elapsed), None);

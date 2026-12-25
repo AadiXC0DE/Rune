@@ -1,6 +1,7 @@
 //! What a saved session goes on with: the model, the effort and the permission mode
 //! it was left on. A flag of this run comes before them, and the settings after.
 
+use rune_core::budget::LimitName;
 use rune_core::config::{Effort, Layer, PermissionMode, Settings, provider_key};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
@@ -13,6 +14,8 @@ use crate::connections::Connections;
 pub struct GoesOn {
     /// Whether it is in plan mode.
     pub planning: bool,
+    /// The spending limit that was set in it, in millionths of a dollar; zero for none.
+    pub spend_limit: Option<u64>,
     /// What it goes on with, where that is not what the settings say.
     pub line: Option<String>,
 }
@@ -89,6 +92,11 @@ pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn 
     if left.mode.is_some() && !is_chosen(settings) {
         settings.sources.record("permission_mode", Layer::Project);
     }
+    let limited = settings.limits.source(LimitName::SessionSpendCents);
+    let spend_limit = left
+        .spend_limit
+        .filter(|_| limited.is_none_or(|layer| layer < Layer::Environment));
+    differs |= spend_limit.is_some();
     // Named by a flag or a variable, it is meant.
     let elsewhere = there
         .filter(|_| settings.source_of("provider") < Layer::Environment)
@@ -96,9 +104,24 @@ pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn 
         .unwrap_or_default();
     let line = (differs || !elsewhere.is_empty()).then(|| {
         let on = with(&settings.model, settings.effort, mode, planning);
-        format!("this session goes on with {on}{said}{elsewhere}")
+        let limit = limit_words(spend_limit);
+        format!("this session goes on with {on}{limit}{said}{elsewhere}")
     });
-    GoesOn { planning, line }
+    GoesOn {
+        planning,
+        spend_limit,
+        line,
+    }
+}
+
+/// Says which spending limit a session goes on with, when one was set in it.
+#[must_use]
+pub fn limit_words(limit: Option<u64>) -> String {
+    match limit {
+        None => String::new(),
+        Some(0) => ", no spend limit".to_owned(),
+        Some(limit) => format!(", spend limit {}", rune_net::cost::short_dollars(limit)),
+    }
 }
 
 /// A model, an effort where one was chosen, and a mode, in a few words.
@@ -141,6 +164,7 @@ mod tests {
             effort: Effort::Auto,
             mode: mode.map(str::to_owned),
             planning: false,
+            spend_limit: None,
         };
         for (now, layer, saved, expected, said) in [
             (Auto, Layer::Default, Some("ask"), Ask, false),

@@ -317,6 +317,10 @@ pub struct Choice {
     /// Whether the session is in plan mode, which only reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub planning: bool,
+    /// The spending limit set in the session, in millionths of a dollar, and zero for
+    /// none. Absent where the settings say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<u64>,
 }
 
 /// What asked for a workspace restore.
@@ -1225,6 +1229,7 @@ mod tests {
                 provider: Some("fixture".to_owned()),
                 mode: None,
                 planning: false,
+                spend_limit: None,
             }),
         ];
 

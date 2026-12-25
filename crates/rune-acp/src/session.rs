@@ -54,6 +54,9 @@ pub struct SessionConfig {
     pub mode_chosen: bool,
     /// Whether the session is planning: only reads and plan updates run.
     pub planning: bool,
+    /// The spending limit that was set in the session at a terminal, in millionths of
+    /// a dollar, and zero for none; absent where the settings say it.
+    pub spend_limit: Option<u64>,
     /// The provider that serves the model, when the server knows several.
     pub provider: Option<String>,
 }
@@ -68,6 +71,7 @@ impl SessionConfig {
             mode,
             mode_chosen: false,
             planning: false,
+            spend_limit: None,
             provider: None,
         }
     }
@@ -91,6 +95,7 @@ impl SessionConfig {
             provider: self.provider.clone(),
             mode: self.mode_chosen.then(|| self.mode.as_str().to_owned()),
             planning: self.planning,
+            spend_limit: self.spend_limit,
         })
     }
 }
@@ -149,7 +154,7 @@ pub struct Session {
     /// The number of the latest turn begun, zero before the first.
     turn: u64,
     /// What its requests on this connection cost.
-    spent: Arc<Mutex<Tally>>,
+    pub(crate) spent: Arc<Mutex<Tally>>,
     /// Whether it was reopened: its log does not say what came before cost.
     reopened: bool,
     /// Taken from the first request, and kept while the conversation goes on.
@@ -1084,6 +1089,7 @@ fn goes_on_with(defaults: &Defaults, state: &SessionState) -> SessionConfig {
         };
         config.mode_chosen |= choice.mode.is_some();
         config.planning = choice.planning;
+        config.spend_limit = choice.spend_limit;
     }
     config
 }
@@ -2388,6 +2394,7 @@ mod tests {
                 provider: None,
                 mode: None,
                 planning: false,
+                spend_limit: None,
             }),
             SessionEvent::ToolCall {
                 call_id: "c2".to_owned(),

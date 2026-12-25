@@ -468,12 +468,12 @@ fn the_summary_drops_low_priority_segments_when_narrow() {
     assert_eq!(
         row(120).as_deref(),
         Some(
-            "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.004000 \u{b7} 42.0s \u{b7} plan 3/5"
+            "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.0040 \u{b7} 42.0s \u{b7} plan 3/5"
         )
     );
     assert_eq!(
         row(60).as_deref(),
-        Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} $0.004000 \u{b7} 42.0s")
+        Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} $0.0040 \u{b7} 42.0s")
     );
     assert_eq!(
         row(40).as_deref(),
@@ -608,6 +608,6 @@ fn a_turn_summary_names_calls_changes_tokens_and_time() {
     .expect("summary");
     assert_eq!(
         summary,
-        "1 file, 12.0k in (75% cached), 640 out, $0.001523, 9.4s"
+        "1 file, 12.0k in (75% cached), 640 out, $0.0015, 9.4s"
     );
 }

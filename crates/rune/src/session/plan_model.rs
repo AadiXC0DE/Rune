@@ -82,6 +82,7 @@ impl SessionHost {
                 .load(Ordering::Relaxed)
                 .then(|| self.mode().as_str().to_owned()),
             planning: self.planning.load(Ordering::Relaxed),
+            spend_limit: self.costs.chosen_limit(),
         }
     }
 
@@ -124,8 +125,12 @@ impl SessionHost {
             *lock_value(&self.effort) = left.effort;
             self.effort_set.store(true, Ordering::Relaxed);
         }
+        if let Some(limit) = left.spend_limit {
+            self.costs.set_limit(limit);
+        }
         let on = crate::goes_on::with(&left.model, left.effort, mode, planning);
-        format!("it goes on with {on}{said}")
+        let limit = crate::goes_on::limit_words(left.spend_limit);
+        format!("it goes on with {on}{limit}{said}")
     }
 
     /// Notes that the user chose the model in use, whichever it is: plan mode

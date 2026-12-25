@@ -554,6 +554,7 @@ mod tests {
                 provider: None,
                 mode: None,
                 planning: false,
+                spend_limit: None,
             }),
             SessionEvent::TurnStarted { turn: 1 },
             SessionEvent::UserMessage {

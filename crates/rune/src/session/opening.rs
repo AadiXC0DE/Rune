@@ -22,7 +22,7 @@ use super::approval::Approvals;
 use super::calls::{Calls, hyperlinks_enabled};
 use super::composer::{Drafts, prompt_marker};
 use super::context_meter::Meter;
-use super::costs::{Costs, Totals};
+use super::costs::Costs;
 use super::doing::Doing;
 use super::models::resolve_context_window;
 use super::past;
@@ -180,15 +180,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let session_images = crate::attachments::SessionImages::default();
 
     let (initial_context, context_source) = recorder.resumed_context();
-    let (past, initial_totals, interrupted, unfinished) = if let Some(state) = resumed {
-        (
-            replayed(&history, &state),
-            Totals::from_saved(&state),
-            interrupted_prompt(&state),
-            unfinished_stop(&state, &history),
-        )
-    } else {
-        (Vec::new(), Totals::default(), None, None)
+    let (past, interrupted, unfinished) = match &resumed {
+        Some(state) => (
+            replayed(&history, state),
+            interrupted_prompt(state),
+            unfinished_stop(state, &history),
+        ),
+        None => (Vec::new(), None, None),
     };
     let session_id = recorder.id();
     let recorder = Arc::new(Mutex::new(recorder));
@@ -330,7 +328,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .get(rune_core::budget::LimitName::SessionSpendCents)
                 .value()
                 .map(|cents| cents.saturating_mul(10_000)),
-            initial_totals,
         ),
         output_limit: std::sync::atomic::AtomicU64::new(
             model_limits.max_output.unwrap_or_default(),
@@ -408,6 +405,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         questions: config.questions,
     };
+    if let Some(limit) = config.spend_limit {
+        host.costs.set_limit(limit);
+    }
+    if let Some(state) = resumed {
+        let totals = host.recall_spending(&state);
+        *lock_value(&host.costs.totals) = totals;
+    }
     if !reuse_prefix {
         host.save_prefix();
     }
@@ -504,9 +508,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 )
             })
             .flatten();
+        let limit_note = host.new_limit_note().filter(|note| !notices.contains(note));
         let notices: Vec<Entry> = theme_warning
             .iter()
             .chain(notices.iter())
+            .chain(limit_note.iter())
             .map(Entry::warning)
             .chain(place.iter().map(Entry::notice))
             .chain(results_notice.iter().map(Entry::notice))

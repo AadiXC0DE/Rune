@@ -2952,6 +2952,10 @@ pub fn run(
             mode: crate::goes_on::is_chosen(settings)
                 .then(|| settings.permission_mode.as_str().to_owned()),
             planning: options.planning,
+            // Held to in the terminal, and kept for it.
+            spend_limit: resumed
+                .as_ref()
+                .and_then(|resumed| crate::goes_on::left_on(paths, &resumed.id)?.spend_limit),
         };
         let log = match resumed {
             Some(resumed) => LiveLog::resume(

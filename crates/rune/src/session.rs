@@ -151,6 +151,8 @@ pub struct SessionConfig {
     pub note: Option<String>,
     /// Whether the session opens in plan mode, as it was left.
     pub planning: bool,
+    /// The spending limit that was set in it, as the log keeps it.
+    pub spend_limit: Option<u64>,
     /// The prompt given on the command line, sent before anything is typed.
     pub first_prompt: Option<String>,
     /// Primary workspace.
@@ -942,6 +944,7 @@ fn assemble(
         accessible: false,
         note: None,
         planning: false,
+        spend_limit: None,
         first_prompt: None,
         paths: paths.clone(),
         resume: None,

@@ -1301,6 +1301,7 @@ fn run_interactive(
     config.accessible = launch.accessible;
     config.note = note.or(going_on.line);
     config.planning = going_on.planning;
+    config.spend_limit = going_on.spend_limit;
     program_resume::prepare(&launch.globals);
     config.reload = Some({
         let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
