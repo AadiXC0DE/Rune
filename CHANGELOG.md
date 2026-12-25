@@ -551,6 +551,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   for the Qwen and DeepSeek models that need markers there too.
 - Kimi and Mistral are sent the key they ask for to find a conversation in their cache
   again.
+- The summary of a long conversation and `/btw` were sent at a lower effort, for which
+  Gemini, Kimi, GPT and every model behind OpenRouter read the whole conversation again at
+  the full price. They keep the effort there and are read from the cache. A conversation
+  on an endpoint whose window is not known is summarized from the cache as well.
 
 #### Costs and limits
 

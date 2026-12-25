@@ -1045,9 +1045,9 @@ cache. Its value is a hash of the session's name: the same for the whole session
 when it is resumed, different for every other session and for each subagent. Where a
 gateway reports what it charged, that is the cost Rune shows, records and holds a limit
 against, and so is what xAI reports; anywhere else the cost is estimated from the
-published prices. Where writing to the prompt cache costs more and the provider does not
-say how much was written, everything it did not read counts as written, so that the
-estimate is not below the bill. A request made with your own vendor key through
+published prices. Gemini does not say how much it wrote to the prompt cache, so for a model
+where writing costs more everything it did not read counts as written, and the estimate is
+not below the bill. A request made with your own vendor key through
 OpenRouter counts what the vendor charges as well.
 
 Claude behind OpenRouter is also sent `cache_control` for the whole request, which keeps
@@ -2350,7 +2350,9 @@ where to read the rest.
 `/btw <question>` asks something about the conversation without adding to it, such as
 what a function above does while the agent works on another. It is one request: the
 conversation as it was last sent, which the provider reads from its prompt cache, and
-the question, answered in a few sentences at low effort and without tools. The answer
+the question, answered in a few sentences and without tools. It is asked at low effort,
+except on Claude, GPT, Gemini and Kimi and behind OpenRouter, where another effort than
+the conversation's would empty that cache; a summary keeps to the same rule. The answer
 is printed when it arrives and you can go on typing meanwhile; during a turn it knows
 what the turn knew at its last request. Neither the question nor the answer is sent
 again or saved with the session. Its cost counts in `/cost`, `rune usage` and
@@ -2770,7 +2772,7 @@ described nowhere else here:
 | `fast_mode` | `false`, `true` | ask for the provider's fast mode, as `--fast` does; it has a higher price, which is the one shown |
 | `provider_order` | a list | upstream providers to prefer behind OpenRouter and Vercel AI Gateway, in order |
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
-| `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |
+| `compaction_model` | the session's model | the model that summarizes a conversation too large for its own, or of a model whose window is not known |
 | `child_model`, `child_effort` | the session's | the model and effort of [subagents](#children-on-another-model); `provider::model` names one of another provider |
 | `plan_model` | the session's | the model of [plan mode](#objectives-plans-and-approvals); `provider::model` names one of another provider |
 | `checkpoints` | `true`, `false` | record the project at each turn of a session, so that `/undo` covers commands too |

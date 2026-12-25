@@ -3114,10 +3114,14 @@ fn judge_continue_note(reason: &str, next: &str) -> String {
 
 /// Returns the effort a judge request overrides, if any.
 ///
-/// Anthropic drops its cached messages when the thinking settings change, so
-/// there the judge keeps the session's effort and reads the prefix from cache.
-fn judge_effort(dialect: &str, lowest: Effort) -> Option<Effort> {
-    (dialect != rune_net::anthropic::NAME).then_some(lowest)
+/// Another effort than the session's would empty the cache at Anthropic and
+/// wherever it is part of what the model reads first, so there the judge keeps it.
+/// Not on a model that reads everything anew because the judge may call no tool.
+pub(crate) fn judge_effort(host: &dyn Host) -> Option<Effort> {
+    let (compat, traits) = host.compat(&host.model());
+    let kept = host.dialect().name() == rune_net::anthropic::NAME
+        || (traits.effort_heads_prompt(&compat) && !traits.tool_choice_heads_prompt());
+    (!kept).then(|| host.lowest_effort())
 }
 
 /// Asks the judge on the conversation as it stands, once more when the first
@@ -3149,7 +3153,7 @@ fn ask_judge(
             cancellation,
             &mut cuts,
             Some(question),
-            judge_effort(host.dialect().name(), host.lowest_effort()),
+            judge_effort(host),
             true,
         );
         let outcome = match sent {
@@ -5568,15 +5572,6 @@ mod tests {
         let text = unapproved_text("web_fetch", "https://example.com", "ask: a rule asks");
         assert!(text.starts_with("`web_fetch` was not run"), "{text}");
         assert!(!text.contains("the part no rule covers"), "{text}");
-    }
-
-    #[test]
-    fn the_judge_keeps_the_session_effort_on_anthropic() {
-        assert_eq!(judge_effort(rune_net::anthropic::NAME, Effort::Low), None);
-        assert_eq!(
-            judge_effort(rune_net::chat_completions::NAME, Effort::Low),
-            Some(Effort::Low)
-        );
     }
 
     fn verdict_of(reply: &str) -> JudgeVerdict {

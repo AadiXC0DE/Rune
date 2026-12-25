@@ -568,6 +568,28 @@ impl ModelTraits {
         }
     }
 
+    /// Whether the effort is part of what the model reads first, so that another
+    /// one than before empties the cache for the whole prompt.
+    ///
+    /// The vendors of these families say so, and OpenRouter of every model behind
+    /// it. DeepSeek, Z.ai, xAI and MiniMax do not say, and are not listed.
+    #[must_use]
+    pub const fn effort_heads_prompt(&self, compat: &EndpointCompat) -> bool {
+        matches!(compat.thinking_format, ThinkingFormat::OpenRouter)
+            || matches!(
+                self.family,
+                Family::Claude | Family::Gpt | Family::Gemini | Family::Kimi
+            )
+    }
+
+    /// Whether another tool choice than before takes the conversation out of the
+    /// cache as well: Claude forgets the messages, and Gemini reads a request that
+    /// may call no tool as one without any.
+    #[must_use]
+    pub const fn tool_choice_heads_prompt(&self) -> bool {
+        matches!(self.family, Family::Claude | Family::Gemini)
+    }
+
     /// Returns each trait's name and value, in declaration order.
     #[must_use]
     pub fn fields(&self) -> Vec<(&'static str, String)> {

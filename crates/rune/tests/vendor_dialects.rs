@@ -5,7 +5,8 @@
 mod support;
 use support::CommandExt as _;
 
-use std::process::Command;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 use rune_testkit::routes::{Asked, Reply, RouteServer};
 use serde_json::{Value, json};
@@ -23,28 +24,62 @@ impl Home {
         Self(dir)
     }
 
-    /// The result of one question to `model` of `provider` at the server.
-    fn ask(&self, server: &RouteServer, provider: &str, model: &str, more: &[&str]) -> Value {
+    /// `rune` in the folder, with `model` of `provider` at the server.
+    fn rune(&self, server: &RouteServer, provider: &str, model: &str) -> Command {
         let root = self.0.path();
-        let output = Command::new(env!("CARGO_BIN_EXE_rune"))
+        // Gemini's own address has another version in it.
+        let version = if provider == "gemini" { "v1beta" } else { "v1" };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
+        command
             .isolated_env()
             .env("HOME", root)
             .env("RUNE_HOME", root.join("state"))
             .env("RUNE_CONFIG", root.join("config.toml"))
             .env("RUNE_PROVIDER", provider)
-            .env("RUNE_BASE_URL", format!("{}/v1", server.address()))
+            .env("RUNE_BASE_URL", format!("{}/{version}", server.address()))
             .env("RUNE_MODEL", model)
             .env("RUNE_API_KEY_ENV", "VENDOR_TEST_KEY")
             .env("VENDOR_TEST_KEY", "fixture-key")
             // No price list, and none to be fetched.
             .env("RUNE_MODELS_DEV_URL", "http://127.0.0.1:9/none")
             .current_dir(root.join("work"))
-            .args(["--permission-mode", "full-access", "ask", "--json"])
+            .args(["--permission-mode", "full-access"]);
+        command
+    }
+
+    /// The result of one question.
+    fn ask(&self, server: &RouteServer, provider: &str, model: &str, more: &[&str]) -> Value {
+        let output = self
+            .rune(server, provider, model)
+            .args(["ask", "--json"])
             .args(more)
             .arg("Look at main.py.")
             .output()
             .expect("rune runs");
         serde_json::from_slice(&output.stdout).unwrap_or_else(|err| panic!("{err}: {output:?}"))
+    }
+
+    /// What a session shows into which `lines` are typed.
+    fn session(&self, server: &RouteServer, provider: &str, model: &str, lines: &str) -> String {
+        std::fs::write(
+            self.0.path().join("config.toml"),
+            "effort = \"high\"\nsession_titles = false\n[limits]\ncompaction_keep_tokens = 0\n",
+        )
+        .expect("settings");
+        let mut child = self
+            .rune(server, provider, model)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rune");
+        let mut typed = child.stdin.take().expect("input");
+        write!(typed, "{lines}\n/quit\n").expect("typed");
+        drop(typed);
+        let output = child.wait_with_output().expect("output");
+        let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{shown}");
+        shown
     }
 }
 
@@ -234,4 +269,97 @@ fn an_answer_stopped_as_sensitive_is_no_finished_one() {
     let result = Home::new().ask(&server, "zai", "glm-5.3", &[]);
     assert_ne!(result["exit_code"], 0, "{result}");
     assert_eq!(result["stop_reason"], "content_filter", "{result}");
+}
+
+const SUMMARY: &str = "## Goal\n- answer\n## Constraints\n- none\n## Decisions\n- none\n## State\n### Done\n- two answers\n### In progress\n- none\n### Blocked\n- none\n## Next steps\n- answer\n## Files that matter\n- none\n## Facts to keep\n- none";
+
+/// Answers every dialect in a few words, or with a summary where one is asked for.
+fn talks() -> RouteServer {
+    RouteServer::start(|asked| {
+        if asked.method == "GET" {
+            return Reply::missing();
+        }
+        let text = if asked
+            .body
+            .contains("Reply with text only and call no tools")
+        {
+            SUMMARY
+        } else {
+            "Answered."
+        };
+        if asked.path.contains("GenerateContent") {
+            return Reply::events(&[json!({
+                "candidates":[{"content":{"role":"model","parts":[{"text":text}]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}
+            })]);
+        }
+        if asked.path.ends_with("/responses") {
+            return responds(text, "default");
+        }
+        let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
+        chat(&[json!({"content":text})], "stop", &usage)
+    })
+}
+
+/// A request without its conversation and its ceiling: what a provider reads
+/// before the conversation, or beside it.
+fn settings(body: &Value) -> Value {
+    let mut rest = body.clone();
+    let fields = rest.as_object_mut().expect("an object");
+    for name in ["messages", "input", "contents", "max_tokens"] {
+        fields.remove(name);
+    }
+    if let Some(generation) = fields.get_mut("generationConfig") {
+        generation
+            .as_object_mut()
+            .expect("fields")
+            .remove("maxOutputTokens");
+    }
+    rest
+}
+
+/// The conversation of a request, as the text of its messages.
+fn conversation(body: &Value) -> Vec<String> {
+    ["messages", "input", "contents"]
+        .iter()
+        .find_map(|name| body[*name].as_array())
+        .map(|messages| messages.iter().map(Value::to_string).collect())
+        .expect("a conversation")
+}
+
+#[test]
+fn a_question_on_the_side_and_a_summary_read_the_cache_of_the_conversation() {
+    for (provider, model, kept, choice) in [
+        // These read the level first, and Gemini the way tools may be called too.
+        ("gemini", "gemini-3.8-flash", true, false),
+        ("moonshot", "kimi-k3.1-pro", true, true),
+        ("openai", "gpt-5.5", true, true),
+        // Of these nobody says so, and they think as little as they can.
+        ("deepseek", "deepseek-flash", false, true),
+        ("xai", "grok-4.7", false, true),
+    ] {
+        let server = talks();
+        let shown = Home::new().session(
+            &server,
+            provider,
+            model,
+            "one
+/btw what?
+two
+/compact",
+        );
+        let sent = posts(&server);
+        assert_eq!(sent.len(), 4, "{provider}: {shown}");
+        for (before, beside) in [(&sent[0], &sent[1]), (&sent[2], &sent[3])] {
+            let (old, new) = (conversation(before), conversation(beside));
+            assert_eq!(old[..], new[..old.len()], "{provider}");
+            let (mut old, mut new) = (settings(before), settings(beside));
+            let chosen = |body: &mut Value| {
+                let fields = body.as_object_mut().expect("fields");
+                fields.remove("tool_choice")
+            };
+            assert_eq!(chosen(&mut old) != chosen(&mut new), choice, "{provider}");
+            assert_eq!(old == new, kept, "{provider}: {old} {new}");
+        }
+    }
 }

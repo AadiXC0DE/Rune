@@ -181,7 +181,8 @@ fn compact_restart_and_retrieve_every_removed_message_and_complete_tool_batch() 
     });
     let config = root.join("fixture.toml");
     std::fs::write(&config, format!(
-        "provider = \"chat_completions\"\nbase_url = \"http://{address}/v1\"\n[models.chat_completions]\nid = \"fixture-model\"\n[limits]\ncompaction_keep_tokens = 0\nmax_tool_result_bytes = 32768\nprovider_request_timeout_ms = 5000\n"
+        "provider = \"chat_completions\"\ncompaction_model = \"fixture-model\"
+base_url = \"http://{address}/v1\"\n[models.chat_completions]\nid = \"fixture-model\"\n[limits]\ncompaction_keep_tokens = 0\nmax_tool_result_bytes = 32768\nprovider_request_timeout_ms = 5000\n"
     )).expect("config");
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));

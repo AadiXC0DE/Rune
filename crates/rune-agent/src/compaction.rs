@@ -315,9 +315,10 @@ pub const SUMMARY_OUTPUT_TOKENS: u64 = 8_192;
 /// checkpoint instruction, so a provider with prompt caching reads the
 /// conversation from cache.
 ///
-/// Returns `None` when that request would not fit the window, when the window
-/// is unknown, or when the conversation holds images, whose bytes only the
-/// host's own preparation attaches.
+/// Returns `None` when that request would not fit the window, or when the
+/// conversation holds images, whose bytes only the host's own preparation
+/// attaches. A window nobody knows is no reason, since a transcript would be as
+/// long, unless a model was set for conversations too large for this one.
 ///
 /// What was added since the last request, such as a long message just sent, is left
 /// out when all of it would not fit. It stays in the conversation as it is, and the
@@ -347,7 +348,7 @@ fn prefix_request(
         &host.model(),
     );
     let window = crate::tokens::effective_window(window.0, limits);
-    if window == 0 {
+    if window == 0 && host.compaction_model().is_some() {
         return Ok(None);
     }
     let update = starts_with_checkpoint(history);
@@ -365,34 +366,36 @@ fn prefix_request(
     request_plan
         .messages
         .push(Message::user(checkpoint_instruction(update)));
-    // Anthropic discards cached messages when the tool choice changes, so
-    // there the request keeps the conversation's own and the instruction
-    // alone asks for text; a reply that calls a tool anyway is nudged like any
-    // other reply that is not a checkpoint. The other dialects cache a prefix
-    // the tool choice is not part of.
-    if host.dialect().name() != rune_net::anthropic::NAME {
-        request_plan.tool_choice = rune_net::provider::ToolChoice::None;
-    }
-    request_plan.cache_markers = rune_net::provider::MarkerPolicy::SharedPrefix;
-    request_plan.effort = summariser_effort(host, &request_plan);
-    // A manual thinking budget is clamped below the output ceiling, and a
-    // changed budget invalidates the cached messages, so it is added on top.
-    let thinking = if host.dialect().name() == rune_net::anthropic::NAME {
-        rune_net::anthropic::thinking_budget(request_plan.effort).unwrap_or(0)
-    } else {
-        0
-    };
-    request_plan.max_output_tokens = Some(SUMMARY_OUTPUT_TOKENS.saturating_add(thinking));
+    // What the provider has in front of the cached conversation stays as it is,
+    // and the instruction alone asks for text; a reply that calls a tool anyway is
+    // nudged like any other reply that is not a checkpoint. The effort is the
+    // least only where another one costs no cache: the input read again would cost
+    // more than what a summary is thought about.
+    let least = lowest_effort(request_plan.traits.efforts, host.dialect());
+    request_plan.set_beside(
+        host.dialect().name(),
+        least,
+        SUMMARY_OUTPUT_TOKENS,
+        host.max_output_tokens(),
+    );
     let estimate = request_estimate(
         host.dialect(),
         &request_plan,
         Window(window),
         history.anchor(),
     )?;
-    Ok(
-        (estimate.input_tokens.saturating_add(SUMMARY_OUTPUT_TOKENS) <= window)
-            .then_some(request_plan),
-    )
+    if window == 0 {
+        return Ok(Some(request_plan));
+    }
+    let room = window.saturating_sub(estimate.input_tokens);
+    if room < SUMMARY_OUTPUT_TOKENS {
+        return Ok(None);
+    }
+    // Some servers refuse a ceiling that does not fit behind the prompt.
+    if host.dialect().name() != rune_net::anthropic::NAME {
+        request_plan.max_output_tokens = request_plan.max_output_tokens.map(|cap| cap.min(room));
+    }
+    Ok(Some(request_plan))
 }
 
 /// Starts the instructions of a standalone summarizer request.
@@ -531,6 +534,7 @@ fn standalone_summary_request(
     let mut request = standalone_request(history, starts_with_checkpoint(history), &model, window);
     (request.compat, request.traits) = host.compat(&model);
     request.effort = lowest_effort(request.traits.efforts, host.dialect());
+    request.max_output_tokens = Some(standalone_ceiling(&request, window));
     request.provider_order = host.provider_order();
     request.provider_strict = host.provider_strict();
     request.cache_key = host.cache_key();
@@ -538,16 +542,16 @@ fn standalone_summary_request(
     request
 }
 
-/// Returns the reasoning effort of a same-prefix summarizer request.
-///
-/// On the Anthropic dialect the session effort is kept, because changing the
-/// thinking settings invalidates the cached messages. Elsewhere it is the
-/// lowest effort the model accepts, or `Auto` when none is listed.
-fn summariser_effort(host: &dyn Host, request_plan: &RequestPlan) -> rune_core::config::Effort {
-    if host.dialect().name() == rune_net::anthropic::NAME {
-        return request_plan.effort;
-    }
-    lowest_effort(request_plan.traits.efforts, host.dialect())
+/// The output ceiling of a standalone request: a summary, and room to think where
+/// the model cannot help it, as far as the window, zero when unknown, has it left.
+fn standalone_ceiling(request: &RequestPlan, window: u64) -> u64 {
+    let bytes = request.messages.iter().map(|message| message.text().len());
+    let bytes = bytes.fold(request.instructions.len(), usize::saturating_add) as u64;
+    let window = if window == 0 { u64::MAX } else { window };
+    let left = window
+        .saturating_sub(crate::tokens::estimate_tokens(bytes))
+        .saturating_sub(SUMMARY_OUTPUT_TOKENS);
+    SUMMARY_OUTPUT_TOKENS.saturating_add(request.thinking_room().min(left))
 }
 
 /// Returns the least reasoning that both the model and the dialect accept, or
@@ -2660,6 +2664,23 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_with_an_unknown_window_is_summarized_as_it_was_sent() {
+        let host = SummaryHost::new();
+        let fetch = ReplyFetch::new(&[(CHECKPOINT_REPLY, "stop")]);
+        let mut history = short_history();
+        let first = history.turns()[0].text();
+        let cut = plan(&history, &host.limits()).expect("a plan");
+        compact(&mut history, &cut, &host, &fetch, None, &|| false).expect("compacts");
+        let body = &fetch.bodies()[0];
+        assert!(!body.to_string().contains(STANDALONE_PREFIX), "{body}");
+        let messages = body["messages"].as_array().expect("messages");
+        assert!(
+            messages.iter().any(|message| message["content"] == *first),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn a_failed_compaction_model_is_named_and_changes_nothing() {
         struct Refusing;
         impl Fetch for Refusing {
@@ -2694,7 +2715,8 @@ mod tests {
 
     #[test]
     fn a_second_compaction_asks_for_an_update() {
-        let host = SummaryHost::new();
+        let mut host = SummaryHost::new();
+        host.compaction_model = Some("small/model".to_owned());
         let fetch = ReplyFetch::new(&[(CHECKPOINT_REPLY, "stop"), (CHECKPOINT_REPLY, "stop")]);
         let mut history = short_history();
         assert!(!starts_with_checkpoint(&history));
@@ -2926,6 +2948,8 @@ data: [DONE]
         anthropic: bool,
         journal: std::sync::Mutex<Vec<JournalEntry>>,
         tail: u64,
+        /// The provider and model it stands for, and the effort of the session.
+        of: (&'static str, &'static str, rune_core::config::Effort),
     }
 
     impl SummaryHost {
@@ -2942,6 +2966,7 @@ data: [DONE]
                 anthropic: false,
                 journal: std::sync::Mutex::new(Vec::new()),
                 tail: 0,
+                of: ("chat_completions", "test", rune_core::config::Effort::Auto),
             }
         }
 
@@ -2959,13 +2984,27 @@ data: [DONE]
     }
 
     impl Host for SummaryHost {
+        fn effort(&self) -> rune_core::config::Effort {
+            self.of.2
+        }
+        fn lowest_effort(&self) -> rune_core::config::Effort {
+            let (_, traits) = self.compat(self.of.1);
+            lowest_effort(traits.efforts, self.dialect())
+        }
+        fn compat(
+            &self,
+            _model: &str,
+        ) -> (
+            rune_net::compat::EndpointCompat,
+            rune_net::compat::ModelTraits,
+        ) {
+            rune_net::compat::resolve(self.of.0, None, self.of.1)
+        }
         crate::host_without!(
-            effort,
             max_output_tokens,
             fast_mode,
             provider_order,
             provider_strict,
-            compat,
             prepare_request,
             compact_now,
             observed_overflow,
@@ -3053,7 +3092,14 @@ data: [DONE]
         }
 
         fn tools(&self) -> Vec<rune_net::message::ToolSpec> {
-            Vec::new()
+            if self.of.0 == "chat_completions" {
+                return Vec::new();
+            }
+            vec![rune_net::message::ToolSpec {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }]
         }
 
         fn fetch(&self) -> Box<dyn Fetch> {
@@ -3706,6 +3752,102 @@ data: [DONE]
             };
             assert_eq!(summary.tool_choice, expected, "anthropic: {anthropic}");
         }
+    }
+
+    /// What a provider has in front of the cached conversation is the same in the
+    /// summary as in the request before it, and only elsewhere is less thought.
+    #[test]
+    fn a_summary_changes_nothing_its_provider_reads_before_the_conversation() {
+        use rune_core::config::Effort;
+        use rune_net::provider::{THINKING_ROOM, ToolChoice};
+        let think = SUMMARY_OUTPUT_TOKENS + THINKING_ROOM;
+        for (provider, model, effort, choice, ceiling) in [
+            (
+                "gemini",
+                "gemini-3.8-flash",
+                Effort::High,
+                ToolChoice::Auto,
+                think,
+            ),
+            (
+                "vercel",
+                "anthropic/claude-sonnet-5.5",
+                Effort::High,
+                ToolChoice::Auto,
+                think,
+            ),
+            (
+                "moonshot",
+                "kimi-k3.1-pro",
+                Effort::High,
+                ToolChoice::None,
+                think,
+            ),
+            (
+                "openai",
+                "gpt-6.1-sol",
+                Effort::High,
+                ToolChoice::None,
+                think,
+            ),
+            (
+                "openrouter",
+                "deepseek/deepseek-flash",
+                Effort::High,
+                ToolChoice::None,
+                think,
+            ),
+            // Nothing says that these lose their cache, so little is thought.
+            (
+                "deepseek",
+                "deepseek-flash",
+                Effort::None,
+                ToolChoice::None,
+                SUMMARY_OUTPUT_TOKENS,
+            ),
+            ("zai", "glm-5.3", Effort::Low, ToolChoice::None, think),
+            (
+                "ollama",
+                "qwen3.5:9b",
+                Effort::None,
+                ToolChoice::None,
+                SUMMARY_OUTPUT_TOKENS,
+            ),
+            (
+                "chat_completions",
+                "test",
+                Effort::None,
+                ToolChoice::None,
+                SUMMARY_OUTPUT_TOKENS,
+            ),
+        ] {
+            let mut host = SummaryHost::new();
+            host.window = Some(200_000);
+            host.of = (provider, model, Effort::High);
+            let mut history = long_history();
+            let summary = shared_prefix_request(&mut history, &host, &host.limits())
+                .expect("request")
+                .expect("fits");
+            assert_eq!(summary.effort, effort, "{model}");
+            assert_eq!(summary.max_output_tokens, Some(ceiling), "{model}");
+            assert_eq!(summary.tool_choice, choice, "{model}");
+            let kept = effort == Effort::High && choice == ToolChoice::None;
+            assert_eq!(turn::judge_effort(&host).is_none(), kept, "{model}");
+        }
+        // The ceiling never passes what the window has left.
+        let mut host = SummaryHost::new();
+        host.of = ("moonshot", "kimi-k3.1-pro", Effort::Max);
+        let mut history = long_history();
+        let prompt = input_tokens(&host, &history);
+        host.window = Some(prompt + 12_000);
+        let summary = shared_prefix_request(&mut history, &host, &host.limits())
+            .expect("request")
+            .expect("fits");
+        let ceiling = summary.max_output_tokens.expect("a ceiling");
+        assert!(
+            (SUMMARY_OUTPUT_TOKENS..12_000).contains(&ceiling),
+            "{ceiling}"
+        );
     }
 
     #[test]
