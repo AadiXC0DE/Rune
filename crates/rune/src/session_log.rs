@@ -1343,10 +1343,16 @@ fn existing_dir(paths: &Paths, id: &SessionId) -> Result<Utf8PathBuf> {
     if dir.exists() {
         return Ok(dir);
     }
-    Err(
-        RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
-            .with_hint("run `rune sessions` to see what is stored"),
+    Err(not_found(id.as_str()))
+}
+
+/// Said of a session that is not stored.
+fn not_found(name: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::NotFound,
+        format!("no session `{name}` was found"),
     )
+    .with_hint("run `rune sessions` to see what is stored")
 }
 
 /// Returns the most recent session in a workspace that the user said something
@@ -1610,7 +1616,8 @@ pub fn resolve_target(
     workspace: &Utf8Path,
 ) -> Result<SessionId> {
     match target {
-        crate::cli::ResumeTarget::Exact(raw) => raw.parse(),
+        // What is no identifier names no session either, which is all there is to say.
+        crate::cli::ResumeTarget::Exact(raw) => raw.parse().map_err(|_| not_found(raw)),
         crate::cli::ResumeTarget::Latest | crate::cli::ResumeTarget::Picker => {
             latest_in(paths, workspace)
                 .ok_or_else(|| {

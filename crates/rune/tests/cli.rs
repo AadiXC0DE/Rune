@@ -1004,6 +1004,33 @@ fn usage_rejects_an_invalid_period_flag() {
 }
 
 #[test]
+fn an_export_of_the_usage_is_not_split() {
+    let output = run(&["usage", "export", "--by", "day"]);
+    assert_eq!(output.status, Some(1), "{}", output.stdout);
+    let said = output.stderr;
+    assert!(said.contains("use `rune usage export"), "{said}");
+}
+
+#[test]
+fn a_session_that_is_not_there_is_said_not_to_be() {
+    let connected = [
+        ("RUNE_PROVIDER", "chat_completions"),
+        ("RUNE_BASE_URL", "http://127.0.0.1:1/v1"),
+        ("RUNE_MODEL", "m"),
+        ("OPENAI_API_KEY", "fixture-key"),
+    ];
+    for name in ["nosuch", "aaaaaaaaaaaa"] {
+        for arguments in [&["resume", name][..], &["ask", "--resume", name, "hello"]] {
+            let output = run_with_env(arguments, &connected);
+            assert_ne!(output.status, Some(0), "{}", output.stdout);
+            let said = output.stderr;
+            assert!(said.contains(&format!("no session `{name}`")), "{said}");
+            assert!(said.contains("rune sessions"), "{said}");
+        }
+    }
+}
+
+#[test]
 fn usage_period_flag_filters_the_ledger_to_seven_days() {
     use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
 

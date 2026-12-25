@@ -1041,6 +1041,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Scripts and checks
 
+- `rune usage export --by day` ignored `--by` and is refused now, since an export is not split.
+- `rune resume` and `rune ask --resume` with a name that no session has said only how many
+  characters were expected. They say that there is no such session and name `rune sessions`.
 - `rune ask` at a terminal showed nothing until its answer. Each tool call now has one line on
   standard error when it ends: the tool, what it was about and how it went. Pipes, `--json`,
   `--jsonl` and standard output are as they were.

@@ -2504,7 +2504,8 @@ fn run_usage(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     if launch.args.first().map(String::as_str) == Some("export") {
-        if launch.args.len() != 1 {
+        // Its lines are the requests themselves, which nothing splits.
+        if launch.args.len() != 1 || launch.flag("--by").is_some() {
             return Err(RuneError::invalid_field(
                 "usage export",
                 "use `rune usage export [--period <24h|7d|30d>]`",
