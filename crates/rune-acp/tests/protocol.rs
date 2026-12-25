@@ -1785,7 +1785,12 @@ fn an_approval_past_its_deadline_is_refused_and_the_turn_goes_on() {
             .expect("unchanged file"),
         ""
     );
-    assert!(harness.client().updates("tool_call").is_empty());
+    let told = harness.client().updates("tool_call");
+    assert!(
+        told.iter()
+            .all(|frame| frame["params"]["update"]["status"] == "pending"),
+        "{told:#?}"
+    );
     assert_eq!(harness.mock.request_count(), 2);
 
     // A late session grant must not authorize this tool in the following turn.
@@ -2467,9 +2472,10 @@ fn a_refused_tool_call_is_reported_as_failed_and_the_turn_continues() {
         .request(3, "session/prompt", &prompt(&session, "read it"));
     let answered = harness.client().response(3);
     assert_eq!(answered["result"]["stopReason"], "end_turn");
+    let told = harness.client().updates("tool_call");
+    assert_eq!(told.len(), 1, "{told:#?}");
     assert_eq!(
-        harness.client().updates("tool_call").len(),
-        0,
+        told[0]["params"]["update"]["status"], "pending",
         "a refused call is never announced as running"
     );
     assert!(
@@ -3274,4 +3280,37 @@ fn a_tool_answer_nobody_can_read_ends_the_call() {
     assert!(client.errors.is_empty(), "{:?}", client.errors);
     let body = harness.mock.last_body().expect("a request").to_string();
     assert!(body.contains("its answer cannot be read"), "{body}");
+}
+
+#[test]
+fn a_refused_call_is_told_before_its_failure() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("w1", "write_file", r#"{"path":"a.txt","content":"no"}"#),
+            Script::text("planned"),
+        ],
+        PermissionMode::Auto,
+    );
+    let session = harness.open_session();
+    let client = harness.client();
+    client.call(
+        3,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    client.call(4, "session/prompt", &prompt(&session, "write it"));
+    let told: Vec<&Value> = client
+        .notifications
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| !update["toolCallId"].is_null())
+        .collect();
+    assert_eq!(told.len(), 2, "{told:#?}");
+    assert_eq!(told[0]["sessionUpdate"], "tool_call");
+    assert_eq!(told[0]["status"], "pending");
+    assert_eq!(told[0]["title"], "Editing a.txt");
+    assert_eq!(told[0]["rawInput"]["path"], "a.txt");
+    assert_eq!(told[1]["sessionUpdate"], "tool_call_update");
+    assert_eq!(told[1]["status"], "failed");
+    assert_eq!(told[0]["toolCallId"], told[1]["toolCallId"]);
 }

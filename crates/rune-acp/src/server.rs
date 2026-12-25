@@ -2074,6 +2074,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         thought: Mutex::default(),
         proposed: Mutex::default(),
         changing: Mutex::default(),
+        announced: Mutex::default(),
         deciding: Mutex::default(),
         asking: Mutex::default(),
         saved: Mutex::default(),
@@ -2575,6 +2576,8 @@ struct TurnHost<W: Write + Send + 'static> {
     /// The diffs of the changes that run now, by call: what they replace is gone
     /// once they have run.
     changing: Mutex<SortedMap<String, Vec<Value>>>,
+    /// The calls of this turn the client was told of.
+    announced: Mutex<SortedSet<String>>,
     /// The call being decided, which a permission request is about.
     deciding: Mutex<Option<String>>,
     /// Held while a call is decided: what a request shows is kept above, which
@@ -2899,12 +2902,15 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         }
     }
 
-    /// Reports a tool call to the client.
-    fn announce(&self, call: &turn::PreparedCall) {
+    /// Reports a tool call to the client: one that runs, or is `pending` for ever.
+    fn announce(&self, call: &turn::PreparedCall, status: &str) {
         let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
         let target = turn::permission_target_for(&self.setup.registry, &call.name, &arguments);
         let diffs = self.diffs(&call.name, &arguments);
-        self.server.send(&Message::Notification(tool_call(
+        if let Ok(mut announced) = self.announced.lock() {
+            announced.insert(call.id.clone());
+        }
+        let mut told = tool_call(
             &self.session,
             &call.id,
             &call.name,
@@ -2912,7 +2918,9 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             &arguments,
             self.context.workspace(),
             &diffs,
-        )));
+        );
+        told.params["update"]["status"] = status.into();
+        self.server.send(&Message::Notification(told));
         if !diffs.is_empty()
             && let Ok(mut changing) = self.changing.lock()
         {
@@ -3654,7 +3662,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     }
                 }
             }
-            Event::ToolStarted { call, .. } => self.announce(&call),
+            Event::ToolStarted { call, .. } => self.announce(&call, "in_progress"),
             Event::ToolFinished { call, output, .. } => {
                 let mut content = self
                     .changing
@@ -3681,6 +3689,18 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 )));
             }
             Event::ToolDenied { call, reason } => {
+                // One refused before it could run is new to the client, which shows
+                // nothing of an update to a call it does not know.
+                let known = self
+                    .announced
+                    .lock()
+                    .is_ok_and(|announced| announced.contains(&call.id));
+                if !known {
+                    self.announce(&call, "pending");
+                }
+                if let Ok(mut changing) = self.changing.lock() {
+                    changing.remove(&call.id);
+                }
                 self.server.send(&Message::Notification(tool_call_update(
                     &self.session,
                     &call.id,

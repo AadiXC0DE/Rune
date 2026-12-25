@@ -1020,6 +1020,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- A call that plan mode or a `deny` rule refused reached the editor as the failure of a call
+  it had never heard of, which Zed shows as "Tool call not found". The call is told first.
 - A request that Rune could not read was answered without its id, so the client waited for
   ever: a photo of more than about 6 MB, a text cut in the middle of an emoji, a frame
   without its version. Each is answered under its own id now, and half an emoji becomes
