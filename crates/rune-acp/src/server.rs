@@ -4707,6 +4707,8 @@ mod tests {
                 };
                 let workspace = path("workspace");
                 std::fs::create_dir(&workspace).expect("workspace");
+                // A session is reopened in the folder that was recorded, under its full name.
+                let workspace = rune_policy::trust::canonical_workspace(&workspace);
                 let configured = path("configured");
                 let original = path("original");
                 let requested = path("requested");
