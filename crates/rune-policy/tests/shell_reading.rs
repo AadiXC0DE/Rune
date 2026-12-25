@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rune_policy::decision::{Layer, Outcome};
+use rune_policy::effects::{self, Dialect, Effect};
 use rune_policy::rules::{Rule, RuleSet};
 
 /// What lines are made of. Names of programs come more than once, so that they come often.
@@ -168,9 +169,9 @@ impl Shell {
         let folder = tempfile::tempdir().expect("folder");
         let programs = folder.path().join("bin");
         std::fs::create_dir(&programs).expect("folder");
-        for name in ["good", "bad", "env", "cat"] {
+        for name in ["good", "bad", "env", "cat", "rm"] {
             let stand_in = programs.join(name);
-            let text = "#!/bin/sh\nprintf '%s|' \"${0##*/}\" \"$@\" @@@ >> \"$NOTED\"\n";
+            let text = "#!/bin/sh\nprintf '%s\\001' \"${0##*/}\" \"$@\" @@@ >> \"$NOTED\"\n";
             std::fs::write(&stand_in, text).expect("stand-in");
             std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
                 .expect("mode");
@@ -228,7 +229,7 @@ impl Shell {
         let names = left.map(|entry| entry.expect("entry").file_name());
         (
             called
-                .split("@@@|")
+                .split("@@@\u{1}")
                 .filter(|call| !call.is_empty())
                 .map(str::to_owned)
                 .collect(),
@@ -237,6 +238,42 @@ impl Shell {
                 .collect(),
         )
     }
+}
+
+/// What a line removes, when all of it is known: what each `rm` is given. `None` when any
+/// command of it is left to somebody else to judge.
+fn removed(line: &str) -> Option<Vec<Vec<String>>> {
+    let steps = effects::of(line, Dialect::Posix)?;
+    let given = steps.iter().map(|step| match &step.program {
+        Some(Effect::Remove(paths)) if step.redirected.as_ref().is_some_and(Vec::is_empty) => {
+            let plain = paths.iter().all(|path| !path.pattern);
+            plain.then(|| paths.iter().map(|path| path.path.clone()).collect())
+        }
+        _ => None,
+    });
+    given.collect()
+}
+
+/// The program `env` was asked to run, from how its stand-in was called.
+fn starts(call: &str) -> Option<&str> {
+    let mut words = call.split('\u{1}').skip(1);
+    words.find(|word| !word.is_empty() && !word.starts_with('-') && !word.contains('='))
+}
+
+/// What `rm` was given beside its options, from how a stand-in was called.
+fn operands(call: &str) -> Vec<String> {
+    let mut options = true;
+    let words = call.trim_end_matches('\u{1}').split('\u{1}').skip(1);
+    words
+        .filter(|word| {
+            if options && *word == "--" {
+                options = false;
+                return false;
+            }
+            !options || word.len() < 2 || !word.starts_with('-')
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn found(name: &str) -> Option<PathBuf> {
@@ -281,7 +318,9 @@ fn a_line_the_rules_let_through_runs_only_what_they_allow() {
             && refused.evaluate("shell", &line, Outcome::Ask).outcome == Outcome::Allow;
         let reader = line.replace("good", "cat");
         let reads = rune_policy::checks::reads_only(&reader);
-        if !(passes || unrefused || reads) || defines(&line) {
+        let remover = line.replace("good", "rm");
+        let known = removed(&remover);
+        if !(passes || unrefused || reads || known.is_some()) || defines(&line) {
             continue;
         }
         allowed = allowed.saturating_add(1);
@@ -290,10 +329,19 @@ fn a_line_the_rules_let_through_runs_only_what_they_allow() {
                 let (called, left) = shell.run(&reader);
                 // Alone `env` prints what it has; with a program it runs it.
                 let other = |call: &String| {
-                    !call.starts_with("cat|") && (!call.starts_with("env|") || call.contains("bad"))
+                    !call.starts_with("cat\u{1}")
+                        && (!call.starts_with("env\u{1}") || starts(call) == Some("bad"))
                 };
                 if called.iter().any(other) || !left.is_empty() {
                     wrong.push(format!("reads {reader:?} ran {called:?}, wrote {left:?}"));
+                }
+            }
+            if let Some(known) = &known {
+                let (called, left) = shell.run(&remover);
+                let as_known =
+                    |call: &String| call.starts_with("rm\u{1}") && known.contains(&operands(call));
+                if !called.iter().all(as_known) || !left.is_empty() {
+                    wrong.push(format!("known {remover:?} as {known:?} ran {called:?}"));
                 }
             }
             if !(passes || unrefused) {
@@ -301,12 +349,13 @@ fn a_line_the_rules_let_through_runs_only_what_they_allow() {
             }
             let (called, left) = shell.run(&line);
             // A pattern reads the words with blanks between them, quoted or not.
-            let other =
-                |call: &String| !call.starts_with("good|x|") && !call.starts_with("good|x ");
+            let other = |call: &String| {
+                !call.starts_with("good\u{1}x\u{1}") && !call.starts_with("good\u{1}x ")
+            };
             if passes && (called.iter().any(other) || !left.is_empty()) {
                 wrong.push(format!("allowed {line:?} ran {called:?}, wrote {left:?}"));
             }
-            if unrefused && called.iter().any(|call| call.starts_with("bad|")) {
+            if unrefused && called.iter().any(|call| call.starts_with("bad\u{1}")) {
                 wrong.push(format!("not refused {line:?} ran {called:?}"));
             }
         }
