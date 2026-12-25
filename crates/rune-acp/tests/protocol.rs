@@ -526,9 +526,15 @@ fn advertised_images_reach_the_selected_model_in_every_acp_dialect() {
     ] {
         let script = match dialect {
             Dialect::ChatCompletions => Script::text("seen"),
-            Dialect::Responses | Dialect::ChatGpt => Script::Frames(vec![r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#.to_owned()]),
+            Dialect::Responses | Dialect::ChatGpt => Script::Frames(vec![
+                r#"{"type":"response.output_text.delta","output_index":0,"item_id":"m","delta":"seen"}"#.to_owned(),
+                r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#.to_owned(),
+            ]),
             Dialect::Anthropic => Script::Frames(vec![
                 r#"{"type":"message_start","message":{"id":"msg","usage":{"input_tokens":10}}}"#.to_owned(),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#.to_owned(),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"seen"}}"#.to_owned(),
+                r#"{"type":"content_block_stop","index":0}"#.to_owned(),
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#.to_owned(),
                 r#"{"type":"message_stop"}"#.to_owned(),
             ]),

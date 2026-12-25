@@ -115,6 +115,9 @@ fn options(base_url: &str, fetch: Arc<dyn HostFetch>) -> AgentOptions {
 fn a_request_is_shaped_for_its_model_and_carries_what_was_chosen() {
     let frames = [
         r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
         r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
         r#"{"type":"message_stop"}"#,
     ];
