@@ -90,6 +90,10 @@ pub struct Timeline {
     outside: Vec<(u64, Outside)>,
     /// Turns that began and were cut off, so that nothing says how they left the files.
     open: SortedSet<u64>,
+    /// The turn begun last, and those with a call that can change files and no
+    /// checkpoint so far.
+    running: u64,
+    unsaved: SortedSet<u64>,
     undone: SortedSet<u64>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
@@ -117,6 +121,24 @@ impl Timeline {
     /// Takes one event into account; events of other kinds are ignored.
     pub fn apply(&mut self, event: &SessionEvent) {
         match event {
+            SessionEvent::ToolCall {
+                name, arguments, ..
+            } => {
+                let changes = match name.as_str() {
+                    "write_file" | "edit_file" | "apply_patch" | "rename_file" => true,
+                    "shell" => serde_json::from_str::<serde_json::Value>(arguments)
+                        .ok()
+                        .and_then(|arguments| {
+                            let command = arguments.get("command")?.as_str()?;
+                            Some(!rune_policy::checks::reads_only(command))
+                        })
+                        .unwrap_or_default(),
+                    _ => false,
+                };
+                if changes && self.before_turn(self.running).is_none() {
+                    self.unsaved.insert(self.running);
+                }
+            }
             // Taken in the middle of a turn: what the turn did is still told by
             // its start and end.
             SessionEvent::WorkspaceCheckpoint {
@@ -147,6 +169,7 @@ impl Timeline {
             }
             SessionEvent::TurnStarted { turn } => {
                 self.open.insert(*turn);
+                self.running = *turn;
             }
             SessionEvent::TurnFinished { turn }
             | SessionEvent::TurnCancelled { turn }
@@ -472,13 +495,19 @@ impl Timeline {
     }
 
     /// The turns not undone whose first snapshot came after they had begun to
-    /// change files.
+    /// change files, and those that have none: Rune was killed before it was there, or a
+    /// run took no checkpoints.
     pub fn late(&self) -> Vec<u64> {
-        self.starts
+        let late = self
+            .starts
             .iter()
             .filter(|(turn, start)| !start.complete && !self.undone.contains(turn))
-            .map(|(turn, _)| *turn)
-            .collect()
+            .map(|(turn, _)| *turn);
+        let never = self.unsaved.iter().copied();
+        let never = never.filter(|turn| !self.starts.contains_key(turn));
+        let mut turns: SortedSet<u64> = late.collect();
+        turns.extend(never);
+        turns.into_iter().collect()
     }
 
     /// The tree or commit the workspace was last known to hold.
@@ -517,6 +546,15 @@ pub fn incomplete(turn: u64) -> RuneError {
         ),
     )
     .with_hint("the turns after it can be undone; `git diff` shows what is changed now")
+}
+
+/// The refusal for a turn that changed files and has no checkpoint.
+fn never_saved(turn: u64) -> RuneError {
+    RuneError::new(
+        ErrorCode::InvalidState,
+        format!("what turn {turn} changed cannot be taken back: no checkpoint is from before it"),
+    )
+    .with_hint("`git diff` shows what is changed now; `rune ask` takes them with --checkpoints")
 }
 
 /// Restores the workspace for one request, the procedure every entry point shares.
@@ -561,11 +599,10 @@ pub fn restore_to(
         )));
     }
     let saved = shadow.commit(session, "before restore", before.clone(), skipped)?;
-    let changes = as_turn(shadow.restore(&before, &back.tree)?);
     let left = if shadow.tree_of(&request.target)? == back.tree {
         None
     } else {
-        let left = shadow.commit(session, "after restore", back.tree, Vec::new())?;
+        let left = shadow.commit(session, "after restore", back.tree.clone(), Vec::new())?;
         Some(left.commit)
     };
     let event = SessionEvent::Restored {
@@ -575,9 +612,34 @@ pub fn restore_to(
         saved: saved.commit,
         left,
     };
-    record(event.clone())?;
+    // Whoever is killed in the middle still finds the way back.
+    shadow.begin_restore(session, &event)?;
+    let restored = shadow.restore(&before, &back.tree);
+    let recorded = restored.and_then(|changes| record(event.clone()).map(|()| changes));
+    shadow.end_restore(session);
+    let changes = as_turn(recorded?);
     timeline.apply(&event);
     Ok(RestoreReport::Done(changes))
+}
+
+/// What to say of a step back that was cut off, once it is in the log.
+pub const CUT_OFF: &str = "the last step back was cut off, so some files did not go back; /redo brings all of them to where they were before it, and then you can go back again";
+
+/// Writes a step back that was cut off into the log, as if it were done: what it had
+/// saved before is what `/redo` then goes to. Says whether there was one.
+pub fn take_up_cut_off(
+    shadow: &Shadow,
+    session: &str,
+    timeline: &mut Timeline,
+    record: &Record,
+) -> Result<bool> {
+    let Some(event) = shadow.cut_off_restore(session) else {
+        return Ok(false);
+    };
+    record(event.clone())?;
+    shadow.end_restore(session);
+    timeline.apply(&event);
+    Ok(true)
 }
 
 /// Which restore a command asks for.
@@ -611,7 +673,11 @@ pub fn undo_or_redo(
                 && !redo
                 && let Some(turn) = timeline.late().last()
             {
-                return Err(incomplete(*turn));
+                return Err(if timeline.starts.contains_key(turn) {
+                    incomplete(*turn)
+                } else {
+                    never_saved(*turn)
+                });
             }
             Ok(found.map(|(turn, target)| RestoreRequest {
                 turn,
@@ -1141,17 +1207,23 @@ impl Checkpoints {
 
     /// Goes on for session `id` from what its log holds, so that the turns of an
     /// earlier run can be undone. `same_files` says that the session goes on from
-    /// the files as they are.
+    /// the files as they are. Returns what the user has to know.
     pub fn follow_log(
         &self,
         paths: &rune_core::paths::Paths,
         id: &rune_core::id::SessionId,
         same_files: bool,
-    ) {
+    ) -> Option<&'static str> {
         let events: Vec<SessionEvent> = rune_session::store::load_read_only(&paths.session_dir(id))
             .map(|log| log.events.into_iter().map(|frame| frame.event).collect())
             .unwrap_or_default();
-        self.follow(id.as_str(), Timeline::from_events(&events), same_files);
+        let mut timeline = Timeline::from_events(&events);
+        let cut_off = {
+            let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
+            take_up_cut_off(&shadow, id.as_str(), &mut timeline, &self.record)
+        };
+        self.follow(id.as_str(), timeline, same_files);
+        cut_off.is_ok_and(|cut_off| cut_off).then_some(CUT_OFF)
     }
 
     /// The session's checkpoints and restores so far.

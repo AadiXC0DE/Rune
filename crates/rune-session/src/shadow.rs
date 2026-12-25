@@ -15,6 +15,8 @@ use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
+use crate::event::SessionEvent;
+
 mod back;
 mod exact;
 mod first;
@@ -670,6 +672,30 @@ impl Shadow {
         RuneError::new(error.code(), format!("{path} could not be put back: {why}"))
     }
 
+    /// Notes that a session is about to put files back, as `event` will say in its log
+    /// once it is done. Whoever is killed meanwhile leaves the note behind.
+    pub fn begin_restore(&self, session: &str, event: &SessionEvent) -> Result<()> {
+        let event = serde_json::to_string(event)
+            .map_err(|error| RuneError::new(ErrorCode::Internal, error.to_string()))?;
+        paths::write_private(&self.restore_note(session), &event)
+    }
+
+    /// Takes the note back, the files being as the log says or as they were.
+    pub fn end_restore(&self, session: &str) {
+        let _ = std::fs::remove_file(self.restore_note(session));
+    }
+
+    /// What a session was about when it was killed while it put files back.
+    #[must_use]
+    pub fn cut_off_restore(&self, session: &str) -> Option<SessionEvent> {
+        let event = std::fs::read_to_string(self.restore_note(session)).ok()?;
+        serde_json::from_str(&event).ok()
+    }
+
+    fn restore_note(&self, session: &str) -> Utf8PathBuf {
+        self.git_dir.join(format!("rune-restoring-{session}"))
+    }
+
     /// The tree a commit or tree id names.
     pub fn tree_of(&self, object: &str) -> Result<String> {
         let spec = format!("{object}^{{tree}}");
@@ -1111,6 +1137,10 @@ impl Shadow {
             FILE_CACHE.to_owned(),
             "-c".to_owned(),
             "gc.auto=0".to_owned(),
+            "-c".to_owned(),
+            // Without it git for Windows passes over a file with a path of more than
+            // 259 characters, and only warns.
+            "core.longpaths=true".to_owned(),
             "-c".to_owned(),
             format!("core.sharedRepository={PRIVATE_SHARING}"),
         ];
@@ -1563,6 +1593,30 @@ mod tests {
 
     /// Read together, whatever the number of spans: a session of a hundred turns
     /// would otherwise start git hundreds of times to be reviewed.
+    /// Git for Windows passes over a path of 260 characters unless it is told otherwise.
+    #[test]
+    fn a_file_far_down_is_in_a_snapshot() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let folder = (0..6).fold(shadow.workspace.clone(), |folder, _| {
+            folder.join("d".repeat(40))
+        });
+        std::fs::create_dir_all(&folder).expect("folders");
+        std::fs::write(folder.join("deep.txt"), "one\n").expect("file");
+        let (tree, skipped) = shadow.stage().expect("staged");
+        assert_eq!(skipped, [""; 0]);
+        let listed = shadow.list(&tree, &[]).expect("listed");
+        assert!(stored(&listed).any(|(path, _)| path.ends_with("/deep.txt")));
+        std::fs::write(folder.join("deep.txt"), "two\n").expect("file");
+        let (now, _) = shadow.stage().expect("staged");
+        assert_eq!(shadow.restore(&now, &tree).expect("restored").len(), 1);
+        let text = std::fs::read_to_string(folder.join("deep.txt")).expect("read");
+        assert_eq!(text, "one\n");
+    }
+
     #[test]
     fn the_files_of_many_spans_are_told_apart() {
         if !git_present() {

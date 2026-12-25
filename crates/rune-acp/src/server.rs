@@ -1997,7 +1997,12 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         extras.turn_begins(&host.scope(), &typed);
     }
     let mut outcome = None;
-    let mut run = || outcome = Some(run_turn(&mut history, &host));
+    let mut run = || {
+        outcome = Some(match server.refusal(&session) {
+            Some(err) => Err(err),
+            None => run_turn(&mut history, &host),
+        });
+    };
     match &host.setup.extras {
         Some(extras) => extras.around_turn(&host.scope(), &host.setup, &mut run),
         None => run(),
@@ -2005,6 +2010,9 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     let outcome = outcome
         .unwrap_or_else(|| Err(RuneError::new(ErrorCode::Internal, "the turn did not run")))
         .and_then(turn::TurnOutcome::into_strict);
+    // It was stopped for that, and is no turn the user cancelled.
+    let refused = server.refusal(&session);
+    let outcome = refused.clone().map_or(outcome, Err);
     let last = host.count_used();
     // A finished turn has said this. One that was stopped or failed cost money too.
     if outcome.is_err()
@@ -2049,7 +2057,10 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
             }
             answered(queued.id, answer)
         }
-        Err(err) if cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled => {
+        Err(err)
+            if refused.is_none()
+                && (cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled) =>
+        {
             let turn = host.saved_turn();
             server.record(&session, SessionEvent::TurnCancelled { turn });
             server.absorb(&session, history);
@@ -2226,16 +2237,32 @@ impl Setup {
 impl<W: Write + Send + 'static> Server<W> {
     /// Appends one event to a session log, reporting a failure without stopping.
     fn record(&self, session: &str, event: SessionEvent) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            match sessions.record(session, event) {
-                Ok(report) => {
-                    if let Some(warning) = report.metadata_warning {
-                        self.note(format_args!("warning: {warning}"));
-                    }
+        let recorded = {
+            let Ok(mut sessions) = self.sessions.lock() else {
+                return;
+            };
+            if sessions.refusal(session).is_some() {
+                return;
+            }
+            sessions.record(session, event)
+        };
+        match recorded {
+            Ok(report) => {
+                if let Some(warning) = report.metadata_warning {
+                    self.note(format_args!("warning: {warning}"));
                 }
-                Err(err) => self.note(format_args!("could not record an event: {err}")),
+            }
+            Err(err) => {
+                self.note(format_args!("could not record an event: {err}"));
+                // What the turn does next would be in no log, and no undo would know of it.
+                self.cancel_session(session);
             }
         }
+    }
+
+    /// Why the log of a session takes no more, when it does not.
+    fn refusal(&self, session: &str) -> Option<RuneError> {
+        self.sessions.lock().ok()?.refusal(session)
     }
 
     /// Starts a turn in a session's log, reporting a failure without stopping.

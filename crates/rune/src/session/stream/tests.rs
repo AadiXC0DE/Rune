@@ -714,3 +714,34 @@ fn answer_links_follow_the_hyperlinks_setting() {
     let row = rune_term::markdown::style_line("see [x](https://a.test/x)", &style, false, 80);
     assert!(row.body.ends_with(" (https://a.test/x)"), "{row:?}");
 }
+
+/// What came after a gap in the log would be read as all that happened, and the turn
+/// would go on changing files nobody could take back.
+#[test]
+fn a_log_that_takes_no_more_ends_the_turn_and_gets_no_gap() {
+    let root = tempfile::tempdir().expect("root");
+    let base = camino::Utf8Path::from_path(root.path()).expect("utf8");
+    let paths = Paths::resolve(Some(base.as_str()), None, None, None, None);
+    let id = SessionId::generate();
+    let mut recorder = Recorder::create(&paths, &id).expect("created");
+    recorder.begin_turn().expect("started");
+    recorder.journal_failed(rune_core::error::RuneError::new(
+        rune_core::error::ErrorCode::IoFailure,
+        "no space left",
+    ));
+    let recorder = Arc::new(Mutex::new(recorder));
+    let mut host = test_host();
+    host.recorder = Some(Arc::clone(&recorder));
+    let before = rune_session::load_read_only(&paths.session_dir(&id)).expect("log");
+    host.observe_response(&rune_net::transport::StreamOutcome {
+        events: vec![rune_net::stream::ProviderEvent::TextDelta {
+            delta: "I edit it.".to_owned(),
+        }],
+        ..Default::default()
+    });
+    assert!(host.cancellation.is_cancelled());
+    let after = rune_session::load_read_only(&paths.session_dir(&id)).expect("log");
+    assert_eq!(after.len(), before.len());
+    let told = recorder.lock().expect("lock").check_journal();
+    assert_eq!(told.expect_err("told").message(), "no space left");
+}

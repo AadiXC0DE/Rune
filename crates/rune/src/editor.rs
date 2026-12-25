@@ -594,7 +594,8 @@ impl Extras for EditorSession {
                 && resumed
                 && let Ok(id) = session.parse()
             {
-                checkpoints.follow_log(&self.paths, &id, false);
+                let said = checkpoints.follow_log(&self.paths, &id, false);
+                lock(&self.late).extend(said.map(str::to_owned));
             }
             // Stored while the user reads and types, as a session does.
             if let Some(checkpoints) = &checkpoints {

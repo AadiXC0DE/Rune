@@ -1025,6 +1025,20 @@ fn stream_once(
         }
         return Err(error);
     }
+    if response
+        .content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("text/html")
+    {
+        let address = host_of(
+            endpoint
+                .base_url
+                .split_once("://")
+                .map_or(endpoint.base_url.as_str(), |(_, rest)| rest),
+        );
+        return Err(a_web_page(address, response.body));
+    }
 
     read_stream_started(
         response.body,
@@ -1855,6 +1869,7 @@ impl<'a> StreamState<'a> {
         }
         let mut events = std::mem::take(&mut self.outcome.events);
         self.reducer.salvage(&mut events);
+        tell_calls_apart(&mut events);
         let partial = StreamOutcome {
             events,
             usage: self.reducer.usage(),
@@ -1897,12 +1912,52 @@ impl<'a> StreamState<'a> {
             .map_err(NetError::from)?;
         report_new(&self.outcome.events, before, &mut *self.observe);
 
+        tell_calls_apart(&mut self.outcome.events);
+
         self.outcome.finish = Some(self.reducer.finish().map_err(NetError::from)?);
         self.outcome.usage = self.reducer.usage();
         self.outcome.replay = self.reducer.replay();
         self.outcome.refusal = self.reducer.refusal();
         Ok(std::mem::take(&mut self.outcome))
     }
+}
+
+/// Sees to it that every call of an answer has an identifier of its own.
+fn tell_calls_apart(events: &mut [ProviderEvent]) {
+    for ends in [false, true] {
+        crate::message::tell_apart(events.iter_mut().filter_map(|event| match event {
+            ProviderEvent::ToolCallStart { id, .. } if !ends => Some(id),
+            ProviderEvent::ToolCallEnd { id, .. } if ends => Some(id),
+            _ => None,
+        }));
+    }
+}
+
+/// The error for a page of the web in place of an answer: a network that wants a
+/// sign-in, a proxy, or an address that is not the one of the model. Asking again
+/// brings the same page.
+fn a_web_page(address: &str, body: Box<dyn Read + Send>) -> NetError {
+    let text = read_bounded_text(body, 64 * 1024);
+    let lower = text.to_ascii_lowercase();
+    let title = lower
+        .find("<title")
+        .and_then(|at| Some((at, lower.get(at..)?.find('>')?)))
+        .and_then(|(at, open)| {
+            let from = at.saturating_add(open).saturating_add(1);
+            let to = from.saturating_add(lower.get(from..)?.find("</title")?);
+            let title = text.get(from..to)?.split_whitespace();
+            let title = title.collect::<Vec<_>>().join(" ");
+            (!title.is_empty()).then(|| title.chars().take(80).collect::<String>())
+        });
+    let named = title.map_or_else(String::new, |title| format!(", \"{title}\""));
+    NetError::new(
+        FailureKind::Decode,
+        format!("{address} answered with a web page{named}, not with a model's answer"),
+    )
+    .with_hint(
+        "a network that wants you to sign in, a proxy or a wrong address does that; open the \
+         address in a browser to see",
+    )
 }
 
 /// Reads a body up to a byte limit, lossily decoding it.

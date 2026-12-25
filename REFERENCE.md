@@ -2104,7 +2104,7 @@ stay zero. A request made before its price was known has no `total_cost` here;
 sessions, `rune ask`, `rune review`, `rune bench` and editor sessions used: the main
 model, the reviewer and other helpers, and subagents, also for a turn that failed or
 was stopped, and for a request that broke off once the provider had said what it
-used. A record covers the requests of one turn to one model. An incomplete
+used. A record covers up to ten requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary: `by_helper`,

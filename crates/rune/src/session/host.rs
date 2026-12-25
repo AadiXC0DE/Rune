@@ -220,7 +220,7 @@ impl Host for SessionHost {
     }
 
     fn record_judge_usage(&self, usage: &rune_net::stream::Usage) {
-        self.costs.main_usage.add(*usage);
+        self.count_main_request(usage);
         self.log_usage(usage);
     }
 
@@ -425,12 +425,14 @@ impl Host for SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.child_usage(usage) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
 
     fn request_cut(&self, usage: &rune_net::stream::Usage) {
-        self.costs.main_usage.add(*usage);
+        self.count_main_request(usage);
         self.log_usage(usage);
     }
 
@@ -442,13 +444,15 @@ impl Host for SessionHost {
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
-        self.costs.main_usage.add(outcome.usage);
+        self.count_main_request(&outcome.usage);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.response(outcome) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
@@ -460,6 +464,8 @@ impl Host for SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.step_results(results) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
@@ -471,6 +477,8 @@ impl Host for SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.journal(entry) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }

@@ -268,7 +268,13 @@ impl Recorder {
     }
 
     /// Records an event while keeping projection warnings out of journal errors.
+    ///
+    /// After a write that failed nothing more is written until it is told: a log that
+    /// went on after a gap would be read as all that happened.
     fn append(&self, event: SessionEvent) -> Result<()> {
+        if let Some(error) = &self.journal_error {
+            return Err(error.clone());
+        }
         let report = self.store.append(event)?;
         self.no_room.set(report.metadata_warning.is_some());
         // Keep one warning while a projection remains unavailable, even if
@@ -992,7 +998,7 @@ fn list_matching(
             return Some(None);
         }
         match saved_metadata(dir) {
-            Some(log) => belongs(&log).then_some(Some(log.last_ms)),
+            Some(log) => belongs(&log).then_some(Some(used_at(dir, log.last_ms))),
             None => Some(last_written(&dir.join(rune_session::EVENTS_FILE))),
         }
     });
@@ -1055,6 +1061,19 @@ fn list_matching(
         (std::cmp::Reverse(row.updated_at_ms), row.is_damaged())
     });
     out
+}
+
+/// When a session was last used. Its log can say a time to come, when the clock was
+/// ahead; then it is when the log was written, and if that is to come as well, long ago.
+fn used_at(dir: &Utf8Path, last_ms: u64) -> u64 {
+    let now = crate::when::millis(crate::when::now()).saturating_add(60_000);
+    if last_ms <= now {
+        return last_ms;
+    }
+    let written = std::fs::metadata(dir.join(rune_session::EVENTS_FILE))
+        .and_then(|log| log.modified())
+        .map_or(0, crate::when::millis);
+    if written <= now { written } else { 0 }
 }
 
 /// Whether the title or a message of a session contains `query`, in lower case.
@@ -1420,7 +1439,7 @@ fn summarize(log: Metadata, dir: Utf8PathBuf, glance: Glance, status: Status) ->
         turns: log.turns,
         events: log.events,
         updated_at: (log.events > 0).then(|| timestamp(log.last_ms)).flatten(),
-        updated_at_ms: log.last_ms,
+        updated_at_ms: used_at(&dir, log.last_ms),
         title: log.title,
         workspace: log.workspace,
         parent: log.parent,

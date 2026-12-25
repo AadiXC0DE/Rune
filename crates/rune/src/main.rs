@@ -2300,6 +2300,10 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
+    if shadow.cut_off_restore(id.as_str()).is_some() {
+        return Err(RuneError::new(ErrorCode::InvalidState, checkpoint::CUT_OFF)
+            .with_hint(format!("open the session with `rune resume {id}`")));
+    }
     let (request, place) = match asked {
         Ok(turn) => {
             let start = timeline.before_turn(turn).ok_or_else(|| {
@@ -2527,7 +2531,14 @@ fn run_usage(
     )?;
 
     let ledger = Ledger::from_paths(paths);
-    let mut read = ledger.read()?;
+    let mut read = ledger.read_readable()?;
+    if read.unreadable > 0 {
+        eprintln!(
+            "rune: {} line(s) of {} cannot be read and are left out",
+            read.unreadable,
+            ledger.path()
+        );
+    }
     spend::price_records(&mut read.records, settings, paths);
     let summary = summarize(&read.records, period, now_ms());
 

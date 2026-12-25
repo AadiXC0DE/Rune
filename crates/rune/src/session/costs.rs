@@ -20,6 +20,8 @@ pub(super) struct Costs {
     pub(super) limit: Mutex<Option<u64>>,
     /// What the main model used in this turn so far.
     pub(super) main_usage: crate::helper_usage::MainUsage,
+    /// What those of them that are written down already cost.
+    written: Mutex<Vec<Option<u64>>>,
     /// What this session has spent, for `/cost`.
     pub(super) totals: Mutex<Totals>,
     /// The same money as a limit counts it.
@@ -41,13 +43,29 @@ impl SessionHost {
     /// Counts what the main model used in the turn that just ended, however it
     /// ended, and returns its estimated cost.
     pub(super) fn settle_main_usage(&self) -> Option<u64> {
-        let (usage, requests) = self.costs.main_usage.take();
-        if requests == 0 {
+        self.write_main_usage();
+        let written = std::mem::take(&mut *lock_value(&self.costs.written));
+        if written.is_empty() {
             return None;
         }
-        // The model is read back rather than captured at start, so a turn that
-        // ran after `/model` is billed to the model that ran.
-        self.charge(HelperKind::Main, &self.model(), &usage, requests)
+        written.into_iter().sum()
+    }
+
+    /// Adds one finished request of the turn.
+    pub(super) fn count_main_request(&self, usage: &rune_net::stream::Usage) {
+        if self.costs.main_usage.add(*usage) {
+            self.write_main_usage();
+        }
+    }
+
+    fn write_main_usage(&self) {
+        let (usage, requests) = self.costs.main_usage.take();
+        if requests > 0 {
+            // The model is read back rather than captured at start, so a turn that
+            // ran after `/model` is billed to the model that ran.
+            let cost = self.charge(HelperKind::Main, &self.model(), &usage, requests);
+            lock_value(&self.costs.written).push(cost);
+        }
     }
 
     /// Adds requests to one model, of a turn or of a helper, to the session's
@@ -149,6 +167,7 @@ impl SessionHost {
             let mut recorder = lock_value(recorder);
             if let Err(error) = recorder.usage(usage) {
                 recorder.journal_failed(error);
+                self.interrupt();
             }
         }
     }

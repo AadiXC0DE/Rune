@@ -231,6 +231,8 @@ fn take_nothing_for_granted(events: &mut Vec<EventFrame>) {
     if let Some(choice) = choice {
         events.push(EventFrame {
             seq,
+            // Later than anything in the damaged one, which is left behind.
+            timestamp_ms: event::now_millis().max(last.timestamp_ms),
             event: SessionEvent::ModelSet(Choice {
                 mode: Some(PermissionMode::Ask.as_str().to_owned()),
                 ..choice

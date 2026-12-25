@@ -33,7 +33,9 @@ impl SessionHost {
         lock_value(&self.undo.left).clear();
         lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
-            checkpoints.follow_log(paths, id, same_files);
+            if let Some(said) = checkpoints.follow_log(paths, id, same_files) {
+                self.checkpoint_notice(said.to_owned());
+            }
             // Its turns are counted anew, so the next one is waited for again.
             self.undo
                 .waited

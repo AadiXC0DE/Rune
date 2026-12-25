@@ -445,6 +445,12 @@ fn flush(
     queue: &mut JournalQueue,
 ) {
     if !calls.is_empty() {
+        // As it is done with an answer that arrives.
+        rune_net::message::tell_apart(calls.iter_mut().filter_map(called));
+        rune_net::message::tell_apart(results.iter_mut().filter_map(called));
+        if let Some(message) = assistant {
+            rune_net::message::tell_apart(message.parts.iter_mut().filter_map(called));
+        }
         for call in calls.iter() {
             let ContentPart::ToolCall { id, name, .. } = call else {
                 continue;
@@ -484,6 +490,14 @@ fn flush(
     if !results.is_empty() {
         history.push_tool_results(std::mem::take(results));
         queue.apply_ready(history);
+    }
+}
+
+/// The identifier of a call or of its result.
+fn called(part: &mut ContentPart) -> Option<&mut rune_core::id::ToolCallId> {
+    match part {
+        ContentPart::ToolCall { id, .. } | ContentPart::ToolResult { id, .. } => Some(id),
+        _ => None,
     }
 }
 

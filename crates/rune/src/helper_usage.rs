@@ -104,19 +104,25 @@ pub fn append_to_ledger(
     Ledger::from_paths(paths).append(&record).map(|_| ())
 }
 
+/// Requests that share a record of the ledger at most. Each on its own would fill it
+/// ten times as fast.
+const REQUESTS_TOGETHER: u64 = 10;
+
 /// What the main model used since it was last written to the ledger.
 ///
-/// Requests are added as they finish and written together when the turn ends,
-/// however it ends, so a turn that fails or is stopped still counts.
+/// Requests are added as they finish and written together, [`REQUESTS_TOGETHER`] at a
+/// time and the rest when the turn ends, however it ends. So a turn that fails or is
+/// stopped still counts, and one that is killed nearly whole.
 #[derive(Debug, Default)]
 pub struct MainUsage(Mutex<(Usage, u64)>);
 
 impl MainUsage {
-    /// Adds one finished request.
-    pub fn add(&self, usage: Usage) {
+    /// Adds one finished request, and says whether there are enough to be written.
+    pub fn add(&self, usage: Usage) -> bool {
         let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         pending.0 = pending.0.merge_sum(usage);
         pending.1 = pending.1.saturating_add(1);
+        pending.1 >= REQUESTS_TOGETHER
     }
 
     /// Returns the sum so far, leaving it to be written later.

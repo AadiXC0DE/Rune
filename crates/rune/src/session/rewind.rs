@@ -133,7 +133,16 @@ impl Conversation<'_> {
                 turn,
                 choice.asked,
                 &mut || {
-                    forked = choice.conversation.map(|_| fork(choice.index));
+                    // Out of sight until the files followed: killed meanwhile, Rune goes
+                    // on with this conversation, which knows of them.
+                    forked = choice.conversation.map(|_| {
+                        fork(choice.index).inspect(|id| {
+                            let _ = std::fs::rename(
+                                config.paths.session_dir(id),
+                                hidden(&config.paths, id),
+                            );
+                        })
+                    });
                     !matches!(forked, Some(Err(_)))
                 },
             )?
@@ -143,11 +152,14 @@ impl Conversation<'_> {
                     host.commit_lines(&[format!("could not rewind: {err}")]);
                 }
                 Some(Ok(id)) => {
-                    let _ = std::fs::remove_dir_all(config.paths.session_dir(&id));
+                    let _ = std::fs::remove_dir_all(hidden(&config.paths, &id));
                 }
                 None => {}
             }
             return Ok(());
+        }
+        if let Some(Ok(id)) = &forked {
+            let _ = std::fs::rename(hidden(&config.paths, id), config.paths.session_dir(id));
         }
         if chosen.is_some() {
             host.hint_used(crate::hints::Hint::Rewind);
@@ -203,6 +215,11 @@ impl Conversation<'_> {
         }
         Ok(())
     }
+}
+
+/// Where a session is that is not to be seen yet: under no name a session has.
+fn hidden(paths: &rune_core::paths::Paths, id: &rune_core::id::SessionId) -> camino::Utf8PathBuf {
+    paths.sessions_dir().join(format!(".{id}"))
 }
 
 /// Reads the arguments of `/rewind`; `None` when there are none.

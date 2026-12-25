@@ -1896,7 +1896,9 @@ impl Host for AskHost<'_> {
     }
 
     fn record_judge_usage(&self, usage: &Usage) {
-        self.main_usage.add(*usage);
+        if self.main_usage.add(*usage) {
+            self.record_main_usage();
+        }
         self.add_spend(&self.settings.model, usage);
         self.log(|log| log.usage(usage));
     }
@@ -2054,7 +2056,9 @@ impl Host for AskHost<'_> {
     }
 
     fn request_cut(&self, usage: &Usage) {
-        self.main_usage.add(*usage);
+        if self.main_usage.add(*usage) {
+            self.record_main_usage();
+        }
         self.count_beside(&self.settings.provider, &self.settings.model, usage);
     }
 
@@ -2191,7 +2195,9 @@ impl Host for AskHost<'_> {
     }
 
     fn observe_response(&self, outcome: &StreamOutcome) {
-        self.main_usage.add(outcome.usage);
+        if self.main_usage.add(outcome.usage) {
+            self.record_main_usage();
+        }
         self.add_spend(&self.settings.model, &outcome.usage);
         {
             let mut counters = lock(&self.counters);

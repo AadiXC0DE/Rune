@@ -310,7 +310,9 @@ fn backup(path: &Utf8Path, body: &str) -> Result<String> {
     // Pruning keeps the directory bounded; a failure to prune is not fatal
     // because the write itself succeeded.
     let existing = backup_paths(path);
-    for stale in existing.iter().rev().skip(BACKUPS_KEPT) {
+    // By its name it can be the oldest, when the clock was set back.
+    let others = existing.iter().rev().filter(|path| **path != target);
+    for stale in others.skip(BACKUPS_KEPT.saturating_sub(1)) {
         let _ = std::fs::remove_file(stale);
     }
 
@@ -654,6 +656,24 @@ mod tests {
             "kept {} backups",
             backups.len()
         );
+    }
+
+    /// The clock was ahead when the others were made, and is right again.
+    #[test]
+    fn the_backup_just_made_is_kept_whatever_the_clock_says() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = settings_path(&dir);
+        write(&path, "by hand\n", None).expect("initial");
+        let name = path.file_name().expect("name");
+        for later in 0..BACKUPS_KEPT {
+            let made = path.with_file_name(format!("{name}.backup.99999999999{later:02}"));
+            std::fs::write(made, "old").expect("backup");
+        }
+        write(&path, "{}\n", None).expect("write");
+        let backups = backup_paths(&path);
+        assert_eq!(backups.len(), BACKUPS_KEPT);
+        let kept = |path: &camino::Utf8PathBuf| std::fs::read_to_string(path).expect("read");
+        assert!(backups.iter().any(|path| kept(path) == "by hand\n"));
     }
 
     #[test]

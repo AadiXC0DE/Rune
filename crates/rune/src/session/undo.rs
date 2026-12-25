@@ -248,6 +248,8 @@ impl SessionHost {
     /// None when the session has no checkpoints, so the per-file record is used.
     pub(super) fn checkpoint_restore(&self, ask: RestoreAsk, dry_run: bool) -> Option<Vec<String>> {
         let checkpoints = self.undo.checkpoints.as_ref()?;
+        // What is known of the last one bears on this one.
+        self.show_checkpoint_notices();
         let (lines, update) = crate::checkpoint::undo_or_redo(checkpoints, ask, dry_run);
         if let Some(update) = update {
             queue(&self.prefix.updates, PendingUpdate::files(update));

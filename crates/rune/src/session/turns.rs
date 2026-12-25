@@ -64,6 +64,7 @@ impl SessionHost {
             for text in &applied {
                 if let Err(error) = recorder.correction(text) {
                     recorder.journal_failed(error);
+                    self.interrupt();
                 }
             }
         }

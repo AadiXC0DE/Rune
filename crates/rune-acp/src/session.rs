@@ -159,6 +159,9 @@ pub struct Session {
     earlier: Arc<Mutex<Option<Earlier>>>,
     /// What plan mode left when it moved the session to its own model.
     left: Option<LeftToPlan>,
+    /// Why the log takes no more. What came after a failed write would be read as all
+    /// that happened, so nothing is written until the session is loaded again.
+    refused: Option<RuneError>,
     store: SessionStore,
 }
 
@@ -175,6 +178,28 @@ pub(crate) struct LeftToPlan {
 }
 
 impl Session {
+    /// Appends one event, unless one before it could not be written.
+    fn write(&mut self, event: SessionEvent) -> Result<rune_session::AppendReport> {
+        if let Some(error) = &self.refused {
+            return Err(error.clone());
+        }
+        self.store.append(event).map_err(|error| {
+            let error = RuneError::new(
+                error.code(),
+                format!(
+                    "stopped, as this conversation cannot be saved: {} takes no more ({})",
+                    self.store.dir(),
+                    error.message()
+                ),
+            )
+            .with_hint(
+                "make room on that disk, or allow writing there, and open the session again",
+            );
+            self.refused = Some(error.clone());
+            error
+        })
+    }
+
     /// The record of `config`. While plan mode has lent the session another model,
     /// the one the user chose is recorded: a reopened session is on that.
     fn model_event(&self, config: &SessionConfig) -> SessionEvent {
@@ -426,6 +451,7 @@ impl Sessions {
                             cache_key: Arc::default(),
                             earlier: Arc::default(),
                             left: None,
+                            refused: None,
                             store,
                         },
                     );
@@ -635,6 +661,7 @@ impl Sessions {
                 cache_key: Arc::default(),
                 earlier: Arc::default(),
                 left: None,
+                refused: None,
                 store,
             },
         );
@@ -943,9 +970,14 @@ impl Sessions {
             .get_mut(id)
             .ok_or_else(|| unknown_session(id))?;
         let turn = session.turn.saturating_add(1);
-        session.store.append(SessionEvent::TurnStarted { turn })?;
+        session.write(SessionEvent::TurnStarted { turn })?;
         session.turn = turn;
         Ok(turn)
+    }
+
+    /// Why the log of a session takes no more, when it does not.
+    pub(crate) fn refusal(&self, id: &str) -> Option<RuneError> {
+        self.get(id).ok()?.refused.clone()
     }
 
     /// The handle that says when a session waits for the user.
@@ -959,7 +991,7 @@ impl Sessions {
             .entries
             .get_mut(id)
             .ok_or_else(|| unknown_session(id))?;
-        session.store.append(event)
+        session.write(event)
     }
 }
 
@@ -1941,6 +1973,24 @@ mod tests {
         assert_eq!(session.config.model, "other/model");
         assert_eq!(session.config.effort, Effort::High);
         assert_eq!(session.config.mode, PermissionMode::Auto);
+    }
+
+    #[test]
+    fn nothing_is_written_after_a_write_that_failed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut sessions = sessions(&root);
+        let id = sessions.create(Vec::new()).expect("session");
+        assert!(sessions.refusal(&id).is_none());
+        let why = RuneError::new(ErrorCode::IoFailure, "no space left");
+        sessions.entries.get_mut(&id).expect("held").refused = Some(why);
+        let text = "lost".to_owned();
+        let refused = sessions.record(&id, SessionEvent::UserMessage { text });
+        assert_eq!(refused.expect_err("refused").message(), "no space left");
+        assert!(sessions.begin_turn(&id).is_err());
+        assert!(sessions.refusal(&id).is_some());
+        // Opened again it is read from what was written.
+        assert!(sessions.load(&id).expect("load").is_empty());
+        assert_eq!(sessions.begin_turn(&id).expect("a turn"), 1);
     }
 
     #[test]

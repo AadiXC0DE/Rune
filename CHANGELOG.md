@@ -608,6 +608,24 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A session with one damaged line in its log is listed as `damaged`, with the command that
   helps. It was in no list, and `rune -c` said there was no session. `rune session recover`
   keeps what follows the bad line too; it dropped all of it.
+- A turn ends when its conversation can no longer be saved, in the terminal and in editors. It
+  went on changing files that no log and no undo knew of, and a log that failed only for a
+  moment had a gap nobody could see.
+- An answer with two calls under one identifier no longer ends the session for good. Some local
+  servers and gateways send them. A session it happened to can be gone on with again.
+- On Windows files with a path of more than 259 characters are in checkpoints, and `/undo`
+  brings them back. They were left out without a word.
+- `/undo` says so when what a turn changed has no checkpoint: Rune was ended before the first
+  one was ready, or the run took none. It said that no turn had changed files.
+- A `/undo` that is cut off can be taken forward whole with `/redo`, and one that is cut off in
+  `/rewind <n> both` leaves you in the conversation that knows of the files.
+- What a long turn spends is in `rune usage` while it runs, not only once it has ended.
+- A clock that was wrong once no longer empties the usage ledger, makes `rune -c` go on with
+  the session of that day, or deletes the newest backup of the settings. A line of the ledger
+  that cannot be read is left out of the report, which says so, and does not end the recording.
+- A web page in place of an answer, as a hotel network sends it, is named at once with its
+  title. It was asked for ten times and then called an incomplete stream.
+- `rune -c` goes on with a recovered session, whatever the damaged one did last.
 - Permission rules read a command line as the shell does in more places. A refusal that names
   a whole command holds with a blank before it, behind `coproc`, and after `&>` where the shell
   is not bash. Leave for one command, `cat notes`, no longer covers `cat notes > ~/.bashrc`, nor

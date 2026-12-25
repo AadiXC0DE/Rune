@@ -207,7 +207,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // A resumed session can undo the turns it ran before, so its timeline is
     // rebuilt from the checkpoints and restores its log holds.
     if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
-        checkpoints.follow_log(&config.paths, id, false);
+        let said = checkpoints.follow_log(&config.paths, id, false);
+        lock_value(&checkpoint_notices).extend(said.map(str::to_owned));
     }
     let (preimage_dir, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
