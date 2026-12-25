@@ -103,13 +103,15 @@ impl Watched {
                 continue;
             }
             file.digest = Some(now);
-            let line = if metadata.len() <= RESENT_FILE_BYTES {
+            let content = rune_core::encoding::text(&bytes, false)
+                .filter(|content| content.len() as u64 <= RESENT_FILE_BYTES);
+            let line = if let Some(content) = content {
                 let rendered =
                     rune_context::instructions::render(&[&rune_context::InstructionFile {
                         path: file.path.clone(),
                         scope: file.scope.clone(),
-                        content: String::from_utf8_lossy(&bytes).into_owned(),
-                        declared_bytes: metadata.len(),
+                        declared_bytes: content.len() as u64,
+                        content,
                     }]);
                 format!(
                     "{shown} changed on disk. Its rules are now:\n{}",

@@ -240,6 +240,11 @@ fn run_with(
     checks.extend(command_tool_checks(&crate::command_tools::load(
         settings, paths, workspace,
     )));
+    if let Ok((_, left_out)) = crate::parts::skills(settings, paths, workspace)
+        && !left_out.is_empty()
+    {
+        checks.push(Check::warn("instructions", left_out.join("; ")));
+    }
     checks.push(shell_check(rune_exec::command::shell()));
     checks.push(disk_check(
         rune_exec::disk::free_bytes(&paths.state_root).or_else(|| {

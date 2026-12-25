@@ -5,12 +5,12 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read as _};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use rune_core::encoding::{decode, utf16};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{
     Activity, ExecutionContext, Tool, ToolImage, ToolOutput, validate_closed_arguments,
 };
-use crate::encoding::{decode, utf16};
 use crate::workspace::{
     FileLimits, SUMMARY_RESERVE_BYTES, display_path, join_capped, read_line_bounded_checked,
     resolve, string_arg, truncate_line, usize_arg,

@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use rune_core::error::{ErrorCode, Result, RuneError};
+use crate::error::{ErrorCode, Result, RuneError};
 
 /// How the bytes of a file stand for its text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +59,40 @@ pub fn decode(bytes: &[u8]) -> Option<(Cow<'_, str>, Encoding)> {
             .collect();
         (Cow::Owned(text), Encoding::Windows1252)
     })
+}
+
+/// A file's bytes as text without its byte order mark, or `None` when they are
+/// not text.
+///
+/// `cut` says that the file goes on after them. Half a character at the end is
+/// left out then, rather than taken for a sign of another encoding.
+#[must_use]
+pub fn text(bytes: &[u8], cut: bool) -> Option<String> {
+    let whole = if !cut {
+        bytes.len()
+    } else if let Some(encoding) = utf16(bytes) {
+        // The first half of a pair stands in the last two bytes.
+        let even = bytes.len() & !1;
+        let high = match encoding {
+            Encoding::Utf16Le => even.checked_sub(1),
+            _ => even.checked_sub(2),
+        };
+        let half = high.and_then(|at| bytes.get(at));
+        even.saturating_sub(if half.is_some_and(|high| high & 0xfc == 0xd8) {
+            2
+        } else {
+            0
+        })
+    } else {
+        std::str::from_utf8(bytes)
+            .err()
+            .filter(|err| err.error_len().is_none())
+            .map_or(bytes.len(), |err| err.valid_up_to())
+    };
+    // A zero byte is valid UTF-8 and never text: it is a sign of UTF-16 without
+    // its mark, or of no text at all.
+    let (text, _) = decode(bytes.get(..whole)?).filter(|(text, _)| !text.contains(char::MIN))?;
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
 
 /// The kind of UTF-16 whose mark these bytes begin with.
@@ -129,6 +163,26 @@ mod tests {
         assert!(text.contains("\u{20ac}") && text.contains('é'), "{text}");
         assert_eq!(encoding.encode(&text).expect("bytes"), bytes);
         assert!(encoding.encode("日").is_err());
+    }
+
+    #[test]
+    fn a_text_that_was_cut_ends_before_the_character_it_was_cut_in() {
+        let utf16 = |text: &str| Encoding::Utf16Le.encode(text).expect("bytes");
+        let whole = utf16("\u{feff}né\u{1f600}");
+        for (bytes, cut, wanted) in [
+            (&b"\xef\xbb\xbfn\xc3\xa9"[..], false, Some("né")),
+            (b"n\xc3\xa9", true, Some("né")),
+            (b"n\xc3", true, Some("n")),
+            (b"n\xc3", false, Some("nÃ")),
+            (b"n\xe9 x", true, Some("né x")),
+            (&whole, false, Some("né\u{1f600}")),
+            (&whole[..whole.len() - 1], true, Some("né")),
+            (&whole[..whole.len() - 2], true, Some("né")),
+            (&whole[..whole.len() - 2], false, None),
+            (b"a\0", true, None),
+        ] {
+            assert_eq!(text(bytes, cut).as_deref(), wanted, "{bytes:?}");
+        }
     }
 
     #[test]

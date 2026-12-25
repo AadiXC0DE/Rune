@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use camino::Utf8Path;
 
 use rune_core::budget::LimitName;
-use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::error::{Result, RuneError};
 
 use crate::resolve_limit;
 use crate::skills::Skill;
@@ -244,18 +244,14 @@ pub fn read_body(path: &Utf8Path) -> Result<String> {
                 .with_invariant("skill body fits skill_file_bytes"),
         );
     }
-    std::fs::read_to_string(path).map_err(|err| {
-        RuneError::new(
-            ErrorCode::InvalidField,
-            format!("skill body at {path} could not be read as text: {err}"),
-        )
-    })
+    crate::read_text(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
+    use rune_core::error::ErrorCode;
     use tempfile::TempDir;
 
     /// Builds a skill with a description of a given length.

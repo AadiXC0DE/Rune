@@ -1084,6 +1084,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   levelled writes its new text the way the file is written. Curly quotes of the model went
   into code, CRLF lines into an LF file and spaces after tabs. Lines the edit does not
   change keep every byte. The same holds for `apply_patch`.
+- `AGENTS.md`, `SYSTEM.md`, skills, commands and agent profiles in UTF-16, as Windows
+  PowerShell writes them, or in an older encoding are read. They were left out without a
+  word. A file of these that is no text is named at the start, by `rune ask` and by
+  `rune doctor`, and so is an `AGENTS.md` that is a link out of its folder.
 - Reading a named pipe or a device hung a session until it was killed.
 - A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
 - With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.

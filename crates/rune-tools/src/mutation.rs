@@ -24,11 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::encoding::decode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::secrets;
 use sha2::{Digest, Sha256};
-
-use crate::encoding::decode;
 
 /// Largest postimage accepted by one mutation.
 pub const MAX_WRITE_BYTES: usize = 4 * 1024 * 1024;

@@ -1567,6 +1567,11 @@ at that moment. Only the primary workspace is read, hidden directories and
 symlinked directories are skipped, a symlinked file must resolve inside the
 directory it was found in, and `context = false` turns reading off.
 
+These files, skills, commands and agent profiles may be in UTF-8, in UTF-16 with its mark,
+which `>` in Windows PowerShell writes, or in an older encoding, which is read as
+Windows-1252. One that is there and is no text, or cannot be read, is named with the reason
+when a session or `rune ask` starts, and by `rune doctor`.
+
 Workspaces containing `Cargo.toml` also receive a Rust repository symbol map with
 declaration locations and lexical identifier references. The map is built at the
 first request of a session and kept until the conversation is compacted, so an

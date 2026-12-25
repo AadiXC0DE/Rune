@@ -456,12 +456,13 @@ fn read_profile(path: &Utf8Path, origin: Origin) -> Result<Option<String>> {
             MAX_PROFILE_BYTES,
         ));
     }
-    String::from_utf8(bytes).map(Some).map_err(|_| {
+    let text = crate::encoding::text(&bytes, false).ok_or_else(|| {
         RuneError::new(
             ErrorCode::InvalidConfiguration,
-            format!("agent profile {path} is not UTF-8 text"),
+            format!("agent profile {path} is not text"),
         )
-    })
+    })?;
+    Ok(Some(text))
 }
 
 /// Reads every `*.md` file in one directory into `out`, reporting the ones

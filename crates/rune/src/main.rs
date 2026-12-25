@@ -3805,9 +3805,7 @@ fn run_bench(launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
 fn run_prompt(settings: &Settings, launch: &Launch, output: &OutputFlags) -> Result<ExitCode> {
     let paths = Paths::from_process();
     let override_path = paths.system_prompt_file();
-    let override_text = std::fs::read_to_string(&override_path)
-        .ok()
-        .filter(|text| !text.trim().is_empty());
+    let override_text = rune_context::prompt::read_override(&paths.config_root);
 
     let workspace = current_workspace()?;
     let (settings, tools) = session::advertised(settings, &paths, &workspace)?;

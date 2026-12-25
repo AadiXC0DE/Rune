@@ -969,7 +969,7 @@ fn environment(_workspace: &Utf8Path) -> Option<String> {
 /// than fatal: a blank override would leave the model with no instructions.
 pub fn read_override(config_root: &Utf8Path) -> Option<String> {
     let path = config_root.join(rune_core::paths::names::SYSTEM_PROMPT_FILE);
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = crate::read_text(&path).ok()?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;

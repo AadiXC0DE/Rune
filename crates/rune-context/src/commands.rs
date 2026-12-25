@@ -475,7 +475,7 @@ fn read_command(path: &Utf8Path) -> std::result::Result<String, String> {
     if bytes.len() > MAX_COMMAND_BYTES {
         return Err(format!("the file is larger than {MAX_COMMAND_BYTES} bytes"));
     }
-    String::from_utf8(bytes).map_err(|_| String::from("the file is not UTF-8 text"))
+    rune_core::encoding::text(&bytes, false).ok_or_else(|| String::from(crate::NOT_TEXT))
 }
 
 /// Frontmatter fields a command file may declare.

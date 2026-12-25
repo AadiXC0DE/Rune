@@ -12,6 +12,7 @@
 pub mod agent_profile;
 pub mod budget;
 pub mod config;
+pub mod encoding;
 pub mod error;
 pub mod experiment;
 pub mod frontmatter;
