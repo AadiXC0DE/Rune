@@ -159,6 +159,8 @@ pub struct Session {
     earlier: Arc<Mutex<Option<Earlier>>>,
     /// What plan mode left when it moved the session to its own model.
     left: Option<LeftToPlan>,
+    /// What to tell the user once the session is open.
+    notices: Vec<String>,
     /// Why the log takes no more. What came after a failed write would be read as all
     /// that happened, so nothing is written until the session is loaded again.
     refused: Option<RuneError>,
@@ -319,20 +321,13 @@ pub(crate) struct Defaults {
     pub(crate) workspace: Utf8PathBuf,
 }
 
-/// The folder a session was stored for, written as `named` when both are the same
-/// one.
+/// Whether two names are those of one folder.
 ///
 /// A folder has several names: a link to it, a mapped drive, the short form of a
-/// long name on Windows. The conversation opens with the one the client gave, so
-/// another one after reopening would change its first bytes, which costs the
-/// provider's cache, and might not work for the client's own tools.
-fn spelled_as(named: &Utf8Path, stored: &str) -> Utf8PathBuf {
+/// long name on Windows.
+pub(crate) fn same_folder(one: &Utf8Path, other: &Utf8Path) -> bool {
     let resolve = rune_policy::trust::canonical_workspace;
-    if named.is_absolute() && resolve(named) == resolve(Utf8Path::new(stored)) {
-        named.to_owned()
-    } else {
-        Utf8PathBuf::from(rune_core::paths::display_path(stored))
-    }
+    resolve(one) == resolve(other)
 }
 
 /// The sessions held by one connection.
@@ -451,6 +446,7 @@ impl Sessions {
                             cache_key: Arc::default(),
                             earlier: Arc::default(),
                             left: None,
+                            notices: Vec::new(),
                             refused: None,
                             store,
                         },
@@ -511,7 +507,7 @@ impl Sessions {
         let destination = SessionId::generate();
         rune_session::fork::fork_at_rest(&self.paths, &source, &destination, last)?;
         let name = destination.to_string();
-        self.open(defaults, &name, roots)?;
+        self.open(defaults, &name, roots, Some(&defaults.workspace))?;
         if let Some(forked) = self.entries.get_mut(&name) {
             forked.host_tools = host_tools;
             forked.mcp = mcp;
@@ -537,7 +533,7 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<Vec<Notification>> {
-        self.load_from(&self.defaults.clone(), id, additional_roots)
+        self.load_from(&self.defaults.clone(), id, additional_roots, None)
     }
 
     /// Loads a saved session over `defaults`.
@@ -546,8 +542,9 @@ impl Sessions {
         defaults: &Defaults,
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
+        folder: Option<&Utf8Path>,
     ) -> Result<Vec<Notification>> {
-        self.open(defaults, id, additional_roots)?;
+        self.open(defaults, id, additional_roots, folder)?;
         let session = self.get(id)?;
         // As it was seen: what the loop, a hook or a file told the model beside
         // the user's words is not shown as theirs.
@@ -560,26 +557,29 @@ impl Sessions {
     }
 
     /// Returns the workspace a saved session was recorded in, and the provider
-    /// it was on last.
-    ///
-    /// The workspace is written as `named` when that is the same folder.
-    pub(crate) fn stored(
-        &self,
-        id: &str,
-        named: Option<&Utf8Path>,
-    ) -> (Option<Utf8PathBuf>, Option<String>) {
-        let state = id
-            .parse::<SessionId>()
-            .ok()
-            .and_then(|key| load_read_only(&self.paths.session_dir(&key)).ok());
-        let Some(state) = state else {
-            return (None, None);
+    /// it was on last. A session without a log is gone: opened, it would be a new
+    /// one under the old identifier.
+    pub(crate) fn stored(&self, id: &str) -> Result<(Option<Utf8PathBuf>, Option<String>)> {
+        let dir = self.dir_of(id)?;
+        // Opening it says what is wrong with a damaged one.
+        let Ok(state) = load_read_only(&dir) else {
+            return Ok((None, None));
         };
         let provider = last_choice(&state.events).and_then(|choice| choice.provider.clone());
         let workspace = state
             .workspace
-            .map(|stored| spelled_as(named.unwrap_or(Utf8Path::new("")), &stored));
-        (workspace, provider)
+            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)));
+        Ok((workspace, provider))
+    }
+
+    /// The directory of a saved session, when there is one.
+    fn dir_of(&self, id: &str) -> Result<Utf8PathBuf> {
+        let dir = self.paths.session_dir(&id.parse()?);
+        if dir.join(rune_session::store::EVENTS_FILE).exists() {
+            Ok(dir)
+        } else {
+            Err(gone_session(id))
+        }
     }
 
     /// Reconnects to a saved session without replaying its history.
@@ -593,25 +593,28 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<()> {
-        self.open(&self.defaults.clone(), id, additional_roots)
+        self.open(&self.defaults.clone(), id, additional_roots, None)
     }
 
     /// Opens a stored session, replacing any entry already held for it.
     ///
     /// The previous entry holds the writer lock for the same directory, so it is
-    /// dropped before the store is opened again.
+    /// dropped before the store is opened again. The session works in `folder` from
+    /// now on, or without one in the folder it was recorded in.
     pub(crate) fn open(
         &mut self,
         defaults: &Defaults,
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
+        folder: Option<&Utf8Path>,
     ) -> Result<()> {
         let key: SessionId = id.parse()?;
+        let dir = self.dir_of(id)?;
         let additional_roots = effective_roots(defaults, additional_roots);
         // What it has cost here still counts against the limit.
         let held = self.entries.remove(key.as_str());
         let spent = held.map(|held| held.spent).unwrap_or_default();
-        let store = SessionStore::open(&self.paths.session_dir(&key))?;
+        let store = SessionStore::open(&dir)?;
         let state = store.read()?;
         let mut config = defaults.config.clone();
         if let Some(choice) = last_choice(&state.events) {
@@ -639,16 +642,32 @@ impl Sessions {
             )
             .with_hint("recover the session into a new one")
         })?;
+        let recorded = state
+            .workspace
+            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)));
+        let mut notices = Vec::new();
+        let workspace = match (folder, recorded) {
+            // Under the name the client gave: the conversation opens with it, so
+            // another one would change its first bytes, which costs the provider's
+            // cache, and might not work for the client's own tools.
+            (Some(folder), Some(recorded)) if same_folder(folder, &recorded) => folder.to_owned(),
+            (Some(folder), recorded) => {
+                store.append(SessionEvent::WorkspaceSet {
+                    workspace: rune_policy::trust::canonical_workspace(folder).to_string(),
+                })?;
+                notices.extend(recorded.map(|recorded| moved_words(&recorded, folder)));
+                folder.to_owned()
+            }
+            (None, Some(recorded)) => recorded,
+            (None, None) => self.workspace.clone(),
+        };
         let name = key.to_string();
         self.entries.insert(
             name.clone(),
             Session {
                 id: name,
                 config,
-                workspace: state.workspace.map_or_else(
-                    || self.workspace.clone(),
-                    |stored| spelled_as(&defaults.workspace, &stored),
-                ),
+                workspace,
                 history,
                 grants: Arc::default(),
                 additional_roots,
@@ -661,11 +680,20 @@ impl Sessions {
                 cache_key: Arc::default(),
                 earlier: Arc::default(),
                 left: None,
+                notices,
                 refused: None,
                 store,
             },
         );
         Ok(())
+    }
+
+    /// Takes what to tell the user about a session that was just opened.
+    pub(crate) fn take_notices(&mut self, id: &str) -> Vec<String> {
+        self.entries
+            .get_mut(id)
+            .map(|session| std::mem::take(&mut session.notices))
+            .unwrap_or_default()
     }
 
     /// Lists stored sessions for this workspace, most recently active first.
@@ -1027,12 +1055,45 @@ fn latest_turn(frames: &[rune_session::event::EventFrame]) -> u64 {
         .unwrap_or(0)
 }
 
+/// What does not hold when a request names a session that is not there.
+pub(crate) const KNOWN_SESSION: &str = "known_session";
+
 /// Builds the error for a session this connection does not hold.
 #[must_use]
 pub fn unknown_session(id: &str) -> RuneError {
     RuneError::new(ErrorCode::NotFound, format!("no session named `{id}`"))
         .with_hint("create one with session/new, or list the stored ones with session/list")
         .with_observed(id.to_owned())
+        .with_invariant(KNOWN_SESSION)
+}
+
+/// Builds the error for a session that is not saved here, for a user to read.
+fn gone_session(id: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::NotFound,
+        format!(
+            "this conversation is not here any more: session `{id}` was deleted, or is saved on \
+             another computer or in another state folder"
+        ),
+    )
+    .with_hint("start a new one, or list the saved ones with session/list")
+    .with_observed(id.to_owned())
+    .with_invariant(KNOWN_SESSION)
+}
+
+/// Says that a session goes on in another folder than before. The client may have
+/// named a wrong one, and nothing else would show it.
+fn moved_words(before: &Utf8Path, now: &Utf8Path) -> String {
+    if before.is_dir() {
+        format!(
+            "this conversation was in {before} and goes on in {now}, the folder it was opened \
+             with; open it with {before} to go on there"
+        )
+    } else {
+        format!(
+            "this conversation was in {before}, which is not there any more; it goes on in {now}"
+        )
+    }
 }
 
 /// Parses a reasoning effort written by a client.

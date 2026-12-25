@@ -95,6 +95,8 @@ pub struct Timeline {
     running: u64,
     unsaved: SortedSet<u64>,
     undone: SortedSet<u64>,
+    /// The folder the session works in, as it was recorded last.
+    folder: Option<String>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
 }
@@ -121,6 +123,18 @@ impl Timeline {
     /// Takes one event into account; events of other kinds are ignored.
     pub fn apply(&mut self, event: &SessionEvent) {
         match event {
+            // What was kept of the folder before is in another store, and no undo of a
+            // turn there belongs here.
+            SessionEvent::WorkspaceSet { workspace } => {
+                if self
+                    .folder
+                    .as_ref()
+                    .is_some_and(|before| before != workspace)
+                {
+                    *self = Self::default();
+                }
+                self.folder = Some(workspace.clone());
+            }
             SessionEvent::ToolCall {
                 name, arguments, ..
             } => {
@@ -1913,6 +1927,27 @@ mod tests {
         assert_eq!(timeline.spans(), both[..1]);
         timeline.apply(&restored(2, RestoreDirection::Redo, "saved-2", "saved-r"));
         assert_eq!(timeline.spans(), both);
+    }
+
+    #[test]
+    fn the_turns_of_another_folder_are_not_undone_in_this_one() {
+        let works_in = |folder: &str| SessionEvent::WorkspaceSet {
+            workspace: folder.to_owned(),
+        };
+        let mut events = vec![
+            works_in("/old"),
+            checkpoint(1, Boundary::Start, "t0"),
+            checkpoint(1, Boundary::End, "t1"),
+            // A copy of a session names its folder again.
+            works_in("/old"),
+        ];
+        let undo = |events: &[SessionEvent]| Timeline::from_events(events).undo_target();
+        assert_eq!(undo(&events), Some((1, "t0".to_owned())));
+        events.push(works_in("/new"));
+        assert_eq!(undo(&events), None);
+        events.push(checkpoint(2, Boundary::Start, "n1"));
+        events.push(checkpoint(2, Boundary::End, "n2"));
+        assert_eq!(undo(&events), Some((2, "n1".to_owned())));
     }
 
     #[test]

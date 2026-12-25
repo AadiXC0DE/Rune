@@ -2278,7 +2278,7 @@ fn run_session_restore(
     let log = rune_session::store::load_read_only(&paths.session_dir(&id))?;
     let events: Vec<SessionEvent> = log.events.into_iter().map(|frame| frame.event).collect();
     let here = trust::canonical_workspace(workspace);
-    let recorded = events.iter().find_map(|event| match event {
+    let recorded = events.iter().rev().find_map(|event| match event {
         SessionEvent::WorkspaceSet { workspace } => Some(workspace.clone()),
         _ => None,
     });

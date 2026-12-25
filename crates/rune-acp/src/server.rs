@@ -709,7 +709,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 // they belong to, which for a new session is its response.
                 let opened = match request.method.as_str() {
                     "session/new" => result.get("sessionId"),
-                    "session/load" => request.params.get("sessionId"),
+                    "session/load" | "session/resume" => request.params.get("sessionId"),
                     _ => None,
                 }
                 .and_then(Value::as_str)
@@ -768,8 +768,8 @@ impl<W: Write + Send + 'static> Server<W> {
             // Whoever gets here has a provider.
             "authenticate" => Ok(Some(json!({}))),
             "session/new" => self.new_session(params).map(Some),
-            "session/load" => self.load_session(params).map(Some),
-            "session/resume" => self.resume_session(params).map(Some),
+            "session/load" => self.open_stored(params, true).map(Some),
+            "session/resume" => self.open_stored(params, false).map(Some),
             "session/close" => self.close_session(params).map(Some),
             "session/delete" => self.delete_session(params).map(Some),
             "session/list" => self.list_sessions(params).map(Some),
@@ -827,7 +827,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let roots = additional_roots(params)?;
         let workspace = optional_string(params, "cwd")?
             .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
-        require_absolute(&workspace, "cwd")?;
+        require_folder(&workspace, "cwd")?;
         let mcp = crate::mcp::connect(params, &self.config.limits, &workspace)?;
         let setup = self.setup_in(&workspace, None)?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
@@ -852,20 +852,45 @@ impl<W: Write + Send + 'static> Server<W> {
         Ok(opened)
     }
 
-    /// Answers `session/load`, replaying the stored conversation first.
-    fn load_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
+    /// Answers `session/load`, which replays the stored conversation first, and
+    /// `session/resume`, which replays nothing.
+    fn open_stored(
+        self: &Arc<Self>,
+        params: &Value,
+        replay: bool,
+    ) -> std::result::Result<Value, RpcError> {
         let id = string_field(params, "sessionId")?;
         let roots = additional_roots(params)?;
         let named = optional_string(params, "cwd")?.map(Utf8PathBuf::from);
-        let workspace = named.as_deref().unwrap_or(&self.config.workspace);
+        if let Some(named) = &named {
+            require_folder(named, "cwd")?;
+        }
+        let (recorded, provider) = self
+            .lock_sessions()?
+            .stored(&id)
+            .map_err(|err| RpcError::from_rune(&err))?;
+        let folder = named.as_ref().or(recorded.as_ref());
+        if named.is_none()
+            && let Some(recorded) = &recorded
+        {
+            require_folder(recorded, "cwd")?;
+        }
+        let workspace = folder.unwrap_or(&self.config.workspace);
         let mcp = crate::mcp::connect(params, &self.config.limits, workspace)?;
-        let setup = self.stored_setup(&id, params)?;
+        let setup = self.stored_setup(&id, workspace, provider.as_deref())?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
+        self.end_setup_elsewhere(&id, &setup)?;
         let updates = {
             let mut sessions = self.lock_sessions()?;
-            let updates = sessions
-                .load_from(&setup.defaults(), &id, roots)
-                .map_err(|err| RpcError::from_rune(&err))?;
+            let defaults = setup.defaults();
+            let opened = if replay {
+                sessions.load_from(&defaults, &id, roots, folder.map(|folder| &**folder))
+            } else {
+                sessions
+                    .open(&defaults, &id, roots, folder.map(|folder| &**folder))
+                    .map(|()| Vec::new())
+            };
+            let updates = opened.map_err(|err| RpcError::from_rune(&err))?;
             sessions
                 .set_mcp(&id, mcp)
                 .map_err(|err| RpcError::from_rune(&err))?;
@@ -878,30 +903,6 @@ impl<W: Write + Send + 'static> Server<W> {
         for update in updates {
             self.send(&Message::Notification(update));
         }
-        self.session_state(&id)
-    }
-
-    /// Answers `session/resume`, which replays nothing.
-    fn resume_session(self: &Arc<Self>, params: &Value) -> std::result::Result<Value, RpcError> {
-        let id = string_field(params, "sessionId")?;
-        let roots = additional_roots(params)?;
-        let named = optional_string(params, "cwd")?.map(Utf8PathBuf::from);
-        let workspace = named.as_deref().unwrap_or(&self.config.workspace);
-        let mcp = crate::mcp::connect(params, &self.config.limits, workspace)?;
-        let setup = self.stored_setup(&id, params)?;
-        let host_tools = host_tools(&setup, params, mcp.as_deref())?;
-        let mut sessions = self.lock_sessions()?;
-        sessions
-            .open(&setup.defaults(), &id, roots)
-            .map_err(|err| RpcError::from_rune(&err))?;
-        sessions
-            .set_mcp(&id, mcp)
-            .map_err(|err| RpcError::from_rune(&err))?;
-        sessions
-            .set_host_tools(&id, host_tools)
-            .map_err(|err| RpcError::from_rune(&err))?;
-        drop(sessions);
-        self.keep_setup(&id, &setup, true);
         self.session_state(&id)
     }
 
@@ -920,9 +921,15 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
-    /// The setup of a stored session that is about to be opened: the one it
-    /// has, when it is open already, so what it left running stays its own.
-    fn stored_setup(&self, id: &str, params: &Value) -> std::result::Result<Arc<Setup>, RpcError> {
+    /// The setup of a stored session that is about to be opened in `workspace`: the
+    /// one it has, when it is open there already, so what it left running stays its
+    /// own.
+    fn stored_setup(
+        &self,
+        id: &str,
+        workspace: &Utf8Path,
+        provider: Option<&str>,
+    ) -> std::result::Result<Arc<Setup>, RpcError> {
         if !self.is_busy(id) {
             self.come_back(id);
         }
@@ -930,17 +937,40 @@ impl<W: Write + Send + 'static> Server<W> {
             .setups
             .lock()
             .map_or(None, |setups| setups.get(id).cloned());
-        if let Some(setup) = open {
-            return Ok(setup);
+        match open {
+            Some(setup) if crate::session::same_folder(&setup.workspace, workspace) => Ok(setup),
+            _ => self.setup_in(workspace, provider),
         }
-        let named = optional_string(params, "cwd")?;
-        let (stored, provider) = self
-            .lock_sessions()?
-            .stored(id, named.as_deref().map(Utf8Path::new));
-        self.setup_in(
-            stored.as_deref().unwrap_or(&self.config.workspace),
-            provider.as_deref(),
-        )
+    }
+
+    /// Ends the setup an open session has, when it is about to go on with another
+    /// one, for another folder. Before that is recorded, since a snapshot of the old
+    /// folder is still written.
+    fn end_setup_elsewhere(
+        &self,
+        id: &str,
+        next: &Arc<Setup>,
+    ) -> std::result::Result<(), RpcError> {
+        let is_other = |setups: &SortedMap<String, Arc<Setup>>| {
+            setups.get(id).is_some_and(|held| !Arc::ptr_eq(held, next))
+        };
+        if !self.setups.lock().is_ok_and(|setups| is_other(&setups)) {
+            return Ok(());
+        }
+        if self.is_busy(id) {
+            return Err(RpcError::invalid_request(format!(
+                "session `{id}` has a turn running; open it in another folder once it ends"
+            ))
+            .with_data(json!({"code": "turn_running"})));
+        }
+        let held = self
+            .setups
+            .lock()
+            .map_or(None, |mut setups| setups.remove(id));
+        if let Some(held) = held {
+            Self::end_setup(id, &held);
+        }
+        Ok(())
     }
 
     /// Returns what a session runs with.
@@ -1424,10 +1454,14 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Tells the user what the session's setup has to say.
     fn say_notices(&self, session: &str) {
-        let Some(extras) = &self.setup(session).extras else {
-            return;
-        };
-        for notice in extras.notices() {
+        let mut notices = self
+            .lock_sessions()
+            .map(|mut sessions| sessions.take_notices(session))
+            .unwrap_or_default();
+        if let Some(extras) = &self.setup(session).extras {
+            notices.extend(extras.notices());
+        }
+        for notice in notices {
             self.note(format_args!("warning: {notice}"));
             self.tell(session, "agent_message_chunk", &notice);
         }
@@ -3821,6 +3855,28 @@ fn additional_roots(params: &Value) -> std::result::Result<Vec<Utf8PathBuf>, Rpc
     Ok(roots)
 }
 
+/// Rejects a folder nothing can work in. One that is not there would be made by
+/// the first file written to it.
+fn require_folder(path: &Utf8PathBuf, field: &str) -> std::result::Result<(), RpcError> {
+    require_absolute(path, field)?;
+    let shown = rune_core::paths::display_path(path.as_str());
+    let (what, hint) = match std::fs::metadata(path) {
+        Ok(found) if found.is_dir() => return Ok(()),
+        Ok(_) => (format!("{shown} is a file, not a folder"), "name a folder"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+            format!("the folder {shown} does not exist"),
+            "if the project was moved or renamed, open the session with the folder it is in now",
+        ),
+        Err(err) => (
+            format!("the folder {shown} cannot be opened: {err}"),
+            "check that Rune may read it",
+        ),
+    };
+    Err(RpcError::from_rune(
+        &RuneError::invalid_field(field, what).with_hint(hint),
+    ))
+}
+
 /// Rejects a relative path in a member the protocol requires to be absolute.
 fn require_absolute(path: &Utf8PathBuf, field: &str) -> std::result::Result<(), RpcError> {
     if path.is_absolute() {
@@ -4084,6 +4140,7 @@ mod tests {
                     Utf8PathBuf::from_path_buf(root.path().join(name)).expect("UTF-8 path")
                 };
                 let workspace = path("workspace");
+                std::fs::create_dir(&workspace).expect("workspace");
                 let configured = path("configured");
                 let original = path("original");
                 let requested = path("requested");

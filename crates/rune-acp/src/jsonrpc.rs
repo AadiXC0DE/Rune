@@ -12,6 +12,8 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::session::KNOWN_SESSION;
+
 /// Largest accepted frame, in bytes, excluding the line terminator.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
@@ -25,6 +27,8 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 /// Code reported when a method failed for a reason the client cannot fix.
 pub const INTERNAL_ERROR: i64 = -32603;
+/// Code reported when a request names a session that is not there.
+pub const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// The only protocol version this server speaks.
 pub const VERSION: &str = "2.0";
@@ -148,7 +152,10 @@ impl RpcError {
     /// codes are too coarse to act on.
     #[must_use]
     pub fn from_rune(error: &RuneError) -> Self {
+        let no_session = error.detail().invariant.as_deref() == Some(KNOWN_SESSION);
         let code = match error.code() {
+            // An editor knows this one, and takes the session out of its list.
+            ErrorCode::NotFound if no_session => RESOURCE_NOT_FOUND,
             ErrorCode::Unsupported => METHOD_NOT_FOUND,
             // A limit the request itself exhausted is the client's to correct,
             // so it travels as an invalid-params error rather than an internal
@@ -166,6 +173,9 @@ impl RpcError {
         }
         if let Some(field) = error.field() {
             data["field"] = Value::String(field.to_owned());
+        }
+        if no_session && let Some(id) = &error.detail().observed {
+            data["sessionId"] = Value::String(id.clone());
         }
         Self::new(code, error.message()).with_data(data)
     }

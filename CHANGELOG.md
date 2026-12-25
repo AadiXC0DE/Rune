@@ -1016,6 +1016,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- An editor that opened a conversation which was deleted, or is on another computer, got an
+  empty one and heard nothing. It worked in the folder `rune acp` was started in, not in
+  the project. `session/load` and `session/resume` now answer with the error -32002 and a
+  sentence for the user, and nothing is made. The other requests that name a session which
+  is not there have that code too, in place of -32602.
+- A conversation whose project was moved or renamed worked on in the old place, which it
+  made again. It now works in the folder the editor names, is listed there, and says so,
+  also when both folders exist. `/undo` takes back what was done there.
+- A `cwd` that does not exist, or is a file, is refused. The session opened, and the
+  first file written made the folder.
 - An editor opened and closed without a word leaves no untitled session in its list any more.
 - After connecting a provider in the terminal an editor opens, the thread goes on. The
   connection the editor kept went on refusing every session until the editor was restarted.

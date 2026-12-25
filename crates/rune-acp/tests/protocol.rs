@@ -2941,3 +2941,133 @@ fn plan_mode_is_offered_and_announced() {
         .collect();
     assert_eq!(modes, ["plan", "auto"]);
 }
+
+/// A folder of the fixture, made here.
+fn folder(harness: &Harness, name: &str) -> std::path::PathBuf {
+    let folder = harness.root.path().join(name);
+    std::fs::create_dir(&folder).expect("folder");
+    folder
+}
+
+#[test]
+fn a_session_that_is_gone_is_refused_and_not_begun_anew() {
+    let mut harness = Harness::start(vec![Script::text("unused")], PermissionMode::Ask);
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    for (id, method) in [(2, "session/load"), (3, "session/resume")] {
+        let params = json!({"sessionId": "aaaaaaaaaaaa", "cwd": cwd, "mcpServers": []});
+        let error = harness.client().call(id, method, &params)["error"].clone();
+        assert_eq!(error["code"], -32002, "{method}: {error}");
+        assert_eq!(error["data"]["sessionId"], "aaaaaaaaaaaa", "{error}");
+        let said = error["message"].as_str().expect("a message");
+        assert!(said.contains("not here any more"), "{said}");
+    }
+    let refused = harness
+        .client()
+        .call(4, "session/prompt", &prompt("aaaaaaaaaaaa", "hello"));
+    assert_eq!(refused["error"]["code"], -32002, "{refused}");
+    let made = harness.root.path().join("state/sessions/aaaaaaaaaaaa");
+    assert!(!made.exists(), "a folder was made for a session nobody has");
+}
+
+#[test]
+fn a_folder_that_does_not_exist_is_refused_and_not_made() {
+    let mut harness = Harness::start(vec![Script::text("unused")], PermissionMode::Ask);
+    let session = harness.open_session();
+    let root = harness.root.path().to_owned();
+    std::fs::write(root.join("file"), "").expect("file");
+    for (id, method, name, why) in [
+        (3, "session/new", "typo", "does not exist"),
+        (4, "session/load", "typo", "does not exist"),
+        (5, "session/resume", "typo", "does not exist"),
+        (6, "session/new", "file", "not a folder"),
+    ] {
+        let params = json!({"sessionId": session, "cwd": root.join(name), "mcpServers": []});
+        let error = harness.client().call(id, method, &params)["error"].clone();
+        assert_eq!(error["code"], -32602, "{method}: {error}");
+        assert_eq!(error["data"]["field"], "cwd", "{error}");
+        let said = error["message"].as_str().expect("a message");
+        assert!(said.contains(name) && said.contains(why), "{said}");
+    }
+    assert!(!root.join("typo").exists());
+}
+
+#[test]
+fn a_session_works_in_the_folder_it_is_opened_with() {
+    let write = |name: &str| {
+        let arguments = json!({"path": name, "content": "made"}).to_string();
+        Script::tool_call("w", "write_file", &arguments)
+    };
+    let mut harness = Harness::start(
+        vec![
+            write("first.txt"),
+            Script::text("one"),
+            write("second.txt"),
+            Script::text("two"),
+            write("third.txt"),
+            Script::text("three"),
+        ],
+        PermissionMode::FullAccess,
+    );
+    harness.initialize(1);
+    let old = folder(&harness, "old");
+    let opened = harness
+        .client()
+        .call(2, "session/new", &json!({"cwd": old, "mcpServers": []}));
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .call(3, "session/prompt", &prompt(&session, "go"));
+    assert!(old.join("first.txt").exists());
+    harness
+        .client()
+        .call(4, "session/close", &json!({"sessionId": session}));
+
+    // The project was renamed, and later another folder is named by mistake.
+    let moved = harness.root.path().join("moved");
+    std::fs::rename(&old, &moved).expect("rename");
+    let other = folder(&harness, "other");
+    for (id, method, cwd, made, said) in [
+        (
+            10,
+            "session/load",
+            &moved,
+            "second.txt",
+            "is not there any more",
+        ),
+        (20, "session/resume", &other, "third.txt", "to go on there"),
+    ] {
+        let params = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+        let client = harness.client();
+        let before = client.notifications.len();
+        let opened = client.call(id, method, &params);
+        assert!(opened["error"].is_null(), "{opened}");
+        let answered = client.call(id + 1, "session/prompt", &prompt(&session, "go"));
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        assert!(cwd.join(made).exists(), "{made} is not in {cwd:?}");
+        let told = client.notifications[before..]
+            .iter()
+            .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+            .any(|text| text.contains(said) && text.contains(&*cwd.to_string_lossy()));
+        assert!(told, "nothing said where the session works now");
+        let state = client.call(
+            id + 2,
+            "_rune/session/state",
+            &json!({"sessionId": session}),
+        );
+        assert_eq!(state["result"]["cwd"], json!(cwd), "{state}");
+        let listed = client.call(id + 3, "session/list", &json!({"cwd": cwd}));
+        let ids: Vec<&Value> = listed["result"]["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .map(|listed| &listed["sessionId"])
+            .collect();
+        assert_eq!(ids, [&json!(session)]);
+        client.call(id + 4, "session/close", &json!({"sessionId": session}));
+    }
+    assert!(!old.exists(), "the old folder was made again");
+}
