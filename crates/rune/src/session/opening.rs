@@ -392,7 +392,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         agent: Mutex::new(settings.agent.clone()),
         setup: setup::Setup::new(config.connected),
         had_turn: std::sync::atomic::AtomicBool::new(false),
-        planning: std::sync::atomic::AtomicBool::new(false),
+        planning: std::sync::atomic::AtomicBool::new(config.planning),
         left_to_plan: Mutex::new(None),
         unsandboxed: settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
@@ -414,6 +414,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if let Ok(mut inline) = host.screen.inline.lock() {
         inline.set_synchronized(host.caps.env.term.as_deref() != Some("dumb"));
     }
+    host.opens_with_choice();
     if context_source.is_none() {
         host.estimate_context(&history)?;
     }
@@ -435,6 +436,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if config.connected && !settings.offline {
         resolve_context_window(&host, &settings, &config.paths);
     }
+
+    let unlisted = config
+        .resume
+        .as_ref()
+        .and_then(|_| crate::goes_on::unlisted(&settings, &config.paths, &settings.model));
 
     // A draft a session in this workspace could not send comes back.
     let restored_notice = if keyed && !config.accessible {
@@ -502,6 +508,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(place.iter().map(Entry::notice))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
+            .chain(unlisted.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
             .chain(restored_notice.iter().map(|text| Entry::notice(*text)))
             .chain(console_notice.iter().map(|text| Entry::notice(*text)))

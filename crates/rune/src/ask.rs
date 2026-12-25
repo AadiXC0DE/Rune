@@ -28,6 +28,7 @@ use rune_net::provider::Provider;
 use rune_net::stream::{FinishReason, Usage};
 use rune_net::transport::{Endpoint, StreamOutcome};
 use rune_policy::{Outcome, RuleSet};
+use rune_session::event::Choice;
 use rune_session::{SessionEvent, SessionStore};
 use rune_tools::{ExecutionContext, Registry, ToolOutput};
 use serde::Serialize;
@@ -116,6 +117,8 @@ pub struct Options {
     pub no_save: bool,
     /// Refuse tools that do not declare themselves read-only, before policy grants.
     pub read_only: bool,
+    /// Whether the session it goes on with is in plan mode, which only reads.
+    pub planning: bool,
     /// Step cap from the command line: `Some(0)` removes any cap.
     pub max_steps: Option<u64>,
     /// Wall-clock limit for the whole run.
@@ -1284,6 +1287,8 @@ struct AskHost<'a> {
     /// Runs `subagent` calls; none for a review or a run without tools.
     subagent: Option<std::sync::Arc<crate::subagent::Bridge>>,
     read_only: bool,
+    /// Whether the session is in plan mode.
+    planning: bool,
     rules: RuleSet,
     context: ExecutionContext,
     steering: SteeringQueue,
@@ -1498,16 +1503,21 @@ impl AskHost<'_> {
 
     /// Decides an action by the run's mode and rules alone, without a review.
     fn rules_decision(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
-        if self.read_only
+        if (self.read_only || self.planning && name != "update_plan")
             && !self
                 .registry
                 .get(name)
                 .is_some_and(rune_tools::Tool::is_read_only)
         {
+            let by = if self.planning {
+                "plan mode"
+            } else {
+                "read-only review"
+            };
             let decision = rune_policy::decision::Decision::matched(
                 Outcome::Deny,
                 rune_policy::decision::Layer::Session,
-                "read-only review",
+                by,
             );
             return (decision.outcome, decision.explain());
         }
@@ -2863,6 +2873,9 @@ pub fn run(
             notes.push(turn::context_update(&updates));
         }
     }
+    if options.planning && unfinished.is_none() {
+        notes.push(turn::PLAN_MODE_NOTE.to_owned());
+    }
     if unfinished.is_none() {
         notes.extend(
             settings
@@ -2898,9 +2911,21 @@ pub fn run(
     let log = if options.no_save {
         None
     } else {
+        let choice = Choice {
+            model: settings.model.clone(),
+            effort: if settings.source_of("effort") == Layer::Default {
+                rune_core::config::Effort::Auto
+            } else {
+                settings.effort
+            },
+            provider: Some(rune_core::config::provider_key(&settings.provider)),
+            mode: Some(settings.permission_mode.as_str().to_owned()),
+            planning: options.planning,
+        };
         let log = match resumed {
             Some(resumed) => LiveLog::resume(
                 resumed,
+                choice,
                 new_objective.as_deref(),
                 unfinished
                     .is_none()
@@ -2909,6 +2934,7 @@ pub fn run(
             None => LiveLog::open(
                 paths,
                 session_id,
+                choice,
                 (&sent_text, &typed),
                 settings.session_titles,
                 new_objective.as_deref(),
@@ -2946,6 +2972,7 @@ pub fn run(
         mcp: direct,
         subagent,
         read_only: options.read_only,
+        planning: options.planning,
         rules,
         context,
         steering: SteeringQueue::from_limits(&settings.limits),
@@ -3503,15 +3530,19 @@ impl LiveLog {
     fn open(
         paths: &Paths,
         id: SessionId,
+        choice: Choice,
         prompt: (&str, &str),
         titled: bool,
         objective: Option<&str>,
     ) -> Result<Self> {
         let workspace = crate::current_workspace()?;
         let store = SessionStore::create(paths, &id)?;
-        let mut events = vec![SessionEvent::WorkspaceSet {
-            workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
-        }];
+        let mut events = vec![
+            SessionEvent::WorkspaceSet {
+                workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
+            },
+            SessionEvent::ModelSet(choice),
+        ];
         if titled {
             events.push(SessionEvent::TitleSet {
                 title: crate::session_log::derive_title(prompt.0),
@@ -3525,11 +3556,21 @@ impl LiveLog {
     /// after its last.
     fn resume(
         resumed: Resumed,
+        choice: Choice,
         objective: Option<&str>,
         prompt: Option<(&str, &str)>,
     ) -> Result<Self> {
         let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
-        Self::begin(store, id, turn, Vec::new(), objective, prompt)
+        let known = store.metadata().choice.as_ref() == Some(&choice);
+        let events = (!known).then_some(SessionEvent::ModelSet(choice));
+        Self::begin(
+            store,
+            id,
+            turn,
+            events.into_iter().collect(),
+            objective,
+            prompt,
+        )
     }
 
     /// Writes what a turn starts from, after `events`. Of the message in `prompt`
@@ -3804,7 +3845,15 @@ mod tests {
             is_error: false,
         }]);
         let saved = SessionId::generate();
-        let log = LiveLog::open(&paths, saved, ("lookup", "lookup"), true, None).expect("open");
+        let log = LiveLog::open(
+            &paths,
+            saved,
+            Choice::default(),
+            ("lookup", "lookup"),
+            true,
+            None,
+        )
+        .expect("open");
         for turn in history.turns().iter().skip(1) {
             log.message(turn).expect("message");
         }

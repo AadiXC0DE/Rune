@@ -256,11 +256,19 @@ fn an_editor_s_session_is_never_left_on_the_model_of_plan_mode() {
     drop(editor);
     let mut editor = start(&home);
     editor.load(&session, &project(&home));
+    // It still plans, and goes back to its own model afterwards.
     editor.say(3, &session, "three");
-    assert_eq!(sent(&first), pairs(&[("large", "one"), ("large", "three")]));
+    assert_eq!(
+        sent(&second),
+        pairs(&[("small", "two"), ("small", "three")])
+    );
+    let params = json!({"sessionId": session, "modeId": "auto"});
+    editor.call(4, "session/set_mode", &params);
+    editor.say(5, &session, "four");
+    assert_eq!(sent(&first), pairs(&[("large", "one"), ("large", "four")]));
     drop(editor);
 
-    // A copy does not plan, and the session it was made of still does.
+    // A copy plans as the session it was made of does.
     let (first, second) = (server("first"), server("second"));
     let home = Home::new(&first, &second, "plan_model = 'second::small'");
     let (mut editor, session) = planned(&home);
@@ -268,17 +276,16 @@ fn an_editor_s_session_is_never_left_on_the_model_of_plan_mode() {
         editor.call(6, "_rune/session/fork", &json!({"sessionId": session}))["sessionId"].clone();
     editor.say(7, &copy, "three");
     editor.say(8, &session, "four");
-    assert_eq!(sent(&first), pairs(&[("large", "one"), ("large", "three")]));
-    assert_eq!(sent(&second), pairs(&[("small", "two"), ("small", "four")]));
+    assert_eq!(sent(&first), pairs(&[("large", "one")]));
+    let planned = [("small", "two"), ("small", "three"), ("small", "four")];
+    assert_eq!(sent(&second), pairs(&planned));
 
     // Loaded again while it is open.
     editor.load(&session, &project(&home));
     editor.say(9, &session, "five");
-    assert_eq!(sent(&first).last(), pairs(&[("large", "five")]).last());
+    assert_eq!(sent(&second).last(), pairs(&[("small", "five")]).last());
 
     // Chosen to carry the plan out.
-    let params = json!({"sessionId": session, "modeId": "plan"});
-    editor.call(10, "session/set_mode", &params);
     editor.say(11, &session, "one");
     let params = json!({"sessionId": session, "modeId": "ask"});
     editor.call(12, "session/set_mode", &params);
@@ -330,11 +337,14 @@ fn an_editor_plans_on_its_model_and_reopens_on_the_other() {
 
     assert_eq!(booked(&home), [2, 2]);
 
-    // A reopened session is not in plan mode, so it is on its own model.
+    // A reopened session still plans, and is on its own model afterwards.
     let mut editor = start();
     editor.load(&session, &project);
     editor.say(3, &session, "five");
-    assert_eq!(sent(&first).last(), pairs(&[("large", "five")]).last());
+    assert_eq!(sent(&second).last(), pairs(&[("small", "five")]).last());
+    mode(&mut editor, 4, &session, "ask");
+    editor.say(5, &session, "one");
+    assert_eq!(sent(&first).last(), pairs(&[("large", "one")]).last());
 }
 
 #[test]

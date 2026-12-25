@@ -15,7 +15,7 @@ use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::conversation::{history_from_events, usage_event};
-use rune_session::event::{SessionEvent, for_each_session, last_written, read_messages};
+use rune_session::event::{Choice, SessionEvent, for_each_session, last_written, read_messages};
 use rune_session::live::{Glance, Status, look};
 use rune_session::store::{Metadata, SessionState, SessionStore, load_read_only, saved_metadata};
 use rune_session::tree::{Node, Tree};
@@ -190,6 +190,11 @@ pub struct Recorder {
     no_room: std::cell::Cell<bool>,
     /// Initial estimate and its source, populated only when resuming.
     resumed_context: (u64, Option<&'static str>),
+    /// What the log says the session runs with.
+    choice: Option<Choice>,
+    /// What it was opened with, which is written only once a message is sent: looking
+    /// at a session leaves its log as it was.
+    opened_with: Option<Choice>,
 }
 
 impl Recorder {
@@ -251,6 +256,8 @@ impl Recorder {
             metadata_warning: std::cell::RefCell::new(None),
             no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
+            choice: None,
+            opened_with: None,
         })
     }
 
@@ -262,6 +269,23 @@ impl Recorder {
         // many streamed deltas were synced. A later successful refresh repairs
         // the summary and clears the pending warning.
         *self.metadata_warning.borrow_mut() = report.metadata_warning;
+        Ok(())
+    }
+
+    /// Tells what the session is opened with.
+    pub fn opens_with(&mut self, choice: Choice) {
+        self.opened_with = Some(choice);
+    }
+
+    /// Notes what the session runs with, for when it is opened again. Without a
+    /// message being sent it is noted when it was changed since, and there is a
+    /// conversation to go on with.
+    pub fn chose(&mut self, choice: Choice, sending: bool) -> Result<()> {
+        let changed = self.turn > 0 && self.opened_with.as_ref() != Some(&choice);
+        if (sending || changed) && self.choice.as_ref() != Some(&choice) {
+            self.append(SessionEvent::ModelSet(choice.clone()))?;
+            self.choice = Some(choice);
+        }
         Ok(())
     }
 
@@ -328,8 +352,10 @@ impl Recorder {
         let mut objective = None;
         let mut objective_budget = None;
         let mut objective_tokens = 0_u64;
+        let mut choice = None;
         for frame in &state.events {
             match &frame.event {
+                SessionEvent::ModelSet(chosen) => choice = Some(chosen.clone()),
                 SessionEvent::ObjectiveSet { objective: text } => {
                     objective = Some(text.clone());
                     objective_budget = None;
@@ -361,6 +387,8 @@ impl Recorder {
             metadata_warning: std::cell::RefCell::new(None),
             no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
+            choice,
+            opened_with: None,
         }
     }
 
@@ -1120,7 +1148,7 @@ pub fn tree_of(state: &SessionState) -> Tree {
             | SessionEvent::ObjectiveTokensRecorded { .. }
             | SessionEvent::ConstraintPinned { .. }
             | SessionEvent::Typed { .. }
-            | SessionEvent::ModelSet { .. }
+            | SessionEvent::ModelSet(_)
             | SessionEvent::WorkspaceSet { .. }
             | SessionEvent::WorkspaceCheckpoint { .. }
             | SessionEvent::Restored { .. }
@@ -3138,11 +3166,13 @@ mod tests {
         for model in ["first-model", "second-model"] {
             recorder
                 .store
-                .append(SessionEvent::ModelSet {
+                .append(SessionEvent::ModelSet(Choice {
                     model: model.to_owned(),
                     effort: rune_core::config::Effort::Max,
                     provider: None,
-                })
+                    mode: None,
+                    planning: false,
+                }))
                 .expect("model");
         }
         recorder

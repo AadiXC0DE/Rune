@@ -594,6 +594,12 @@ impl Extras for EditorSession {
             }
             *lock(&self.checkpoints) = checkpoints.map(Arc::new);
         }
+        if resumed && let Ok(id) = session.parse() {
+            let mut settings = self.settings.clone();
+            let line = crate::goes_on::settle(&mut settings, &self.paths, &id).line;
+            let unlisted = crate::goes_on::unlisted(&settings, &self.paths, &settings.model);
+            lock(&self.notices).extend(line.into_iter().chain(unlisted));
+        }
         self.detached(session, 0).observe(
             HookEvent::SessionStart,
             &hooks::payload("resumed", resumed),

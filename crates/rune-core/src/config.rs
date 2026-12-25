@@ -102,6 +102,18 @@ impl PermissionMode {
         }
     }
 
+    /// The mode a session goes on in that was left in the mode `saved`, where this is
+    /// the one new sessions start in, and whether it had full access and lost it:
+    /// that is never taken over from a file.
+    #[must_use]
+    pub fn go_on(self, saved: Option<&str>) -> (Self, bool) {
+        match saved.and_then(Self::from_name) {
+            None => (self, false),
+            Some(Self::FullAccess) => (self, self != Self::FullAccess),
+            Some(saved) => (saved, false),
+        }
+    }
+
     /// Parses a mode written by a user.
     ///
     /// Accepts the canonical spelling, the hyphenated form, and the legacy

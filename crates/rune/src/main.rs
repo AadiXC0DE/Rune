@@ -38,6 +38,7 @@ mod diagnostics;
 mod draft;
 mod editor;
 mod file_index;
+mod goes_on;
 mod headless_command;
 mod help;
 mod helper_usage;
@@ -336,7 +337,7 @@ fn apply_flags(
 }
 
 /// Puts the settings on the connection a saved session or the project calls for,
-/// when that is another one.
+/// when that is another one, and on what else the session was left on.
 fn on_its_account(
     launch: &Launch,
     paths: &Paths,
@@ -344,14 +345,20 @@ fn on_its_account(
     settings: &mut Settings,
     session: Option<&rune_core::id::SessionId>,
     ask: bool,
-) -> Result<()> {
+) -> Result<goes_on::GoesOn> {
     if let Some(chosen) = accounts::settle(settings, paths, workspace, session, ask)? {
         let notices = std::mem::take(&mut settings.notices);
         *settings = settings_for(launch, paths, workspace, &chosen)?;
         settings.notices = notices;
         settings.sources.record("provider", Layer::Project);
+        // It is the session's, and no variable of this run named it.
+        if launch.model.is_none() {
+            settings.sources.record("model", Layer::Project);
+        }
     }
-    Ok(())
+    Ok(session.map_or_else(goes_on::GoesOn::default, |id| {
+        goes_on::settle(settings, paths, id)
+    }))
 }
 
 /// The saved session a run without a terminal goes on with. A name that leads
@@ -425,6 +432,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
 
     apply_flags(launch, &paths, &workspace, &mut settings)?;
 
+    let mut going_on = goes_on::GoesOn::default();
     // A session in a terminal asks first, and one in an editor has the settings
     // of its own folder; both come to it later. Connecting is not using.
     let in_session = match launch.command {
@@ -439,7 +447,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         )
     {
         let session = session_named(launch, &paths, &workspace);
-        on_its_account(
+        going_on = on_its_account(
             launch,
             &paths,
             &workspace,
@@ -447,6 +455,13 @@ fn run(launch: &Launch) -> Result<ExitCode> {
             session.as_ref(),
             false,
         )?;
+        let unlisted = session
+            .and_then(|id| goes_on::left_on(&paths, &id))
+            .filter(|left| left.model == settings.model)
+            .and_then(|left| goes_on::unlisted(&settings, &paths, &left.model));
+        for line in going_on.line.iter().chain(&unlisted) {
+            let _ = writeln!(std::io::stderr(), "rune: {line}");
+        }
     }
 
     // Output flags are accepted on either side of the command name, because
@@ -616,7 +631,9 @@ fn run(launch: &Launch) -> Result<ExitCode> {
         Command::Projects => run_projects(&paths, launch, &workspace, &output_flags),
         Command::Skills => run_skills(&paths, launch, &workspace, &output_flags),
         Command::Workspace => run_workspace(&settings, &paths, launch, &output_flags),
-        Command::Ask | Command::Run => run_ask(&settings, &paths, launch, &output_flags),
+        Command::Ask | Command::Run => {
+            run_ask(&settings, &paths, launch, going_on.planning, &output_flags)
+        }
         Command::Acp => run_acp(&settings, &paths, &workspace, launch),
         Command::Interactive
             if has_prompt(launch) && !interactive_stdin() && !launch.accessible =>
@@ -630,7 +647,7 @@ fn run(launch: &Launch) -> Result<ExitCode> {
                 )
                 .with_hint("name it with `--resume <id>`, or use `-c` for the latest one"));
             }
-            run_ask(&settings, &paths, launch, &output_flags)
+            run_ask(&settings, &paths, launch, going_on.planning, &output_flags)
         }
         Command::Interactive | Command::Resume => {
             run_interactive(&settings, &paths, &workspace, launch)
@@ -765,6 +782,7 @@ fn run_ask(
     settings: &Settings,
     paths: &Paths,
     launch: &Launch,
+    planning: bool,
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     let jsonl = launch.has_flag("--jsonl");
@@ -931,6 +949,7 @@ fn run_ask(
         judge,
         context_report,
         checkpoints,
+        planning,
         images: launch
             .flags
             .iter()
@@ -1262,7 +1281,7 @@ fn run_interactive(
         None => None,
     };
     let answerable = interactive_stdin() && (drawn || launch.accessible);
-    on_its_account(
+    let going_on = on_its_account(
         launch,
         paths,
         workspace,
@@ -1280,7 +1299,8 @@ fn run_interactive(
         Err(err) => return Err(err),
     };
     config.accessible = launch.accessible;
-    config.note = note;
+    config.note = note.or(going_on.line);
+    config.planning = going_on.planning;
     program_resume::prepare(&launch.globals);
     config.reload = Some({
         let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());

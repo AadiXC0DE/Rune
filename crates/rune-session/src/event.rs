@@ -223,16 +223,8 @@ pub enum SessionEvent {
         /// Exact text, independent of conversation compaction.
         text: String,
     },
-    /// The model settings for subsequent turns were saved.
-    ModelSet {
-        /// Selected model identifier.
-        model: String,
-        /// Selected reasoning effort.
-        effort: Effort,
-        /// The provider that serves the model, when the host has several.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider: Option<String>,
-    },
+    /// The model settings and the mode for subsequent turns were saved.
+    ModelSet(Choice),
     /// The session was created as a child of another.
     ///
     /// Recorded so the session can be kept out of ordinary discovery: a child is
@@ -299,6 +291,25 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left: Option<String>,
     },
+}
+
+/// What a session runs with, as it was chosen last. It goes on with that.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Choice {
+    /// Selected model identifier.
+    pub model: String,
+    /// Selected reasoning effort; `auto` where none was selected.
+    pub effort: Effort,
+    /// The provider that serves the model, when the host has several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The permission mode. Absent in a log of an earlier version, and as text, so
+    /// that one of a later version does not make the log unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Whether the session is in plan mode, which only reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
 }
 
 /// A file that changed outside a session while a turn of it ran.
@@ -378,7 +389,7 @@ impl SessionEvent {
             Self::ObjectiveBudgetSet { .. } => "objective_budget_set",
             Self::ObjectiveTokensRecorded { .. } => "objective_tokens_recorded",
             Self::ConstraintPinned { .. } => "constraint_pinned",
-            Self::ModelSet { .. } => "model_set",
+            Self::ModelSet(_) => "model_set",
             Self::WorkspaceSet { .. } => "workspace_set",
             Self::WorkspaceCheckpoint { .. } => "workspace_checkpoint",
             Self::Restored { .. } => "restored",
@@ -1174,11 +1185,13 @@ mod tests {
             SessionEvent::TitleSet {
                 title: "tidy the parser".to_owned(),
             },
-            SessionEvent::ModelSet {
+            SessionEvent::ModelSet(Choice {
                 model: "fixture/model".to_owned(),
                 effort: Effort::Max,
                 provider: Some("fixture".to_owned()),
-            },
+                mode: None,
+                planning: false,
+            }),
         ];
 
         for (index, event) in events.iter().enumerate() {

@@ -548,11 +548,13 @@ mod tests {
                 text: prompt.to_owned(),
             });
         }
-        events.push(SessionEvent::ModelSet {
+        events.push(SessionEvent::ModelSet(rune_session::event::Choice {
             model: "fixture-model".to_owned(),
             effort: rune_core::config::Effort::Max,
             provider: None,
-        });
+            mode: None,
+            planning: false,
+        }));
         let (_dir, paths, _) = stored(events);
         let mut listed = session_log::list_all(&paths);
         assert_eq!(listed.len(), 1);

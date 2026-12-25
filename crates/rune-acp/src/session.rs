@@ -27,7 +27,7 @@ use rune_net::message::{ContentPart, Role};
 use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
-use rune_session::event::{SessionEvent, for_each_session};
+use rune_session::event::{Choice, SessionEvent, for_each_session};
 use rune_session::store::{SessionStore, load_read_only, read_metadata};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
@@ -80,11 +80,13 @@ impl SessionConfig {
 
     /// Records model settings together so changing one preserves the other.
     fn model_event(&self) -> SessionEvent {
-        SessionEvent::ModelSet {
+        SessionEvent::ModelSet(Choice {
             model: self.model.clone(),
             effort: self.effort,
             provider: self.provider.clone(),
-        }
+            mode: Some(self.mode.as_str().to_owned()),
+            planning: self.planning,
+        })
     }
 }
 
@@ -542,7 +544,7 @@ impl Sessions {
         let Some(state) = state else {
             return (None, None);
         };
-        let provider = last_model(&state.events).and_then(|(_, _, provider)| provider.clone());
+        let provider = last_choice(&state.events).and_then(|choice| choice.provider.clone());
         let workspace = state
             .workspace
             .map(|stored| spelled_as(named.unwrap_or(Utf8Path::new("")), &stored));
@@ -581,12 +583,14 @@ impl Sessions {
         let store = SessionStore::open(&self.paths.session_dir(&key))?;
         let state = store.read()?;
         let mut config = defaults.config.clone();
-        if let Some((model, effort, provider)) = last_model(&state.events) {
-            config.effort = *effort;
+        if let Some(choice) = last_choice(&state.events) {
+            config.effort = choice.effort;
             // Another provider does not serve it.
-            if provider.is_none() || *provider == config.provider {
-                config.model.clone_from(model);
+            if choice.provider.is_none() || choice.provider == config.provider {
+                config.model.clone_from(&choice.model);
             }
+            (config.mode, _) = config.mode.go_on(choice.mode.as_deref());
+            config.planning = choice.planning;
         }
         let mut history = history_from_events(&state.events);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
@@ -820,8 +824,11 @@ impl Sessions {
             .entries
             .get_mut(id)
             .ok_or_else(|| unknown_session(id))?;
+        let mut config = session.config.clone();
         if mode == PLAN_MODE {
-            session.config.planning = true;
+            config.planning = true;
+            session.store.append(session.model_event(&config))?;
+            session.config = config;
             return Ok(());
         }
         let mode = PermissionMode::from_name(mode).ok_or_else(|| {
@@ -833,8 +840,10 @@ impl Sessions {
         {
             *grants = RuleSet::new();
         }
-        session.config.mode = mode;
-        session.config.planning = false;
+        config.mode = mode;
+        config.planning = false;
+        session.store.append(session.model_event(&config))?;
+        session.config = config;
         Ok(())
     }
 
@@ -939,16 +948,10 @@ fn effective_roots(defaults: &Defaults, additional_roots: Vec<Utf8PathBuf>) -> V
     roots
 }
 
-/// Returns the model, effort and provider a log set last.
-fn last_model(
-    frames: &[rune_session::event::EventFrame],
-) -> Option<(&String, &Effort, &Option<String>)> {
+/// Returns what a log says the session was left on.
+fn last_choice(frames: &[rune_session::event::EventFrame]) -> Option<&Choice> {
     frames.iter().rev().find_map(|frame| match &frame.event {
-        SessionEvent::ModelSet {
-            model,
-            effort,
-            provider,
-        } => Some((model, effort, provider)),
+        SessionEvent::ModelSet(choice) => Some(choice),
         _ => None,
     })
 }
@@ -1944,7 +1947,22 @@ mod tests {
             let snapshot = reconnected.snapshot(&id).expect("snapshot");
             assert_eq!(snapshot.config.model, model);
             assert_eq!(snapshot.config.effort, effort);
-            assert_eq!(snapshot.config.mode, PermissionMode::Ask);
+            assert_eq!(snapshot.config.mode, PermissionMode::Auto);
+        }
+        // A stricter one holds against a looser default, and full access is not
+        // taken over.
+        for (mode, default, expected) in [
+            ("ask", PermissionMode::FullAccess, PermissionMode::Ask),
+            ("full-access", PermissionMode::Auto, PermissionMode::Auto),
+            ("plan", PermissionMode::Auto, PermissionMode::Auto),
+        ] {
+            let id = reconnected.create(Vec::new()).expect("create");
+            reconnected.set_mode(&id, mode).expect("mode");
+            reconnected.close(&id).expect("close");
+            reconnected.defaults.config.mode = default;
+            reconnected.load(&id).expect("load");
+            let config = reconnected.snapshot(&id).expect("snapshot").config;
+            assert_eq!((config.mode, config.planning), (expected, mode == "plan"));
         }
     }
 
@@ -2105,11 +2123,13 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: "{}".to_owned(),
             },
-            SessionEvent::ModelSet {
+            SessionEvent::ModelSet(Choice {
                 model: "other/model".to_owned(),
                 effort: Effort::High,
                 provider: None,
-            },
+                mode: None,
+                planning: false,
+            }),
             SessionEvent::ToolCall {
                 call_id: "c2".to_owned(),
                 name: "read_file".to_owned(),

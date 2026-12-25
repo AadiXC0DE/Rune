@@ -99,6 +99,7 @@ impl Conversation<'_> {
     /// `/new`: starts another conversation in a session of its own.
     pub(super) fn start_new(&mut self, note: &mut dyn FnMut(String)) -> Result<()> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
+        host.note_choice(false)?;
         // Starting a fresh conversation means replacing the recorder and
         // the history together.
         let id = SessionId::generate();
@@ -256,12 +257,23 @@ impl Conversation<'_> {
             Some(id) => match open_saved(&config.paths, &id) {
                 Err(err) => note(err),
                 Ok((key, loaded, resumed, state)) => {
+                    host.note_choice(false)?;
                     // Before it is saved as one of the connection in use.
                     back = crate::accounts::back_to(
                         &host.permission_settings,
                         &config.paths,
                         &state.id,
                     );
+                    let taken_up = crate::goes_on::left_on(&config.paths, &state.id).map(|left| {
+                        let line = host.take_up(&left, &config.settings);
+                        if back.is_none() {
+                            self.switch(&left.model);
+                        }
+                        // Nothing of this conversation has to fit another model.
+                        lock_value(&host.earlier).take();
+                        lock_value(&host.left_to_plan).take();
+                        line
+                    });
                     let (past, results) = adopt_session(
                         host,
                         recorder,
@@ -293,6 +305,9 @@ impl Conversation<'_> {
                         "resumed session {key} ({}); /resume {previous} returns",
                         state.title.as_deref().unwrap_or("untitled")
                     ));
+                    if let Some(line) = taken_up {
+                        note(line);
+                    }
                 }
             },
         }
@@ -474,6 +489,7 @@ pub(super) fn adopt_session(
     host.follow_session(paths, key, same_files);
     host.leave_conversation(same_files);
     host.reopen_prefix(paths, key);
+    host.opens_with_choice();
     if let Ok(mut grants) = host.approvals.grants.lock() {
         grants.clear();
     }

@@ -591,6 +591,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- A saved session goes on with the model, provider, effort and permission mode it was left
+  on, in the terminal, in `rune ask --continue` and in editors, and one line says so. It
+  took them from the settings: a session left in `ask` or in plan mode could change files,
+  and one on a cheaper model went on at the price of another. Full access has to be given
+  again, and a flag comes before all of it.
 - A whole-file write no longer replaces what you saved while the model worked. It is refused
   once, with the lines the model has not seen, and so is one over a file of which it read
   only a part. When a file tool does replace your version, Rune keeps it first and prints

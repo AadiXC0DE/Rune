@@ -8,8 +8,9 @@
 
 use std::sync::atomic::Ordering;
 
-use rune_core::config::provider_key;
+use rune_core::config::{Effort, Settings, provider_key};
 use rune_core::error::Result;
+use rune_session::event::Choice;
 
 use super::line::Conversation;
 use super::model_picker::{listed, way_to};
@@ -31,7 +32,7 @@ pub(super) struct Left {
 }
 
 /// Where a change of model leads.
-enum Change {
+pub(super) enum Change {
     /// The model was changed, or is the one in use.
     Here,
     /// Another provider, once the session has moved there.
@@ -52,6 +53,68 @@ impl SessionHost {
             &provider_key(&self.permission_settings.provider),
             &self.model_name(),
         )
+    }
+
+    /// What the session runs with: of a model that plan mode borrowed, the one it goes
+    /// back to.
+    fn choice(&self) -> Choice {
+        let here = self.model_place();
+        let left = lock_value(&self.left_to_plan);
+        let own = left
+            .as_ref()
+            .filter(|left| left.planned_on.as_ref() == Some(&here))
+            .map(|left| &left.back);
+        Choice {
+            model: own
+                .and_then(|back| back.model.clone())
+                .unwrap_or_else(|| self.model_name()),
+            effort: if self.effort_set.load(Ordering::Relaxed) {
+                *lock_value(&self.effort)
+            } else {
+                Effort::Auto
+            },
+            provider: Some(own.map_or_else(
+                || provider_key(&self.permission_settings.provider),
+                |back| back.provider.clone(),
+            )),
+            mode: Some(self.mode().as_str().to_owned()),
+            planning: self.planning.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Tells the log what the session is opened with.
+    pub(super) fn opens_with_choice(&self) {
+        if let Some(recorder) = &self.recorder {
+            lock_value(recorder).opens_with(self.choice());
+        }
+    }
+
+    /// Notes in the log what the session runs with, before a message is sent or when
+    /// the session is left.
+    pub(super) fn note_choice(&self, sending: bool) -> Result<()> {
+        let Some(recorder) = &self.recorder else {
+            return Ok(());
+        };
+        if self.model_name().is_empty() {
+            return Ok(());
+        }
+        lock_value(recorder).chose(self.choice(), sending)
+    }
+
+    /// Goes on with what the session gone over to was left on, but for its provider,
+    /// and returns what to say of it.
+    pub(super) fn take_up(&self, left: &Choice, settings: &Settings) -> String {
+        let (mode, planning, said) = crate::goes_on::mode(settings, self.mode(), left);
+        if mode != self.mode() {
+            super::permissions::set_permissions(self, Some(mode.as_str()));
+        }
+        self.planning.store(planning, Ordering::Relaxed);
+        if left.effort != Effort::Auto {
+            *lock_value(&self.effort) = left.effort;
+            self.effort_set.store(true, Ordering::Relaxed);
+        }
+        let on = crate::goes_on::with(&left.model, left.effort, mode, planning);
+        format!("it goes on with {on}{said}")
     }
 
     /// Notes that the user chose the model in use, whichever it is: plan mode
@@ -264,7 +327,7 @@ impl Conversation<'_> {
     }
 
     /// Changes to another model of the provider in use.
-    fn switch(&self, model: &str) -> Change {
+    pub(super) fn switch(&self, model: &str) -> Change {
         let (host, config) = (self.host, self.config);
         if model != host.model_name() {
             let limits = crate::model_limits::resolve(&config.settings, &config.paths, model, None);

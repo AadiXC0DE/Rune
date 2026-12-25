@@ -149,6 +149,8 @@ pub struct SessionConfig {
     pub resume: Option<SessionId>,
     /// A line to say at the start, about what the launch asked for.
     pub note: Option<String>,
+    /// Whether the session opens in plan mode, as it was left.
+    pub planning: bool,
     /// The prompt given on the command line, sent before anything is typed.
     pub first_prompt: Option<String>,
     /// Primary workspace.
@@ -813,6 +815,7 @@ fn converse(live: Live) -> Result<Ended> {
 
     host.stop_warming();
     host.absorb_helper_usage();
+    host.note_choice(false)?;
 
     if let Some(to) = moving {
         // The session goes on, so its end hooks do not run.
@@ -935,6 +938,7 @@ fn assemble(
         parts: parts::ready(&place, settings, endpoint, start)?,
         accessible: false,
         note: None,
+        planning: false,
         first_prompt: None,
         paths: paths.clone(),
         resume: None,

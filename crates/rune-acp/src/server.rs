@@ -1274,8 +1274,8 @@ impl<W: Write + Send + 'static> Server<W> {
     }
 
     /// Puts a session that plans back on the model it left, before it is opened anew
-    /// or copied: what comes of that does not plan. The next prompt of a session
-    /// that still does goes to the model of plan mode again.
+    /// or copied. What comes of that plans as well, and its next prompt goes to the
+    /// model of plan mode again.
     fn come_back(&self, id: &str) {
         let setup = self.setup(id);
         let left = {

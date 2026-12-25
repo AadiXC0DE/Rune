@@ -88,6 +88,7 @@ impl Conversation<'_> {
                 }
             }
         };
+        host.note_choice(true)?;
         // Held until the end, so every way the turn ends puts the
         // session model back.
         let pending = lock_value(&host.pending_model).take();

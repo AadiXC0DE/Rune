@@ -1302,6 +1302,17 @@ the sessions to choose from. A session you said nothing in is in none of these, 
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`.
 
+A saved session goes on as it was left: with its provider, model, effort and permission
+mode, plan mode included. A flag of this run comes first, and a variable such as
+`RUNE_MODEL`; the settings come after the session's own values. One line says what it goes
+on with where that is not what the settings say. Full access is not taken over and has to
+be given again. A session left in `ask` or in plan mode stays there whatever the settings
+or `RUNE_PERMISSION_MODE` say, and only `--permission-mode`, `/permissions` or `/plan off`
+change that. A model that is no longer in its provider's list is named. All of this holds
+for `rune ask --resume` and `--continue`, for `/resume` and in editors too, where the flags
+of `rune acp` count as settings. `rune ask` only reads in a session left in plan mode. A
+session of an earlier version goes on with the settings.
+
 ### Reviews
 
 `rune review` looks at the changes that are not committed yet, untracked files
