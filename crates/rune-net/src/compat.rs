@@ -627,6 +627,8 @@ enum Key {
     Host(&'static str),
     /// The model family.
     Family(Family),
+    /// The preset at the endpoint host it was made for.
+    PresetAtHost(&'static str, &'static str),
     /// The endpoint host and a model id prefix.
     HostAndModelPrefix(&'static str, &'static str),
     /// The endpoint host and any of these model ids.
@@ -653,6 +655,7 @@ impl Key {
             Self::Preset(name) => target.preset == *name,
             Self::Host(host) => target.host == *host,
             Self::Family(family) => target.family == *family,
+            Self::PresetAtHost(name, host) => target.preset == *name && target.host == *host,
             Self::HostAndModelPrefix(host, prefix) => {
                 target.host == *host && target.model.starts_with(prefix)
             }
@@ -667,6 +670,7 @@ impl Key {
             Self::Preset(name) => format!("preset {name}"),
             Self::Host(host) => format!("host {host}"),
             Self::Family(family) => format!("model family {}", family.as_str()),
+            Self::PresetAtHost(name, host) => format!("preset {name} at {host}"),
             Self::HostAndModelPrefix(host, prefix) => format!("host {host} with model {prefix}"),
             Self::HostAndModels(host, _) => format!("host {host} with this model"),
         }
@@ -685,7 +689,7 @@ fn openai(compat: &mut EndpointCompat) {
     compat.output_schema = true;
 }
 
-fn anthropic(compat: &mut EndpointCompat) {
+fn effort_inside(compat: &mut EndpointCompat) {
     compat.effort_in_messages = true;
 }
 
@@ -855,7 +859,9 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Family(Family::MiniMax), replay_as_observed),
     on(Key::Host(OPENAI_HOST), openai),
     on(Key::Preset(crate::chatgpt::NAME), openai),
-    on(Key::Host("api.anthropic.com"), anthropic),
+    // In the Responses dialect alone, which the preset speaks.
+    on(Key::PresetAtHost("openai", OPENAI_HOST), effort_inside),
+    on(Key::Host("api.anthropic.com"), effort_inside),
     on(Key::Preset("deepseek"), deepseek),
     on(Key::Host("api.deepseek.com"), deepseek),
     on(Key::Preset("openrouter"), openrouter),
@@ -1077,6 +1083,7 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
             {
                 traits.edit_tool = EditTool::Patch;
             }
+            traits.implied_effort = gpt_implied_effort(&id);
         }
         Family::Gemini => {
             traits.sampling = Sampling {
@@ -1683,6 +1690,24 @@ const fn implied_effort(tier: Tier, version: (u32, u32)) -> Effort {
     }
 }
 
+/// [`ModelTraits::implied_effort`] of a GPT model. From GPT-6 on they take a new
+/// effort inside the conversation, and of these the vendor names the level a
+/// request without one gets.
+fn gpt_implied_effort(id: &str) -> Effort {
+    let has = |names: &[&str]| names.iter().any(|name| id.contains(name));
+    let named = match version_after(id, "gpt-") {
+        Some((6, 0)) => has(&["sol", "luna"]),
+        Some((6, 1)) => has(&["sol", "terra"]),
+        Some((6, 3)) => has(&["astra"]),
+        _ => false,
+    };
+    if named && !has(&["-pro", "healthcare"]) {
+        Effort::Medium
+    } else {
+        Effort::Auto
+    }
+}
+
 /// Returns the host of a base URL, lower-cased.
 ///
 /// OpenAI serves a project whose data stays in a region at the same API with the
@@ -2019,6 +2044,17 @@ mod tests {
         ("anthropic@work", CLAUDE, "claude-opus-5-6", "effort_in_messages", "true"),
         ("anthropic", GENERIC, "claude-opus-5-6", "effort_in_messages", "false"),
         ("openrouter", ROUTER, "anthropic/claude-opus-5.6", "effort_in_messages", "false"),
+        ("openai", OPENAI, "gpt-6.1-sol", "effort_in_messages", "true"),
+        ("openai@work", OPENAI, "gpt-6.1-sol", "effort_in_messages", "true"),
+        ("openai", GENERIC, "gpt-6.1-sol", "effort_in_messages", "false"),
+        ("chat_completions", OPENAI, "gpt-6.1-sol", "effort_in_messages", "false"),
+        ("chatgpt", None, "gpt-6.1-sol", "effort_in_messages", "false"),
+        ("openai", OPENAI, "gpt-6.1-sol", "implied_effort", "medium"),
+        ("openai", OPENAI, "gpt-6-luna", "implied_effort", "medium"),
+        ("openai", OPENAI, "gpt-6.3-astra", "implied_effort", "medium"),
+        // Its page does not say what a request without a level gets.
+        ("openai", OPENAI, "gpt-6.2-sol", "implied_effort", "auto"),
+        ("openai", OPENAI, "gpt-5.6-sol", "implied_effort", "auto"),
         // Named by the vendor, with the level each has when none is sent.
         ("anthropic", CLAUDE, "claude-fable-5-2", "implied_effort", "high"),
         ("anthropic", CLAUDE, "claude-mythos-5-1", "implied_effort", "high"),

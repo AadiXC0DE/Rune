@@ -199,9 +199,39 @@ impl RequestPlan {
         if may { THINKING_ROOM } else { 0 }
     }
 
+    /// Has the last message ask for `least`, where a message can.
+    fn think_less(&mut self, least: Effort) {
+        let level = |effort| self.traits.effort_inside(&self.compat, effort);
+        if level(self.effort).is_none() {
+            return;
+        }
+        // None at all holds for a whole request only.
+        let least = level(if least == Effort::None {
+            Effort::Low
+        } else {
+            least
+        });
+        let now = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| message.effort);
+        if level(now.unwrap_or(self.effort)) == least {
+            return;
+        }
+        // The first mark says what the conversation began with.
+        if let Some(first) = self.messages.first_mut().filter(|_| now.is_none()) {
+            first.effort = Some(self.effort);
+        }
+        if let Some(last) = self.messages.last_mut() {
+            last.effort = least;
+        }
+    }
+
     /// Turns the next request of a conversation, with a message of its own at the
     /// end, into one beside it: read from the cache and answered in text of at most
-    /// `answer` tokens, at the effort `least` where another one costs no cache.
+    /// `answer` tokens, at the effort `least` where another one costs no cache or
+    /// can begin with that message.
     ///
     /// `most` is the longest answer the model is known to give.
     pub fn set_beside(&mut self, dialect: &str, least: Effort, answer: u64, most: Option<u64>) {
@@ -212,6 +242,10 @@ impl RequestPlan {
         }
         if !anthropic && !self.traits.effort_heads_prompt(&self.compat) {
             self.effort = least;
+        }
+        // Where another effort can begin with the message, both are saved.
+        if dialect == crate::responses::NAME {
+            self.think_less(least);
         }
         self.max_output_tokens = Some(if anthropic {
             // A manual budget is held below the ceiling, and another budget than

@@ -104,7 +104,23 @@ impl Provider for Responses {
         } else {
             body.insert("instructions".to_owned(), serde_json::json!(instructions));
         }
+        // The effort beside the conversation is part of what is cached, so it stays
+        // the one the conversation began with, and each later one stands where it
+        // began.
+        let mut opening = None;
         for message in &plan.messages {
+            match message.effort.filter(|_| inside(plan)) {
+                Some(level) if opening.is_some() => {
+                    if let Some(effort) = level_wire(level, plan) {
+                        input.push(serde_json::json!({
+                            "type": "configuration_update",
+                            "reasoning": { "effort": effort },
+                        }));
+                    }
+                }
+                Some(level) => opening = Some(level),
+                None => {}
+            }
             encode_message(message, plan, &mut input)?;
         }
 
@@ -121,10 +137,7 @@ impl Provider for Responses {
         );
 
         let summary = plan.reasoning_summary;
-        let reasoning = match effort_wire(crate::compat::clamp_effort(
-            plan.effort,
-            crate::compat::responses_dialect_efforts(&plan.model),
-        )) {
+        let reasoning = match level_wire(opening.unwrap_or(plan.effort), plan) {
             Some(effort) if summary => {
                 Some(serde_json::json!({ "effort": effort, "summary": "auto" }))
             }
@@ -184,6 +197,21 @@ impl Provider for Responses {
 
         Ok(serde_json::Value::Object(body))
     }
+}
+
+/// Whether another effort can be said inside the conversation of this request.
+fn inside(plan: &RequestPlan) -> bool {
+    plan.traits
+        .effort_inside(&plan.compat, plan.effort)
+        .is_some()
+}
+
+/// The word for an effort, moved to one the model takes.
+fn level_wire(effort: rune_core::config::Effort, plan: &RequestPlan) -> Option<&'static str> {
+    effort_wire(crate::compat::clamp_effort(
+        effort,
+        crate::compat::responses_dialect_efforts(&plan.model),
+    ))
 }
 
 /// Encodes one message into one or more input items.
@@ -1327,6 +1355,54 @@ mod tests {
                 "{effort}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_effort_stands_before_the_message_it_begins_with() {
+        use rune_core::config::Effort;
+        let body = |model: &str, efforts: [Option<Effort>; 3], now: Effort| {
+            let mut plan = RequestPlan::new(model);
+            let url = Some("https://api.openai.com/v1");
+            (plan.compat, plan.traits) = crate::compat::resolve("openai", url, model);
+            plan.effort = now;
+            for (text, effort) in ["one", "two", "three"].into_iter().zip(efforts) {
+                let mut message = Message::user(text);
+                message.effort = effort;
+                plan.messages.push(message);
+            }
+            let body = Responses.build_request(&plan).expect("build");
+            let told: Vec<String> = body["input"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| match item["type"].as_str() {
+                    Some("configuration_update") => item["reasoning"]["effort"].to_string(),
+                    _ => item["content"][0]["text"].to_string(),
+                })
+                .collect();
+            let top = body["reasoning"]["effort"].as_str().unwrap_or("-");
+            format!("{top}: {}", told.join(" ")).replace('"', "")
+        };
+        let (low, high) = (Some(Effort::Low), Some(Effort::High));
+        // A conversation begun without one keeps to none beside it.
+        assert_eq!(
+            body("gpt-6.1-sol", [Some(Effort::Auto), high, low], Effort::Low),
+            "-: one high two low three"
+        );
+        assert_eq!(
+            body("gpt-6.1-sol", [high, None, None], Effort::High),
+            "high: one two three"
+        );
+        // A model that does not take one there is asked at the last one.
+        assert_eq!(
+            body("gpt-5.5", [high, None, low], Effort::Low),
+            "low: one two three"
+        );
+        // Without any it holds for the whole request.
+        assert_eq!(
+            body("gpt-6-luna", [high, None, low], Effort::None),
+            "none: one two three"
+        );
     }
 
     #[test]

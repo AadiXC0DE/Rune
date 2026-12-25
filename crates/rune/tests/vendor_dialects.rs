@@ -5,6 +5,7 @@
 mod support;
 use support::CommandExt as _;
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
@@ -591,4 +592,151 @@ fn a_limit_and_a_full_window_are_told_from_other_errors() {
     });
     let result = Home::new().ask(&server, "moonshot", "kimi-k3.1-pro", &[]);
     assert_eq!(result["counters"]["compactions"], 1, "{result}");
+}
+
+#[test]
+fn a_new_effort_on_gpt_6_leaves_the_cache_as_it_is() {
+    let server = talks();
+    let home = Home::new();
+    let shown = home.talk(
+        &mut home.rune(&server, "openai", "gpt-6.1-sol"),
+        "effort = \"high\"\nsession_titles = false\n[limits]\ncompaction_keep_tokens = 0\n\
+         [providers.openai.compat]\neffort_in_messages = true\n",
+        "one\n/effort max\ntwo\n/btw what?\n/compact\nthree",
+    );
+    assert!(!shown.contains("pays for the whole"), "{shown}");
+    let sent = posts(&server);
+    assert_eq!(sent.len(), 5, "{shown}");
+    // The effort beside the conversation, and those inside with the text behind them.
+    let told = |body: &Value| {
+        let mut told = body["reasoning"]["effort"].to_string();
+        let input = body["input"].as_array().expect("items");
+        for pair in input.windows(2) {
+            if pair[0]["type"] == "configuration_update" {
+                let text = pair[1]["content"][0]["text"].as_str().expect("a message");
+                let word = text.split(['>', ' ']).next().unwrap_or_default();
+                write!(told, " {}@{word}", pair[0]["reasoning"]["effort"]).expect("text");
+            }
+        }
+        told.replace('"', "")
+    };
+    let all: Vec<String> = sent.iter().map(told).collect();
+    assert_eq!(
+        all[..3],
+        ["high", "high max@two", "high max@two low@<side_question"]
+    );
+    // The summary thinks little as well, and what follows it begins afresh.
+    assert!(all[3].starts_with("high max@two low@"), "{}", all[3]);
+    assert_eq!(all[4], "max");
+    for (before, after) in [(0, 1), (1, 2), (1, 3)] {
+        let (before, after) = (&sent[before], &sent[after]);
+        let (old, new) = (conversation(before), conversation(after));
+        assert_eq!(old[..], new[..old.len()]);
+        assert_eq!(before["reasoning"], after["reasoning"]);
+        assert_eq!(before["tools"], after["tools"]);
+    }
+}
+
+/// What none of the rules above is about. One field more or less is refused by a
+/// strict server, or empties the cache of everybody who goes on after an upgrade.
+#[test]
+fn the_other_vendors_are_sent_what_they_always_were() {
+    let stream = json!({"include_usage": true});
+    let call = json!([{"id":"D681PevKs","type":"function",
+        "function":{"name":"read_file","arguments":"{\"path\":\"main.py\"}"}}]);
+    let common = |more: Value| {
+        let mut fields = json!({"stream": true, "stream_options": stream,
+            "tool_choice": "auto", "parallel_tool_calls": true});
+        for (name, value) in more.as_object().expect("fields") {
+            fields[name] = value.clone();
+        }
+        fields
+    };
+    let answer = |more: Value| {
+        let mut fields = json!({"role": "assistant", "content": null, "tool_calls": call});
+        for (name, value) in more.as_object().expect("fields") {
+            fields[name] = value.clone();
+        }
+        fields
+    };
+    let back = json!({"reasoning_content": "Look."});
+    for (provider, model, settings, assistant) in [
+        (
+            "deepseek",
+            "deepseek-flash",
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "high"}),
+            back.clone(),
+        ),
+        (
+            "zai",
+            "glm-5.3",
+            json!({"thinking": {"type": "enabled", "clear_thinking": false},
+                "reasoning_effort": "high", "temperature": 1.0}),
+            back.clone(),
+        ),
+        (
+            "minimax",
+            "MiniMax-M3.1-Flash",
+            json!({"reasoning_split": true, "reasoning_effort": "high",
+                "temperature": 1.0, "top_p": 0.95}),
+            back,
+        ),
+        (
+            "groq",
+            "openai/gpt-oss-120b",
+            json!({"reasoning_effort": "high"}),
+            json!({}),
+        ),
+        (
+            "chat_completions",
+            "my-model",
+            json!({"reasoning_effort": "high"}),
+            json!({}),
+        ),
+        (
+            "chat_completions",
+            "mistral-large-latest",
+            json!({}),
+            json!({}),
+        ),
+    ] {
+        let server = RouteServer::start(|asked| {
+            let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
+            if asked.method == "GET" {
+                return Reply::missing();
+            }
+            if called(asked) {
+                return chat(&[json!({"content":"One line."})], "stop", &usage);
+            }
+            chat(
+                &[json!({"reasoning_content":"Look."}), reads()],
+                "tool_calls",
+                &usage,
+            )
+        });
+        Home::new().ask(&server, provider, model, &["--effort", "high"]);
+        let sent = posts(&server);
+        assert_eq!(sent.len(), 2, "{provider}");
+        for body in &sent {
+            let mut fields = body.clone();
+            let held = fields.as_object_mut().expect("fields");
+            for name in ["model", "messages", "tools"] {
+                held.remove(name).expect(name);
+            }
+            assert_eq!(fields, common(settings.clone()), "{provider}");
+        }
+        let messages = sent[1]["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages[messages.len() - 2],
+            answer(assistant),
+            "{provider}"
+        );
+        for message in messages {
+            let content = &message["content"];
+            assert!(
+                content.is_string() || content.is_null(),
+                "{provider}: {content}"
+            );
+        }
+    }
 }

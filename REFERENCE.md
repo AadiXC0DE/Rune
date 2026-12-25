@@ -2200,9 +2200,11 @@ take becomes the nearest one above it that it does, or else the nearest below, a
 Rune says so once; `rune ask` says it on standard error. At Anthropic's own address, Opus 5,
 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, and Fable and Mythos 5.1 and 5.2 take the new
 level inside the conversation, from your next message on, and what is cached of the
-conversation stays in use. With another Claude model, or when thinking is turned off or on,
-the next request pays for the whole conversation again, and `/effort` says so. For a gateway
-that passes the `anthropic-beta` header on, `effort_in_messages = true` under
+conversation stays in use. So do GPT-6 Sol and Luna, GPT-6.1 Sol and Terra and GPT-6.3 Astra
+at OpenAI with an API key. With another Claude or GPT model, with Gemini and Kimi, behind
+OpenRouter, or when thinking is turned off or on, the next request pays for the whole
+conversation again, and `/effort` says so. For a gateway that passes the `anthropic-beta`
+header on, or takes OpenAI's `configuration_update`, `effort_in_messages = true` under
 `[providers.<name>.compat]` does the same, and `false` goes back to the old way. `/permissions` shows
 the permission mode, the session's remembered approvals and the configured rules
 with where each came from, and `/permissions ask|auto|full-access` switches it

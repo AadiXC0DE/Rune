@@ -556,14 +556,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
   the full price. They keep the effort there and are read from the cache. A conversation
   on an endpoint whose window is not known is summarized from the cache as well.
 - Going on with Gemini in the middle of a turn that another model began, as Rune offers
-  when a limit is reached, was refused by Google. It works.
+  when a limit is reached, sent something Google refuses. It sends what Google asks for.
 - What a GPT model thinks after it has spoken goes back in its place, and its words with
-  the note that they were a remark or the answer. Before, OpenAI dropped such reasoning,
-  and could take a remark for the answer.
-- Qwen models and local servers (Ollama, LM Studio, llama.cpp, vLLM, SGLang, Jan) get back
-  what the model thought, in the field it came in, as their documentation asks.
-  `reasoning_replay = "none"` under `[providers.<name>.compat]` turns it off for a server
-  that refuses it.
+  the note that they were a remark or the answer. OpenAI drops reasoning whose place has
+  changed from GPT-6.2 on, and can take a remark without the note for the answer.
+- Qwen models and local servers get back what the model thought, in the field it came in, as
+  Alibaba, Ollama and llama.cpp document it. `reasoning_replay = "none"` under
+  `[providers.<name>.compat]` turns it off for a server that refuses it.
 - In `auto` mode a model that cannot stop thinking, such as Kimi K3, GLM-5.3 or MiniMax
   M3.1, could use up the 200 tokens of a safety review before it decided, and the action
   was held. It has room to think now, and a review that ran out of it is asked once more
@@ -574,6 +573,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - Z.ai's weekly limit was asked again ten times and is now taken for the limit it is, a
   conversation Kimi finds too long is summarized instead of given up, and Z.ai is no
   longer sent a tool choice it does not take.
+- On GPT-6 Sol and Luna, GPT-6.1 Sol and Terra and GPT-6.3 Astra `/effort` begins with
+  your next message and no longer makes OpenAI read the whole conversation again. With
+  other models where it does, `/effort` says so, as it did for Claude.
 
 #### Costs and limits
 
