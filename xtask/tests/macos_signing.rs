@@ -289,6 +289,8 @@ fi
             .current_dir(&fixture.0)
             .env("PATH", path)
             .env_remove("CARGO_TARGET_DIR")
+            // Without dependencies there is no folder of theirs to leave out.
+            .env("CARGO_HOME", fixture.0.join("cargo-home"))
             .env("RUNE_TEST_SIGNING_LOG", &log)
             .env(
                 "RUNE_TEST_FAIL_EXTRACTED_CHECK",

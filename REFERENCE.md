@@ -3969,6 +3969,9 @@ subtraction. They run serially with no warmup, stdout and stderr discarded,
 and inherited stdin, environment and working directory. Caches are uncontrolled;
 these are host-specific process timings, not a cold-start guarantee.
 
+The static Linux targets are linked with the linker of the pinned toolchain, which
+keeps one copy of functions with the same code.
+
 To repeat the method without rebuilding, extract the archive and run from this
 repository, using the extracted executable's path (use `rune.exe` on Windows):
 
