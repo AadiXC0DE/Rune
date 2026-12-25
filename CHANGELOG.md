@@ -607,6 +607,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   The second `/undo` deleted files you had made between two turns, without asking, and
   `rune session restore` did so with exit code 0. A file only you touched stays, and one you
   changed after a turn had is named first and needs `confirm` or `--force`.
+- The first turn in a very large project can be undone although it was over before the
+  project was saved, as long as only file tools changed something.
 - Without a git repository `/undo` goes back to what you saved between two changes of the
   session, and with another `/undo` to before the session. It went past your version.
 - What you tell Rune while it works stays in the conversation, where the model got it. It

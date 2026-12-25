@@ -621,7 +621,7 @@ impl Host for SessionHost {
         {
             return subagent.call(self, self, &self.registry, arguments, &context);
         }
-        self.wait_for_checkpoint(name);
+        self.wait_for_checkpoint(name, arguments);
         if name == "shell" {
             self.note_command_without_repository();
             self.note_unsandboxed();
@@ -699,7 +699,7 @@ impl Host for SessionHost {
             self.note_command_without_repository();
         }
         if context.outside_sandbox || matches!(name, "web_fetch" | "update_plan" | "read_file") {
-            self.wait_for_checkpoint(name);
+            self.wait_for_checkpoint(name, arguments);
             return self.registry.call(name, arguments, context);
         }
         self.execute(name, arguments)
@@ -894,7 +894,9 @@ impl crate::subagent::Home for SessionHost {
 
     fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         use crate::auto_review::Keeper as _;
-        self.wait_for_checkpoint("subagent");
+        if let Some(checkpoints) = &self.undo.checkpoints {
+            self.before_changing(checkpoints, Some(files.to_vec()));
+        }
         if self.undo.checkpoints.is_some()
             && !existing.is_empty()
             && let Err(why) = self.keep(existing, &format!("the changes of {by}"))

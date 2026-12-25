@@ -2390,6 +2390,11 @@ copied into Rune's store, so a later `git gc` takes nothing from it. Files git d
 track are read and stored once, which takes longer the more there are. A home folder or
 a whole drive gets no checkpoints, since that would copy everything in it.
 
+A turn waits up to 15 seconds for its checkpoint before it changes anything, and then goes
+on. Until it is there, Rune keeps what the files hold that file tools change, so the turn
+can be undone all the same. After a command it cannot, since that can change any file, and
+Rune says so.
+
 A checkpoint holds files byte for byte, whatever `.gitattributes` says about line
 endings, encodings or filters. A checkpoint an earlier version took holds what git made
 of some of them. Going back to one gives a file the line endings or the encoding it has

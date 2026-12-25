@@ -1441,7 +1441,7 @@ impl crate::subagent::Home for AskHost<'_> {
         tools.call(name, arguments, confined.as_ref().unwrap_or(context))
     }
 
-    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+    fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         use crate::auto_review::Keeper as _;
         if !existing.is_empty()
             && let Err(why) = self.keep(existing, &format!("the changes of {by}"))
@@ -1450,7 +1450,7 @@ impl crate::subagent::Home for AskHost<'_> {
                 text: format!("undo does not cover what {by} changed: {why}"),
             });
         }
-        self.wait_for_checkpoint();
+        self.wait_for_checkpoint(Some(files.to_vec()));
         self.changed
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1465,14 +1465,14 @@ impl AskHost<'_> {
         }
     }
 
-    /// Waits once for the snapshot the turn started with, before a change.
-    fn wait_for_checkpoint(&self) {
-        if let Some(checkpoints) = self.checkpoints()
-            && !self
+    /// Waits once for the snapshot the turn started with, before a change of `files`,
+    /// or of any.
+    fn wait_for_checkpoint(&self, files: Option<Vec<String>>) {
+        if let Some(checkpoints) = self.checkpoints() {
+            let first = !self
                 .checkpoint_waited
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            checkpoints.wait_to_change(|line| {
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            checkpoints.before_change(first, self.context.workspace(), files, |line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
@@ -2464,7 +2464,9 @@ impl Host for AskHost<'_> {
             .get(name)
             .is_some_and(|tool| !tool.is_read_only())
         {
-            self.wait_for_checkpoint();
+            let hooks = &self.settings.hooks;
+            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
+            self.wait_for_checkpoint(files);
         }
         if name == "shell" {
             self.note_unsandboxed();

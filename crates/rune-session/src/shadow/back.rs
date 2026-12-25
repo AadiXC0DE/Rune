@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use rune_core::error::Result;
 
+use super::first::{IMPORT, push_blob};
 use super::touched::{Entry, TREES_AT_ONCE, Touched};
-use super::{FileChange, Shadow, stored};
+use super::{FileChange, LARGE_FILE_BYTES, Shadow, WRITE_DEADLINE, blob_id, stored};
 use crate::event::OutsideChange;
 
 /// One change of a session to take back, or to bring back.
@@ -35,6 +36,61 @@ pub struct Back {
 }
 
 impl Shadow {
+    /// `tree` with these files as they were before it was taken, `None` for one that
+    /// was not there. One that no snapshot would take in is left out.
+    pub fn with_originals(
+        &self,
+        tree: &str,
+        files: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<String> {
+        let paths: Vec<String> = files.keys().cloned().collect();
+        let names: Vec<&str> = paths.iter().map(String::as_str).collect();
+        if names.is_empty() {
+            return Ok(tree.to_owned());
+        }
+        let listed = self.list(tree, &names)?;
+        let held: HashMap<&str, &str> = stored(&listed)
+            .map(|(path, stored)| (path, stored.mode))
+            .collect();
+        let ignored = self.ignored_by(tree, &paths)?;
+        let mut blobs = Vec::new();
+        let mut entries = BTreeMap::new();
+        for (path, content) in files {
+            let mode = held.get(path.as_str()).copied();
+            let entry = match content {
+                None => None,
+                Some(content) => {
+                    let left_out = content.len() as u64 > LARGE_FILE_BYTES
+                        || ignored.contains(path)
+                        || self.leaves_out(path);
+                    if mode.is_none() && left_out {
+                        continue;
+                    }
+                    push_blob(&mut blobs, content);
+                    Some(Entry {
+                        mode: mode.unwrap_or("100644").to_owned(),
+                        object: blob_id(content),
+                    })
+                }
+            };
+            entries.insert(path.as_str(), entry);
+        }
+        if !blobs.is_empty() {
+            self.snapshot_git_with(
+                IMPORT,
+                None,
+                Some(&|process| Ok(process.write(&blobs, WRITE_DEADLINE)?)),
+                WRITE_DEADLINE,
+            )
+            .map_err(|failure| failure.error)?;
+        }
+        let entries = entries
+            .iter()
+            .map(|(path, entry)| (*path, entry.as_ref()))
+            .collect();
+        self.with_files(tree, &entries)
+    }
+
     /// The tree that `now` becomes when `steps` are taken one after another.
     ///
     /// Only files a step changed are touched. One that somebody else changed after

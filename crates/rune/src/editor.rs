@@ -361,12 +361,12 @@ impl crate::subagent::Home for ChildHome<'_> {
         tools.call(name, arguments, confined.as_ref().unwrap_or(context))
     }
 
-    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+    fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         let Some(checkpoints) = self.session.checkpoints() else {
             return;
         };
         self.session
-            .wait_for_checkpoint(&checkpoints, self.turn.host);
+            .wait_for_checkpoint(&checkpoints, self.turn.host, Some(files.to_vec()));
         let kept = Kept {
             checkpoints: Some(checkpoints),
             turn: self.turn,
@@ -382,11 +382,18 @@ impl crate::subagent::Home for ChildHome<'_> {
 }
 
 impl EditorSession {
-    /// Waits once in a turn for the snapshot it started with, before a change.
-    fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host) {
-        if self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn() {
-            checkpoints.wait_to_change(|text| host.emit(Event::Notice { text }));
-        }
+    /// Waits once in a turn for the snapshot it started with, before a change of
+    /// `files`, or of any.
+    fn wait_for_checkpoint(
+        &self,
+        checkpoints: &Checkpoints,
+        host: &dyn Host,
+        files: Option<Vec<String>>,
+    ) {
+        let first = self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn();
+        checkpoints.before_change(first, &self.workspace, files, |text| {
+            host.emit(Event::Notice { text });
+        });
     }
 
     /// Says once that commands run without a sandbox on Windows.
@@ -909,7 +916,9 @@ impl Extras for EditorSession {
                 .get(name)
                 .is_some_and(|tool| !tool.is_read_only())
         {
-            self.wait_for_checkpoint(&checkpoints, host);
+            let hooks = &self.settings.hooks;
+            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
+            self.wait_for_checkpoint(&checkpoints, host, files);
         }
         if name == "shell" {
             self.note_unsandboxed(host);

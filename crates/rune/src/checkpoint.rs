@@ -678,6 +678,41 @@ struct Job {
 /// from another branch or an unpacked archive, and belong to a large project.
 const MOST_OUTSIDE: usize = 1_000;
 
+/// The files a call can change, relative to the workspace. `None` for any: a command, a
+/// tool of a server, or a file tool with `hooks` after it.
+pub fn changes_of(
+    context: &rune_tools::contract::ExecutionContext,
+    hooks: &[rune_core::config::Hook],
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Option<Vec<String>> {
+    match name {
+        "write_file" | "edit_file" | "apply_patch" | "rename_file" if hooks.is_empty() => {}
+        "create_directory" => return Some(Vec::new()),
+        "shell" => {
+            let command = arguments.get("command")?.as_str()?;
+            return rune_policy::checks::reads_only(command).then(Vec::new);
+        }
+        _ => return None,
+    }
+    // As the file is spelled on disk, which is how a snapshot has it.
+    let spelled = |path: &Utf8Path| path.canonicalize_utf8().unwrap_or_else(|_| path.to_owned());
+    let workspace = spelled(context.workspace());
+    let files = rune_agent::verify::paths_in(name, arguments)
+        .iter()
+        // One that cannot be resolved is refused, and one outside is in no snapshot.
+        .filter_map(|raw| {
+            let path = rune_tools::resolve(context, raw).ok()?.path;
+            let path = spelled(&path);
+            let relative = path
+                .strip_prefix(&workspace)
+                .or_else(|_| path.strip_prefix(context.workspace()));
+            Some(relative.ok()?.as_str().replace('\\', "/"))
+        })
+        .collect();
+    Some(files)
+}
+
 /// The files the calls of a turn changed, relative to the workspace and in lower
 /// case. `None` when that is not known: after commands, with `hooks` that may change
 /// any file, and while something runs in the background.
@@ -711,8 +746,12 @@ struct State {
     requested: u64,
     /// Turn of the latest start snapshot taken.
     started: u64,
-    /// Turns whose start snapshot was not ready when a change began.
+    /// Turns that changed files nobody can name while their start snapshot was not
+    /// ready.
     late: BTreeSet<u64>,
+    /// What the files held that a file tool changed while the start snapshot of the
+    /// turn was not ready, `None` for one that was not there.
+    originals: BTreeMap<String, Option<Vec<u8>>>,
     latest: Option<CheckpointRecord>,
     /// Whether a snapshot was asked for, rather than only the preparation.
     asked: bool,
@@ -1001,6 +1040,7 @@ impl Checkpoints {
         // is waited for although an earlier session counted further.
         state.latest = None;
         state.late.clear();
+        state.originals.clear();
         state.requested = 0;
         if self.worker.is_some() {
             state.started = 0;
@@ -1189,7 +1229,11 @@ impl Checkpoints {
 
     /// Queues the start snapshot of `turn`.
     pub fn turn_started(&self, turn: u64) {
-        self.shared.lock().requested = turn;
+        {
+            let mut state = self.shared.lock();
+            state.requested = turn;
+            state.originals.clear();
+        }
         self.send(turn, Boundary::Start, None);
     }
 
@@ -1198,10 +1242,55 @@ impl Checkpoints {
         self.shared.lock().requested
     }
 
-    /// Waits for the start snapshot of the current turn before something can change
-    /// files, and has `say` tell the user why it takes long, or that it took too long.
-    pub fn wait_to_change(&self, say: impl Fn(String)) {
-        self.wait_saying(QUIET_WAIT, CHANGE_WAIT, say);
+    /// Called before something can change files. The `first` time in a turn it waits for
+    /// the turn's start snapshot, and has `say` tell the user why that takes long, or
+    /// that it took too long.
+    ///
+    /// `files` are those it can change, relative to the workspace, `None` for any. While
+    /// there is no snapshot, what they hold is kept, and becomes part of it.
+    pub fn before_change(
+        &self,
+        first: bool,
+        workspace: &Utf8Path,
+        files: Option<Vec<String>>,
+        say: impl Fn(String),
+    ) {
+        if first {
+            self.wait_saying(QUIET_WAIT, CHANGE_WAIT, &say);
+        }
+        self.keep_originals(workspace, files, say);
+    }
+
+    fn keep_originals(
+        &self,
+        workspace: &Utf8Path,
+        files: Option<Vec<String>>,
+        say: impl Fn(String),
+    ) {
+        /// Most bytes kept of the files of a turn.
+        const MOST: usize = 64 * 1024 * 1024;
+        let mut state = self.shared.lock();
+        if state.started >= state.requested {
+            return;
+        }
+        let held = |state: &State| -> usize {
+            let kept = state.originals.values().flatten();
+            kept.map(Vec::len).sum()
+        };
+        if let Some(files) = files.filter(|_| held(&state) < MOST) {
+            for file in files {
+                let read = |file: &String| std::fs::read(workspace.join(file)).ok();
+                state.originals.entry(file).or_insert_with_key(read);
+            }
+            return;
+        }
+        let turn = state.requested;
+        if state.late.insert(turn) {
+            drop(state);
+            say(format!(
+                "what turn {turn} changes cannot be undone: the project is not saved yet, and a command can change any file"
+            ));
+        }
     }
 
     fn wait_saying(&self, quiet: Duration, most: Duration, say: impl Fn(String)) {
@@ -1210,10 +1299,10 @@ impl Checkpoints {
         }
         say("saving the project for undo, which takes a moment the first time".to_owned());
         if !self.wait_for_start(most.saturating_sub(quiet)) {
-            say(format!(
-                "going on without it: what turn {} changes cannot be undone",
-                self.turn()
-            ));
+            say(
+                "going on meanwhile: until it is saved, undo covers what the file tools change"
+                    .to_owned(),
+            );
         }
     }
 
@@ -1231,16 +1320,7 @@ impl Checkpoints {
     /// Blocks until the start snapshot of the current turn is written, at most `wait`.
     /// Returns false on timeout.
     pub fn wait_for_start(&self, wait: Duration) -> bool {
-        if self.start_taken(wait) {
-            return true;
-        }
-        let mut state = self.shared.lock();
-        if state.started >= state.requested {
-            return true;
-        }
-        let turn = state.requested;
-        state.late.insert(turn);
-        false
+        self.start_taken(wait)
     }
 
     /// Makes sure a checkpoint of `turn` holds each of `files` exactly as it is
@@ -1374,12 +1454,14 @@ impl Drop for Checkpoints {
 /// Takes one snapshot and records it, unless it repeats the previous one.
 fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &Job) -> Result<()> {
     let staged = shadow.stage();
-    let (complete, previous) = {
+    let mut originals = BTreeMap::new();
+    let (mut complete, previous) = {
         let mut state = shared.lock();
         let complete = match job.boundary {
             Boundary::Start => {
                 state.started = state.started.max(job.turn);
                 let late = state.late.remove(&job.turn);
+                originals = std::mem::take(&mut state.originals);
                 shared.ready.notify_all();
                 !late
             }
@@ -1396,7 +1478,13 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
                 .map(|record| record.snapshot.tree.clone()),
         )
     };
-    let (tree, skipped) = staged?;
+    let (mut tree, skipped) = staged?;
+    if complete {
+        match shadow.with_originals(&tree, &originals) {
+            Ok(before) => tree = before,
+            Err(_) => complete = false,
+        }
+    }
     if complete && previous.as_deref() == Some(tree.as_str()) {
         return Ok(());
     }
@@ -2013,6 +2101,8 @@ mod tests {
         checkpoints.turn_started(1);
         let started = Instant::now();
         assert!(!checkpoints.wait_for_start(Duration::from_millis(50)));
+        // Something that can change any file does not wait any longer.
+        checkpoints.keep_originals(&fixture.workspace, None, |_| {});
         assert!(started.elapsed() < Duration::from_millis(450));
         drop(checkpoints);
         let events = recorded(&fixture, &id);
@@ -2028,6 +2118,51 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    /// In a very large project the first turn can be over before its snapshot is there.
+    #[test]
+    fn what_file_tools_change_before_the_first_snapshot_can_be_undone() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let file = |name: &str| fixture.workspace.join(name);
+        let write = |name: &str, text: &str| std::fs::write(file(name), text).expect("file");
+        write("gone.txt", "was here\n");
+        write(".gitignore", "ignored.txt\n");
+        write("ignored.txt", "nobody's\n");
+        let (checkpoints, _) = worker(&fixture, Duration::from_millis(500));
+        let keep = |names: &[&str]| {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            checkpoints.keep_originals(&fixture.workspace, Some(names), |line| panic!("{line}"));
+        };
+        checkpoints.turn_started(1);
+        keep(&["a.txt", "new.txt"]);
+        write("a.txt", "one\n");
+        write("new.txt", "new\n");
+        keep(&["a.txt", "gone.txt", "ignored.txt"]);
+        write("a.txt", "two\n");
+        std::fs::remove_file(file("gone.txt")).expect("remove");
+        write("ignored.txt", "changed\n");
+        checkpoints.turn_finished(1, None);
+
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        let expected = [
+            "restored the workspace to before turn 1",
+            "restored a.txt +1 -1",
+            "restored gone.txt +1 -0",
+            "deleted new.txt",
+        ];
+        assert_eq!(lines, expected);
+        let read = |name: &str| std::fs::read_to_string(file(name)).ok();
+        assert_eq!(read("a.txt").as_deref(), Some("a\n"));
+        assert_eq!(read("gone.txt").as_deref(), Some("was here\n"));
+        assert_eq!(read("new.txt"), None);
+        assert_eq!(read("ignored.txt").as_deref(), Some("changed\n"));
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Redo, false);
+        assert_eq!(lines[0], "restored the workspace to after turn 1");
+        assert_eq!(read("a.txt").as_deref(), Some("two\n"));
     }
 
     #[test]
@@ -2046,6 +2181,16 @@ mod tests {
         checkpoints.turn_started(1);
         wait(Duration::from_millis(100));
         assert_eq!(said.borrow().len(), 2, "{said:?}");
+        let any = |files| {
+            checkpoints.keep_originals(&fixture.workspace, files, |line| {
+                said.borrow_mut().push(line);
+            });
+        };
+        any(Some(vec!["a.txt".to_owned()]));
+        assert_eq!(said.borrow().len(), 2, "{said:?}");
+        any(None);
+        any(None);
+        assert_eq!(said.borrow().len(), 3, "{said:?}");
         // The snapshot is taken after this, and finds it as if it had always been so.
         std::fs::write(fixture.workspace.join("a.txt"), "changed\n").expect("edit");
         checkpoints.turn_finished(1, None);

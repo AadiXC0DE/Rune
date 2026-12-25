@@ -358,8 +358,9 @@ impl SessionHost {
         Ok(report)
     }
 
-    /// Waits, once per turn, for the start snapshot before a tool that can change files.
-    pub(super) fn wait_for_checkpoint(&self, name: &str) {
+    /// Waits, once per turn, for the start snapshot before a tool that can change files,
+    /// and keeps what those hold while there is none.
+    pub(super) fn wait_for_checkpoint(&self, name: &str, arguments: &serde_json::Value) {
         let Some(checkpoints) = &self.undo.checkpoints else {
             return;
         };
@@ -370,14 +371,26 @@ impl SessionHost {
         {
             return;
         }
+        let context = self.turn_context();
+        let files = crate::checkpoint::changes_of(&context, &self.hooks, name, arguments);
+        self.before_changing(checkpoints, files);
+    }
+
+    /// The same before `files` are changed, or any when it is not known which.
+    pub(super) fn before_changing(
+        &self,
+        checkpoints: &crate::checkpoint::Checkpoints,
+        files: Option<Vec<String>>,
+    ) {
         let turn = checkpoints.turn();
         let waited = self
             .undo
             .waited
             .swap(turn, std::sync::atomic::Ordering::SeqCst);
-        if waited != turn {
-            checkpoints.wait_to_change(|line| self.checkpoint_notice(line));
-        }
+        let workspace = self.context.workspace();
+        checkpoints.before_change(waited != turn, workspace, files, |line| {
+            self.checkpoint_notice(line);
+        });
         self.show_checkpoint_notices();
     }
 
