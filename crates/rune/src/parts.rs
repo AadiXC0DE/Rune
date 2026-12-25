@@ -116,6 +116,7 @@ pub fn ready(
     }
     if !moved {
         notices.append(&mut tools.notices);
+        notices.extend(crate::subfolder::settings_line(workspace));
         notices.extend(unapproved_project_rules(&settings));
         notices.append(&mut settings.notices);
     }

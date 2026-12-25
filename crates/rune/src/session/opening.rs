@@ -180,9 +180,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let session_images = crate::attachments::SessionImages::default();
 
     let (initial_context, context_source) = recorder.resumed_context();
+    let left = resumed
+        .as_ref()
+        .map(|state| crate::left_running::of(&state.events))
+        .unwrap_or_default();
     let (past, interrupted, unfinished) = match &resumed {
         Some(state) => (
-            replayed(&history, state),
+            replayed(&history, state, &left),
             interrupted_prompt(state),
             unfinished_stop(state, &history),
         ),
@@ -405,6 +409,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         questions: config.questions,
     };
+    for left in left {
+        host.queue_update(left.update());
+    }
     if let Some(limit) = config.spend_limit {
         host.costs.set_limit(limit);
     }

@@ -1214,11 +1214,23 @@ fn permissions_say_when_the_settings_file_could_not_be_read() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    rune_core::paths::write_private(
-        &path,
-        "[[permission.rules]]\ntool = \"shell\"\nmatch = \"echo *\"\ndecision = \"deny\"\n[\n",
-    )
-    .expect("config");
+    let rule = "[[permission.rules]]\ntool = \"shell\"\nmatch = \"echo *\"\ndecision = \"deny\"\n";
+    rune_core::paths::write_private(&path, rule).expect("config");
+    // The rules of the user, and how many others there are.
+    let own = run(&["permissions"]);
+    assert!(own.lines().count() < 12, "{own}");
+    for part in [
+        "mode: ",
+        "echo *",
+        " built-in rules; `rune permissions --all` lists them",
+    ] {
+        assert!(own.contains(part), "{own}");
+    }
+    let all = run(&["permissions", "--all"]);
+    assert!(all.lines().count() > 100, "{all}");
+    assert!(all.contains("echo *"), "{all}");
+
+    rune_core::paths::write_private(&path, &format!("{rule}[\n")).expect("config");
     for arguments in [&["--explain", "shell:echo hi"][..], &[]] {
         let shown = run(&[&["permissions"], arguments].concat());
         let first = shown.lines().next().expect("a line");
@@ -1391,7 +1403,7 @@ fn permissions_without_an_action_still_lists_rules() {
     );
     assert!(value.get("outcome").is_none(), "{value}");
 
-    let text = run(&["permissions"]);
+    let text = run(&["permissions", "--all"]);
     assert_eq!(text.status, Some(0), "{}", text.stderr);
     assert!(text.stdout.contains("mode: auto"), "{}", text.stdout);
     assert!(text.stdout.contains("pattern"), "{}", text.stdout);

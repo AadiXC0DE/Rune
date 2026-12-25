@@ -169,6 +169,8 @@ struct Resumed {
     objective: Option<String>,
     /// What it was left on.
     choice: Option<Choice>,
+    /// The commands that ended with it.
+    left_running: Vec<crate::left_running::Left>,
 }
 
 impl Resumed {
@@ -220,6 +222,7 @@ impl Resumed {
             });
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
+            left_running: crate::left_running::of(&state.events),
             choice,
             id: *id,
             turn: store.turns().max(stopped).saturating_add(1),
@@ -1584,10 +1587,19 @@ impl AskHost<'_> {
                 output,
                 elapsed,
             } => {
-                let target = self.target_of(call).unwrap_or_default();
+                let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+                let target = crate::session::handed_over(&call.name, &arguments)
+                    .map(str::to_owned)
+                    .or_else(|| self.target_of(call))
+                    .unwrap_or_default();
                 crate::session::call_line(&call.name, &target, output, *elapsed)
             }
-            Event::ToolDenied { call, reason } => crate::session::refusal_line(&call.name, reason),
+            // Said in a pipe too: nobody can be asked, and the answer may not mention it.
+            Event::ToolDenied { call, reason } => {
+                let target = self.target_of(call).unwrap_or_default();
+                let what = format!("{} {target}", call.name);
+                crate::session::refusal_line(what.trim_end(), reason)
+            }
             _ => return,
         };
         say_quietly(&line);
@@ -2273,7 +2285,12 @@ impl Host for AskHost<'_> {
             );
         }
         self.follow_limit(&event);
-        if self.tells_calls {
+        // A call that a limit cut off was not refused, and the limit is told anyway.
+        let refused = matches!(
+            &event,
+            Event::ToolDenied { reason, .. } if !reason.starts_with("not run: ")
+        );
+        if self.tells_calls || refused && !self.jsonl {
             self.tell_call(&event);
         }
         if let Event::ToolFinished { call, elapsed, .. } = &event {
@@ -2899,6 +2916,8 @@ pub fn run(
         let told = updates.len();
         updates.extend(opening.news());
         save_prefix |= updates.len() > told;
+        let left = resumed.iter().flat_map(|resumed| &resumed.left_running);
+        updates.extend(left.map(crate::left_running::Left::update));
         if !updates.is_empty() {
             notes.push(turn::context_update(&updates));
         }
@@ -2955,7 +2974,7 @@ pub fn run(
             // Held to in the terminal, and kept for it.
             spend_limit: resumed
                 .as_ref()
-                .and_then(|resumed| crate::goes_on::left_on(paths, &resumed.id)?.spend_limit),
+                .and_then(|resumed| resumed.choice.as_ref()?.spend_limit),
         };
         let log = match resumed {
             Some(resumed) => LiveLog::resume(

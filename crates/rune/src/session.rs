@@ -120,7 +120,7 @@ mod undo;
 mod viewer;
 mod warming;
 
-pub(crate) use calls::{call_line, refusal_line};
+pub(crate) use calls::{call_line, handed_over, refusal_line};
 pub(crate) use export::call_subject;
 pub use opening::run;
 pub(crate) use past::recorded_change;
@@ -850,10 +850,17 @@ fn converse(live: Live) -> Result<Ended> {
     // it continues on a screen that is not half a frame.
     let mut cleared = host.clear_region()?;
     let kept = host.had_turn.load(std::sync::atomic::Ordering::Relaxed);
-    if kept && (keyed || config.accessible) {
+    if keyed || config.accessible {
         let label = if config.accessible { "Notice: " } else { "" };
         let end = if keyed { "\r\n" } else { "\n" };
-        cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+        // They end with this process.
+        for task in host.background_tasks() {
+            let stopped = saved::named(&task.command);
+            cleared.extend_from_slice(format!("{label}stopped: {stopped}{end}").as_bytes());
+        }
+        if kept {
+            cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+        }
     }
     if !cleared.is_empty()
         && let Ok(mut sink) = out.lock()

@@ -673,6 +673,15 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - The status row of a summarized session that was opened again showed the size from before.
 - `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
   session, which is `rune -c`. `rune help` lists the three.
+- A command that still ran when you left, such as a server, was stopped without a word, and
+  the next day the model believed that it was running. It is named when you leave, and both
+  of you are told when the session is opened again. `rune ask --resume` tells the model too.
+- `rune ask` names on standard error what it was not allowed to do, in a pipe as well.
+- The row of a subagent shows what it was asked to do, and not a sentence for the model.
+- `rune permissions` lists the mode and your own rules. It printed over a thousand built-in
+  ones, which `--all` still does.
+- In a subfolder of a project `rune -c` and `rune sessions` say that the folder above has
+  sessions, and a session says which settings of the project are not read there.
 
 #### Sessions and undo
 

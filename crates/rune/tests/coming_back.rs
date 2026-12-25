@@ -378,3 +378,120 @@ fn the_next_day_says_what_was_denied() {
         "{screen}"
     );
 }
+
+#[test]
+fn a_command_that_ended_with_its_session_is_not_said_to_run_the_next_day() {
+    let wait = if cfg!(windows) {
+        "Start-Sleep -Seconds 300"
+    } else {
+        "sleep 300"
+    };
+    let start = json!({"action": "run", "command": wait, "yield_time_ms": 200});
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &start.to_string()),
+        Turn::text("It runs."),
+        Turn::text("No, it ended."),
+        Turn::text("Still not."),
+    ]);
+    let arguments = ["--accessible", "--permission-mode", "full-access"];
+    let output = place.run(&arguments, "start it\n/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stopped = format!("Notice: stopped: {wait}");
+    let left: Vec<&str> = shown.lines().skip_while(|line| *line != stopped).collect();
+    assert_eq!(
+        left,
+        [&stopped, "Notice: saved; rune -c goes on here"],
+        "{shown}"
+    );
+
+    // Looking in tells the person, and the model hears of it with the next message, once.
+    let ended = format!("Notice: ended when this session was closed: {wait}");
+    let arguments = ["--accessible", "-c", "--permission-mode", "full-access"];
+    let output = place.run(&arguments, "does it still run?\n/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(shown.matches(&ended).count(), 1, "{shown}");
+    assert!(!shown.contains("stopped:"), "{shown}");
+    let asked = |at: usize| -> serde_json::Value {
+        serde_json::from_str(&place.provider.requests()[at].body).expect("a body")
+    };
+    let last = |body: &serde_json::Value| {
+        let messages = body["messages"].as_array().expect("messages");
+        messages.last().expect("a message")["content"].to_string()
+    };
+    let told = last(&asked(2));
+    assert!(
+        told.contains("ended when this conversation was closed"),
+        "{told}"
+    );
+    let output = place.run(&["ask", "--resume", "last", "and now?"], "");
+    assert!(output.status.success(), "{output:?}");
+    let told = last(&asked(3));
+    assert!(told.contains("and now?"), "{told}");
+    assert!(!told.contains("conversation was closed"), "{told}");
+}
+
+#[test]
+fn a_run_that_goes_on_with_a_session_hears_what_ended_with_it() {
+    let wait = if cfg!(windows) {
+        "Start-Sleep -Seconds 300"
+    } else {
+        "sleep 300"
+    };
+    let start = json!({"action": "run", "command": wait, "yield_time_ms": 200});
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &start.to_string()),
+        Turn::text("It runs."),
+        Turn::text("No."),
+    ]);
+    let mode = ["--permission-mode", "full-access"];
+    let output = place.run(&[&["ask", "start it"], &mode[..]].concat(), "");
+    assert!(output.status.success(), "{output:?}");
+    let more = ["ask", "--resume", "last", "does it run?"];
+    let output = place.run(&[&more, &mode[..]].concat(), "");
+    assert!(output.status.success(), "{output:?}");
+    let body = &place.provider.requests()[2].body;
+    assert!(
+        body.contains("ended when this conversation was closed"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_subfolder_names_the_project_it_is_in() {
+    let place = Place::new(vec![Turn::text("Hello."), Turn::text("Hello again.")]);
+    let output = place.run(&["ask", "hi"], "");
+    assert!(output.status.success(), "{output:?}");
+    let inside = place.project().join("src/deep");
+    std::fs::create_dir_all(&inside).expect("folders");
+    std::fs::create_dir(place.project().join(".git")).expect("a repository");
+    std::fs::write(place.project().join(".rune.toml"), "").expect("settings");
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .env_clear()
+            .envs(place.environment())
+            .current_dir(&inside)
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("rune");
+        [output.stdout, output.stderr]
+            .map(|shown| String::from_utf8_lossy(&shown).into_owned())
+            .concat()
+    };
+    let above = "project above has 1: start rune there, or see rune sessions --all";
+    let shown = run(&["sessions"]);
+    assert!(shown.starts_with("no sessions stored\n"), "{shown}");
+    assert!(shown.contains(above), "{shown}");
+    let mut session = place.start_in(&inside, &["-c"], 160, 40);
+    session.see("above has 1: start rune there");
+    session.submit("/quit");
+    assert_eq!(session.ended(), Some(0));
+
+    let unread = "project; read only when rune is started there: .rune.toml";
+    let shown = run(&["ask", "hi"]);
+    assert!(shown.contains(unread), "{shown}");
+    // In the project itself there is nothing to say.
+    let output = place.run(&["sessions"], "");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!shown.contains("above has"), "{shown}");
+}

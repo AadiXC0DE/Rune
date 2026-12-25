@@ -440,8 +440,10 @@ impl SessionHost {
     /// Returns what a call acts on, such as a path or a command, cut to fit.
     fn call_target(&self, call: &turn::PreparedCall) -> String {
         let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
-        let target =
-            turn::permission_target_for(&self.registry, &call.name, &arguments).unwrap_or_default();
+        let target = handed_over(&call.name, &arguments)
+            .map(str::to_owned)
+            .or_else(|| turn::permission_target_for(&self.registry, &call.name, &arguments))
+            .unwrap_or_default();
         let width = usize::from(self.width()).saturating_sub(40).clamp(16, 72);
         shorten_middle(target.lines().next().unwrap_or_default(), width, self.ascii)
     }
@@ -468,6 +470,12 @@ impl SessionHost {
             *started = None;
         }
     }
+}
+
+/// What a subagent was asked to do, which is what a reader knows its call by.
+pub(crate) fn handed_over<'a>(name: &str, arguments: &'a serde_json::Value) -> Option<&'a str> {
+    let task = arguments.get("task")?.as_str()?.trim();
+    (name == "subagent" && !task.is_empty()).then_some(task)
 }
 
 /// The rows of held exploration calls: three or more as one, fewer as a row each.
@@ -1047,6 +1055,12 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                         .unwrap_or_else(|| detail.to_owned())
                 },
             ),
+        // The rest of that line is written for the model.
+        "subagent" if headline.contains(": started in the background.") => {
+            let child = headline.split(": started").next().unwrap_or_default();
+            let child = child.strip_prefix("child ").unwrap_or(child);
+            format!("{child} in the background")
+        }
         // What a child changed comes before what it says.
         "subagent" if output.changes.is_some() => {
             let files = output.changes.as_ref().map_or(0, |done| done.files.len());

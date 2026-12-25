@@ -1307,7 +1307,14 @@ continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune 
 `rune --resume` without an id, lists the sessions to choose from. A session you said nothing in is in none of these, nor in
 `rune sessions`; `rune sessions prune` still removes it. In a folder without a session
 `rune -c` says so and opens a new one. A session that had a turn ends with
-`saved; rune -c goes on here`.
+`saved; rune -c goes on here`. Commands that still run then are stopped and named, and when
+the session is opened again you and the model are told that they ended.
+
+The folder Rune is started in is the project. In a subfolder of a repository it has sessions
+of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
+`.rune/hooks.toml`, `.rune/commands`, `.rune/tools` and `.rune/agents`; Rune names what there
+is when it starts, and the folder above when it has the sessions. Instruction files and
+skills of the folders above are read.
 
 A saved session goes on as it was left: with its provider, model and effort, in plan mode
 if it was, and in the permission mode that was chosen for it, by a flag, a variable or
@@ -1517,7 +1524,7 @@ with the keys.
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
 | `/agent [name]` | list agent profiles, or switch to one |
-| `/tasks` | list the commands still running, show their output or stop them |
+| `/tasks` | list the commands still running, show their output or stop them; leaving the session ends them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
@@ -2262,7 +2269,9 @@ was spent.
 
 At a terminal, standard error shows one line for each tool call when it ends, in the words
 of `--accessible`: `Tool: done read_file app.py - 12 lines`. There are none in a pipe or with
-`--json` or `--jsonl`, and standard output holds the answer alone.
+`--json` or `--jsonl`, and standard output holds the answer alone. A call that was not
+allowed is named there in a pipe and with `--json` too, as `Notice: refused shell git push:
+...`, since the answer may not mention it. The exit status stays 0 when the model finished.
 
 ### Going on after an interruption
 
@@ -2579,7 +2588,8 @@ and reading one says so.
   it (up to 1 MiB of a result) and Shift-E all of them. `v` opens everything in your
   pager. Escape, `q` or Ctrl-O closes it with the draft and caret preserved.
 - **Permission first.** Every sensitive action passes a policy gate, and
-  `rune permissions` explains exactly which rule decided it.
+  `rune permissions --explain` says exactly which rule decided it. Without it the command
+  lists the mode and your own rules, and with `--all` the built-in ones too.
   `rune permissions --simulate sequence.json` replays an ordered JSON array of
   recorded policy calls, for example
   `[{"tool":"read_file","target":"src/main.rs"},{"tool":"shell","target":"pwd"}]`.

@@ -278,12 +278,13 @@ List skills, add them from a git repository, or remove added ones
 | `--project` | Use the workspace's skills folder, shared through the repository, instead of yours. |
 | `--force` | Replace a skill of the same name. |
 | `--json` | Emit JSON. |
-### `rune permissions [--explain <target> | --simulate <file>] [--json]`
+### `rune permissions [--all | --explain <target> | --simulate <file>] [--json]`
 
 Show the permission mode and rules
 
 | Flag | Description |
 |---|---|
+| `--all` | List the built-in rules too. JSON always has them. |
 | `--explain <target>` | Explain one tool:target action, such as shell:pwd. JSON includes the outcome, deciding rule and layer. |
 | `--simulate <file>` | Dry-run a JSON array of {tool, target} calls in order, without execution or approval writes. |
 | `--json` | Emit JSON. |

@@ -11,6 +11,25 @@ use crate::session::test_support::{SharedSink, capture_output, test_host};
 use crate::session::turn_report::report_turn;
 
 #[test]
+fn a_subagent_is_known_by_what_it_was_asked_to_do() {
+    let host = test_host();
+    let call = turn::PreparedCall {
+        id: "c".to_owned(),
+        name: "subagent".to_owned(),
+        arguments: r#"{"task":"Find the total","background":true}"#.to_owned(),
+    };
+    let output = ToolOutput::success(
+        "child child-1: started in the background. Go on with other work; its result comes to \
+         you by itself, so do not wait for it or ask.",
+    );
+    let lines = host.finished_lines(&call, &output, std::time::Duration::ZERO);
+    let plain = transcript::sanitize(&lines.join(" "));
+    assert!(plain.contains("Find the total"), "{plain}");
+    assert!(plain.contains("child-1 in the background"), "{plain}");
+    assert!(!plain.contains("other work"), "{plain}");
+}
+
+#[test]
 fn the_spinner_has_ten_frames_at_eight_per_second() {
     use std::time::Duration;
     assert_eq!(TICK_INTERVAL, Duration::from_millis(125));

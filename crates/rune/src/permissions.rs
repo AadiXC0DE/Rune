@@ -856,15 +856,26 @@ pub fn explain_json(
     })
 }
 
-/// Renders the rule table for a terminal.
+/// Renders the rule table for a terminal. The built-in rules are over a thousand, so
+/// without `all` they are only counted.
 #[must_use]
-pub fn render(rules: &RuleSet, mode: PermissionMode) -> String {
+pub fn render(rules: &RuleSet, mode: PermissionMode, all: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "mode: {}", mode.label());
 
-    let rows = rows(rules);
+    let mut rows = rows(rules);
     if rows.is_empty() {
         out.push_str("no rules; every action follows the mode default");
+        return out;
+    }
+    let every = rows.len();
+    if !all {
+        rows.retain(|row| row.layer != rune_core::config::Layer::Default.as_str());
+    }
+    let built_in = every.saturating_sub(rows.len());
+    let counted = format!("{built_in} built-in rules; `rune permissions --all` lists them");
+    if rows.is_empty() {
+        let _ = write!(out, "no rules of your own; {counted}");
         return out;
     }
 
@@ -888,6 +899,9 @@ pub fn render(rules: &RuleSet, mode: PermissionMode) -> String {
             row.layer,
             row.pattern,
         );
+    }
+    if built_in > 0 {
+        let _ = write!(out, "\n{counted}");
     }
     out.trim_end().to_owned()
 }
@@ -1902,7 +1916,7 @@ mod tests {
     #[test]
     fn the_rendered_table_has_a_row_per_rule() {
         let rules = builtin_rules(&PermissionMode::Auto);
-        let rendered = render(&rules, PermissionMode::Auto);
+        let rendered = render(&rules, PermissionMode::Auto, true);
         assert!(rendered.contains("mode: auto"), "{rendered}");
         assert!(rendered.contains("read_file"), "{rendered}");
         assert!(rendered.contains("pattern"), "{rendered}");
@@ -1916,7 +1930,7 @@ mod tests {
 
     #[test]
     fn rendering_an_empty_ruleset_says_the_mode_decides() {
-        let rendered = render(&RuleSet::new(), PermissionMode::Ask);
+        let rendered = render(&RuleSet::new(), PermissionMode::Ask, true);
         assert!(rendered.contains("mode: ask"), "{rendered}");
         assert!(rendered.contains("mode default"), "{rendered}");
     }

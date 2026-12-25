@@ -700,8 +700,12 @@ pub const ACCOUNT: &[CommandSpec] = &[
         name: "permissions",
         aliases: &[],
         summary: "Show the permission mode and rules",
-        usage: "rune permissions [--explain <target> | --simulate <file>] [--json]",
+        usage: "rune permissions [--all | --explain <target> | --simulate <file>] [--json]",
         flags: &[
+            flag(
+                "--all",
+                "List the built-in rules too. JSON always has them.",
+            ),
             option(
                 "--explain",
                 "target",

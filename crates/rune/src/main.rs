@@ -49,6 +49,7 @@ mod hosts;
 mod html_export;
 mod install;
 mod keys_file;
+mod left_running;
 mod limit_reached;
 mod live_prompt;
 mod mcp;
@@ -81,6 +82,7 @@ mod skills_cmd;
 mod spec;
 mod spend;
 mod subagent;
+mod subfolder;
 mod terminal_setup;
 mod undoable;
 mod upgrade;
@@ -1268,7 +1270,11 @@ fn run_interactive(
     let resume = match &launch.resume {
         // Going on where nothing was begun yet is to begin.
         Some(ResumeTarget::Latest) if session_log::latest_in(paths, workspace).is_none() => {
-            note = Some(format!("{}; this is a new one", session_log::NONE_HERE));
+            let above = subfolder::sessions_line(paths, workspace);
+            note = Some(match above {
+                Some(above) => format!("{}; {above}", session_log::NONE_HERE),
+                None => format!("{}; this is a new one", session_log::NONE_HERE),
+            });
             None
         }
         Some(ResumeTarget::Picker) if picker_terminal() && !launch.accessible => {
@@ -3291,7 +3297,11 @@ fn run_permissions(
         let value = permissions::to_json(&rules, settings.permission_mode);
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("{}", permissions::render(&rules, settings.permission_mode));
+        let all = launch.has_flag("--all");
+        println!(
+            "{}",
+            permissions::render(&rules, settings.permission_mode, all)
+        );
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -3565,6 +3575,13 @@ fn run_sessions(
         );
         if let Some(next) = &page.next {
             println!("\nmore sessions: run again with --cursor {next}");
+        }
+        let nothing = rows.is_empty() && query.is_none();
+        if let Some(line) = scope
+            .filter(|_| nothing)
+            .and_then(|here| subfolder::sessions_line(paths, here))
+        {
+            println!("{line}");
         }
         if let Some(line) = scope
             .and_then(|here| overview::elsewhere_line(overview::waiting_elsewhere(paths, here)))
