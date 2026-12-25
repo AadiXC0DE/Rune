@@ -1187,6 +1187,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Node: a prompt sent after the `rune` process had ended never settled. It is rejected with
+  what the process said.
 - Python and Node: a prompt over 8 MiB never returned. It is refused at once. A tool that
   returned more than that, or in Python called `sys.exit()` or returned a file name that is
   not text, stalled the turn for 300 seconds; the model is told of the failure at once.

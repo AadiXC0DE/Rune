@@ -275,6 +275,20 @@ test("steering reaches a running turn", async (t) => {
   assert.match(JSON.stringify(provider.requests.at(-1).messages), /also mention the release/);
 });
 
+test("a prompt after the program ended is refused", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ text: "one" }]);
+  const session = await rune.session({ cwd: workspace });
+  await session.prompt("first");
+  rune.child.kill();
+  await rune.exited;
+  await assert.rejects(session.prompt("second"), (error) => {
+    assert.ok(error instanceof RuneRequestError);
+    assert.match(error.message, /rune exited/);
+    return true;
+  });
+  await assert.rejects(session.state(), /rune exited/);
+});
+
 test("fork starts a new session from the conversation", async (t) => {
   const { rune, workspace } = await fixture(t, [{ text: "one" }]);
   const session = await rune.session({ cwd: workspace });

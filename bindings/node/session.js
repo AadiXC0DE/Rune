@@ -84,6 +84,8 @@ class RuneProcess {
     this.sessions = new Map();
     this.stderr = "";
     this.closed = false;
+    // Why the program is gone, once it is: nothing sent to it is answered.
+    this.failure = null;
     const bin = resolveBinary({ bin: options.bin, cwd: options.cwd });
     this.child = spawn(bin, [...(options.args ?? []), "rpc"], {
       cwd: options.cwd,
@@ -109,18 +111,21 @@ class RuneProcess {
       }
     });
     this.exited = new Promise((resolveExit) => {
-      this.child.on("close", (code) => {
-        const error = new RuneRequestError(`rune exited (${code}): ${this.stderr.trim()}`, -32000);
-        for (const waiter of this.pending.values()) waiter.reject(error);
-        this.pending.clear();
-        for (const session of this.sessions.values()) session.ended(error);
+      this.child.on("close", (code, signal) => {
+        const said = this.stderr.trim();
+        this.fail(new RuneRequestError(`rune exited (${signal ?? code})${said && `: ${said}`}`, -32000));
         resolveExit(code);
       });
     });
-    this.child.on("error", (error) => {
-      for (const waiter of this.pending.values()) waiter.reject(error);
-      this.pending.clear();
-    });
+    this.child.on("error", (error) => this.fail(error));
+  }
+
+  /** Lets everyone who waits know that the program is gone. */
+  fail(error) {
+    this.failure ??= error;
+    for (const waiter of this.pending.values()) waiter.reject(error);
+    this.pending.clear();
+    for (const session of this.sessions.values()) session.ended(error);
   }
 
   async initialize() {
@@ -160,6 +165,7 @@ class RuneProcess {
 
   request(method, params, timeoutMs = this.timeoutMs) {
     if (this.closed) return Promise.reject(new RuneError("CLOSED", "this rune process is closed"));
+    if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
     const line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
     const excess = tooLarge(line);
