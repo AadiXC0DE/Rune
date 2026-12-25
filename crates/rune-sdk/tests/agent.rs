@@ -1951,3 +1951,36 @@ fn snapshots_record_start_and_end_trees() {
         .expect("git status");
     assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? b.dat");
 }
+
+#[test]
+fn a_read_only_tool_is_asked_each_time_it_is_called() {
+    let poll = |id: &str| Script::tool_call(id, "build_state", "{}");
+    let endpoint = MockEndpoint::start(vec![
+        poll("c1"),
+        poll("c2"),
+        poll("c3"),
+        Script::text("built"),
+    ]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let mut agent_options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    agent_options.tools.push(
+        HostTool::new(
+            "build_state",
+            "How far the build is.",
+            json!({"type": "object", "properties": {}}),
+            move |_arguments, _context| {
+                let step = count.fetch_add(1, Ordering::SeqCst);
+                Ok(rune_sdk::agent::HostToolResult::text(format!("{step}0 %")))
+            },
+        )
+        .read_only(),
+    );
+    let mut agent = Agent::new(agent_options).expect("agent");
+    agent
+        .prompt("wait for the build", PromptOptions::default())
+        .expect("turn")
+        .result()
+        .expect("result");
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}

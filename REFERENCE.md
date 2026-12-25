@@ -3698,7 +3698,8 @@ letters, digits, `_` or `-` and may not repeat a built-in or MCP tool; a session
 takes at most 64 tools. The program defined the tool, so a call needs no
 approval unless the tool sets `requiresApproval: true`, which sends each call
 through `session/request_permission` first. A `readOnly` tool runs in `plan`
-mode and beside other reads; any other one is refused in `plan` mode.
+mode and beside other reads, and is asked again each time the model calls it; any other
+one is refused in `plan` mode.
 
 Three more requests round out a session for an embedding program:
 
@@ -3742,7 +3743,9 @@ fallback or emergency ceiling; `null` means unlimited. Zero agent steps means
 unlimited, unbounded head timeout falls back to 120 seconds, and checkpoint
 capacity has a one-byte minimum. A nonzero `PromptOptions::max_steps` overrides
 the reported agent step limit for that turn. `ParallelToolCalls` controls the
-request's parallel-call permission; host tools execute sequentially. The fixed
+request's parallel-call permission; host tools execute
+sequentially, but for
+`read_only()` ones of one step, which run at the same time. The fixed
 event queue capacity is also reported. Diagnostics omit credentials, endpoint
 URLs, model identifiers, instruction text, tool definitions, and conversation
 data. They do not infer model context capacity or host implementation policies.

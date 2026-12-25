@@ -1198,6 +1198,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- A read-only tool of a program, over the protocol, in the Rust SDK or in the browser, was
+  asked only every second time when the model called it again with the same arguments: the
+  model was told that nothing had changed, which Rune cannot know. It is asked each time.
 - Python, Node and the AI SDK adapter: what Rune itself has to say, such as that it tries a
   request again, is an event of its own (`notice`, in the adapter a `raw` part) and no
   longer mixed with the text or the reasoning of the model.

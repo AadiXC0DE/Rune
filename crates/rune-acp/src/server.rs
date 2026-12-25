@@ -3410,6 +3410,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         self.setup.registry.activity(name)
     }
 
+    fn reads_only_the_workspace(&self, name: &str) -> bool {
+        self.host_tool(name).is_none()
+    }
+
     fn tool_permission_target(&self, name: &str, arguments: &Value) -> Option<String> {
         turn::permission_target_for(&self.setup.registry, name, arguments)
     }

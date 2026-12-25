@@ -433,6 +433,15 @@ pub trait Host {
         None
     }
 
+    /// Whether a read-only tool gives the same result again as long as nothing here
+    /// changed a file, so that a repeated call need not run.
+    ///
+    /// So it is with the tools that read the workspace. One of the program around the
+    /// host may tell how far a build is, and is asked each time.
+    fn reads_only_the_workspace(&self, _name: &str) -> bool {
+        true
+    }
+
     /// Returns the permission target declared by the tool that will execute.
     ///
     /// Hosts with a registry should resolve through that registry, including
@@ -3583,7 +3592,10 @@ fn repeat_guard(
         && shell_run_command(&call.arguments)
             .is_some_and(|command| rune_policy::checks::is_repeatable_check(&command));
     // A retained-result page depends on the remaining budget, not only its arguments.
-    if !(reads(activity_now) || check) || call.name == "read_tool_result" {
+    if !(reads(activity_now) || check)
+        || call.name == "read_tool_result"
+        || !host.reads_only_the_workspace(&call.name)
+    {
         return None;
     }
     // A server, watcher or background build can change a check's outcome

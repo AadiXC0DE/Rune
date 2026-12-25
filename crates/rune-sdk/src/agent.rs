@@ -1717,6 +1717,10 @@ impl rune_agent::turn::Host for SdkHost<'_> {
     }
 
     // Host tools are opaque, so none is treated as a read the loop may skip.
+    fn reads_only_the_workspace(&self, _name: &str) -> bool {
+        false
+    }
+
     fn tool_activity(&self, name: &str) -> Option<Activity> {
         Some(if self.is_read_only(name) {
             Activity::Read

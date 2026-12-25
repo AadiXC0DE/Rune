@@ -3377,3 +3377,28 @@ fn a_long_list_of_sessions_comes_in_pages() {
         assert_eq!(refused["error"]["code"], -32602, "{refused}");
     }
 }
+
+#[test]
+fn a_read_only_tool_of_the_client_is_asked_each_time() {
+    let poll = |id: &str| Script::tool_call(id, "build_state", "{}");
+    let mut harness = Harness::start(
+        vec![poll("c1"), poll("c2"), poll("c3"), Script::text("built")],
+        PermissionMode::Ask,
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    let opened = client.call(
+        2,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "_meta": {"rune": {"tools": [
+            {"name": "build_state", "description": "How far the build is.", "readOnly": true}
+        ]}}}),
+    );
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    client.call(3, "session/prompt", &prompt(&session, "wait for the build"));
+    assert_eq!(client.tool_calls.len(), 3);
+}
