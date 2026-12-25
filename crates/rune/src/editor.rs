@@ -729,12 +729,16 @@ impl Extras for EditorSession {
         self.subagent.wait_for_arrival(turn.host)
     }
 
-    fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>) {
+    fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>) {
         if let Some(checkpoints) = self.checkpoints() {
-            checkpoints.turn_finished(turn.number);
+            let own = outcome.ok().and_then(|outcome| {
+                let hooks = &self.settings.hooks;
+                crate::checkpoint::own_changes(&turn.host.context(), hooks, &outcome.calls)
+            });
+            checkpoints.turn_finished(turn.number, own);
         }
         self.tell_late(turn.host);
-        match failure {
+        match outcome.err().map(RuneError::message) {
             None => self.notify(turn, "turn_finished", "turn finished"),
             Some(failure) => self.notify(turn, "turn_failed", &format!("turn failed: {failure}")),
         }

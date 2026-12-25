@@ -600,7 +600,9 @@ impl Host for SessionHost {
     }
 
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
-        self.with_tool_hooks(|hooks| hooks.post_tool(result))
+        let effect = self.with_tool_hooks(|hooks| hooks.post_tool(result));
+        self.note_left(result);
+        effect
     }
 
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput> {

@@ -278,10 +278,11 @@ pub enum SessionEvent {
         /// turn; absent for one at the turn's start or end.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
-        /// The file somebody else had changed during the turn, for a snapshot
-        /// taken because a tool was about to replace it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        outside: Option<OutsideChange>,
+        /// The files somebody else had changed during the turn, as far as is known:
+        /// the one a tool was about to replace, for a snapshot taken because of
+        /// that, or at the turn's end those that no call of it changed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outside: Vec<OutsideChange>,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -293,6 +294,10 @@ pub enum SessionEvent {
         target: String,
         /// Commit of the snapshot taken just before restoring.
         saved: String,
+        /// Commit of the files as the restore left them, where that is not
+        /// `target`: what somebody else changed stays as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<String>,
     },
 }
 
@@ -1198,7 +1203,7 @@ mod tests {
                 skipped: vec!["big.bin".to_owned()],
                 complete: false,
                 before: None,
-                outside: None,
+                outside: Vec::new(),
             },
         );
         let line = original.encode().expect("encode");

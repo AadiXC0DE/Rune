@@ -671,7 +671,7 @@ pub(super) enum Handled {
     PickModel,
     /// Put back the files the session changed.
     Undo,
-    /// Undo even when files changed outside the session since its last checkpoint.
+    /// Undo also the files that changed outside the session as well as in it.
     UndoConfirm,
     /// Show what an undo would change without changing anything.
     UndoPreview,

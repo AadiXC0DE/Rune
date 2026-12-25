@@ -1501,7 +1501,7 @@ with the keys.
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
 | `/retry` | send the last failed or interrupted message again |
-| `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
+| `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although you changed one of them since |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
 | `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
 | `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
@@ -2343,9 +2343,22 @@ commands changed too, and lists each file with what happens to it: `delete` for 
 file the turn created, `restore` with the lines that come back and go for one it
 changed or deleted. Outside one, what commands change is not tracked. A file you saved
 between two changes of the session goes back to that first, and with another `/undo` to
-before the session changed it. A session
+before the session changed it. One that changed after the session's last change to it is
+named, and only `/undo confirm` replaces it, for good. A session
 that `/fork` or `/rewind` starts has nothing to undo yet: `/resume` the earlier one to
 take back what was done there.
+
+Going back takes away what the session's turns changed and nothing else. What changed
+between two turns, or since the last one, is yours: a file only you touched stays as it is,
+also with several `/undo` in a row. A file you had changed before a turn did goes back to
+your version, and so does one you saved while the turn ran, if the turn had not touched it
+before. One the turn did not touch at all stays, as long as the turn used only file tools:
+a command can change any file, so after one what changed during the turn goes back with it.
+Where you changed a file after a turn had, nothing is written: the file is named, and
+`/undo confirm`, `confirm` after `/rewind` or `--force` goes ahead. The same holds for what a
+turn changed that was cut off by a crash, since nothing says which changes were its own. The
+files as they were are kept in any case, and `/redo` brings them back.
+
 `rune session restore --dry-run` says the same, and with
 `--json` gives it as each change's `action`. It goes back to before a turn with
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
@@ -2415,12 +2428,13 @@ says which of them led to changed files. For the one you choose, the conversatio
 files or both go back to before it. The conversation goes on in a new session, with the
 message in the prompt to edit unless you pick `fork here`; `/resume <id>` returns to the
 earlier session, which is left as it was. Before files are restored you see what would
-change, files changed outside the session named first, and are asked. When the
+change, files you changed after a turn had named first, and are asked. Files only you
+changed stay. When the
 conversation cannot go back, the files stay as well. `/redo` brings
 them back. A message sent while a turn ran has no checkpoint of its own, so only the
 conversation can go back to it, as in a folder that is not a git repository.
 `/rewind <n> [conversation|files|both]` does it at once, where 1 is the newest message;
-files changed outside the session are only replaced with `confirm` at the end. In a
+files you changed after a turn had are only replaced with `confirm` at the end. In a
 session that reads whole lines, `/rewind` prints the numbered list.
 
 A call you interrupt tells the model that you stopped it and what it had printed

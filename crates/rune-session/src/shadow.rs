@@ -14,12 +14,14 @@ use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
+mod back;
 mod exact;
 mod first;
 #[cfg(unix)]
 mod modes;
 mod touched;
 
+pub use back::{Back, Step};
 pub use touched::{Entry, HeldFile, Touched};
 
 /// Directory under the state root that holds one shadow per workspace.

@@ -538,7 +538,7 @@ pub const SESSIONS: &[CommandSpec] = &[
             ),
             flag(
                 "--force",
-                "Restore even when files changed outside the session since its last checkpoint.",
+                "Restore also the files that changed outside the session as well as in it.",
             ),
             option(
                 "--record",

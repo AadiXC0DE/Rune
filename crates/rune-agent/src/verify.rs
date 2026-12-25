@@ -403,6 +403,30 @@ pub fn paths_in(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     }
 }
 
+/// The files the calls of a turn changed, as the model named them. `None` when they
+/// do not tell: after a command, a child or a tool of a server, which can change any.
+#[must_use]
+pub fn changed_by_name(calls: &[CallResult]) -> Option<Vec<String>> {
+    use rune_tools::Activity;
+    let mut named = Vec::new();
+    for call in calls.iter().filter(|call| call.executed) {
+        if names_paths(&call.call.name) {
+            named.extend(named_paths(&call.call));
+            continue;
+        }
+        let reads = || {
+            crate::turn::shell_run_command(&call.call.arguments)
+                .is_some_and(|command| checks::reads_only(&command))
+        };
+        match crate::turn::infer_activity(&call.call.name) {
+            Activity::Delegate => return None,
+            Activity::Execute if call.call.name != "shell" || !reads() => return None,
+            _ => {}
+        }
+    }
+    Some(named)
+}
+
 /// Returns the check a call ran, once its outcome is known.
 #[must_use]
 pub fn check_record(index: usize, call: &CallResult) -> Option<CheckRecord> {

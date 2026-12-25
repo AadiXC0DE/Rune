@@ -1206,7 +1206,7 @@ pub fn stop_reason_for(error: &RuneError) -> StopReason {
 }
 
 /// Returns the command of a shell `run` call.
-fn shell_run_command(arguments: &str) -> Option<String> {
+pub(crate) fn shell_run_command(arguments: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
     if value.get("action").and_then(serde_json::Value::as_str) != Some("run") {
         return None;
@@ -5073,7 +5073,7 @@ fn finish_call(
 ///
 /// An unknown name is treated as an execution, which is the conservative
 /// answer for presentation purposes.
-fn infer_activity(name: &str) -> Activity {
+pub(crate) fn infer_activity(name: &str) -> Activity {
     match name {
         "read_file" | "read_tool_result" | "git_diff" | "syntax_diagnostics" => Activity::Read,
         "glob_files" => Activity::List,

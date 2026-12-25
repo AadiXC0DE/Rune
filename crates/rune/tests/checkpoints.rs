@@ -349,7 +349,11 @@ fn session_restore_puts_back_a_command_made_change() {
         "{stderr}"
     );
 
-    // A file edited outside the session refuses the restore without --force.
+    // A file edited after the turn refuses the restore without --force. One the
+    // session never changed does not, and stays.
+    let made = workspace.join("out/made-by-command");
+    let original = std::fs::read(&made).expect("made");
+    std::fs::write(&made, "edited\n").expect("edit");
     std::fs::write(workspace.join("a.txt"), "edited\n").expect("edit");
     let outside = rune(
         root,
@@ -360,12 +364,12 @@ fn session_restore_puts_back_a_command_made_change() {
     assert_eq!(outside.status.code(), Some(1), "{outside:?}");
     assert!(
         String::from_utf8_lossy(&outside.stdout).starts_with(
-            "these files changed outside this session since the last checkpoint:\nM a.txt +1 -1\n"
+            "these files changed outside this session as well as in it:\nM out/made-by-command +1 -1\nrun this"
         ),
         "{outside:?}"
     );
-    assert!(workspace.join("out/made-by-command").exists());
-    std::fs::write(workspace.join("a.txt"), "a\n").expect("edit back");
+    assert_eq!(std::fs::read(&made).expect("made"), b"edited\n");
+    std::fs::write(&made, original).expect("edit back");
 
     let restored = rune(
         root,
@@ -378,6 +382,8 @@ fn session_restore_puts_back_a_command_made_change() {
         String::from_utf8_lossy(&restored.stdout),
         "restored the workspace to before turn 1\ndeleted out/made-by-command\n"
     );
+    let own = std::fs::read_to_string(workspace.join("a.txt")).expect("own");
+    assert_eq!(own, "edited\n");
     assert!(
         !workspace.join("out").exists(),
         "the emptied directory is removed"

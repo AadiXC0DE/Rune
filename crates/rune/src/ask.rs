@@ -3238,7 +3238,9 @@ pub fn run(
                     .map_err(failed)?;
             }
             if let Some(checkpoints) = host.checkpoints() {
-                checkpoints.turn_finished(turn_number);
+                let hooks = &host.settings.hooks;
+                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome.calls);
+                checkpoints.turn_finished(turn_number, own);
             }
             log.id.to_string()
         }

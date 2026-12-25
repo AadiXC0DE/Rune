@@ -30,6 +30,9 @@ pub(super) struct Undo {
     /// What the user made of such a file later, where the session went on to change
     /// it again. `/undo` goes back to that first, and then to `before`.
     pub(super) theirs: Mutex<BTreeMap<Utf8PathBuf, Vec<u8>>>,
+    /// What each of those files held after the last change of a tool, by its hash.
+    /// One that holds something else now is asked about before it goes back.
+    pub(super) left: Mutex<BTreeMap<Utf8PathBuf, Option<u64>>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// Turn whose start snapshot a changing tool call already waited for.
@@ -115,6 +118,33 @@ impl SessionHost {
             self.save_preimage(key, Some(&bytes), true);
             lock_value(&self.undo.theirs).insert(key.to_owned(), bytes);
         }
+    }
+
+    /// Notes what a tool left its files as, once the hooks after it have run.
+    pub(super) fn note_left(&self, result: &rune_agent::turn::CallResult) {
+        if self.undo.checkpoints.is_some() || !result.executed || result.output.is_error {
+            return;
+        }
+        let arguments = serde_json::from_str(&result.call.arguments).unwrap_or_default();
+        let before = lock_value(&self.undo.before);
+        for path in rune_agent::verify::paths_in(&result.call.name, &arguments) {
+            let path = Utf8PathBuf::from(path);
+            if before.contains_key(&path) {
+                let now = hash_of(&path);
+                lock_value(&self.undo.left).insert(path, now);
+            }
+        }
+    }
+
+    /// The files undo would replace although they changed after a tool had changed
+    /// them, as far as this run knows.
+    fn changed_since(&self) -> Vec<String> {
+        let left = lock_value(&self.undo.left);
+        lock_value(&self.undo.before)
+            .keys()
+            .filter(|path| left.get(*path).is_some_and(|left| *left != hash_of(path)))
+            .map(|path| format!("M {path}"))
+            .collect()
     }
 
     /// Writes an undo record to disk in a session without a repository.
@@ -276,6 +306,7 @@ impl SessionHost {
             if let Some(bytes) = theirs.get(path) {
                 std::fs::write(path, bytes)?;
                 theirs.remove(path);
+                lock_value(&self.undo.left).insert(path.clone(), hash_of(path));
                 report.push(format!(
                     "restored {path} as it was saved outside this session; /undo again goes \
                      back to before this session changed it"
@@ -400,6 +431,13 @@ pub(super) fn report_undo(
         )?;
         return Ok(());
     }
+    let changed = host.changed_since();
+    if ask == RestoreAsk::Undo && !changed.is_empty() {
+        let mut lines = vec![crate::checkpoint::OUTSIDE_CHANGES.to_owned()];
+        lines.extend(changed);
+        lines.push("run /undo confirm to go back anyway, which replaces them for good".to_owned());
+        return flush_lines(host, sink, &lines);
+    }
     match host.undo() {
         Ok(lines) => flush_lines(host, sink, &lines)?,
         Err(err) => {
@@ -411,6 +449,14 @@ pub(super) fn report_undo(
         }
     }
     Ok(())
+}
+
+/// A hash of what a file holds, `None` for one that is not there.
+fn hash_of(path: &Utf8Path) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::fs::read(path).ok()?.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// The refusal for a restore whose turn has no checkpoint.

@@ -9,7 +9,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use super::{DEFAULT_DEADLINE, Shadow, Stored, trimmed};
 
 /// Trees named in one call, well within the longest command line of Windows.
-const TREES_AT_ONCE: usize = 200;
+pub(super) const TREES_AT_ONCE: usize = 200;
 
 /// The mode git gives another repository inside the workspace.
 const REPOSITORY: &str = "160000";
@@ -70,18 +70,19 @@ impl Shadow {
     pub fn touched(&self, spans: &[(String, String)]) -> Result<Vec<Vec<Touched>>> {
         let mut found = Vec::with_capacity(spans.len());
         for spans in spans.chunks(TREES_AT_ONCE / 2) {
-            let specs: Vec<String> = spans
-                .iter()
-                .flat_map(|(from, to)| [from, to])
-                .map(|object| format!("{object}^{{tree}}"))
-                .collect();
-            let mut arguments = vec!["rev-parse"];
-            arguments.extend(specs.iter().map(String::as_str));
-            let named = trimmed(&self.git(&arguments, DEFAULT_DEADLINE)?);
+            let named = self.trees_of(spans.iter().flat_map(|(from, to)| [from, to]))?;
             let trees: Vec<&str> = named.lines().collect();
             self.compare_pairs(trees.as_chunks::<2>().0, &mut found)?;
         }
         Ok(found)
+    }
+
+    /// The ids of the trees that these trees and commits name, one on a line.
+    pub(super) fn trees_of<'a>(&self, objects: impl Iterator<Item = &'a String>) -> Result<String> {
+        let specs: Vec<String> = objects.map(|object| format!("{object}^{{tree}}")).collect();
+        let mut arguments = vec!["rev-parse"];
+        arguments.extend(specs.iter().map(String::as_str));
+        Ok(trimmed(&self.git(&arguments, DEFAULT_DEADLINE)?))
     }
 
     fn compare_pairs(&self, pairs: &[[&str; 2]], found: &mut Vec<Vec<Touched>>) -> Result<()> {

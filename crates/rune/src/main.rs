@@ -2358,7 +2358,7 @@ fn run_session_restore(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         let heading = if refused {
-            "these files changed outside this session since the last checkpoint:".to_owned()
+            checkpoint::OUTSIDE_CHANGES.to_owned()
         } else if dry_run {
             format!("undo preview: going back to {place} would")
         } else {

@@ -30,6 +30,7 @@ impl SessionHost {
         // What the session left behind changed is not this one's.
         lock_value(&self.undo.before).clear();
         lock_value(&self.undo.theirs).clear();
+        lock_value(&self.undo.left).clear();
         lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
             checkpoints.follow_log(paths, id, same_files);

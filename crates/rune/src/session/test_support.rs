@@ -407,6 +407,6 @@ pub(super) fn checkpointed_turn(host: &SessionHost, turn: u64, change: impl FnOn
     checkpoints.turn_started(turn);
     assert!(checkpoints.wait_for_start(std::time::Duration::from_secs(30)));
     change();
-    checkpoints.turn_finished(turn);
+    checkpoints.turn_finished(turn, None);
     assert!(checkpoints.wait_idle(std::time::Duration::from_secs(30)));
 }

@@ -2013,10 +2013,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         Message::Response(Response::ok(id, answer))
     };
     if let Some(extras) = &host.setup.extras {
-        extras.turn_ended(
-            &host.scope(),
-            outcome.as_ref().err().map(RuneError::message),
-        );
+        extras.turn_ended(&host.scope(), outcome.as_ref());
     }
 
     match outcome {
