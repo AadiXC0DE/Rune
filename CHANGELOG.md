@@ -1066,6 +1066,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   passed after the last change count as such whatever the command does after them.
 - The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
   tests passed and failed first.
+- A model that had only changed tests it had just written was told that it had changed existing
+  ones, and one that had said which tests fail was told that a check failed. In seven real
+  projects these two notes caused a fifth of the requests. A test counts as changed when it
+  lacks a line it had before the turn.
 - A provider that breaks off in the middle of an answer was often given up on, some with an
   empty line and nothing else. It is asked again, whatever a gateway calls the failure. An
   empty answer before any work is asked for again too, and then said.

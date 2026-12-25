@@ -1321,6 +1321,35 @@ fn tests_changed_note(paths: &[String]) -> String {
     )
 }
 
+/// Whether an answer says itself that a check failed. A project can have tests that fail on
+/// this machine whatever anybody does, and the note would ask for what was just said.
+fn owns_up(answer: &str, record: &verify::CheckRecord) -> bool {
+    let answer = answer.to_lowercase();
+    let names = |failing: &String| {
+        let name = failing
+            .rsplit(['/', ':', '.', ' '])
+            .next()
+            .unwrap_or(failing);
+        name.len() > 3 && answer.contains(&name.to_lowercase())
+    };
+    record.failing.iter().any(names)
+        || ["fails", "failed", "failing", "failure"]
+            .iter()
+            .any(|word| admits(&answer, word))
+}
+
+/// Whether a word stands in a text without a "no", a "none" or a zero before it.
+fn admits(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text.get(..at).unwrap_or_default();
+        let last = before.split_whitespace().next_back().unwrap_or_default();
+        !matches!(
+            last.trim_matches(|letter: char| !letter.is_alphanumeric()),
+            "0" | "never" | "no" | "none" | "nothing" | "without" | "zero"
+        )
+    })
+}
+
 /// Fills the failed-check note for one check.
 fn check_failed_note(record: &verify::CheckRecord) -> String {
     let mut command =
@@ -1884,7 +1913,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && host.objective_tokens_remaining() != Some(0)
             {
                 if !tests_noted && host.guards_tests() {
-                    let rewritten = verify::rewritten_tests(&calls);
+                    let mut rewritten = verify::rewritten_tests(&calls);
+                    rewritten.retain(|path| watcher.still_lacks_lines(path));
                     if !rewritten.is_empty() {
                         tests_noted = true;
                         explained = with_check(&explained, &text);
@@ -1901,6 +1931,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 if verdict == Verification::Failed
                     && !failure_noted
                     && let Some(record) = verify::summarize(&calls, stall_noted).last_check
+                    && !owns_up(&text, &record)
                 {
                     failure_noted = true;
                     explained = with_check(&explained, &text);
@@ -5244,6 +5275,36 @@ pub fn step_limit_notice(limit: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_names_the_failure_is_not_told_of_it() {
+        let record = verify::CheckRecord {
+            index: 0,
+            call_id: "c".to_owned(),
+            command: "go test ./...".to_owned(),
+            passed: false,
+            filtered: false,
+            exit_code: Some(1),
+            failing: vec!["pkg/printer.TestWriterKeepsMode".to_owned()],
+            signature: String::new(),
+        };
+        for answer in [
+            "One test fails here: it needs another user.",
+            "3 failures, the same without my change.",
+            "TestWriterKeepsMode cannot run in this sandbox.",
+            "Two tests failed before and after.",
+        ] {
+            assert!(owns_up(answer, &record), "{answer}");
+        }
+        for answer in [
+            "Done, everything passes.",
+            "All tests pass, 0 failed.",
+            "It runs without failures and nothing fails.",
+            "",
+        ] {
+            assert!(!owns_up(answer, &record), "{answer}");
+        }
+    }
 
     #[test]
     fn the_meter_line_reports_what_is_known_and_leaves_out_the_rest() {

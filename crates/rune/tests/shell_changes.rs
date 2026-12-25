@@ -284,6 +284,27 @@ fn a_test_changed_through_the_shell_is_named_once() {
     assert!(!run.requests[1].contains(TESTS_NOTE));
     assert!(run.requests[2].contains(&named), "{}", run.requests[2]);
 
+    // Neither do changes of what the turn itself had added, nor a test that is as it was.
+    let run = Run::new().play(vec![
+        shell(
+            "add",
+            "echo 'assert add(0, 0) == 1' >> tests/test_calc.py; echo x > tests/test_try.py",
+        ),
+        shell("weaken", "sed -i 's/== 5/== -1/' tests/test_calc.py"),
+        shell(
+            "mend",
+            "sed -i 's/== -1/== 5/; s/0) == 1/0) == 0/' tests/test_calc.py; rm tests/test_try.py",
+        ),
+        Turn::text("Added a case."),
+        Turn::text("Nothing can run it."),
+    ]);
+    assert_eq!(
+        run.result["notes"]["tests_changed"],
+        Value::Null,
+        "{}",
+        run.result
+    );
+
     // A test that was only added to needs no explaining.
     let run = Run::new().play(vec![
         shell("add", "echo 'assert add(0, 0) == 0' >> tests/test_calc.py"),
