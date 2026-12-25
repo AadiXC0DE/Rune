@@ -1332,6 +1332,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - Python, Node and the AI SDK adapter: what Rune itself has to say, such as that it tries a
   request again, is an event of its own (`notice`, in the adapter a `raw` part) and no
   longer mixed with the text or the reasoning of the model.
+- Python and Node: a notice of Rune that came while no turn ran, such as one that names the
+  project's MCP servers that were not started, reached nobody. The next turn begins with it.
 - Node: a prompt sent after the `rune` process had ended never settled. It is rejected with
   what the process said.
 - Python and Node: a prompt over 8 MiB never returned. It is refused at once. A tool that

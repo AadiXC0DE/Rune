@@ -146,6 +146,31 @@ test("leaving a stream stops its turn and the next prompt gets its own answer", 
   assert.match(JSON.stringify(provider.requests[1].messages.at(-1)), /2\+2/);
 });
 
+test("what Rune said outside a turn opens the next one", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ text: "hello" }]);
+  writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { tickets: { command: "nothing" } } }));
+  const session = await rune.session({ cwd: workspace });
+  // The notice about the server comes on its own time.
+  const waited = Date.now() + 30_000;
+  while (session.unheard.length === 0 && Date.now() < waited) await new Promise((done) => setTimeout(done, 10));
+  const first = await session.prompt("hello");
+  assert.equal(first.events[0].kind, "notice");
+  assert.match(first.events[0].data.title, /\.mcp\.json/);
+
+  // Between two turns, and before the answer that names the session.
+  const said = (sessionId, title) =>
+    rune.dispatch(JSON.stringify({ method: "session/update", params: { sessionId, update: { sessionUpdate: "notice", title } } }));
+  const notices = async () =>
+    (await session.prompt("again")).events.filter((event) => event.kind === "notice").map((event) => event.data.title);
+  said(session.id, "between");
+  assert.deepEqual(await notices(), ["between"]);
+  assert.deepEqual(await notices(), []);
+  said("not-yet-open", "early");
+  const opened = rune.add(new session.constructor(rune, "not-yet-open", []));
+  assert.deepEqual(opened.unheard.map((event) => event.data.title), ["early"]);
+  rune.sessions.delete(opened.id);
+});
+
 test("a JavaScript function is a tool the model can call", async (t) => {
   const { rune, provider, workspace } = await fixture(t, [
     { toolCalls: [{ id: "c1", name: "lookupTicket", arguments: { id: "T-7" } }] },

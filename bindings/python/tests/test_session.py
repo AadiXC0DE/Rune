@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from rune_agent import Rune, RuneError, cancel_event, schema_of, tool  # noqa: E402
+from rune_agent._client import Session  # noqa: E402
 from scripted_provider import ScriptedProvider  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -83,6 +84,34 @@ class SessionTests(unittest.TestCase):
         state = session.state()
         self.assertEqual(state["messages"], 2)
         self.assertFalse(state["running"])
+
+    def test_what_rune_said_outside_a_turn_opens_the_next_one(self) -> None:
+        fixture = self.fixture([{"text": "hello"}])
+        servers = '{"mcpServers": {"tickets": {"command": "nothing"}}}'
+        (fixture.workspace / ".mcp.json").write_text(servers, encoding="utf-8")
+        session = fixture.rune.session(str(fixture.workspace))
+        # The notice about the server comes on its own time.
+        waited = time.monotonic() + 30
+        while not session._unheard and time.monotonic() < waited:
+            time.sleep(0.01)
+        first = session.prompt("hello")
+        self.assertEqual(first.events[0].kind, "notice")
+        self.assertIn(".mcp.json", first.events[0].text)
+
+        # Between two turns, and before the answer that names the session.
+        def said(identifier: str, title: str) -> None:
+            update = {"sessionUpdate": "notice", "title": title}
+            params = {"sessionId": identifier, "update": update}
+            fixture.rune._dispatch({"method": "session/update", "params": params})
+
+        said(session.id, "between")
+        texts = [event.text for event in session.prompt("again").events if event.kind == "notice"]
+        self.assertEqual(texts, ["between"])
+        texts = [event.text for event in session.prompt("again").events if event.kind == "notice"]
+        self.assertEqual(texts, [])
+        said("not-yet-open", "early")
+        opened = fixture.rune._add(Session(fixture.rune, "not-yet-open", [], None))
+        self.assertEqual([event.text for event in opened._unheard], ["early"])
 
     def test_a_python_function_is_a_tool_the_model_can_call(self) -> None:
         fixture = self.fixture([

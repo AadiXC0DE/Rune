@@ -9,6 +9,8 @@ import { resolveBinary } from "./index.js";
 const PROTOCOL_VERSION = 1;
 /** The largest message Rune reads, in bytes. */
 const MAX_MESSAGE = 8 * 1024 * 1024;
+/** How many notices are kept for the next turn of a session; the oldest go first. */
+const KEPT_NOTICES = 64;
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 const KINDS = {
@@ -83,6 +85,8 @@ class RuneProcess {
     this.nextId = 1;
     this.pending = new Map();
     this.sessions = new Map();
+    // Notices about a session that came before the answer that names it.
+    this.early = new Map();
     // What Rune asked of this program and waits for, by the id of the request.
     this.asked = new Map();
     this.stderr = "";
@@ -162,7 +166,13 @@ class RuneProcess {
       };
     }
     const result = await this.request("session/new", params);
-    const session = new Session(this, result.sessionId, tools, options.approve);
+    return this.add(new Session(this, result.sessionId, tools, options.approve));
+  }
+
+  /** Takes in a session that was just opened, with what was said of it before. */
+  add(session) {
+    session.unheard = this.early.get(session.id) ?? [];
+    this.early.delete(session.id);
     this.sessions.set(session.id, session);
     return session;
   }
@@ -235,7 +245,14 @@ class RuneProcess {
     if (frame.method === "session/update") {
       const session = this.sessions.get(params.sessionId);
       const update = params.update ?? {};
-      session?.event({ kind: KINDS[update.sessionUpdate] ?? "other", data: update });
+      const event = { kind: KINDS[update.sessionUpdate] ?? "other", data: update };
+      if (session) {
+        session.event(event);
+      } else if (event.kind === "notice") {
+        const early = this.early.get(params.sessionId) ?? [];
+        this.early.set(params.sessionId, early);
+        keep(early, event);
+      }
     }
   }
 
@@ -282,6 +299,12 @@ class RuneProcess {
   }
 }
 
+/** Keeps a notice for the next turn. */
+function keep(notices, event) {
+  notices.push(event);
+  if (notices.length > KEPT_NOTICES) notices.shift();
+}
+
 /** Says that a message is one Rune would not read, or nothing. */
 function tooLarge(line) {
   const size = Buffer.byteLength(line);
@@ -302,10 +325,13 @@ class Session {
     this.approve = approve;
     this.listener = null;
     this.turn = Promise.resolve();
+    // Notices that came while no turn ran.
+    this.unheard = [];
   }
 
   event(event) {
-    this.listener?.(event);
+    if (this.listener) this.listener(event);
+    else if (event.kind === "notice") keep(this.unheard, event);
   }
 
   ended(error) {
@@ -326,7 +352,8 @@ class Session {
    * Sends a prompt and yields each event as it happens, then the result
    * (`{stopReason, text, events, toolCalls, usage, verification,
    * verificationFacts}`). One turn runs at a time. Leaving the loop before the
-   * result stops the turn.
+   * result stops the turn. A `notice` that came while no turn ran, such as one
+   * about the opening of the session, is the first thing the next turn yields.
    */
   async *stream(text) {
     const previous = this.turn;
@@ -341,9 +368,12 @@ class Session {
       queue.push(item);
       wake?.();
     };
+    for (const event of this.unheard.splice(0)) push({ event });
     this.listener = (event) => push({ event });
     this.onEnded = (error) => push({ error });
     let answered = false;
+    // Whether the program took all the turn had to say, up to its result.
+    let heard = false;
     const settle = (item) => {
       answered = true;
       push(item);
@@ -368,6 +398,7 @@ class Session {
           continue;
         }
         if (item.error) throw item.error;
+        heard = true;
         const outcome = item.outcome ?? {};
         const proof = outcome._meta?.rune ?? {};
         const textParts = events.filter((event) => event.kind === "text").map((event) => event.data?.content?.text ?? "");
@@ -383,10 +414,14 @@ class Session {
         return;
       }
     } finally {
-      this.listener = null;
       this.onEnded = null;
       if (!answered) this.cancel();
       await reply;
+      this.listener = null;
+      // What came behind the result is for the next turn. The rest of a turn that was
+      // left is of no use to it.
+      const behind = heard ? queue.splice(0) : [];
+      for (const { event } of behind) if (event?.kind === "notice") keep(this.unheard, event);
       release();
     }
   }
@@ -409,9 +444,7 @@ class Session {
   /** A new session that starts from a copy of this conversation. */
   async fork() {
     const result = await this.rune.request("_rune/session/fork", { sessionId: this.id });
-    const forked = new Session(this.rune, result.sessionId, [...this.tools.values()], this.approve);
-    this.rune.sessions.set(forked.id, forked);
-    return forked;
+    return this.rune.add(new Session(this.rune, result.sessionId, [...this.tools.values()], this.approve));
   }
 
   /** Switches the permission mode: `ask`, `auto`, `full_access` or `plan`. */
