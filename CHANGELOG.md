@@ -1080,6 +1080,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `./src/*.ts`, a list such as `*.ts,*.tsx`, a full path and a folder such as `src/` find
   files in `glob_files` and in the `include` of `grep_files`. They found nothing, as if the
   project had no such file. A search whose filter lets no file through says so.
+- An edit whose old text matched only after quotes, line endings or indentation were
+  levelled writes its new text the way the file is written. Curly quotes of the model went
+  into code, CRLF lines into an LF file and spaces after tabs. Lines the edit does not
+  change keep every byte. The same holds for `apply_patch`.
 - Reading a named pipe or a device hung a session until it was killed.
 - A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
 - With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.

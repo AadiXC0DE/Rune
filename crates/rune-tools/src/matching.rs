@@ -4,10 +4,13 @@
 //! compared through normalised views (line endings, then typographic
 //! punctuation and spaces), and a match found there is mapped back to the
 //! original bytes. Only the matched ranges are replaced, so every byte outside
-//! them is written as it was. No tier is fuzzy: a needle either matches a
+//! them is written as it was, and inside them the new text is levelled to the
+//! file the way the old one was. No tier is fuzzy: a needle either matches a
 //! normalised view exactly or it does not match.
 
 use std::ops::Range;
+
+use crate::apply_patch::LineKind;
 
 /// A rule that decides whether a search string matches text in a file.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -49,15 +52,6 @@ pub enum Tiers {
     Exact,
 }
 
-/// New-string indentation to swap after an indentation-tier match.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Reindent {
-    /// The indentation the search text used.
-    pub from: String,
-    /// The indentation the file uses at the match.
-    pub to: String,
-}
-
 /// The matches of the first tier that found any.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Matches {
@@ -65,8 +59,6 @@ pub struct Matches {
     pub tier: Tier,
     /// Non-overlapping byte ranges in the source, in order.
     pub spans: Vec<Range<usize>>,
-    /// Set only by the indentation tier.
-    pub reindent: Option<Reindent>,
 }
 
 /// Runs the tiers in order and stops at the first that finds at least one match.
@@ -111,34 +103,7 @@ pub fn search(source: &str, needle: &str, tiers: Tiers) -> Option<Matches> {
     let spans = line_windows(&source_folded, &needle_folded.text, |file, wanted| {
         file.trim_matches([' ', '\t']) == wanted.trim_matches([' ', '\t'])
     });
-    match spans.as_slice() {
-        [] => None,
-        // More than one window: the caller reports the ambiguity.
-        [_, _, ..] => Some(found(Tier::Indentation, spans)),
-        [span] => {
-            let reindent = reindent_for(source, span.start, &needle_lines.text);
-            Some(Matches {
-                tier: Tier::Indentation,
-                spans,
-                reindent,
-            })
-        }
-    }
-}
-
-/// The indentation swap for an indentation-tier match starting at `start`:
-/// the search's first non-blank line's indentation, and the file's on the
-/// line that matched it.
-fn reindent_for(source: &str, start: usize, needle: &str) -> Option<Reindent> {
-    let (skipped, first) = needle
-        .split('\n')
-        .enumerate()
-        .find(|(_, line)| !line.trim_matches([' ', '\t']).is_empty())?;
-    let file_line = source[start..].split('\n').nth(skipped)?;
-    Some(Reindent {
-        from: leading_indent(first).to_owned(),
-        to: leading_indent(file_line).to_owned(),
-    })
+    (!spans.is_empty()).then(|| found(Tier::Indentation, spans))
 }
 
 /// The spaces and tabs a line starts with.
@@ -147,22 +112,409 @@ fn leading_indent(line: &str) -> &str {
     &line[..line.len().saturating_sub(content.len())]
 }
 
-/// `replacement` with `reindent.from` swapped for `reindent.to` at the start
-/// of every non-blank line, or `None` when a non-blank line does not start
-/// with `from` (it is indented less than the search, so the intent is unclear).
+/// Cells of the table [`changes`] compares lines in. Longer texts count as
+/// changed between the first and the last line that differ.
+const MAX_COMPARED: usize = 1_000_000;
+
+/// What makes `new` of `old`, line by line: the lines both have, the ones only
+/// `old` has and the ones only `new` has.
 #[must_use]
-pub fn reindented(replacement: &str, reindent: &Reindent) -> Option<String> {
-    let mut out = String::with_capacity(replacement.len());
-    for line in replacement.split_inclusive('\n') {
-        if line.trim().is_empty() {
-            out.push_str(line);
-            continue;
+pub fn changes<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(LineKind, &'a str)> {
+    let shared = |left: &mut dyn Iterator<Item = &&'a str>,
+                  right: &mut dyn Iterator<Item = &&'a str>| {
+        left.zip(right).take_while(|(l, r)| l == r).count()
+    };
+    let start = shared(&mut old.iter(), &mut new.iter());
+    let end = shared(
+        &mut old[start..].iter().rev(),
+        &mut new[start..].iter().rev(),
+    );
+    let (gone, tail) = old[start..].split_at(old.len().saturating_sub(start.saturating_add(end)));
+    let come = &new[start..new.len().saturating_sub(end)];
+    let mut out: Vec<_> = old[..start]
+        .iter()
+        .map(|t| (LineKind::Context, *t))
+        .collect();
+    // The most lines that `gone[i..]` and `come[j..]` have in common.
+    let width = come.len().saturating_add(1);
+    let cells = gone.len().saturating_add(1).saturating_mul(width);
+    let mut common = vec![0_u32; if cells > MAX_COMPARED { 0 } else { cells }];
+    let cell = |i: usize, j: usize| i.saturating_mul(width).saturating_add(j);
+    if !common.is_empty() {
+        for i in (0..gone.len()).rev() {
+            for j in (0..come.len()).rev() {
+                let below = common[cell(i.saturating_add(1), j)];
+                let right = common[cell(i, j.saturating_add(1))];
+                common[cell(i, j)] = if gone[i] == come[j] {
+                    common[cell(i.saturating_add(1), j.saturating_add(1))].saturating_add(1)
+                } else {
+                    below.max(right)
+                };
+            }
         }
-        let rest = line.strip_prefix(reindent.from.as_str())?;
-        out.push_str(&reindent.to);
-        out.push_str(rest);
+    }
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let left = |i: usize, j: usize| common.get(cell(i, j)).copied().unwrap_or(0);
+    while i < gone.len() || j < come.len() {
+        if i < gone.len() && j < come.len() && left(i, j) > 0 && gone[i] == come[j] {
+            out.push((LineKind::Context, gone[i]));
+            i = i.saturating_add(1);
+            j = j.saturating_add(1);
+        } else if i < gone.len()
+            && (j == come.len() || left(i.saturating_add(1), j) >= left(i, j.saturating_add(1)))
+        {
+            out.push((LineKind::Old, gone[i]));
+            i = i.saturating_add(1);
+        } else {
+            out.push((LineKind::New, come[j]));
+            j = j.saturating_add(1);
+        }
+    }
+    out.extend(tail.iter().map(|text| (LineKind::Context, *text)));
+    out
+}
+
+/// A new line spelled as the file is, and the old line whose place it takes.
+pub type Leveled = (String, Option<usize>);
+
+/// The new lines of a change whose old lines matched the lines `file` only
+/// after levelling, levelled the same way: with the quotes and the indentation
+/// the file has where the old lines had others.
+///
+/// What a new line shares with the old line it replaces is taken from the file
+/// as it is. `tabs` says whether the file indents with tabs, for a change whose
+/// own lines do not show it. `None` when a new line is indented less than every
+/// old one, so that its place in the file is not clear.
+#[must_use]
+pub fn level(file: &[&str], lines: &[(LineKind, &str)], tabs: bool) -> Option<Vec<Leveled>> {
+    let old: Vec<&str> = lines
+        .iter()
+        .filter(|(kind, _)| *kind != LineKind::New)
+        .map(|(_, text)| *text)
+        .collect();
+    let spelling = Spelling::learn(&old, file);
+    let news = lines.iter().filter(|(kind, _)| *kind == LineKind::New);
+    let indentation = Indentation::learn(&old, file, news.map(|(_, text)| *text), tabs);
+    let mut out = Vec::new();
+    let mut at = 0_usize;
+    for run in lines.chunk_by(|(left, _), (right, _)| {
+        (*left == LineKind::Context) == (*right == LineKind::Context)
+    }) {
+        let kept = run
+            .iter()
+            .filter(|(kind, _)| *kind != LineKind::New)
+            .count();
+        let next = at.saturating_add(kept);
+        let news = run.iter().filter(|(kind, _)| *kind == LineKind::New);
+        for (index, (_, text)) in news.enumerate() {
+            let near = at.saturating_add(index);
+            let replaced = (near < next).then_some(near);
+            let body = body_of(text);
+            if body.is_empty() {
+                out.push(((*text).to_owned(), replaced));
+                continue;
+            }
+            let (indent, _) = text.split_at(indent_len(text));
+            let mut line = indentation.of(indent, near)?;
+            let pair = replaced.and_then(|at| Some((*old.get(at)?, *file.get(at)?)));
+            spelling.write(&mut line, body, pair);
+            line.push_str(&text[indent.len().saturating_add(body.len())..]);
+            out.push((line, replaced));
+        }
+        at = next;
     }
     Some(out)
+}
+
+/// The text to write over `span` of `source` for a change of the lines
+/// [`changes`] found, when the old text matched only after levelling.
+///
+/// Lines the change leaves alone come back as the file has them, and the others
+/// levelled, each with the terminator of the line it replaces or else `ending`.
+/// `None` when [`level`] cannot place a line.
+#[must_use]
+pub fn replacement(
+    source: &str,
+    span: &Range<usize>,
+    lines: &[(LineKind, &str)],
+    ending: &str,
+) -> Option<String> {
+    let mut ends = Vec::new();
+    let mut file: Vec<&str> = source[span.clone()].split('\n').collect();
+    for line in file.iter_mut().rev().skip(1) {
+        let text = line.strip_suffix('\r').unwrap_or(line);
+        ends.push(if text.len() < line.len() {
+            "\r\n"
+        } else {
+            "\n"
+        });
+        *line = text;
+    }
+    ends.reverse();
+    let mut leveled = level(&file, lines, indents_with_tabs(source))?.into_iter();
+    let last = lines.iter().rposition(|(kind, _)| *kind != LineKind::Old);
+    let mut out = String::new();
+    let mut at = 0_usize;
+    for (index, (kind, _)) in lines.iter().enumerate() {
+        let place = match kind {
+            LineKind::Context => {
+                out.push_str(file.get(at).copied().unwrap_or_default());
+                Some(at)
+            }
+            LineKind::Old => None,
+            LineKind::New => {
+                let (text, replaced) = leveled.next()?;
+                out.push_str(&text);
+                replaced
+            }
+        };
+        if *kind != LineKind::Old && Some(index) != last {
+            let own = place.and_then(|place| ends.get(place));
+            out.push_str(own.copied().unwrap_or(ending));
+        }
+        if *kind != LineKind::New {
+            at = at.saturating_add(1);
+        }
+    }
+    Some(out)
+}
+
+/// Whether the first indented line of a text begins with a tab.
+#[must_use]
+pub fn indents_with_tabs(source: &str) -> bool {
+    source
+        .split('\n')
+        .find(|line| line.starts_with([' ', '\t']))
+        .is_some_and(|line| line.starts_with('\t'))
+}
+
+/// Whether a character is one of indentation, a wide or no-break space included.
+const fn blank(character: char) -> bool {
+    matches!(fold(character), ' ' | '\t')
+}
+
+/// The bytes of indentation a line starts with.
+fn indent_len(line: &str) -> usize {
+    line.len()
+        .saturating_sub(line.trim_start_matches(blank).len())
+}
+
+/// A line without the blanks around it.
+fn body_of(line: &str) -> &str {
+    line.trim_matches(blank)
+}
+
+/// How the file spells the quotes, dashes and spaces that the old text spelled
+/// in another way.
+#[derive(Default)]
+struct Spelling {
+    /// Whether the file has a plain `'`, `"`, `-` or space where the old text
+    /// had a typographic one.
+    plain: [bool; 4],
+    /// What the file has for a plain `'` or `"`, by its [`place`]. The plain
+    /// character itself where the file has both.
+    curly: [[Option<char>; 3]; 2],
+}
+
+/// The characters [`fold`] folds to.
+const PLAIN: [char; 4] = ['\'', '"', '-', ' '];
+
+/// Where a quote stands: 0 before a word, 1 inside one, 2 after one.
+fn place(text: &[char], at: usize) -> usize {
+    let before = at.checked_sub(1).and_then(|at| text.get(at)).copied();
+    let after = text.get(at.saturating_add(1)).copied();
+    let word = |side: Option<char>| side.is_some_and(char::is_alphanumeric);
+    let opens = |side: char| matches!(fold(side), '(' | '[' | '{' | '<' | '=' | '-' | '\'' | '"');
+    let closes = |side: char| matches!(side, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}');
+    if word(before) && word(after) {
+        1
+    } else if before.is_none_or(|side| side.is_whitespace() || opens(side))
+        && after.is_some_and(|side| !side.is_whitespace() && !closes(side))
+    {
+        0
+    } else {
+        2
+    }
+}
+
+impl Spelling {
+    fn learn(old: &[&str], file: &[&str]) -> Self {
+        let mut found = Self::default();
+        for (old, file) in old.iter().zip(file) {
+            let written: Vec<char> = body_of(old).chars().collect();
+            for (at, held) in body_of(file).chars().enumerate() {
+                let Some(&given) = written.get(at) else { break };
+                let Some(kind) = PLAIN.iter().position(|plain| *plain == fold(given)) else {
+                    continue;
+                };
+                if given != PLAIN[kind] {
+                    found.plain[kind] |= held == PLAIN[kind];
+                } else if let Some(places) = found.curly.get_mut(kind) {
+                    let known = &mut places[place(&written, at)];
+                    *known = match *known {
+                        Some(other) if other != held => Some(given),
+                        _ => Some(held),
+                    };
+                }
+            }
+        }
+        // One of a pair of double quotes tells the other.
+        match &mut found.curly[1] {
+            [Some('\u{201C}'), _, after @ None] => *after = Some('\u{201D}'),
+            [before @ None, _, Some('\u{201D}')] => *before = Some('\u{201C}'),
+            _ => {}
+        }
+        found
+    }
+
+    /// Appends `body` to `line` as the file would spell it. `pair` is the line
+    /// it replaces, as the edit gave it and as the file has it: what the two
+    /// bodies begin and end with alike is taken from the file.
+    fn write(&self, line: &mut String, body: &str, pair: Option<(&str, &str)>) {
+        let text: Vec<char> = body.chars().collect();
+        let (old, file) = pair.unwrap_or_default();
+        let old: Vec<char> = body_of(old).chars().collect();
+        let file: Vec<char> = body_of(file).chars().collect();
+        let same = |(left, right): &(&char, &char)| left == right;
+        let (start, end) = if old.len() == file.len() {
+            let start = old.iter().zip(&text).take_while(same).count();
+            let rest = old[start..].iter().rev().zip(text[start..].iter().rev());
+            (start, rest.take_while(same).count())
+        } else {
+            (0, 0)
+        };
+        line.extend(&file[..start]);
+        for at in start..text.len().saturating_sub(end) {
+            let given = text[at];
+            let plain = fold(given);
+            let kind = PLAIN.iter().position(|known| *known == plain);
+            line.push(match kind {
+                Some(kind) if given != plain && self.plain[kind] => plain,
+                Some(kind @ (0 | 1)) if given == plain => {
+                    self.curly[kind][place(&text, at)].unwrap_or(given)
+                }
+                _ => given,
+            });
+        }
+        line.extend(&file[file.len().saturating_sub(end)..]);
+    }
+}
+
+/// How the file indents the lines the old text indented in another way.
+struct Indentation<'a> {
+    /// The indentation of each line that is not blank: its number, what the old
+    /// text had and what the file has.
+    lines: Vec<(usize, &'a str, &'a str)>,
+    /// So much of the old text's indentation stands for so much of the file's:
+    /// tabs where the side indents with them, spaces where it does not.
+    given: usize,
+    held: usize,
+    /// Whether the file indents with tabs.
+    tabs: bool,
+}
+
+/// How deep an indentation is: its tabs, or its spaces when it has no tab.
+fn depth(indent: &str) -> usize {
+    match indent.matches('\t').count() {
+        0 => indent.chars().count(),
+        tabs => tabs,
+    }
+}
+
+impl<'a> Indentation<'a> {
+    fn learn(
+        old: &[&'a str],
+        file: &[&'a str],
+        new: impl Iterator<Item = &'a str>,
+        tabs: bool,
+    ) -> Self {
+        let indent = |line: &'a str| &line[..indent_len(line)];
+        let lines: Vec<_> = (0_usize..)
+            .zip(old.iter().zip(file))
+            .filter(|(_, (old, _))| !body_of(old).is_empty())
+            .map(|(at, (old, file))| (at, indent(old), indent(file)))
+            .collect();
+        let tabs = if lines.iter().all(|(_, _, held)| held.is_empty()) {
+            tabs
+        } else {
+            lines.iter().any(|(_, _, held)| held.contains('\t'))
+        };
+        let least = lines.iter().min_by_key(|(_, given, _)| depth(given));
+        let most = lines.iter().max_by_key(|(_, given, _)| depth(given));
+        let depths = |line: Option<&(usize, &str, &str)>| {
+            line.map_or((0, 0), |(_, given, held)| (depth(given), depth(held)))
+        };
+        let (least, most) = (depths(least), depths(most));
+        let grown = (
+            most.0.saturating_sub(least.0),
+            most.1.saturating_sub(least.1),
+        );
+        let given: Vec<&str> = lines
+            .iter()
+            .map(|(_, given, _)| *given)
+            .chain(new.filter(|line| !body_of(line).is_empty()).map(indent))
+            .collect();
+        let gives_tabs = given.iter().any(|indent| indent.contains('\t'));
+        let (given, held) = if grown.0 > 0 && grown.1 > 0 {
+            grown
+        } else if gives_tabs == tabs {
+            (1, 1)
+        } else if gives_tabs {
+            let step = most.1.checked_div(most.0).filter(|step| *step > 0);
+            (1, step.unwrap_or(4))
+        } else if most.1.saturating_mul(4) == most.0 {
+            (4, 1)
+        } else {
+            // The step the given indentation is made of. A line that is off by
+            // one space is lined up with something.
+            let step = given.iter().fold(0_usize, |step, indent| {
+                let (mut shared, mut rest) = (step, depth(indent));
+                while rest > 0 {
+                    (shared, rest) = (rest, shared.checked_rem(rest).unwrap_or(0));
+                }
+                if shared == 1 { step } else { shared }
+            });
+            (if step < 2 { 4 } else { step }, 1)
+        };
+        Self {
+            lines,
+            given,
+            held,
+            tabs,
+        }
+    }
+
+    /// The file's indentation for a new line the edit indented with `indent`,
+    /// which stands near the old line `near`.
+    fn of(&self, indent: &str, near: usize) -> Option<String> {
+        if self.lines.iter().all(|(_, given, held)| given == held) {
+            return Some(indent.to_owned());
+        }
+        // The deepest old line the new one is indented like or below, and the
+        // nearest of those.
+        let (_, given, held) = self
+            .lines
+            .iter()
+            .filter(|(_, given, _)| indent.starts_with(given))
+            .min_by_key(|(at, given, _)| (std::cmp::Reverse(given.len()), at.abs_diff(near)))?;
+        let rest = &indent[given.len()..];
+        let deeper = depth(rest).saturating_mul(self.held);
+        let whole = deeper.checked_div(self.given).unwrap_or(0);
+        let over = deeper.checked_rem(self.given).unwrap_or(0);
+        let mut out = (*held).to_owned();
+        if self.tabs {
+            out.push_str(&"\t".repeat(whole));
+            out.push_str(&" ".repeat(over.checked_div(self.held).unwrap_or(0)));
+        } else {
+            let spaces = if over == 0 { whole } else { depth(rest) };
+            out.push_str(&" ".repeat(spaces));
+        }
+        // Spaces after the tabs line something up.
+        if rest.contains('\t') {
+            out.extend(rest.chars().filter(|character| *character != '\t'));
+        }
+        Some(out)
+    }
 }
 
 /// Whole-line windows of `view` whose lines match the needle's, line by line.
@@ -217,11 +569,7 @@ fn line_windows(view: &View, needle: &str, same: impl Fn(&str, &str) -> bool) ->
 }
 
 fn found(tier: Tier, spans: Vec<Range<usize>>) -> Matches {
-    Matches {
-        tier,
-        spans,
-        reindent: None,
-    }
+    Matches { tier, spans }
 }
 
 /// Non-overlapping occurrences of `needle` in `text`, in order.
@@ -680,13 +1028,6 @@ mod tests {
             &source[matches.spans[0].clone()],
             "        let x = 1;\n        let y = 2;\n"
         );
-        assert_eq!(
-            matches.reindent,
-            Some(Reindent {
-                from: "    ".to_owned(),
-                to: "        ".to_owned()
-            })
-        );
         assert!(
             search(
                 source,
@@ -697,45 +1038,145 @@ mod tests {
         );
     }
 
+    /// What is written over the lines `held` of a file for an edit of `old` to
+    /// `new`, line by line.
+    fn leveled(held: &str, old: &str, new: &str) -> Option<String> {
+        let lines = changes(
+            &old.split('\n').collect::<Vec<_>>(),
+            &new.split('\n').collect::<Vec<_>>(),
+        );
+        replacement(held, &(0..held.len()), &lines, "\n")
+    }
+
     #[test]
-    fn the_replacement_is_reindented_to_the_file() {
-        let reindent = Reindent {
-            from: "    ".to_owned(),
-            to: "        ".to_owned(),
-        };
-        assert_eq!(
-            reindented("    a\n        b\n", &reindent).as_deref(),
-            Some("        a\n            b\n")
-        );
-        let from_none = Reindent {
-            from: String::new(),
-            to: "    ".to_owned(),
-        };
-        assert_eq!(
-            reindented("a\nb", &from_none).as_deref(),
-            Some("    a\n    b")
-        );
+    fn the_replacement_is_indented_like_the_file() {
+        for (held, old, new, wanted) in [
+            (
+                "        x",
+                "    x",
+                "    a\n        b\n",
+                "        a\n            b\n",
+            ),
+            ("    x", "x", "a\nb", "    a\n    b"),
+            // A line further in, on tabs, on wider steps and in a file that shows
+            // its tabs only elsewhere in the edit.
+            ("\tx", "    x", "    if y:\n        x", "\tif y:\n\t\tx"),
+            (
+                "\tif x:\n\t\ty",
+                "    if x:\n        y",
+                "    if x:\n        z",
+                "\tif x:\n\t\tz",
+            ),
+            ("\t\tx", "    x", "    y\n        z", "\t\ty\n\t\t\tz"),
+            ("\tx", "  x", "  y\n    z\n     w", "\ty\n\t\tz\n\t\t w"),
+            ("    x", "\tx", "\ty\n\t\tz", "    y\n        z"),
+            (
+                "  a\n    b",
+                "    a\n        b",
+                "    a\n        c\n            d",
+                "  a\n    c\n      d",
+            ),
+            // Indentation the edit lost comes back for the line it replaces.
+            (
+                "\tif x:\n\t\ty = 1",
+                "if x:\ny = 1",
+                "if x:\ny = 3",
+                "\tif x:\n\t\ty = 3",
+            ),
+        ] {
+            assert_eq!(
+                leveled(held, old, new).as_deref(),
+                Some(wanted),
+                "{held:?} {new:?}"
+            );
+        }
     }
 
     #[test]
     fn blank_replacement_lines_stay_blank() {
-        let reindent = Reindent {
-            from: "  ".to_owned(),
-            to: "\t".to_owned(),
-        };
         assert_eq!(
-            reindented("  a\n\n  b\n", &reindent).as_deref(),
+            leveled("\tx", "  x", "  a\n\n  b\n").as_deref(),
             Some("\ta\n\n\tb\n")
         );
     }
 
     #[test]
     fn a_replacement_outdented_past_the_search_gives_up() {
-        let reindent = Reindent {
-            from: "    ".to_owned(),
-            to: "        ".to_owned(),
-        };
-        assert_eq!(reindented("    a\n}\n", &reindent), None);
+        assert_eq!(leveled("        a", "    a", "    a\n}\n"), None);
+        // Unless the search shows where such a line belongs.
+        assert_eq!(
+            leveled("        a\n    }", "    a\n}", "    b\n} else {").as_deref(),
+            Some("        b\n    } else {")
+        );
+    }
+
+    #[test]
+    fn quotes_are_written_as_the_file_has_them() {
+        for (held, old, new, wanted) in [
+            (
+                "a = \"hi\"",
+                "a = \u{201C}hi\u{201D}",
+                "a = \u{201C}bye\u{201D}",
+                "a = \"bye\"",
+            ),
+            (
+                "f('a')",
+                "f(\u{2018}a\u{2019})",
+                "f(\u{2018}a\u{2019}, \u{2018}b\u{2019})",
+                "f('a', 'b')",
+            ),
+            (
+                "say \u{201C}hi\u{201D}",
+                "say \"hi\"",
+                "say \"hi\" and (\"bye\")",
+                "say \u{201C}hi\u{201D} and (\u{201C}bye\u{201D})",
+            ),
+            // A curly apostrophe inside a string says nothing about the quotes
+            // of the code around it.
+            (
+                "f(\"it\u{2019}s\")",
+                "f(\"it's\")",
+                "f(\"it's\", 'x', \"y\")",
+                "f(\"it\u{2019}s\", 'x', \"y\")",
+            ),
+            // A dash the new text brings is not one that was levelled.
+            ("a \u{2013} b", "a - b", "a - b --all", "a \u{2013} b --all"),
+            (
+                "\"a\" - b",
+                "\u{201C}a\u{201D} - b",
+                "\u{201C}a\u{201D} \u{2014} b",
+                "\"a\" \u{2014} b",
+            ),
+        ] {
+            assert_eq!(leveled(held, old, new).as_deref(), Some(wanted));
+        }
+    }
+
+    #[test]
+    fn lines_an_edit_leaves_alone_are_told_from_those_it_changes() {
+        use LineKind::{Context, New, Old};
+        assert_eq!(
+            changes(&["a", "b", "c", "d", "e"], &["a", "x", "c", "y", "z", "e"]),
+            [
+                (Context, "a"),
+                (Old, "b"),
+                (New, "x"),
+                (Context, "c"),
+                (Old, "d"),
+                (New, "y"),
+                (New, "z"),
+                (Context, "e"),
+            ]
+        );
+        assert_eq!(changes(&["a"], &["a", "a"]), [(Context, "a"), (New, "a")]);
+        // Too long to compare: everything between counts as changed.
+        let long = vec!["x"; 2_000];
+        let mut other = long.clone();
+        other[0] = "y";
+        other[1_999] = "y";
+        let kept = changes(&long, &other);
+        assert!(kept.iter().all(|(kind, _)| *kind != Context));
+        assert_eq!(kept.len(), 4_000);
     }
 
     #[test]
@@ -746,7 +1187,6 @@ mod tests {
         let matches = search(source, "\tx = 1\n", Tiers::Unique).expect("matches");
         assert_eq!(matches.tier, Tier::Indentation);
         assert_eq!(matches.spans.len(), 2);
-        assert_eq!(matches.reindent, None);
     }
 
     #[test]

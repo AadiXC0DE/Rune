@@ -8,7 +8,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
-use crate::matching::{closest_lines, fold};
+use crate::matching::{closest_lines, fold, indents_with_tabs, level};
 use crate::mutation;
 use crate::workspace::{display_path, real_path, resolve};
 
@@ -658,6 +658,15 @@ fn update(
             ));
         };
         let ending = ending_near(&lines, at);
+        // Lines found only after levelling have the new ones levelled as well.
+        let held = texts
+            .get(at..at.saturating_add(old.len()))
+            .unwrap_or_default();
+        let mut leveled = (old != held)
+            .then(|| level(held, &tagged, indents_with_tabs(source)))
+            .flatten()
+            .unwrap_or_default()
+            .into_iter();
         let mut out = Vec::with_capacity(tagged.len());
         let mut original = at;
         for (kind, text) in &tagged {
@@ -674,7 +683,10 @@ fn update(
                 }
                 LineKind::New => {
                     added = added.saturating_add(1);
-                    out.push(((*text).to_owned(), ending.to_owned()));
+                    let text = leveled
+                        .next()
+                        .map_or_else(|| (*text).to_owned(), |(text, _)| text);
+                    out.push((text, ending.to_owned()));
                 }
             }
         }
@@ -1625,6 +1637,25 @@ mod tests {
         assert_eq!(
             updated(&[("a.py", "def f():\t\n    return 1\n")], &patch),
             "def f():\t\n    return 2\n"
+        );
+    }
+
+    #[test]
+    fn a_loose_match_writes_the_new_lines_as_the_file_is_spelled() {
+        let source = "def f():\n\tif x:\n\t\ty = \"one\"\n";
+        let patch = update_of(
+            "a.py",
+            "     if x:\n-        y = \u{201C}one\u{201D}\n+        y = \u{201C}two\u{201D}\n+        z()",
+        );
+        assert_eq!(
+            updated(&[("a.py", source)], &patch),
+            "def f():\n\tif x:\n\t\ty = \"two\"\n\t\tz()\n"
+        );
+        // Lines found as they stand bring theirs as they are.
+        let patch = update_of("a.py", "-\tif x:\n+    if \u{201C}x\u{201D}:");
+        assert_eq!(
+            updated(&[("a.py", source)], &patch),
+            "def f():\n    if \u{201C}x\u{201D}:\n\t\ty = \"one\"\n"
         );
     }
 

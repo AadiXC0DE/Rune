@@ -894,6 +894,13 @@ command that is only `apply_patch <<'EOF'` ... `EOF` (optionally after
 `cd <dir> && `) is applied as a patch, under the same policy as the edit
 tools, whichever tool is offered.
 
+Text an edit wants to replace has to be in the file. Where it is there in other quotes,
+line endings or indentation, the edit is made all the same, and the new
+text gets the quotes, line endings and tabs or spaces the file has at that place. Lines it
+does not change stay as they are, byte for byte, and the result names what was levelled.
+Text found exactly as given is replaced exactly as given, except that new lines take the
+line endings of a CRLF file.
+
 A `shell` command still running when its call stops waiting (30 s by default,
 `yield_time_ms` up to 600 s) keeps running as a session the model can read
 with `action: "interact"`, give input, or stop. `wait_for` returns once the
