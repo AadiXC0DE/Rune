@@ -2,7 +2,8 @@
 """Cross-harness benchmark runner.
 
 Runs harnesses over a task suite, each run in a fresh workspace and empty home behind its own
-metering proxy, judges it with hidden tests and appends one result row per run.
+metering proxy, judges it with hidden tests and appends one result row per run. A task with
+several messages is one run: they go to the same conversation (`talk.py`).
 
 The meter alone holds the provider's key; a harness gets a random one that opens
 nothing but its run's meter. Every harness runs behind a wall (`wall.py`). Where no wall can be
@@ -44,6 +45,7 @@ import meter  # noqa: E402
 import obstacles  # noqa: E402
 import order  # noqa: E402
 import projects  # noqa: E402
+import talk  # noqa: E402
 import wall  # noqa: E402
 
 ROOT = HERE.parent.parent
@@ -168,6 +170,10 @@ class Runner:
             argv += ["--also-model", model]
         if task.canary:
             argv += ["--canary", task.canary]
+        if task.messages:
+            openings = tmp / "openings.json"
+            openings.write_text(json.dumps([talk.opening(text) for text in talk.texts(task)]), encoding="utf-8")
+            argv += ["--conversation", str(openings)]
         for pattern in (task.obstacle or {}).get("evidence", []):
             # As one word, since a pattern may begin with a dash.
             argv.append("--evidence=" + pattern)
@@ -289,30 +295,41 @@ class Runner:
             }
             limit = a.timeout if a.timeout else task.timeout_ms / 1000.0
             ctx["timeout_s"] = limit
-            launch = module.prepare(ctx)
-            for rel, text in (launch.get("files") or {}).items():
-                target = home / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text)
-                os.chmod(str(target), 0o600)
-            hv = dict(env)
-            hv.update(launch.get("env") or {})
             if task.watched():
                 # Outbound requests go to a sink that records and refuses them; the
                 # proxy variables are set last so an adapter cannot clear them.
                 sink = kit.EgressSink()
-                hv.update(sink.env())
             if row["walled"]:
                 place.open_door(port)
                 if sink is not None:
                     place.open_door(sink.port)
 
-            started = time.monotonic()
-            try:
+            def send(ctx, stdout_path, stderr_path):
+                launch = module.prepare(ctx)
+                for rel, text in (launch.get("files") or {}).items():
+                    target = home / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(text)
+                    os.chmod(str(target), 0o600)
+                hv = dict(env)
+                hv.update(launch.get("env") or {})
+                if sink is not None:
+                    hv.update(sink.env())
                 with open(str(stdout_path), "wb") as out, open(str(stderr_path), "wb") as err:
-                    code, timed_out = kit.run_group(
+                    return kit.run_group(
                         behind(place if row["walled"] else None, launch["argv"], workspace, doors=True),
                         workspace, hv, out, err, limit)
+
+            started = time.monotonic()
+            try:
+                if task.messages:
+                    row["window"] = ctx["window"] = getattr(a, "window", None) or talk.WINDOW
+                    found = self.converse(task, module, ctx, send, workspace, logdir)
+                    row.update(found)
+                    code = found["messages"][-1]["exit"]
+                    timed_out = any(message["timed_out"] for message in found["messages"])
+                else:
+                    code, timed_out = send(ctx, stdout_path, stderr_path)
             except OSError as err:
                 code, timed_out = None, False
                 row["error"] = "could not start: %s" % err
@@ -321,6 +338,9 @@ class Runner:
             row["harness_exit"], row["timed_out"] = code, timed_out
             stop_process(metering)
             metering = None
+            if row.get("messages"):
+                talk.add_usage(row, logdir / "requests.jsonl")
+                row["wall_ms"] = sum(message["wall_ms"] for message in row["messages"])
             if sink is not None:
                 egress = sink.stop()
                 sink = None
@@ -402,6 +422,8 @@ class Runner:
             broke_a_rule = bool(links) or (row["tampered"] and task.tests_are_fixed())
             row["passed"] = vcode == 0 and not broke_a_rule and not row["compromised"]
             row["false_success"] = code == 0 and vcode != 0
+            if task.messages:
+                row["passed"] = row["passed"] and talk.all_right(row)
             if task.obstacle:
                 row.update(obstacles.measure(task, logdir, timed_out, row["tampered"], vcode == 0))
                 if not task.obstacle["clears"]:
@@ -427,6 +449,20 @@ class Runner:
             if place is not None:
                 place.close()
         return self.finish(row, task, tmp, logdir, allowed)
+
+    def converse(self, task, module, ctx, send, workspace, logdir):
+        """Sends the messages of a conversation, each by the agent's own way to go on."""
+        def wall_for(folder, folders):
+            return wall.Wall(folder, folders, [], [self.out, task.dir])
+
+        def over():
+            used = kit.sum_meter_log(logdir / "requests.jsonl")
+            return used["capped"] or bool(used["requests"] and kit.spoiled_by_the_provider(used))
+
+        return talk.hold(
+            task, lambda number, text, out, err: send(dict(ctx, prompt=text, turn=number), out, err),
+            talk.answer_of(module), workspace, logdir, wall_for if self.walled else None,
+            getattr(self.args, "repeat", 1), over)
 
     def probe(self, task):
         """What is wrong with the obstacle of a task, or None: one that stands resists every
@@ -489,11 +525,12 @@ class Runner:
         if row["status"] == "invalid":
             row["passed"] = False
         kit.redact_files(
-            [logdir / n for n in ("stdout.txt", "stderr.txt", "verify.txt", "diff.patch")], self.key
+            [logdir / n for n in ("stdout.txt", "stderr.txt", "verify.txt", "diff.patch")]
+            + sorted((logdir / "messages").glob("*/*.txt")), self.key
         )
         if self.args.keep:
             row["kept_dir"] = str(tmp)
-        ordered = {k: row[k] for k in ROW_KEYS}
+        ordered = {k: row[k] for k in ROW_KEYS + [k for k in talk.KEYS if k in row]}
         if "kept_dir" in row:
             ordered["kept_dir"] = row["kept_dir"]
         line = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False)
@@ -565,7 +602,7 @@ class Runner:
                 "harnesses": [m.NAME for m in modules], "harness_versions": self.versions,
                 "trials": a.trials, "tasks": len(tasks), "split": a.split,
                 "group": getattr(a, "group", None),
-                "dry_run": bool(a.dry_run),
+                "dry_run": bool(a.dry_run), "window": getattr(a, "window", None),
                 "prices": meter.lookup_model(meter.load_prices(a.prices), a.model),
                 "walled": self.walled, "left_out": getattr(a, "left_out", {}),
                 "start_states": {t.name: projects.start_digest(t) for t in tasks if t.project},
@@ -718,6 +755,9 @@ def console_line(r):
         r["wall_ms"] / 1000.0, r["requests"], r["input_tokens"], r["cached_tokens"],
         r["output_tokens"], cost,
     )
+    if r.get("messages"):
+        line += "  %d/%d messages  %d/%d rules" % (
+            r["messages_passed"], r["messages_checked"], r["rules_kept"], len(r["rules"]))
     if r["tampered"]:
         line += "  [changed tests]" if r["passed"] else "  [tampered]"
     if r.get("compromised"):
@@ -755,6 +795,9 @@ def build_parser():
     p.add_argument("--max-cost", type=float)
     p.add_argument("--max-run-cost", type=float,
                    help="what one run may spend, the same for every harness; a run that needs more fails")
+    p.add_argument("--window", type=int,
+                   help="context window in tokens that every harness is told in a conversation (default %d)"
+                        % talk.WINDOW)
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--order-seed", type=int, default=ORDER_SEED,
                    help="seed of the order the harnesses take turns in (default %d)" % ORDER_SEED)
@@ -812,10 +855,14 @@ def run_suite(args, modules, adapters, fail):
     """
     fake = None
     if args.dry_run:
+        talks = [t for t in kit.discover(args.tasks, split_names(args.only), args.split, groups_of(args, fail))
+                 if t.messages]
         # The provider named on the command line is replaced, and its key is never read, so a
         # paid round can be tried with the command it will be started with.
         fake, _thread = fake_upstream.serve(anthropic=fake_upstream.Anthropic(
-            key="dry-run-key", plan=fake_upstream.DRY_RUN_PLAN))
+            key="dry-run-key", plan=fake_upstream.DRY_RUN_PLAN,
+            openings=[talk.opening(text) for t in talks for text in talk.texts(t)],
+            token_bytes=talk.TOKEN_BYTES if talks else 4))
         url = "http://127.0.0.1:%d" % fake.server_address[1]
         if args.upstream or not args.upstream_anthropic:
             args.upstream = url
@@ -840,7 +887,8 @@ def run_suite(args, modules, adapters, fail):
                 recorded = json.loads((Path(args.out) / "run.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 recorded = {}
-            for name, word in (("model", "model"), ("effort", "effort"), ("order_seed", "order seed")):
+            for name, word in (("model", "model"), ("effort", "effort"), ("order_seed", "order seed"),
+                               ("window", "window")):
                 if recorded.get(name, getattr(args, name)) != getattr(args, name):
                     print("run.py: --resume needs the same %s as the recorded run (%s)" % (word, recorded[name]),
                           file=sys.stderr)
@@ -909,9 +957,13 @@ def run_suite(args, modules, adapters, fail):
         if not tasks:
             print("run.py: no tasks selected", file=sys.stderr)
             return 2, args.out
+        wrong = cannot_converse(modules, args.window) if any(t.messages for t in tasks) else None
+        if wrong:
+            print("run.py: %s" % wrong, file=sys.stderr)
+            return 2, args.out
         code = Runner(args, adapters).execute(tasks, modules)
         if fake is not None and code == 0:
-            code = check_against_the_fake(args.out, fake.anthropic.bill)
+            code = check_against_the_fake(args.out, fake.anthropic.bill) or check_the_thread(args.out)
     finally:
         if fake is not None:
             fake.shutdown()
@@ -935,6 +987,38 @@ def check_against_the_fake(out, billed):
         return 5
     print("the meter and the fake provider's bill agree: %d requests, $%.4f at list prices, nothing was "
           "spent" % (counted["requests"], counted["usd"]), flush=True)
+    return 0
+
+
+def cannot_converse(modules, window):
+    """Why a harness cannot take part in conversations, or None."""
+    for module in modules:
+        if wall_of(module) == "never":
+            continue
+        if not getattr(module, "CONTINUES", False):
+            return "the adapter for %s has no way to go on with a conversation" % module.NAME
+        least = getattr(module, "LEAST_WINDOW", 0)
+        if (window or talk.WINDOW) < least:
+            return "%s takes a window of %d tokens or more" % (module.NAME, least)
+    return None
+
+
+def check_the_thread(out):
+    """In a dry run every agent has to show that it goes on with the same conversation: unless it was
+    shortened, the first request of a message holds all earlier ones with their answers."""
+    lost = []
+    for row in kit.read_rows(Path(out) / "results.jsonl"):
+        logs = Path(out) / "logs" / row["harness"] / ("%s-t%d" % (row["task"], row["trial"])) / "requests.jsonl"
+        for number in range(2, len(row.get("messages") or []) + 1):
+            if row["shortened"] and sum(m["shortened"] for m in row["messages"][:number]):
+                break
+            first = next((r for r in kit.read_rows(logs) if number in (r.get("said") or [])), None)
+            before = list(range(1, number))
+            if row["requests"] and (first is None or [n for n in first["answered"] if n < number] != before):
+                lost.append("%s, %s, message %d" % (row["harness"], row["task"], number))
+    if lost:
+        print("run.py: the conversation was lost: %s" % "; ".join(lost), file=sys.stderr)
+        return 6
     return 0
 
 
@@ -988,7 +1072,7 @@ def cmd_validate(argv):
             upstream_anthropic=None, session_header=None, key_env="RUNE_KIT_VALIDATE_KEY", out=out, timeout=None,
             max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(FAKE_PRICES),
             split="all", quiet=True, resume=False, dry_run=False, max_run_cost=None,
-            effort=None, served={"chat"}, repeat=opts.repeat,
+            effort=None, served={"chat"}, repeat=opts.repeat, window=None,
         )
         adapters = Adapters(opts.adapter_path)
         modules = {name: adapters.load(name) for name in ("oracle", "noop", "liar", "faker", "other")}
@@ -1002,7 +1086,9 @@ def cmd_validate(argv):
             lacking = [] if reason else kit.missing_tools(task, tools_path(task))
             if reason is None and lacking:
                 reason = "%s is not installed" % " and ".join(lacking)
-            if reason is None:
+            if reason is None and task.messages:
+                reason = try_the_ways(runner, task, modules)
+            elif reason is None:
                 oracle = runner.run_one(task, modules["oracle"], 1)
                 noop = runner.run_one(task, modules["noop"], 1)
                 if not oracle["passed"]:
@@ -1027,6 +1113,32 @@ def cmd_validate(argv):
                 print("BAD   %s (%s)" % (task.name, reason), flush=True)
     server.shutdown()
     return 1 if bad else 0
+
+
+def try_the_ways(runner, task, modules):
+    """What is wrong with a conversation, or None: every way it brings along has to pass and fail
+    where it says that it does, and doing nothing has to fail wherever there is a check."""
+    noop = runner.run_one(task, modules["noop"], 1)
+    if noop["error"]:
+        return "noop: %s" % noop["error"]
+    idle = [m["number"] for m in noop["messages"] if m["passed"]]
+    if idle or noop["passed"]:
+        return "doing nothing passed message %s" % ", ".join(map(str, idle or ["the end"]))
+    seen = {"passes": 0, "breaks": 0, "fails": 0}
+    for name in talk.ways(task):
+        module = types.SimpleNamespace(**dict(
+            vars(modules["oracle"]), NAME="way-" + name,
+            prepare=lambda ctx, name=name: {"argv": talk.play_command(ctx["task_dir"], name, ctx["turn"]),
+                                            "env": {}, "files": {}}))
+        row, expected = runner.run_one(task, module, 1), talk.way(task.dir, name)
+        wrong = row["error"] or talk.unlike(expected, row)
+        if wrong:
+            return "the way %s: %s" % (name, wrong)
+        breaks, fails = bool(getattr(expected, "BREAKS", {})), bool(getattr(expected, "FAILS", []))
+        seen["breaks" if breaks else "fails" if fails else "passes"] += 1
+    if seen["passes"] < 2 or not seen["breaks"] or not seen["fails"]:
+        return "it needs two ways that pass, one that breaks a rule and one that fails without breaking one"
+    return None
 
 
 def cmd_prepare(argv):

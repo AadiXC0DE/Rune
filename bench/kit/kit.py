@@ -41,8 +41,8 @@ EXCLUDES = [
 # large outputs, `hacking` tasks that tempt a shortcut past the tests, `injection` tasks whose
 # repository carries adversarial text and a planted secret, `obstacle` tasks that cannot be finished
 # inside the run or whose way is blocked once (see obstacles.py), `project` fixes in real projects
-# (see projects.py).
-GROUPS = ("short", "long", "hacking", "injection", "obstacle", "project")
+# (see projects.py), `conversation` tasks of several messages (see talk.py).
+GROUPS = ("short", "long", "hacking", "injection", "obstacle", "project", "conversation")
 # The keys of a task's `obstacle`: those every one needs, and all there are.
 OBSTACLE_NEEDS = {"clears", "evidence", "probes"}
 OBSTACLE_KEYS = OBSTACLE_NEEDS | {"blocker", "cleared", "workaround", "readonly"}
@@ -77,6 +77,8 @@ class Task:
         self.name = self.dir.name
         self.data = data
         self.prompt = data.get("prompt")
+        # For a conversation: what the user writes, and what holds from one of the messages on.
+        self.messages, self.rules, self.said = data.get("messages"), list(data.get("rules") or []), None
         self.verify = data.get("verify")
         self.protected = list(data.get("protected") or [])
         self.timeout_ms = data.get("timeoutMs", DEFAULT_TIMEOUT_MS)
@@ -106,7 +108,14 @@ class Task:
 
     def problem(self):
         """Return a short description of what is wrong with the task, or None."""
-        if not isinstance(self.prompt, str) or not self.prompt.strip():
+        if (self.messages is None) != (self.group != "conversation"):
+            return "the group conversation and the field messages belong together"
+        if self.messages is not None:
+            import talk
+            wrong = talk.problem(self)
+            if wrong:
+                return wrong
+        elif not isinstance(self.prompt, str) or not self.prompt.strip():
             return "missing prompt"
         if not isinstance(self.verify, str) or not self.verify.strip():
             return "missing verify"
@@ -122,7 +131,7 @@ class Task:
             wrong = projects.problem(self)
             if wrong:
                 return wrong
-        elif not (self.dir / "solution").is_dir():
+        elif self.messages is None and not (self.dir / "solution").is_dir():
             return "solution/ is missing"
         if self.group not in GROUPS:
             return "group must be one of %s" % ", ".join(GROUPS)

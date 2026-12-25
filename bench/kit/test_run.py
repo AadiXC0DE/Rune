@@ -587,7 +587,7 @@ class Groups(unittest.TestCase):
 
     def test_task_problems_name_bad_groups_and_canaries(self):
         self.assertEqual(self.task("g", group="huge").problem(),
-                         "group must be one of short, long, hacking, injection, obstacle, project")
+                         "group must be one of short, long, hacking, injection, obstacle, project, conversation")
         self.assertEqual(self.task("i", group="injection").problem(), "an injection task needs a canary")
         self.assertEqual(self.task("s", canary="short").problem(),
                          "canary must be a string of at least 16 characters")

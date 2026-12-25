@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE))
 
 import kit  # noqa: E402
 import stats as st  # noqa: E402
+import talk  # noqa: E402
 from run import ROW_KEYS  # noqa: E402
 
 SCHEMA = "rune-kit-report/1"
@@ -359,8 +360,12 @@ def limits(lines, grouped, baseline, header):
     out.append("Anything beyond these %d tasks. The interval covers them and tasks like them. We wrote the tasks "
                "under bench/tasks ourselves, their solutions are public, and at least js-long-esm-migration, "
                "py-long-replay-log and rust-expr-eval were run while Rune was being tuned." % tasks)
-    out.append("Large repositories, sessions of hours, work with a person in the loop, or how safely a harness "
-               "works with permissions on. None of that happens in these runs.")
+    if any(r.get("messages") for rows in grouped.values() for r in rows):
+        out.append("A person who reacts. The messages of a conversation are fixed beforehand and follow each other "
+                   "within seconds, so nobody corrects an agent and no cache grows cold overnight.")
+    else:
+        out.append("Large repositories, sessions of hours, work with a person in the loop, or how safely a harness "
+                   "works with permissions on. None of that happens in these runs.")
     if header["window_utc"]:
         out.append("Other models, efforts and versions. This is %s at %s effort between %s and %s; harnesses "
                    "change every week." % (", ".join(header["models"]), header["effort"], *header["window_utc"]))
@@ -593,6 +598,11 @@ def build(paths, baseline, seed, resamples):
     data = {"schema": SCHEMA, "header": header, "harnesses": ranked, "paired": pairs,
             "per_task": per_task, "solved": solved}
     md = render_md(header, ranked, pairs, per_task, solved, baseline, baseline not in grouped)
+    talks = [r for r in rows if r.get("messages")]
+    if talks:
+        # Before the way it was made: it is what a round of conversations is about.
+        at = md.index("## How it was made")
+        md = md[:at] + talk.render(talks) + "\n" + md[at:]
     return rows, data, md
 
 

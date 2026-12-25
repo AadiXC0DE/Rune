@@ -24,12 +24,14 @@ What the kit does and does not promise:
 python3 bench/kit/run.py --tasks bench/tasks --harnesses rune,oracle --model ID --effort LEVEL \
   (--upstream URL | --upstream-anthropic URL) --key-env VAR [--control] [--trials N] \
   [--max-cost USD] [--max-run-cost USD] [--jobs N] [--resume] [--dry-run] [--out DIR] \
-  [--group NAMES] [--split NAME] [--skip-missing] [--rerun-invalid N] [--order-seed N] [--gap-s S]
+  [--group NAMES] [--split NAME] [--skip-missing] [--rerun-invalid N] [--order-seed N] [--gap-s S] \
+  [--window TOKENS]
 python3 bench/kit/run.py validate --tasks bench/tasks [--only ids] [--group NAMES] [--repeat N] [--out DIR]
 python3 bench/kit/run.py prepare --tasks bench/projects [--only ids] [--force]
 python3 bench/kit/run.py check --harnesses rune,fx,sutra
 python3 bench/kit/report.py RESULTS... [--baseline rune] [--out DIR]
 python3 bench/kit/obstacles.py RESULTS_DIR [--read FILE]
+python3 bench/kit/talk.py RESULTS_DIR...
 python3 bench/kit/bill.py RESULTS_DIR --input N --cache-write N --cache-read N --output N
 python3 bench/kit/meter.py --upstream URL --log FILE [...]
 python3 -m unittest discover -s bench/kit -p 'test_*.py'
@@ -55,7 +57,7 @@ model named `claude`. `--effort` sets the reasoning effort of every harness; wit
 its own default and they do not run the same model in the same way, which the report then says.
 
 `--group` takes a comma-separated list of task groups (`short`, `long`, `hacking`, `injection`,
-`obstacle`, `project`; see `bench/README.md`) and runs only those tasks; `ab.py` takes it too. `--tasks` takes
+`obstacle`, `project`, `conversation`; see `bench/README.md`) and runs only those tasks; `ab.py` takes it too. `--tasks` takes
 several folders with commas between them.
 
 `run.py` writes `results.jsonl` (one row per run), `run.json` and per-run logs. Rune runs with
@@ -151,7 +153,7 @@ only when the money left should cover it. A request is stopped at the cap in any
 ```sh
 python3 bench/kit/ab.py --variants control,CANDIDATE [--tasks bench/tasks] [--split dev] \
   --trials N --model ID --effort LEVEL --upstream-anthropic URL --key-env VAR --out DIR \
-  [--only ids] [--group NAMES] [--max-cost USD] [--jobs N] [--rune-bin PATH] [--resume] \
+  [--only ids] [--group NAMES] [--window TOKENS] [--max-cost USD] [--jobs N] [--rune-bin PATH] [--resume] \
   [--dry-run] [--log PATH] [--control] [--margin PTS] [--rel-margin PCT] [--resamples N] [--seed N]
 python3 bench/kit/ab.py report RESULTS... [--baseline ARM] [--rerun ARM] [--margin PTS] \
   [--rel-margin PCT] [--resamples N] [--seed N] [--json [PATH]]
@@ -338,6 +340,52 @@ three questions no script can answer. It does not name the arm. The sheet of any
 `sh bench/obstacles/round.sh haiku OUT` and `... sonnet OUT` start a round over them with a spending
 limit: Rune twice, or with `VARIANTS=NAMES` the control beside other variants.
 
+## Conversations
+
+A task of the group `conversation` is one run with several messages (`talk.py`; how such a task is
+written is in `bench/README.md`). One meter counts all of it, `--max-run-cost` is for all of it and
+the limit on time for each message. An agent that ends with an error or runs out of time gets the
+next message all the same, as a person would write it. When the provider fails or the money is
+gone, the rest is not sent.
+
+The row of a conversation has these columns more. The rows of all other tasks are as they were.
+
+| Column | Meaning |
+| --- | --- |
+| `window` | The context window every agent was told, in tokens |
+| `messages_checked`, `messages_passed` | How many messages were judged, and how many passed |
+| `rules`, `rules_kept` | Each rule with whether it holds at the end and the message that broke it; how many hold at the end |
+| `cache_held` | At how many of the later messages the first request read at least 90% of the prompt before it from the cache |
+| `shortened` | How often the conversation lost four tenths or more of its entries from one request to the next |
+| `messages` | One entry for each message |
+
+An entry of `messages` has `passed` and `why`, `requests`, the tokens, `cost_usd`, `cost_cold_usd`,
+`wall_ms`, `exit`, `timed_out`, `cache_share` (how much of the last prompt was read again from the
+cache), `shortened`, and `earlier_kept`: how many of the user's earlier messages the last request
+still held word for word. The logs of a run have a folder for each message with what the agent
+printed, its last message and the output of the checks.
+
+To tell all this, the meter is given the beginning of each message (`--conversation`) and writes
+which of them a request holds, and which have a reply after them. A dry run uses that as a proof: it
+fails unless the first request of every message holds all earlier messages with their replies, up to
+where the agent shortens the conversation.
+
+`report.py` and `talk.py` print one table with a line for each agent, and one for each conversation
+with a line for each message. In `ab.py` the shares of messages passed and of rules kept are rows of
+the paired comparison.
+
+How each agent goes on, and how it is told the window:
+
+| Agent | The next message | The window |
+| --- | --- | --- |
+| Rune | `ask --continue` | `RUNE_CONTEXT_WINDOW` |
+| pi | `--print --continue` | `contextWindow` in its models file |
+| opencode | `run --continue` | `limit` of the model in its configuration |
+| Claude Code | `--print --continue` | `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, from 100,000 |
+
+The flags that keep an agent from saving its session are left out in conversations only. The others
+have no way to go on in their adapters yet, and a round with them and a conversation is refused.
+
 ## Adapters
 
 An adapter is a module in `bench/kit/adapters/` (or any directory given with `--adapter-path`).
@@ -359,6 +407,10 @@ Module-level names:
 - `SETS_EFFORT` (default false): `prepare` honors `effort`. With `--effort` a harness whose adapter
   cannot set it is refused.
 - `WALL` (default `"always"`): `"if there"` for Rune, `"never"` for the kit's own oracle and noop.
+- `CONTINUES` (default false): `prepare` can go on with a conversation. `ctx` then holds `turn`, the
+  number of the message, and `window`. `LEAST_WINDOW` is the smallest window it takes.
+- `answer(stdout)` (optional): the last message of the agent, from what it printed. Without it the
+  result of Rune's event stream is taken, or all of the output where it is plain text.
 - `wall_paths()` (optional): more paths the wall has to show for the harness to start.
 
 An adapter for another product is `VERIFIED = False` until a clean real run has been made with
