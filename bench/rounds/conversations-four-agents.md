@@ -19,8 +19,10 @@ pastes half a megabyte of text, so that every agent has to shorten the conversat
 message a check looks at a copy of the project, or at the answer where a question was asked, and at
 every rule the user has stated so far.
 
-Before this page Rune and pi were run once on the other three, to see whether the checks judge a real
-model fairly. **No agent has been run on these three**, and nobody who changed Rune has read them.
+Before the round pi was run once on the other three, and Rune five times, in whole or in part. Rune
+lost one of them at first, and what that showed was repaired before this round: it is the agent that
+was tuned on conversations of this kind, and the other three were not. **No agent has been run on
+these three**, and nobody who changed Rune has read them.
 
 Two trials for each conversation and arm: 24 runs, 272 messages.
 
