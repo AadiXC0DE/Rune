@@ -3744,6 +3744,11 @@ fn overwrite_guard(
              existing test only when the task asks for that: otherwise make the code pass the \
              test."
         )
+    } else if now.large {
+        format!(
+            "`{raw}` is too large to tell which of its lines you have seen, so it was not \
+             overwritten. Edit only your part, or send this same call again to overwrite it."
+        )
     } else if read {
         let quote = host.decide_quietly("read_file", Some(raw)) == Outcome::Allow;
         replaces_unseen(raw, &path, &now, difference, lines, quote, history)

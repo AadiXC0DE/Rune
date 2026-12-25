@@ -6646,6 +6646,30 @@ fn a_whole_write_after_reading_a_part_is_refused_once() {
     assert!(host.kept.lock().expect("kept").is_empty());
 }
 
+#[test]
+fn a_whole_write_over_a_very_large_file_is_refused_once() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let file = std::fs::File::create(workspace.path().join("huge.txt")).expect("fixture");
+    file.set_len(17 * 1024 * 1024).expect("size");
+    let host = file_host(
+        &workspace,
+        vec![
+            write_call("w1", "huge.txt", "short\n"),
+            write_call("w2", "huge.txt", "short\n"),
+            Script::text("done"),
+        ],
+    );
+    let mut history = rune_agent::History::new();
+    history.push_user("go");
+    let calls = run_turn(&mut history, &host).expect("turn").calls;
+    let answer = &calls[0].output.text;
+    assert!(
+        !calls[0].executed && answer.contains("is too large to tell"),
+        "{answer}"
+    );
+    assert!(calls[1].executed, "{}", calls[1].output.text);
+}
+
 /// Each refusal costs a request, so what the model knows must go through at once.
 #[test]
 fn a_write_of_a_file_the_model_knows_takes_no_extra_step() {

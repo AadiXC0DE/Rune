@@ -25,7 +25,7 @@ pub(crate) struct Sight {
     /// Its content; empty for a file told by its size and time.
     pub(crate) bytes: Vec<u8>,
     /// Whether it is told by its size and time.
-    large: bool,
+    pub(crate) large: bool,
     /// When it was last changed or put in its place.
     arrived: SystemTime,
 }
