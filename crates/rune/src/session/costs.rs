@@ -125,7 +125,17 @@ impl SessionHost {
             .add_all(provider.as_str(), model, usage, cost, requests);
         if let Some(paths) = &self.usage_paths
             && let Err(error) = crate::helper_usage::append_to_ledger(
-                paths, provider, kind, model, usage, requests, cost,
+                paths,
+                rune_session::usage::Place {
+                    folder: &self.workspace,
+                    session: &self.session_id_name(),
+                },
+                provider,
+                kind,
+                model,
+                usage,
+                requests,
+                cost,
             )
         {
             self.draw_notice(&format!("usage was not recorded: {error}"));

@@ -207,7 +207,7 @@ Show the branch structure of a session
 |---|---|
 | `--id <id>` | Show the tree of this exact session identifier, taking precedence over a positional selector. |
 | `--json` | Emit JSON. |
-### `rune usage [--period <24h|7d|30d>] [--json] | rune usage export [--period <24h|7d|30d>]`
+### `rune usage [--period <24h|7d|30d>] [--by <day|folder|session>] [--json] | rune usage export [--period <24h|7d|30d>]`
 
 Report or export token usage recorded on this machine
 
@@ -218,6 +218,7 @@ Aliases:
 | Flag | Description |
 |---|---|
 | `--period <span>` | One of 24h, 7d, or 30d. Export defaults to all retained records. |
+| `--by <what>` | Split the report by day, folder or session, 30 days back unless --period says otherwise. |
 | `--json` | Emit JSON. Export always emits ordered JSONL usage records. |
 
 ## Account and configuration

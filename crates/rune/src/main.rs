@@ -97,7 +97,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::config::{self, EnvironmentOverrides, Layer, Provider, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_session::report::{Period, render_text, summarize, to_json};
+use rune_session::report::{self, Period, render_text, summarize, to_json};
 use rune_session::usage::{Ledger, now_ms};
 
 use rune_policy::trust;
@@ -2485,10 +2485,15 @@ fn run_usage(
         read.export_jsonl(std::io::stdout().lock())?;
         return Ok(ExitCode::from(EXIT_OK));
     }
+    let by = launch
+        .flag("--by")
+        .map(str::parse::<report::GroupBy>)
+        .transpose()?;
     let period = period_from(
         launch
             .flag("--period")
-            .or_else(|| launch.args.first().map(String::as_str)),
+            .or_else(|| launch.args.first().map(String::as_str))
+            .or_else(|| by.map(|_| "30d")),
     )?;
 
     let ledger = Ledger::from_paths(paths);
@@ -2496,7 +2501,36 @@ fn run_usage(
     spend::price_records(&mut read.records, settings, paths);
     let summary = summarize(&read.records, period, now_ms());
 
-    if output.json {
+    if let Some(by) = by {
+        let named = |record: &rune_session::UsageRecord| match by {
+            report::GroupBy::Day => {
+                when::day(u64::try_from(record.created_at_ms).unwrap_or_default())
+            }
+            report::GroupBy::Folder => record.folder.clone(),
+            report::GroupBy::Session => record.session.clone(),
+        };
+        let days = by == report::GroupBy::Day;
+        let groups = report::split(&read.records, &summary, days, &named);
+        // A session says little by its identifier. One removed since has no title.
+        let titled = |name: &str| {
+            let title = (by == report::GroupBy::Session)
+                .then(|| name.parse().ok())
+                .flatten()
+                .and_then(|id| rune_session::read_metadata(&paths.session_dir(&id)).ok())
+                .and_then(|log| log.title.or(log.first_prompt));
+            let shown = title.map_or_else(
+                || name.to_owned(),
+                |title| format!("{name} ({})", session_log::derive_title(&title)),
+            );
+            rune_term::transcript::sanitize(&shown).replace('\n', " ")
+        };
+        if output.json {
+            let report = report::split_json(&summary, by, &groups);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", report::split_text(&summary, by, &groups, &titled));
+        }
+    } else if output.json {
         println!("{}", serde_json::to_string_pretty(&to_json(&summary))?);
     } else {
         println!("{}", render_text(&summary));

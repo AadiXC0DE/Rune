@@ -580,12 +580,17 @@ pub const SESSIONS: &[CommandSpec] = &[
             "Same as `rune usage`; reports token usage recorded on this machine.",
         )],
         summary: "Report or export token usage recorded on this machine",
-        usage: "rune usage [--period <24h|7d|30d>] [--json] | rune usage export [--period <24h|7d|30d>]",
+        usage: "rune usage [--period <24h|7d|30d>] [--by <day|folder|session>] [--json] | rune usage export [--period <24h|7d|30d>]",
         flags: &[
             option(
                 "--period",
                 "span",
                 "One of 24h, 7d, or 30d. Export defaults to all retained records.",
+            ),
+            option(
+                "--by",
+                "what",
+                "Split the report by day, folder or session, 30 days back unless --period says otherwise.",
             ),
             flag(
                 "--json",

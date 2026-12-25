@@ -2079,6 +2079,13 @@ conversation as it happened, also what a compaction took out of the model's cont
 one line for each tool call. Under `You` stands only what you wrote, not what a command of
 the project, an attached file, a hook or Rune itself added to it.
 
+`rune usage --by <day|folder|session>` says where the money went: the days with the newest
+first, the folders and the sessions with the dearest first, for 30 days unless `--period`
+says otherwise. A session stands there with its title, and `rune resume <id>` opens it.
+Text has the first 30 rows, `--json` has all of them in `groups`. Records from before the
+folder and the session were kept, and those of `--no-save` where a session is asked for,
+stand under `not recorded`.
+
 `rune usage export` writes the global usage ledger to stdout as versioned JSONL,
 one retained record per line in ledger order. `--period <24h|7d|30d>` selects
 the same inclusive time window as the usage report; without it all retained
@@ -2088,7 +2095,7 @@ records are exported. Each line uses `schema_version: 1`, `created_at_ms`,
 `provider` is included where the record has it. Reported token counts and the exact
 `total_cost` string are included; unreported values stay absent and reported zeroes
 stay zero. A request made before its price was known has no `total_cost` here;
-`rune usage` prices it when it can. No session is named. The ledger holds what
+`rune usage` prices it when it can. An export names no folder and no session. The ledger holds what
 sessions, `rune ask`, `rune review`, `rune bench` and editor sessions used: the main
 model, the reviewer and other helpers, and subagents, also for a turn that failed or
 was stopped, and for a request that broke off once the provider had said what it

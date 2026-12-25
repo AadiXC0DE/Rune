@@ -5,7 +5,7 @@ use rune_core::config::{Settings, parse_provider, provider_key};
 use rune_core::paths::Paths;
 use rune_net::cost::Tally;
 use rune_net::stream::Usage;
-use rune_session::usage::HelperKind;
+use rune_session::usage::{HelperKind, Place};
 
 use crate::helper_usage::HelperUsage;
 use crate::provider_setup::CompatSource;
@@ -73,10 +73,10 @@ impl Models for ConfiguredModels {
         spent.add(provider, model, usage, cost);
     }
 
-    fn settle(&self, spent: &mut Tally) {
+    fn settle(&self, place: Place<'_>, spent: &mut Tally) {
         for (kind, model, usage) in self.helpers.drain() {
             self.charge(spent, None, &model, &usage);
-            self.used(kind, None, &model, &usage, 1);
+            self.used(place, kind, None, &model, &usage, 1);
         }
         spent.settle(|provider, model, usage, at| self.prices.cost(provider, model, usage, at));
     }
@@ -97,6 +97,7 @@ impl Models for ConfiguredModels {
 
     fn used(
         &self,
+        place: Place<'_>,
         kind: HelperKind,
         provider: Option<&str>,
         model: &str,
@@ -107,6 +108,7 @@ impl Models for ConfiguredModels {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             &self.paths,
+            place,
             &provider,
             kind,
             model,

@@ -15,6 +15,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Providers and models
 
+- `rune usage --by day`, `--by folder` and `--by session` say where the money went. A session
+  stands there with its title. The ledger keeps the folder and the session from now on; an
+  export leaves both out.
 - Several accounts at one provider: `rune connect anthropic --as work` keeps a second key as
   `anthropic@work`, with the protocol, prices, helper models and prompt caching of the
   provider, which a second connection under a name of its own did not have. It works for a

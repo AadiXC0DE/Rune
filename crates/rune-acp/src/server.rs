@@ -2533,10 +2533,26 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .map(|mut used| std::mem::take(&mut *used))
             .unwrap_or_default();
         if let Some(models) = &self.setup.models {
-            models.used(HelperKind::Main, None, &self.config.model, &usage, requests);
+            let model = &self.config.model;
+            models.used(
+                self.place(),
+                HelperKind::Main,
+                None,
+                model,
+                &usage,
+                requests,
+            );
         }
         drop(self.spent());
         (requests > 0).then_some(last)
+    }
+
+    /// Where a record of spending books the turn.
+    fn place(&self) -> rune_session::usage::Place<'_> {
+        rune_session::usage::Place {
+            folder: self.context.workspace.as_str(),
+            session: &self.session,
+        }
     }
 
     /// Counts one request of the turn's own steps.
@@ -2587,7 +2603,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
     fn count(&self, kind: HelperKind, provider: Option<&str>, model: &str, usage: &Usage) {
         self.charge(provider, model, usage);
         if let Some(models) = &self.setup.models {
-            models.used(kind, provider, model, usage, 1);
+            models.used(self.place(), kind, provider, model, usage, 1);
         }
     }
 
@@ -2607,7 +2623,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(models) = &self.setup.models {
-            models.settle(&mut spent);
+            models.settle(self.place(), &mut spent);
         }
         spent
     }

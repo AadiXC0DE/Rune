@@ -1760,6 +1760,7 @@ impl AskHost<'_> {
             self.log(|log| log.usage(&usage));
             if let Err(err) = crate::helper_usage::append_to_ledger(
                 self.paths,
+                self.place(),
                 &self.settings.provider,
                 kind,
                 &model,
@@ -1769,6 +1770,14 @@ impl AskHost<'_> {
             ) {
                 let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
             }
+        }
+    }
+
+    /// Where the ledger books the run.
+    fn place(&self) -> rune_session::usage::Place<'_> {
+        rune_session::usage::Place {
+            folder: self.context.workspace.as_str(),
+            session: self.log.as_ref().map_or("", |log| log.id.as_str()),
         }
     }
 
@@ -1792,6 +1801,7 @@ impl AskHost<'_> {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             self.paths,
+            self.place(),
             provider,
             rune_session::usage::HelperKind::Main,
             model,

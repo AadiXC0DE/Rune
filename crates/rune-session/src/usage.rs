@@ -150,6 +150,20 @@ pub struct UsageRecord {
     pub request_count: u64,
     /// Which request produced this record.
     pub helper: HelperKind,
+    /// The folder the work was in, absent in records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The session it belongs to, absent for a run that saves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// The folder and the session a request was made in; a name that is empty is not
+/// known.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place<'a> {
+    pub folder: &'a str,
+    pub session: &'a str,
 }
 
 /// One line of the ledger.
@@ -177,6 +191,8 @@ impl UsageRecord {
             total_cost: None,
             request_count: 1,
             helper,
+            folder: None,
+            session: None,
         }
     }
 
@@ -347,13 +363,19 @@ impl LedgerRead {
     ///
     /// Uses the ledger's stable timestamp, model, and helper dimensions. Missing
     /// measurements stay absent, reported zeroes stay present, and cost strings
-    /// retain their original precision. No records are added for missing data.
+    /// retain their original precision. No records are added for missing data. The
+    /// folder and the session stay on this machine: an export is made to be handed on.
     /// An incomplete tail is excluded by the reader; callers can warn using
     /// [`Self::tail_incomplete`]. Output write and flush failures are returned.
     pub fn export_jsonl(&self, writer: impl Write) -> Result<()> {
         // Standard output would make a system call of every line.
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, writer);
         for record in &self.records {
+            let record = UsageRecord {
+                folder: None,
+                session: None,
+                ..record.clone()
+            };
             writer.write_all(record.encode()?.as_bytes())?;
             writer.write_all(b"\n")?;
         }

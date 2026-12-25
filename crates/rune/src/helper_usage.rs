@@ -12,7 +12,7 @@ use rune_core::config::Provider;
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::stream::{ProviderEvent, Usage};
-use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
+use rune_session::usage::{HelperKind, Ledger, Place, UsageRecord, now_ms};
 
 /// Model and usage of each finished helper request, oldest first.
 #[derive(Clone, Debug, Default)]
@@ -72,8 +72,10 @@ pub const fn label(kind: HelperKind) -> Option<&'static str> {
 
 /// Appends what `requests` requests to one model used to the usage ledger.
 /// Nothing is written for none.
+#[allow(clippy::too_many_arguments)]
 pub fn append_to_ledger(
     paths: &Paths,
+    place: Place<'_>,
     provider: &Provider,
     kind: HelperKind,
     model: &str,
@@ -93,6 +95,12 @@ pub fn append_to_ledger(
     record.cache_read_tokens = usage.cache_read_tokens;
     record.cache_write_tokens = usage.cache_write_tokens;
     record.reasoning_tokens = usage.reasoning_tokens;
+    if !place.folder.is_empty() {
+        // One folder has one name here, however it was reached.
+        let folder = rune_policy::trust::canonical_workspace(place.folder.into());
+        record.folder = Some(crate::undoable::without_verbatim(&folder).into_string());
+    }
+    record.session = Some(place.session.to_owned()).filter(|session| !session.is_empty());
     Ledger::from_paths(paths).append(&record).map(|_| ())
 }
 
@@ -253,8 +261,13 @@ mod tests {
             None,
             None,
         );
+        let place = Place {
+            folder: "",
+            session: "s1",
+        };
         append_to_ledger(
             &paths,
+            place,
             &Provider::Anthropic,
             HelperKind::Compaction,
             "m",
@@ -268,6 +281,7 @@ mod tests {
         .expect("append");
         append_to_ledger(
             &paths,
+            place,
             &Provider::Anthropic,
             HelperKind::Main,
             "m",
@@ -282,6 +296,8 @@ mod tests {
         assert_eq!(read.records[0].helper, HelperKind::Compaction);
         assert_eq!(read.records[0].provider.as_deref(), Some("anthropic"));
         assert_eq!(read.records[0].output_tokens, Some(3));
+        assert_eq!(read.records[0].folder, None);
+        assert_eq!(read.records[0].session.as_deref(), Some("s1"));
         assert!(read.records[0].total_cost.is_some());
     }
 }
