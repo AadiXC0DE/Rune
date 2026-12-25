@@ -256,7 +256,7 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
             _ => Incoming::Ignored,
         });
     }
-    let Some(id) = object.get("id").and_then(Value::as_u64) else {
+    let Some(id) = object.get("id").and_then(number) else {
         return Ok(Incoming::Ignored);
     };
     if let Some(error) = object.get("error") {
@@ -275,6 +275,26 @@ pub fn parse_incoming(text: &str) -> Result<Incoming> {
         id,
         outcome: Ok(result.clone()),
     })
+}
+
+/// A number this client gave out, as it comes back. Some servers keep every
+/// identifier as text, and `"3"` is no other request than `3`.
+fn number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+/// Whether a line looks like a message that was written wrongly: no JSON, and
+/// begun like the output of something that writes JSON.
+///
+/// A server that prints its own objects for a log is not meant: those begin with
+/// a space, a single quote or a line break after the brace.
+#[must_use]
+pub fn is_broken_message(text: &str) -> bool {
+    let begun = text.trim_start().strip_prefix('{').is_some_and(|rest| {
+        rest.starts_with(|next: char| next == '"' || next.is_ascii_alphabetic())
+            || rest.contains("jsonrpc")
+    });
+    begun && serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
 }
 
 /// Reads the error object of a response.
@@ -666,6 +686,28 @@ mod tests {
             response_from_body(body, 2).expect("parsed")["ok"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn a_broken_message_is_told_from_a_log_line() {
+        for broken in [
+            "{broken",
+            r#"{"jsonrpc":"2.0","id":1,"#,
+            "{'jsonrpc': '2.0'}",
+            r#" {"a":NaN}"#,
+        ] {
+            assert!(is_broken_message(broken), "{broken}");
+        }
+        for log in [
+            "listening",
+            "[info] {x}",
+            "{",
+            "{ level: 'info' }",
+            "{'level': 'info'}",
+            r#"{"a":1}"#,
+        ] {
+            assert!(!is_broken_message(log), "{log}");
+        }
     }
 
     #[test]

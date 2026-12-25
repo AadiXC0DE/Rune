@@ -353,6 +353,46 @@ fn ordinary_lines_on_a_servers_output_are_skipped_and_noted() {
 }
 
 #[test]
+fn a_server_that_sends_ids_back_as_text_is_understood() {
+    let fixture = Fixture::new("text-ids");
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    assert!(report.is_complete(), "{report:?}");
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    client.shutdown();
+}
+
+#[test]
+fn an_answer_that_is_no_json_fails_its_call_and_not_the_next() {
+    let fixture = Fixture::new("garbled");
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    // Waited out, the call would end as a timeout and take the server along.
+    let error = client
+        .call("mcp_fixture_greet", &json!({ "who": "broken" }))
+        .expect_err("no answer");
+    assert_eq!(error.code(), ErrorCode::ProtocolViolation, "{error}");
+    assert!(
+        error.message().contains("not JSON: {\"jsonrpc\""),
+        "{error}"
+    );
+    // A line like that before an answer is only passed over.
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
+    client.shutdown();
+}
+
+#[test]
 fn a_server_that_exits_at_startup_is_reported_with_what_it_wrote() {
     let fixture = Fixture::new("complains");
     let client = Client::new(&budget());

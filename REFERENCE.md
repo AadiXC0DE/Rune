@@ -784,7 +784,10 @@ told there that the call was interrupted.
 
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
-`rune mcp check` show how many and the first one.
+`rune mcp check` show how many and the first one. A line that looks like broken JSON of
+a program, so one that begins with `{"` or `{` and a letter, may have been the answer: when
+nothing else comes for two seconds, the call that waits fails and shows it. The server stays
+connected.
 
 A server that stops during a session is reconnected by the next call. A stdio
 server that has exited is started again before the call is sent, and a call

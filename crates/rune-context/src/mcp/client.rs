@@ -97,6 +97,10 @@ const UNAUTHORIZED_CODE: i64 = -32001;
 /// Bytes read from a pipe in one call.
 const CHUNK_BYTES: usize = 8 * 1024;
 
+/// How long a server that printed a broken message is still waited for. The line
+/// may have been its answer, and then no other comes.
+const BROKEN_ANSWER: Duration = Duration::from_secs(2);
+
 /// Time a terminated child is given to exit before it is killed outright.
 const TERMINATE_GRACE: Duration = Duration::from_millis(500);
 
@@ -2642,14 +2646,18 @@ impl StrayLines {
     /// Characters of the first line kept to show.
     const SHOWN: usize = 120;
 
+    /// The start of a line, fit to print.
+    fn shown(text: &str) -> String {
+        text.trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(Self::SHOWN)
+            .collect()
+    }
+
     fn note(&mut self, text: &str) {
         if self.count == 0 {
-            self.first = text
-                .trim()
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(Self::SHOWN)
-                .collect();
+            self.first = Self::shown(text);
         }
         self.count = self.count.saturating_add(1);
     }
@@ -2819,6 +2827,9 @@ impl StdioSession {
         self.next_id = self.next_id.saturating_add(1);
         let timeout = patience.silence;
         let mut clock = Clock::start(patience);
+        // What was printed before the request is no answer to it.
+        let mut earlier: std::collections::VecDeque<Event> = self.frames.try_iter().collect();
+        let mut broken: Option<(Instant, String)> = None;
         self.write(
             protocol::request(id, method, params),
             method,
@@ -2837,12 +2848,30 @@ impl StdioSession {
                 self.give_up(id, method, TOOK_TOO_LONG);
                 return Err(self.with_stderr(clock.error(&self.server, method)));
             }
-            let wait = if cancelled.is_some() {
+            let mut wait = if cancelled.is_some() {
                 time_left.min(CANCELLATION_POLL)
             } else {
                 time_left
             };
-            let event = match self.frames.recv_timeout(wait) {
+            if let Some((since, line)) = &broken {
+                let grace = BROKEN_ANSWER.saturating_sub(since.elapsed());
+                if grace.is_zero() {
+                    return Err(RuneError::new(
+                        ErrorCode::ProtocolViolation,
+                        format!(
+                            "server `{}` answered `{method}` with a line that is not JSON: {line}",
+                            self.server
+                        ),
+                    )
+                    .with_hint("its work may be done; look before running it again"));
+                }
+                wait = wait.min(grace);
+            }
+            let fresh = earlier.is_empty();
+            let next = earlier
+                .pop_front()
+                .map_or_else(|| self.frames.recv_timeout(wait), Ok);
+            let event = match next {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -2856,7 +2885,12 @@ impl StdioSession {
                 Event::Line(line) => {
                     let text = String::from_utf8_lossy(&line);
                     match protocol::parse_incoming(&text) {
-                        Err(_) if !protocol::is_message(&text) => self.stray.note(&text),
+                        Err(_) if !protocol::is_message(&text) => {
+                            if fresh && protocol::is_broken_message(&text) {
+                                broken = Some((Instant::now(), StrayLines::shown(&text)));
+                            }
+                            self.stray.note(&text);
+                        }
                         Err(error) => return Err(error),
                         Ok(Incoming::Response { id: got, outcome }) if got == id => {
                             return outcome.map_err(|refusal| {
@@ -2885,6 +2919,7 @@ impl StdioSession {
                         }
                         Ok(Incoming::Progress(report)) => {
                             if heard.progress(&report) {
+                                broken = None;
                                 clock.heard();
                             }
                         }

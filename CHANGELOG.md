@@ -876,6 +876,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   other sessions already did.
 - An MCP server that prints an ordinary line on its standard output no longer loses
   its connection. The line is skipped, and `/mcp` and `rune mcp check` say so.
+- An MCP server that sends ids back as text works. It seemed to have no tools.
+- An MCP server that answers a call with broken JSON fails that call after two seconds, and
+  the call says so. It was waited for a whole minute, and then ended.
 - When the search page refuses Rune, `web_search` says so and what to do about it.
   It reported "no results", for any query. After a refusal the tool is not offered to
   the model in sessions started within a day, unless there is a key.
