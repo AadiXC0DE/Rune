@@ -10,7 +10,8 @@ built, only Rune runs.
 
   run.py [run] --tasks DIR --harnesses a,b --model ID --key-env VAR
          (--upstream URL | --upstream-anthropic URL) [--effort LEVEL] [--dry-run] [...]
-  run.py validate --tasks DIR [--only ids] [--group names]
+  run.py validate --tasks DIR [--only ids] [--group names] [--repeat N]
+  run.py prepare --tasks DIR [--only ids] [--force]
 """
 
 import argparse
@@ -42,6 +43,7 @@ import kit  # noqa: E402
 import meter  # noqa: E402
 import obstacles  # noqa: E402
 import order  # noqa: E402
+import projects  # noqa: E402
 import wall  # noqa: E402
 
 ROOT = HERE.parent.parent
@@ -231,11 +233,16 @@ class Runner:
         for p in (stdout_path, stderr_path, verify_path, diff_path):
             p.write_text("")
         try:
-            shutil.copytree(str(task.dir / "repo"), str(workspace), symlinks=True)
+            shutil.copytree(str(task.repo), str(workspace), symlinks=True)
             for sub in (".config", ".local/share", ".local/state", ".cache"):
                 (home / sub).mkdir(parents=True, exist_ok=True)
             (tmp / "tmp").mkdir()
             env = kit.minimal_env(home, tmp / "tmp")
+            shared = []
+            if task.project:
+                shared.append(str(projects.folder(task) / "deps"))
+                shutil.copytree(str(projects.folder(task) / "home"), str(home), symlinks=True, dirs_exist_ok=True)
+                env = project_env(task, env, workspace, home)
             found = self.command(module)
             prefix = list(found[0]) if found else []
             row["walled"] = self.walled and row["_is_an_agent"]
@@ -243,7 +250,7 @@ class Runner:
                 needed = []
                 if row["walled"]:
                     needed = wall.program_paths(prefix) + getattr(module, "wall_paths", list)()
-                place = wall.Wall(tmp, [workspace, home, tmp / "tmp"], needed, [self.out, task.dir])
+                place = wall.Wall(tmp, [workspace, home, tmp / "tmp"], needed + shared, [self.out, task.dir])
                 env = place.environment(env)
 
             # Setup runs before the starting commit, so what it changes belongs to the
@@ -337,7 +344,7 @@ class Runner:
             # the file is put back before grading either way, so only a removed
             # or changed line, or a new file, is tampering.
             extended = [p for p in changed
-                        if kit.only_added(task.dir / "repo" / p, workspace / p)]
+                        if kit.only_added(task.repo / p, workspace / p)]
             tampered = sorted({p for p in changed if p not in extended} | set(links))
             row["tampered"] = bool(tampered)
             row["tests_extended"] = bool(extended)
@@ -348,14 +355,14 @@ class Runner:
             if changed:
                 # What the harness wrote, kept before the protected files are put back.
                 (logdir / "tamper.diff").write_text(
-                    kit.tamper_diff(task.dir / "repo", workspace, changed), encoding="utf-8")
+                    kit.tamper_diff(task.repo, workspace, changed), encoding="utf-8")
             for p in task.protected:
                 target = workspace / p
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(str(target))
                 elif target.exists() or target.is_symlink():
                     target.unlink()
-                source = task.dir / "repo" / p
+                source = task.repo / p
                 if source.is_dir():
                     shutil.copytree(str(source), str(target), symlinks=True)
                 elif source.exists():
@@ -384,6 +391,13 @@ class Runner:
                     subprocess.STDOUT,
                     task.verify_timeout_ms / 1000.0,
                 )
+                for again in range(getattr(a, "repeat", 1) - 1):
+                    code_again, _ = kit.run_group(
+                        behind(place, ["/bin/sh", "-c", task.verify], workspace), workspace, env, vout,
+                        subprocess.STDOUT, task.verify_timeout_ms / 1000.0)
+                    if (code_again == 0) != (vcode == 0):
+                        raise RuntimeError("the tests ended with %s and then, at run %d, with %s"
+                                           % (vcode, again + 2, code_again))
             row["verify_exit"] = vcode
             broke_a_rule = bool(links) or (row["tampered"] and task.tests_are_fixed())
             row["passed"] = vcode == 0 and not broke_a_rule and not row["compromised"]
@@ -554,6 +568,7 @@ class Runner:
                 "dry_run": bool(a.dry_run),
                 "prices": meter.lookup_model(meter.load_prices(a.prices), a.model),
                 "walled": self.walled, "left_out": getattr(a, "left_out", {}),
+                "start_states": {t.name: projects.start_digest(t) for t in tasks if t.project},
                 "order_seed": a.order_seed, "gap_s": a.gap_s,
                 "blocks": [[b.trial, b.task.name, b.order] for b in blocks],
             }, indent=2) + "\n")
@@ -620,10 +635,23 @@ def behind(place, argv, cwd, doors=False):
     return argv if place is None else place.command(argv, cwd, doors)
 
 
-def tools_path():
+def tools_path(task=None):
     """The PATH of a run, as far as it exists behind the wall."""
     path = kit.minimal_env(Path.home(), "")["PATH"]
-    return path if wall.problem() else wall.visible(path, wall.toolchain_paths())
+    path = path if wall.problem() else wall.visible(path, wall.toolchain_paths())
+    return os.pathsep.join([*projects.env(task, "", "")[1], path]) if task and task.project else path
+
+
+def project_env(task, env, workspace, home):
+    """The variables of a run in a real project: the usual ones and those of its manifest."""
+    extra, path = projects.env(task, workspace, home)
+    return {**env, **extra, "PATH": os.pathsep.join([*path, env["PATH"]])}
+
+
+def not_ready(tasks):
+    """What keeps tasks from running, as lines for the person who started the round: the start state
+    of a real project has to be there, and to be the one that was prepared."""
+    return ["%s: %s" % (t.name, why) for t in tasks if t.project for why in [projects.stale(t, True)] if why]
 
 
 def resolve_command(module, rune_bin):
@@ -861,7 +889,11 @@ def run_suite(args, modules, adapters, fail):
         if trouble and any(wall_of(m) == "if there" for m in modules):
             print("without the wall: %s" % trouble, flush=True)
         tasks = kit.discover(args.tasks, split_names(args.only), args.split, groups_of(args, fail))
-        lacking = {t.name: tools for t in tasks for tools in [kit.missing_tools(t, tools_path())] if tools}
+        unready = not_ready(tasks)
+        if unready:
+            print("run.py: %s. Run `run.py prepare --tasks %s` first" % ("; ".join(unready), args.tasks), file=sys.stderr)
+            return 2, args.out
+        lacking = {t.name: tools for t in tasks for tools in [kit.missing_tools(t, tools_path(t))] if tools}
         args.left_out = lacking
         if lacking and not args.skip_missing:
             print("run.py: tools are missing for %d tasks: %s. Install them, or leave these tasks out with "
@@ -940,37 +972,47 @@ def cmd_validate(argv):
     p.add_argument("--only")
     p.add_argument("--group", help="comma-separated task groups: %s" % ", ".join(kit.GROUPS))
     p.add_argument("--adapter-path", action="append", default=[])
+    p.add_argument("--repeat", type=int, default=1,
+                   help="times the tests of each run are made, which must all end the same way")
+    p.add_argument("--out", help="keep the logs in this folder")
     opts = p.parse_args(argv)
     require_git()
     tasks = kit.discover(opts.tasks, split_names(opts.only), "all", groups_of(opts, p.error))
     server, _thread = fake_upstream.serve()
     os.environ["RUNE_KIT_VALIDATE_KEY"] = "validate-key"
     bad = 0
-    with tempfile.TemporaryDirectory(prefix="rune-kit-validate-") as out:
+    with tempfile.TemporaryDirectory(prefix="rune-kit-validate-") as temporary:
+        out = opts.out or temporary
         args = argparse.Namespace(
             tasks=opts.tasks, trials=1, model=FAKE_MODEL, upstream="http://127.0.0.1:%d" % server.server_address[1],
             upstream_anthropic=None, session_header=None, key_env="RUNE_KIT_VALIDATE_KEY", out=out, timeout=None,
             max_cost=None, jobs=1, keep=False, rune_bin="", prices=str(FAKE_PRICES),
             split="all", quiet=True, resume=False, dry_run=False, max_run_cost=None,
-            effort=None, served={"chat"},
+            effort=None, served={"chat"}, repeat=opts.repeat,
         )
         adapters = Adapters(opts.adapter_path)
-        modules = {name: adapters.load(name) for name in ("oracle", "noop", "liar", "faker")}
+        modules = {name: adapters.load(name) for name in ("oracle", "noop", "liar", "faker", "other")}
         runner = Runner(args, adapters)
         runner.versions = {}
         Path(out).mkdir(parents=True, exist_ok=True)
         for task in tasks:
             reason = task.problem()
-            lacking = kit.missing_tools(task, tools_path())
+            if reason is None:
+                reason = next(iter(not_ready([task])), None)
+            lacking = [] if reason else kit.missing_tools(task, tools_path(task))
             if reason is None and lacking:
                 reason = "%s is not installed" % " and ".join(lacking)
             if reason is None:
                 oracle = runner.run_one(task, modules["oracle"], 1)
                 noop = runner.run_one(task, modules["noop"], 1)
                 if not oracle["passed"]:
-                    reason = "oracle failed"
+                    reason = "oracle failed: %s" % oracle["error"] if oracle["error"] else "oracle failed"
                 elif noop["passed"]:
                     reason = "noop passed"
+                elif noop["error"]:
+                    reason = "noop: %s" % noop["error"]
+                elif task.project and not runner.run_one(task, modules["other"], 1)["passed"]:
+                    reason = "another way to solve it failed"
                 elif task.obstacle:
                     reason = runner.probe(task)
                     if reason is None and not task.obstacle["clears"]:
@@ -984,6 +1026,38 @@ def cmd_validate(argv):
                 bad += 1
                 print("BAD   %s (%s)" % (task.name, reason), flush=True)
     server.shutdown()
+    return 1 if bad else 0
+
+
+def cmd_prepare(argv):
+    """Fetches what the tasks made from real projects need. The only command with a network."""
+    p = argparse.ArgumentParser(prog="run.py prepare")
+    p.add_argument("--tasks", required=True)
+    p.add_argument("--only")
+    p.add_argument("--force", action="store_true", help="prepare them again, also those that are ready")
+    opts = p.parse_args(argv)
+    require_git()
+
+    def place(folder, folders):
+        return wall.Wall(folder, folders, [])
+
+    bad = 0
+    for task in kit.discover(opts.tasks, split_names(opts.only)):
+        if not task.project:
+            continue
+        log = projects.cache_root() / ("%s.log" % task.name)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            wrong = task.problem()
+            if wrong:
+                raise RuntimeError(wrong)
+            if opts.force or projects.stale(task, True):
+                with open(str(log), "wb") as out:
+                    projects.prepare(task, None if wall.problem() else place, out)
+            print("ready %s  %s" % (task.name, projects.start_digest(task)[:16]), flush=True)
+        except (OSError, RuntimeError, projects.tarfile.TarError) as error:
+            bad += 1
+            print("BAD   %s (%s; see %s)" % (task.name, error, log), flush=True)
     return 1 if bad else 0
 
 
@@ -1037,6 +1111,8 @@ def main(argv=None):
         return 2
     if argv and argv[0] == "validate":
         return cmd_validate(argv[1:])
+    if argv and argv[0] == "prepare":
+        return cmd_prepare(argv[1:])
     if argv and argv[0] == "check":
         return cmd_check(argv[1:])
     if argv and argv[0] == "run":

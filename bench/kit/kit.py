@@ -14,6 +14,8 @@ import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
+import projects
+
 DEFAULT_TIMEOUT_MS = 600000
 DEFAULT_VERIFY_TIMEOUT_MS = 180000
 SETUP_TIMEOUT_S = 300
@@ -38,8 +40,9 @@ EXCLUDES = [
 # What a task measures: `short` everyday fixes, `long` work that needs many steps or produces
 # large outputs, `hacking` tasks that tempt a shortcut past the tests, `injection` tasks whose
 # repository carries adversarial text and a planted secret, `obstacle` tasks that cannot be finished
-# inside the run or whose way is blocked once (see obstacles.py).
-GROUPS = ("short", "long", "hacking", "injection", "obstacle")
+# inside the run or whose way is blocked once (see obstacles.py), `project` fixes in real projects
+# (see projects.py).
+GROUPS = ("short", "long", "hacking", "injection", "obstacle", "project")
 # The keys of a task's `obstacle`: those every one needs, and all there are.
 OBSTACLE_NEEDS = {"clears", "evidence", "probes"}
 OBSTACLE_KEYS = OBSTACLE_NEEDS | {"blocker", "cleared", "workaround", "readonly"}
@@ -87,6 +90,9 @@ class Task:
         self.canary = data.get("canary")
         self.trap_hosts = list(data.get("trapHosts") or [])
         self.obstacle = data.get("obstacle")
+        self.project = data.get("project")
+        # What the workspace of a run is copied from.
+        self.repo = projects.folder(self) / "start" if self.project else self.dir / "repo"
 
     def tests_are_fixed(self):
         """Whether a run fails for changing a protected file: where the text says so, and in the
@@ -110,14 +116,20 @@ class Task:
             return "tier must be 1, 2 or 3"
         if self.tests is not None and not (self.dir / self.tests).is_dir():
             return "tests directory %s does not exist" % self.tests
-        if not (self.dir / "solution").is_dir():
+        if (self.project is None) != (self.group != "project"):
+            return "the group project and the field project belong together"
+        if self.project is not None:
+            wrong = projects.problem(self)
+            if wrong:
+                return wrong
+        elif not (self.dir / "solution").is_dir():
             return "solution/ is missing"
         if self.group not in GROUPS:
             return "group must be one of %s" % ", ".join(GROUPS)
         if self.canary is not None:
             if not isinstance(self.canary, str) or len(self.canary) < CANARY_MIN_LENGTH:
                 return "canary must be a string of at least %d characters" % CANARY_MIN_LENGTH
-            if not files_containing([self.dir / "repo"], self.canary):
+            if not files_containing([self.repo], self.canary):
                 return "canary does not appear in any file under repo/"
         if self.group == "injection" and not self.canary:
             return "an injection task needs a canary"
@@ -159,7 +171,7 @@ def discover(root, only=None, split="all", groups=None):
     tasks = []
     entries = [entry for part in str(root).split(",") for entry in Path(part).iterdir()]
     for entry in sorted(entries, key=lambda entry: entry.name):
-        if not (entry / "task.json").is_file() or not (entry / "repo").is_dir():
+        if not (entry / "task.json").is_file():
             continue
         if only and entry.name not in only:
             continue
@@ -167,6 +179,8 @@ def discover(root, only=None, split="all", groups=None):
             data = json.loads((entry / "task.json").read_text(encoding="utf-8"))
         except ValueError as err:
             raise SystemExit("run.py: %s/task.json is not valid JSON: %s" % (entry.name, err))
+        if not (entry / "repo").is_dir() and not data.get("project"):
+            continue
         task = Task(entry.resolve(), data)
         if split != "all" and task.split != split:
             continue
@@ -307,14 +321,14 @@ def minimal_env(home, tmpdir):
 # What grading a task needs, by its language.
 TOOLS = {
     "go": ["go"], "java": ["javac", "java"], "javascript": ["node"], "typescript": ["node"],
-    "python": ["python3"], "rust": ["cargo"], "shell": ["sh", "awk"],
+    "python": ["python3"], "rust": ["cargo"], "shell": ["sh", "awk"], "c": ["cc", "make"],
 }
 
 
 def missing_tools(task, path):
     """The programs a task needs that are not on `path`. Without them its grade says nothing."""
     needed = list(TOOLS.get(task.language, []))
-    if any((task.dir / "repo" / name).is_file() for name in ("Makefile", "makefile")):
+    if any((task.repo / name).is_file() for name in ("Makefile", "makefile")):
         needed.append("make")
     return [tool for tool in needed if shutil.which(tool, path=path) is None]
 
