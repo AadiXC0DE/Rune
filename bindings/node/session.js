@@ -7,6 +7,8 @@ import { RuneError } from "./errors.js";
 import { resolveBinary } from "./index.js";
 
 const PROTOCOL_VERSION = 1;
+/** The largest message Rune reads, in bytes. */
+const MAX_MESSAGE = 8 * 1024 * 1024;
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 const KINDS = {
@@ -159,6 +161,9 @@ class RuneProcess {
   request(method, params, timeoutMs = this.timeoutMs) {
     if (this.closed) return Promise.reject(new RuneError("CLOSED", "this rune process is closed"));
     const id = this.nextId++;
+    const line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const excess = tooLarge(line);
+    if (excess) return Promise.reject(new RuneError("TOO_LARGE", excess));
     return new Promise((resolveRequest, rejectRequest) => {
       const timer =
         timeoutMs > 0
@@ -177,17 +182,17 @@ class RuneProcess {
           rejectRequest(error);
         },
       });
-      this.write({ jsonrpc: "2.0", id, method, params });
+      this.write(line);
     });
   }
 
   notify(method, params) {
-    this.write({ jsonrpc: "2.0", method, params });
+    this.write(JSON.stringify({ jsonrpc: "2.0", method, params }));
   }
 
-  write(frame) {
+  write(line) {
     if (this.closed || !this.child.stdin.writable) return;
-    this.child.stdin.write(`${JSON.stringify(frame)}\n`);
+    this.child.stdin.write(`${line}\n`);
   }
 
   dispatch(line) {
@@ -221,7 +226,7 @@ class RuneProcess {
   }
 
   async answer(id, method, params) {
-    let reply;
+    let line;
     try {
       const session = this.sessions.get(params.sessionId);
       let result;
@@ -235,11 +240,17 @@ class RuneProcess {
       } else {
         throw new Error(`this program does not handle ${method}`);
       }
-      reply = { jsonrpc: "2.0", id, result };
+      line = JSON.stringify({ jsonrpc: "2.0", id, result });
+      const excess = tooLarge(line);
+      if (excess) {
+        const failure = failed(`the tool returned too much: ${excess}; ask it for less`);
+        line = JSON.stringify({ jsonrpc: "2.0", id, result: failure });
+      }
     } catch (error) {
-      reply = { jsonrpc: "2.0", id, error: { code: -32603, message: String(error?.message ?? error) } };
+      const said = { code: -32603, message: String(error?.message ?? error) };
+      line = JSON.stringify({ jsonrpc: "2.0", id, error: said });
     }
-    this.write(reply);
+    this.write(line);
   }
 
   /** Ends the process and every session it holds. */
@@ -251,6 +262,18 @@ class RuneProcess {
     await this.exited;
     clearTimeout(timer);
   }
+}
+
+/** Says that a message is one Rune would not read, or nothing. */
+function tooLarge(line) {
+  const size = Buffer.byteLength(line);
+  if (size <= MAX_MESSAGE) return undefined;
+  return `the message holds ${size} bytes, and Rune takes at most ${MAX_MESSAGE}`;
+}
+
+/** What a call that failed is answered with. */
+function failed(text) {
+  return { content: [{ type: "text", text }], isError: true };
 }
 
 class Session {
@@ -382,14 +405,14 @@ class Session {
   async runTool(name, args) {
     const definition = this.tools.get(name);
     if (!definition) {
-      return { content: [{ type: "text", text: `no tool named ${name}` }], isError: true };
+      return failed(`no tool named ${name}`);
     }
     try {
       const value = await definition.execute(args);
       const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
       return { content: [{ type: "text", text }], isError: false };
     } catch (error) {
-      return { content: [{ type: "text", text: String(error?.message ?? error) }], isError: true };
+      return failed(String(error?.message ?? error));
     }
   }
 

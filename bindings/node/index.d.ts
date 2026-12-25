@@ -27,6 +27,9 @@ export type RuneEffort =
  * - `TIMEOUT`: the process was killed after `timeoutMs`.
  * - `ABORTED`: the caller aborted through `signal`.
  * - `SIGNALED`: the process was terminated by another signal.
+ * - `REQUEST`: a session request Rune refused, as a `RuneRequestError`.
+ * - `CLOSED`: a request after `close()`.
+ * - `TOO_LARGE`: a prompt over the 8 MiB Rune takes in one message.
  */
 export type RuneErrorCode =
   | "BINARY_NOT_FOUND"
@@ -36,7 +39,10 @@ export type RuneErrorCode =
   | "OUTPUT_LIMIT"
   | "TIMEOUT"
   | "ABORTED"
-  | "SIGNALED";
+  | "SIGNALED"
+  | "REQUEST"
+  | "CLOSED"
+  | "TOO_LARGE";
 
 /** One executable location considered during lookup. */
 export interface BinaryCandidate {

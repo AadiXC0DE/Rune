@@ -1187,6 +1187,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Python and Node: a prompt over 8 MiB never returned. It is refused at once. A tool that
+  returned more than that, or in Python called `sys.exit()` or returned a file name that is
+  not text, stalled the turn for 300 seconds; the model is told of the failure at once.
 - `askStream` of the Node package failed on every run, since it did not know the newer
   records of `rune ask --jsonl`. It yields all of them, and what a later version adds.
 - The C library sent the key in the wrong header for the `anthropic` and `gemini` dialects.

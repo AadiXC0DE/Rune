@@ -192,6 +192,29 @@ test("a tool that throws is a failed call", async (t) => {
   assert.equal(updates.at(-1).data.status, "failed");
 });
 
+test("what is too large is refused at once, and half an emoji is sent", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "floods", arguments: {} }] },
+    { text: "one" },
+    { toolCalls: [{ id: "c2", name: "cuts", arguments: {} }] },
+    { text: "two" },
+  ]);
+  const large = "x".repeat(8 * 1024 * 1024);
+  const floods = tool({ name: "floods", description: "Read a log.", execute: () => large });
+  const cuts = tool({ name: "cuts", description: "Cut a text.", execute: () => "smile \u{1f600}".slice(0, 7) });
+  const session = await rune.session({ cwd: workspace, tools: [floods, cuts] });
+  await assert.rejects(session.prompt(large), (error) => {
+    assert.equal(error.code, "TOO_LARGE");
+    assert.match(error.message, /at most 8388608/);
+    return true;
+  });
+  // Rune would wait 300 seconds for an answer that never comes.
+  assert.equal((await session.prompt("go")).text, "one");
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /returned too much/);
+  assert.equal((await session.prompt("go")).text, "two");
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /smile \ufffd/);
+});
+
 test("approval goes to the callback", async (t) => {
   // The shipped rules let a read run, and ask before a workflow is written.
   const workflow = ".github/workflows/ci.yml";

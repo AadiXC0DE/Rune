@@ -128,6 +128,49 @@ class SessionTests(unittest.TestCase):
         updates = [e.data for e in result.events if e.kind == "tool_update"]
         self.assertEqual(updates[-1]["status"], "failed")
 
+    def test_every_way_a_tool_can_fail_to_answer_ends_the_call(self) -> None:
+        def calls(name: str):
+            return {"tool_calls": [{"id": "c1", "name": name, "arguments": {}}]}
+
+        fixture = self.fixture([
+            calls("leaves"), {"text": "a"},
+            calls("floods"), {"text": "b"},
+            calls("splits"), {"text": "c"},
+        ])
+
+        @tool
+        def leaves() -> str:
+            """Parse the arguments of a program."""
+            sys.exit(2)
+
+        @tool
+        def floods() -> str:
+            """Read a log."""
+            return "x" * (8 * 1024 * 1024)
+
+        @tool
+        def splits() -> str:
+            """Read a file name that is not text."""
+            return "name \udcff.txt"
+
+        session = fixture.rune.session(str(fixture.workspace), tools=[leaves, floods, splits])
+        for answer, said in (
+            ("a", "exit status 2"),
+            ("b", "returned too much"),
+            ("c", "name \ufffd.txt"),
+        ):
+            # Rune would wait 300 seconds for an answer that never comes.
+            self.assertEqual(session.prompt("go").text, answer)
+            self.assertIn(said, str(fixture.provider.requests[-1]["messages"]))
+
+    def test_a_prompt_that_cannot_be_sent_is_refused_at_once(self) -> None:
+        fixture = self.fixture([{"text": "fine"}])
+        session = fixture.rune.session(str(fixture.workspace))
+        with self.assertRaises(RuneError) as refused:
+            session.prompt("x" * (8 * 1024 * 1024))
+        self.assertIn("at most 8388608", str(refused.exception))
+        self.assertEqual(session.prompt("half \ud83d").text, "fine")
+
     def test_approval_is_asked_of_the_callback_and_refused_without_one(self) -> None:
         # The shipped rules let a read run, and ask before a workflow is written. In
         # `auto` the reviewer is asked first, and what it holds goes to the user.

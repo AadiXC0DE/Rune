@@ -13,9 +13,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
-from ._tools import Tool
+from ._tools import Tool, _failure
 
 PROTOCOL_VERSION = 1
+
+#: The largest message Rune reads, in bytes.
+_MAX_MESSAGE = 8 * 1024 * 1024
+
+#: The code of an error that says the program has ended.
+_ENDED = -32000
 
 #: What an approval callback may answer: ``True`` or ``"once"`` allows this
 #: call, ``"always"`` allows it for the rest of the session, ``False`` or
@@ -125,6 +131,8 @@ class Rune:
         self._workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rune-tool")
         self._stderr: List[str] = []
         self._closed = False
+        # What the program said when it ended.
+        self._ended: Optional[str] = None
         self._process = subprocess.Popen(
             [find_binary(binary), *args, "rpc"],
             stdin=subprocess.PIPE,
@@ -225,16 +233,23 @@ class Rune:
             raise RuneError("this Rune process is closed")
         identifier = next(self._ids)
         replies: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        line = _encoded({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
         with self._lock:
+            if self._ended is not None:
+                raise RuneError(self._ended, _ENDED)
             self._pending[identifier] = replies
-        self._write({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
+        try:
+            self._write(line)
+        except RuneError:
+            with self._lock:
+                self._pending.pop(identifier, None)
+            raise
         return replies
 
     def _notify(self, method: str, params: Dict[str, Any]) -> None:
-        self._write({"jsonrpc": "2.0", "method": method, "params": params})
+        self._write(_encoded({"jsonrpc": "2.0", "method": method, "params": params}))
 
-    def _write(self, frame: Dict[str, Any]) -> None:
-        line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    def _write(self, line: str) -> None:
         with self._write_lock:
             stdin = self._process.stdin
             if stdin is None:
@@ -258,8 +273,10 @@ class Rune:
                 continue
             self._dispatch(frame)
         # The process ended: every waiter gets an error instead of hanging.
-        ended = {"error": {"code": -32000, "message": "rune exited: " + self.stderr.strip()}}
+        said = "rune exited: " + self.stderr.strip()
+        ended = {"error": {"code": _ENDED, "message": said}}
         with self._lock:
+            self._ended = said
             waiting = list(self._pending.values())
             self._pending.clear()
             sessions = list(self._sessions.values())
@@ -291,15 +308,15 @@ class Rune:
     def _answer(self, identifier: Any, method: str, params: Dict[str, Any]) -> None:
         try:
             result = self._handle(method, params)
-            reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": identifier, "result": result}
-        except Exception as error:  # noqa: BLE001 - the server is always answered
-            reply = {
-                "jsonrpc": "2.0",
-                "id": identifier,
-                "error": {"code": -32603, "message": str(error) or type(error).__name__},
-            }
+            line = _encoded({"jsonrpc": "2.0", "id": identifier, "result": result})
+        except _TooLarge as error:
+            failure = _failure(f"the tool returned too much: {error}; ask it for less")
+            line = _encoded({"jsonrpc": "2.0", "id": identifier, "result": failure})
+        except BaseException as error:  # noqa: BLE001 - the server is always answered
+            said = {"code": -32603, "message": str(error) or type(error).__name__}
+            line = _encoded({"jsonrpc": "2.0", "id": identifier, "error": said})
         try:
-            self._write(reply)
+            self._write(line)
         except RuneError:
             pass
 
@@ -488,6 +505,25 @@ class Session:
             "reject": "reject_once",
         }.get(answer, "reject_once")
         return {"outcome": {"outcome": "selected", "optionId": option}}
+
+
+class _TooLarge(RuneError):
+    """A message Rune would not read."""
+
+
+def _encoded(frame: Dict[str, Any]) -> str:
+    """The line a message is sent as. One that Rune would not read is refused here."""
+    line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    try:
+        size = len(line.encode("utf-8"))
+    except UnicodeEncodeError:
+        # Half a character, such as a file name read with `surrogateescape` has. It
+        # can be written as an escape, which Rune reads as the replacement character.
+        line = json.dumps(frame, separators=(",", ":"))
+        size = len(line)
+    if size > _MAX_MESSAGE:
+        raise _TooLarge(f"the message holds {size} bytes, and Rune takes at most {_MAX_MESSAGE}")
+    return line
 
 
 def _result_of(reply: Dict[str, Any]) -> Any:
