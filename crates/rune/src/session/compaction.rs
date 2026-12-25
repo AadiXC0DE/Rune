@@ -674,10 +674,10 @@ mod tests {
         plan.tools = inventory::advertisement(&host.registry);
         let full = request_estimate(&host, &plan, None).expect("estimate");
         assert!(full.input_tokens > small.input_tokens);
-        assert_eq!(
-            full.capacity,
-            20_000 - rune_net::anthropic::DEFAULT_MAX_TOKENS
-        );
+        let asked = rune_net::anthropic::DEFAULT_MAX_TOKENS;
+        assert_eq!(full.asked_output, asked);
+        let kept = rune_agent::tokens::needed_output(20_000, asked);
+        assert_eq!(full.capacity, 20_000 - kept);
         assert_eq!(
             full.output_tokens, 0,
             "output reserve is subtracted exactly once"

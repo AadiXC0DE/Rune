@@ -4,7 +4,7 @@
   "env": {
     "RUNE_LIMITS": "compaction_keep_tokens=0"
   },
-  "user_config": "[models.chat_completions]\nid = \"scripted\"\ncontext_window = 8000\n",
+  "user_config": "[models.chat_completions]\nid = \"scripted\"\ncontext_window = 9600\n",
   "turns": [
     {
       "tool_calls": [

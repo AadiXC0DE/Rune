@@ -752,7 +752,7 @@ fn a_long_prompt_turn_compacts() {
             .call(id, "session/prompt", &prompt(&session, prompt_text));
         assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     }
-    // About 3,800 tokens per request so far; the third prompt's own text lifts
+    // The first two requests stay under 80% of the window; the third prompt's own text lifts
     // it past 80% of the window, and dropping the first prompt brings it back.
     let third = format!("third question {}", "third padding ".repeat(300));
     let response = harness.client().call(
@@ -778,7 +778,7 @@ fn a_long_prompt_turn_compacts() {
 }
 
 /// Context window of the compaction test's model, in tokens.
-const WINDOW: u64 = 5_500;
+const WINDOW: u64 = 7_000;
 
 #[test]
 fn malformed_image_blocks_reject_the_whole_prompt_before_provider_or_session_changes() {
