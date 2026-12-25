@@ -1717,6 +1717,57 @@ fn a_prompt_while_a_turn_is_running_is_queued_rather_than_refused() {
     );
 }
 
+/// A turn that waits for an answer the client does not give, and a prompt behind it.
+fn waiting_prompt() -> (Harness, String) {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call(
+                "call-1",
+                "shell",
+                r#"{"action":"run","command":"echo one"}"#,
+            ),
+            Script::text("two"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().approval = Approval::Ignore;
+    let session = harness.open_session();
+    let client = harness.client();
+    client.request(3, "session/prompt", &prompt(&session, "first"));
+    client.await_permission_request();
+    client.request(4, "session/prompt", &prompt(&session, "second"));
+    (harness, session)
+}
+
+#[test]
+fn a_queued_prompt_does_not_run_once_its_session_is_deleted() {
+    let (mut harness, session) = waiting_prompt();
+    let client = harness.client();
+    let deleted = client.call(5, "session/delete", &json!({"sessionId": session}));
+    assert_eq!(deleted["result"], json!({}), "{deleted}");
+    for id in [3, 4] {
+        let answer = client.response(id);
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+    }
+    assert_eq!(harness.mock.request_count(), 1);
+}
+
+#[test]
+fn a_queued_prompt_does_not_run_once_the_client_has_left() {
+    let (mut harness, _) = waiting_prompt();
+    let client = harness.client();
+    client
+        .to_server
+        .shutdown(std::net::Shutdown::Write)
+        .expect("leave");
+    for id in [3, 4] {
+        let answer = client.response(id);
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+    }
+    harness.join.take().expect("server").join().expect("ended");
+    assert_eq!(harness.mock.request_count(), 1);
+}
+
 #[test]
 fn the_prompt_queue_is_bounded() {
     let mut limits = BudgetSet::new();

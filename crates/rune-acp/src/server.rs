@@ -1376,7 +1376,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let key = id
             .parse::<SessionId>()
             .map_err(|err| RpcError::from_rune(&err))?;
-        self.cancel_session(&id);
+        self.stop_turns(Some(&id));
         // Its log is written until the turn has ended.
         let ended = self.active.lock().is_ok_and(|turns| {
             self.settled
@@ -1923,6 +1923,24 @@ impl<W: Write + Send + 'static> Server<W> {
         }
     }
 
+    /// Stops the turn of one session, or of every one, for good: the prompts that wait
+    /// behind it are answered without having run.
+    fn stop_turns(&self, only: Option<&str>) {
+        let mut waiting = Vec::new();
+        if let Ok(mut turns) = self.active.lock() {
+            for (session, active) in turns.iter_mut() {
+                if only.is_none_or(|only| only == session) {
+                    active.cancel();
+                    waiting.extend(active.queue.drain(..));
+                }
+            }
+        }
+        for queued in waiting {
+            let cancelled = json!({ "stopReason": "cancelled" });
+            self.send(&Message::Response(Response::ok(queued.id, cancelled)));
+        }
+    }
+
     /// Whether a session has a turn running or prompts waiting for one.
     ///
     /// A client may act on a turn's answer before the thread that wrote it has let
@@ -2027,12 +2045,10 @@ impl<W: Write + Send + 'static> Server<W> {
     /// Stops every running turn and waits briefly for them to finish reporting.
     fn shutdown(&self) {
         self.ended.store(true, Ordering::SeqCst);
+        self.stop_turns(None);
         let Ok(mut turns) = self.active.lock() else {
             return;
         };
-        for active in turns.values() {
-            active.cancel();
-        }
         let deadline = Instant::now().checked_add(SHUTDOWN_GRACE);
         let expired = |at: Option<Instant>| at.is_none_or(|deadline| Instant::now() >= deadline);
         while !turns.is_empty() && !expired(deadline) {

@@ -1242,6 +1242,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   ways of running Rune do. Used only from an editor, Rune never fetched them.
 - A setting that the model's provider cannot take is refused when a session opens in the
   folder that has it, instead of failing at the first request.
+- A prompt that waited behind a running turn was still sent, and its commands run, after the
+  client had deleted the session or left. It is answered as `cancelled` without having run.
 
 #### Windows
 
