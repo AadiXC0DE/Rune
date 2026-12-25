@@ -45,6 +45,23 @@ fn prompt<W: Write + Send + 'static>(server: &Arc<Server<W>>, session: &str, id:
         .expect("prompt");
 }
 
+/// Writes until the closed output refuses a frame, and says when that one began.
+///
+/// The first need not fail: a program another test starts holds a copy of every open
+/// descriptor until it runs, and so keeps the client's end open for a moment.
+fn lose_output<W: Write + Send + 'static>(server: &Server<W>, write: impl Fn()) -> Instant {
+    let closed = Instant::now();
+    loop {
+        let started = Instant::now();
+        write();
+        if server.output_failed.load(Ordering::SeqCst) {
+            return started;
+        }
+        assert!(closed.elapsed() < SHUTDOWN_GRACE, "the output stayed open");
+        std::thread::sleep(POLL);
+    }
+}
+
 fn assert_settled<W: Write + Send + 'static>(server: &Server<W>, started: Instant) {
     let remaining = SHUTDOWN_GRACE.saturating_sub(started.elapsed());
     let (turns, _) = server
@@ -122,10 +139,20 @@ fn output_loss_on_the_turn_thread_closes_a_silent_provider_and_drops_queued_work
 
     // Only output is closed. Input EOF must not be responsible for cancellation.
     drop(client);
-    let started = Instant::now();
-    provider
-        .write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trigger\"}}]}\n\n")
-        .expect("streamed delta");
+    let started = lose_output(&server, || {
+        (&provider)
+            .write_all(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trigger\"}}]}\n\n",
+            )
+            .expect("streamed delta");
+        // The turn thread writes it on in its own time.
+        let given = Instant::now();
+        while given.elapsed() < POLL.saturating_mul(10)
+            && !server.output_failed.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
     // Leave the provider body open and silent. Cancellation must close it.
     assert_eq!(provider.read(&mut [0]).expect("provider disconnected"), 0);
     assert_settled(&server, started);
@@ -203,12 +230,13 @@ fn output_loss_on_the_reader_thread_cancels_running_tools() {
         .expect("tool running");
     prompt(&server, &session, 2);
     drop(client);
-    let started = Instant::now();
-    server.dispatch(Message::Request(Request::new(
-        Id::Number(3),
-        "initialize",
-        json!({}),
-    )));
+    let started = lose_output(&server, || {
+        server.dispatch(Message::Request(Request::new(
+            Id::Number(3),
+            "initialize",
+            json!({}),
+        )));
+    });
     stopped_rx
         .recv_timeout(SHUTDOWN_GRACE)
         .expect("tool cancelled");
@@ -254,12 +282,11 @@ fn output_loss_releases_an_unanswered_permission_request() {
         }
     }
     assert_eq!(server.pending.lock().expect("pending").len(), 1);
-    // Closing the peer, not shutting its read side, is what fails the next
-    // write on every platform: macOS accepts writes after `shutdown(Read)`.
+    // Closing the peer, not shutting its read side, is what fails
+    // writes on every platform: macOS accepts writes after `shutdown(Read)`.
     drop(reader);
     drop(client);
-    let started = Instant::now();
-    server.respond(Id::Number(2), json!({}));
+    let started = lose_output(&server, || server.respond(Id::Number(2), json!({})));
     assert_settled(&server, started);
     assert!(server.pending.lock().expect("pending").is_empty());
     assert_eq!(mock.request_count(), 1);
@@ -325,10 +352,9 @@ fn output_loss_before_tool_registration_prevents_provider_and_tool_work() {
         let mut turns = server.active.lock().expect("active");
         turns.insert(session.clone(), Active::starting());
     }
-    // Closing the peer fails the next write on every platform.
+    // Closing the peer fails writes on every platform.
     drop(client);
-    let started = Instant::now();
-    server.respond(Id::Number(1), json!({}));
+    let started = lose_output(&server, || server.respond(Id::Number(1), json!({})));
     run_queued(
         &server,
         Queued {
@@ -375,10 +401,9 @@ fn output_loss_cancels_a_silent_stdio_mcp_tool_and_terminates_its_child() {
         std::thread::sleep(POLL);
     }
     prompt(&server, session, 2);
-    // Closing the peer fails the next write on every platform.
+    // Closing the peer fails writes on every platform.
     drop(client);
-    let started = Instant::now();
-    server.respond(Id::Number(3), json!({}));
+    let started = lose_output(&server, || server.respond(Id::Number(3), json!({})));
     assert_settled(&server, started);
     let pid = std::fs::read_to_string(log.with_extension("pid")).expect("child pid");
     assert!(
