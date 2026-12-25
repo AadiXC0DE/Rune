@@ -3099,6 +3099,12 @@ fn run_permissions(
     workspace: &Utf8Path,
 ) -> Result<ExitCode> {
     let rules = permissions::validated(settings)?;
+    let unread = permissions::unread_settings(settings);
+    if !output.json {
+        for line in &unread {
+            println!("note: this leaves out settings that could not be read: {line}");
+        }
+    }
 
     if let Some(file) = launch.flag("--simulate") {
         if launch.has_flag("--explain") || !launch.args.is_empty() {
@@ -3160,6 +3166,9 @@ fn run_permissions(
                     "settled": foreseen.settled,
                     "reason": foreseen.reason,
                 });
+            }
+            if !unread.is_empty() {
+                value["unread_settings"] = serde_json::json!(unread);
             }
             println!("{}", serde_json::to_string_pretty(&value)?);
         } else if let Some(foreseen) = &foreseen

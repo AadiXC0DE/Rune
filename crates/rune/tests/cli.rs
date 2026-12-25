@@ -1201,6 +1201,46 @@ fn permissions_explanations_preserve_positional_and_text_output() {
 }
 
 #[test]
+fn permissions_say_when_the_settings_file_could_not_be_read() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().canonicalize().expect("canonical root");
+    let root = camino::Utf8Path::from_path(&root).expect("utf8 root");
+    let path = root.join("config/rune/config.toml");
+    let run = |arguments: &[&str]| {
+        let output = config_mutation_command(root)
+            .args(arguments)
+            .output()
+            .expect("rune");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    rune_core::paths::write_private(
+        &path,
+        "[[permission.rules]]\ntool = \"shell\"\nmatch = \"echo *\"\ndecision = \"deny\"\n[\n",
+    )
+    .expect("config");
+    for arguments in [&["--explain", "shell:echo hi"][..], &[]] {
+        let shown = run(&[&["permissions"], arguments].concat());
+        let first = shown.lines().next().expect("a line");
+        assert!(
+            first.contains("could not be read") && first.contains("config.toml: could not parse"),
+            "{shown}"
+        );
+    }
+    let json = run(&["permissions", "--explain", "shell:echo hi", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(&json).expect("one JSON object");
+    let unread = value["unread_settings"][0].as_str().expect("the file");
+    assert!(unread.contains("config.toml: could not parse"), "{unread}");
+
+    // A slip in the name of a setting may have been meant for the mode.
+    for (text, noted) in [("permision_mode = 'ask'", true), ("theme = 'dark'", false)] {
+        rune_core::paths::write_private(&path, text).expect("config");
+        let shown = run(&["permissions", "--explain", "shell:echo hi"]);
+        assert_eq!(shown.contains("could not be read"), noted, "{shown}");
+    }
+}
+
+#[test]
 fn permissions_explain_preserves_colons_in_the_target() {
     let out = run(&[
         "permissions",

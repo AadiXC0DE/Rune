@@ -1128,6 +1128,16 @@ pub fn project_entries(
     Ok(rune_core::sort::map(entries.clone()))
 }
 
+/// What the tool names of every server configured here begin with, approved,
+/// enabled or not.
+pub fn server_prefixes(workspace: &Utf8Path, settings: &Settings) -> Vec<String> {
+    let project = project_entries(workspace, settings).unwrap_or_default();
+    let names = settings.mcp_servers.keys().chain(project.keys());
+    names
+        .map(|name| rune_context::mcp::schema::wire_name(name, ""))
+        .collect()
+}
+
 /// Only diagnostic fields are serialized, never transport configuration.
 #[derive(Serialize)]
 pub struct Report {

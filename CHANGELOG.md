@@ -1093,6 +1093,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   `rune doctor`, and so is an `AGENTS.md` that is a link out of its folder.
 - An amount in a command file is no argument: `$20` came out as the second argument with a
   0 behind it, and `$5.50` refused the command. `\$` is a dollar sign.
+- `rune permissions` says when a settings file could not be read. `--explain` answered
+  "allowed" although the file might have refused it.
+- A permission rule for a tool that does not exist, such as `Shel`, is named at the start, by
+  `rune ask` and by `rune doctor`. It looked like a protection and did nothing.
 - Reading a named pipe or a device hung a session until it was killed.
 - A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
 - With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.

@@ -182,7 +182,8 @@ impl Rule {
 
 /// Whether two names are of one tool: in other letters, or by a name the shell tool has
 /// elsewhere. A refusal that is written `Bash` would do nothing without a word.
-fn same_tool(one: &str, other: &str) -> bool {
+#[must_use]
+pub fn same_tool(one: &str, other: &str) -> bool {
     const SHELL: [&str; 5] = ["bash", "exec", "execute_command", "run_command", "sh"];
     fn known(name: &str) -> String {
         let name = name.to_lowercase();

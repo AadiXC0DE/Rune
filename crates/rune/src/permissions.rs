@@ -352,6 +352,82 @@ pub fn applies_here(rule: &ConfiguredRule, settings: &Settings) -> bool {
         .is_none_or(|workspace| Some(workspace) == settings.workspace.as_ref())
 }
 
+/// Names a call is judged under besides those of the tools every run has.
+const OTHER_TOOLS: [&str; 4] = [
+    "subagent",
+    "mcp_call",
+    "web_fetch_private",
+    rune_tools::shell::OUTSIDE_SANDBOX,
+];
+
+/// A line for each configured rule whose tool nothing here has, which holds
+/// nothing: a `deny` with a slip in the name looks like a protection and is none.
+/// `others` are the names of the command tools.
+#[must_use]
+pub fn idle_rules(settings: &Settings, workspace: &Utf8Path, others: &[&str]) -> Vec<String> {
+    let shipped = || {
+        rune_tools::inventory::ADVERTISEMENT_ORDER
+            .iter()
+            .chain(&OTHER_TOOLS)
+            .copied()
+    };
+    let servers = crate::mcp::server_prefixes(workspace, settings);
+    let known = |name: &str| {
+        name == "*"
+            || shipped()
+                .chain(others.iter().copied())
+                .any(|tool| rune_policy::rules::same_tool(name, tool))
+            || !name.contains('*')
+                && servers.iter().any(|server| {
+                    name.get(..server.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(server))
+                })
+    };
+    let user_file = settings.user_config_path.clone().unwrap_or_default();
+    let user_rules = settings.user_rules.iter();
+    let rules = user_rules
+        .filter(|rule| applies_here(rule, settings))
+        .map(|rule| (rule, user_file.clone()))
+        .chain(
+            settings
+                .project_rules
+                .iter()
+                .map(|rule| (rule, project_file(settings))),
+        );
+    let mut lines: Vec<String> = rules
+        .filter(|(rule, _)| !known(&rule.tool))
+        .map(|(rule, file)| {
+            let meant = rune_core::config::suggest(&rule.tool.to_lowercase(), shipped())
+                .map_or_else(String::new, |tool| format!("; did you mean `{tool}`?"));
+            format!(
+                "the permission rule for `{}` in {file} does nothing: no tool of Rune, no command \
+                 tool and no MCP server here has that name{meant}",
+                rule.tool
+            )
+        })
+        .collect();
+    lines.dedup();
+    lines
+}
+
+/// A line for each part of the settings that could not be read, so that an
+/// answer without it says so: it may have held a rule or the mode.
+#[must_use]
+pub fn unread_settings(settings: &Settings) -> Vec<String> {
+    settings
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let place = diagnostic.path.as_ref().map_or_else(
+                || format!("{} settings", diagnostic.layer),
+                |path| rune_core::paths::display_path(path.as_str()),
+            );
+            let message = diagnostic.message.lines().next().unwrap_or_default();
+            format!("{place}: {message}")
+        })
+        .collect()
+}
+
 /// The project file's `allow` rules, in file order.
 #[must_use]
 pub fn project_allow_rules(settings: &Settings) -> Vec<&ConfiguredRule> {
@@ -1063,6 +1139,52 @@ mod tests {
         assert!(text.contains(": asks first"), "{text}");
         let text = explain(&rules, &settings, mode, "write_file", "src/lib.rs");
         assert!(text.contains(": allowed"), "{text}");
+    }
+
+    #[test]
+    fn a_rule_for_a_tool_nothing_has_is_named_with_its_file() {
+        let folder = tempfile::tempdir().expect("folder");
+        let workspace = Utf8Path::from_path(folder.path()).expect("utf8");
+        std::fs::write(
+            workspace.join(".mcp.json"),
+            r#"{"mcpServers":{"my tracker":{"command":"x"}}}"#,
+        )
+        .expect("servers");
+        let mut settings = default_settings();
+        settings.user_config_path = Some("/c/config.toml".into());
+        let known = [
+            "*",
+            "shell",
+            "Bash",
+            "Write_File",
+            "subagent",
+            "web_fetch_private",
+            "count",
+            "mcp_my_tracker_close",
+            "MCP_my_tracker_open",
+        ];
+        settings.user_rules = known
+            .iter()
+            .map(|tool| rule(tool, "x", RuleDecision::Deny))
+            .collect();
+        assert!(idle_rules(&settings, workspace, &["count"]).is_empty());
+        assert_eq!(idle_rules(&settings, workspace, &[]).len(), 1);
+
+        settings.user_rules = vec![
+            rule("Shel", "x", RuleDecision::Deny),
+            rule("Shel", "y", RuleDecision::Deny),
+        ];
+        settings.project_rules = vec![
+            rule("mcp_other_close", "x", RuleDecision::Ask),
+            rule("mcp_my_tracker_*", "x", RuleDecision::Ask),
+        ];
+        let lines = idle_rules(&settings, workspace, &[]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("`Shel` in /c/config.toml") && lines[0].contains("`shell`?"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("`mcp_other_close` in .rune.toml"));
     }
 
     #[test]

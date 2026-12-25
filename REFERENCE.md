@@ -3154,7 +3154,11 @@ settings folders, at the workspace root or below it. In `auto` mode the
 rule cannot set `workspace` or `saved`, and an empty `match` is reported and the
 rule ignored. `rune permissions --explain shell:'npm test'` names the deciding
 rule and where it came from: the user file, a prompt, the project file or the
-built-in set. The file tools also ask before reading or writing a
+built-in set. When a settings file cannot be read, the answer says that it is left out,
+in JSON under `unread_settings`. A rule whose `tool` is the name of no tool of Rune, of no
+command tool and of no configured MCP server holds nothing, and is named when a session or
+`rune ask` starts and by `rune doctor`. Letters may be large or small, and `Bash` is the
+shell tool. The file tools also ask before reading or writing a
 [private file](#private-files), and so does a command that names one, whatever
 built-in rule would allow it otherwise.
 

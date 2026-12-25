@@ -225,6 +225,11 @@ impl Tools {
         let (skills, left_out) = skills(settings, paths, workspace)?;
         let mut notices = command_tools.notices();
         notices.extend(left_out);
+        notices.extend(crate::permissions::idle_rules(
+            settings,
+            workspace,
+            &command_tools.all_names(),
+        ));
         let catalog: Arc<dyn Catalog> = Arc::new(Fixed::new(skills));
         let file_limits = FileLimits::from_budget(&settings.limits);
         let mut registry = inventory::builtin_with_vision(

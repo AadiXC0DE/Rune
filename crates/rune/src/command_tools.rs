@@ -194,6 +194,16 @@ impl Loaded {
         }
     }
 
+    /// Every name a definition was found for, those that wait for approval too.
+    pub fn all_names(&self) -> Vec<&str> {
+        let waiting = self.skipped.iter().filter_map(|path| path.file_stem());
+        let tools = self.tools.iter();
+        tools
+            .map(|(definition, _)| definition.name.as_str())
+            .chain(waiting)
+            .collect()
+    }
+
     /// What a run says at its start: each refused definition, and the project
     /// tools left out until the user approves them.
     #[must_use]

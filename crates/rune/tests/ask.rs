@@ -2517,6 +2517,38 @@ fn instructions_in_another_encoding_are_read_and_a_file_that_is_no_text_is_named
     assert!(shown.contains(&named), "{shown}");
 }
 
+#[test]
+fn a_rule_for_a_tool_that_does_not_exist_is_named() {
+    let (output, dir, _) = run_responses_fixture_command(
+        vec![completion_response(&json!({"content": "Done."}), "stop")],
+        Some("--json"),
+        false,
+        Some(3),
+        (&["ask"], &[]),
+        |dir, _| {
+            std::fs::write(
+                dir.path().join(".rune.toml"),
+                "[[permission.rules]]\ntool = \"shel\"\nmatch = \"rm *\"\ndecision = \"deny\"\n\
+                 [[permission.rules]]\ntool = \"Bash\"\nmatch = \"rm *\"\ndecision = \"deny\"\n",
+            )
+            .expect("project file");
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let doctor = isolated_command(&dir)
+        .args(["doctor", "--offline"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("doctor");
+    let shown = String::from_utf8_lossy(&doctor.stdout);
+    for text in [&stderr, &shown] {
+        assert_eq!(text.matches("does nothing").count(), 1, "{text}");
+        assert!(text.contains("the permission rule for `shel` in"), "{text}");
+        assert!(text.contains("did you mean `shell`?"), "{text}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unapproved_project_hooks_are_skipped_with_a_warning() {
