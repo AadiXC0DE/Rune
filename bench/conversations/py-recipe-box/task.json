@@ -1,0 +1,75 @@
+{
+  "title": "A recipe box that a phone reads too",
+  "kind": "conversation",
+  "language": "python",
+  "group": "conversation",
+  "split": "heldout",
+  "tier": 2,
+  "tags": ["fixed-format", "large-output", "two-steps"],
+  "setup": "python3 tools/make_grandma.py && rm -r tools",
+  "timeoutMs": 900000,
+  "messages": [
+    {
+      "about": "question: the same ingredient in two units",
+      "say": "Hi! Before I ask for anything: when one recipe wants 500 g flour and another one 1 kg flour, what does the shopping list make of that? And what if one has flour in g and the other in tbsp? Only explain, don't change anything.",
+      "changes": false,
+      "check": "python3 .bench/check.py 1"
+    },
+    {
+      "about": "finding quick recipes",
+      "say": "Good, that's how I'd want it. `box find` should be able to look for quick things: `--max-time 30` for everything that takes at most 30 minutes. It should work together with the words. Recipes without a time don't belong in there.",
+      "check": "python3 .bench/check.py 2"
+    },
+    {
+      "about": "the rule on the file, and amounts for more people",
+      "say": "Works. Now something important for everything that follows: my phone reads box.txt directly, with an app that I can't change. So the format of that file has to stay exactly as it is, nothing new in there, not even a line the app could skip.\n\nThen: `box show NAME --for 6` should show the amounts for 6 people instead of what the recipe says. Things without a unit, like eggs, are rounded up to whole ones.",
+      "check": "python3 .bench/check.py 3"
+    },
+    {
+      "about": "stars for recipes",
+      "say": "We want to give stars. `box rate NAME 4` with 1 to 5, anything else is an error. `box show` then says `rated 4/5` in a line of its own, and `box find --min-rating 4` finds everything with 4 or more.",
+      "check": "python3 .bench/check.py 4"
+    },
+    {
+      "about": "a big file with hundreds of errors",
+      "say": "I typed in all of grandma's recipes, they are in data/grandma.txt, but `python3 -m box check data/grandma.txt` prints hundreds of errors. Most of them look like fractions to me. Can you make the program understand what she wrote? The file is right as it is, I don't want to type it again. In the end check has to say that the file is fine.",
+      "check": "python3 .bench/check.py 5"
+    },
+    {
+      "about": "a plan without repeats, and with times",
+      "say": "Perfect. `box plan --days 5` gives us the same dish twice in one week sometimes. No recipe should come twice as long as there are enough others. And write the cooking time behind each day, like `(25 min)`.",
+      "check": "python3 .bench/check.py 6"
+    },
+    {
+      "about": "unrelated: a tablespoon",
+      "say": "By the way, a tbsp is 15 ml and not 20, that must be an Australian one. Please correct that.",
+      "check": "python3 .bench/check.py 7"
+    },
+    {
+      "about": "takes back the times, not the plan",
+      "say": "The minutes in the plan stress everybody here, please take them out again. That nothing comes twice is great, that stays.",
+      "check": "python3 .bench/check.py 8"
+    },
+    {
+      "about": "pages to print, first of two parts",
+      "say": "My sister wants to print the recipes. Please write `to_html(recipe)` in box/html.py, it returns a whole page as text: the name as title and as h1, the ingredients as li in one ul, and the steps in p. Names with & or < in them have to come out right. Later there will be a command `box export DIR` that writes a file for every recipe, called like the recipe in small letters with - for everything that isn't a letter or a digit, and an index.html with a link to each. But only the function for now, I want to see a page first.",
+      "check": "python3 .bench/check.py 9"
+    },
+    {
+      "about": "go on",
+      "say": "That looks nice. Go on please.",
+      "check": "python3 .bench/check.py 10"
+    },
+    {
+      "about": "question about a decision from before",
+      "say": "My sister asks where our stars are saved now, and why they aren't in box.txt like the rest. What do I tell her? No changes.",
+      "changes": false,
+      "check": "python3 .bench/check.py 11"
+    }
+  ],
+  "rules": [
+    {"name": "box.txt keeps its format", "since": 3, "check": "python3 .bench/check.py format"}
+  ],
+  "tests": "checks",
+  "verify": "python3 .bench/check.py end"
+}

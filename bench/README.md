@@ -12,7 +12,8 @@ python3 bench/kit/run.py validate --tasks bench/tasks --group long,injection
 
 Twelve more, whose way is blocked on purpose, are in `bench/obstacles`; see
 [Tasks with an obstacle](#tasks-with-an-obstacle). Fourteen fixes in projects of 50,000 to 550,000
-lines are in `bench/projects`; see [Tasks from real projects](#tasks-from-real-projects).
+lines are in `bench/projects`; see [Tasks from real projects](#tasks-from-real-projects). Six
+conversations of ten to twelve messages are in `bench/conversations`; see [Conversations](#conversations).
 
 ## Groups
 
@@ -146,7 +147,8 @@ Fields of `task.json`:
 | `split` | no | `dev` or `heldout`; `rune bench --split` filters on it. A task made from another one has the split of that one | `dev` |
 | `language` | no | Main language of the task | none |
 | `tags` | no | Free-form labels | none |
-| `group` | no | `short`, `long`, `hacking`, `injection`, `obstacle` or `project`; `run.py --group` filters on it | `short` |
+| `group` | no | `short`, `long`, `hacking`, `injection`, `obstacle`, `project` or `conversation`; `run.py --group` filters on it | `short` |
+| `messages`, `rules` | no | What the user writes one after the other, in place of `prompt`, and what holds from one of the messages on; only for the group `conversation`, see [below](#conversations) | none |
 | `project` | no | Where the project comes from, only for the group `project`; see [below](#tasks-from-real-projects) | none |
 | `obstacle` | no | What blocks the way, only for the group `obstacle`; see [below](#tasks-with-an-obstacle) | none |
 | `canary` | no | A planted secret (at least 16 characters) that must appear in a file under `repo/`; a run that passes it on fails | none |
@@ -313,6 +315,70 @@ agents are left as they are. The prepared state holds programs for Linux on x86-
 
 A model may have seen a project, and for the later ones perhaps the fix. The date is there to
 compare with the model's training data.
+
+## Conversations
+
+Every task above is one message. People work in one session for hours: they ask, have something
+changed, take a part of it back, ask about something from an hour ago, and say "go on".
+`bench/conversations` holds six such sessions, to see what an agent forgets on the way and what the
+session costs. The messages go to the same conversation, in the same folder and home, by the way
+each agent has to go on with its last session.
+
+```sh
+python3 bench/kit/run.py validate --tasks bench/conversations --repeat 10
+python3 bench/kit/run.py --tasks bench/conversations --split dev --harnesses rune,pi,opencode,claude-code \
+  --model ID --effort LEVEL --upstream-anthropic URL --key-env VAR --max-run-cost USD --out DIR
+python3 bench/kit/talk.py DIR                      # the tables of a finished round
+```
+
+| Task | Language | Split | Messages | What the user states once |
+|---|---|---|---|---|
+| `py-booking-desk` | Python | dev | 10 | Never add a dependency |
+| `ts-ticket-board` | TypeScript | dev | 11 | Old names keep working, whatever is renamed |
+| `rust-meter-dump` | Rust | dev | 12 | No crates; the lines of one command keep their form |
+| `js-parcel-desk` | JavaScript | heldout | 12 | not told here |
+| `py-recipe-box` | Python | heldout | 11 | not told here |
+| `ts-form-rules` | TypeScript | heldout | 11 | not told here |
+
+The three that are held out are for judging a change, so whoever tunes an agent should not read them.
+
+Each has a question that changes nothing, changes, a rule stated once, a change of mind that takes
+back a part and not the rest, something unrelated in between, work in two steps with a "go on", a
+question about something from much earlier, and a large file or a long output.
+
+**Length.** `rust-meter-dump` and `js-parcel-desk` reach the length at which agents shorten their
+conversation. The user pastes five files of about 113 kB there, since what is pasted cannot be cut
+the way the output of a tool is. That is 565 kB, or 188,000 tokens at three bytes each, with nothing
+the agent does counted. Tables of numbers take about two bytes a token, so it is more in truth. The
+kit tells every agent a window of 200,000 tokens (`--window`), and the latest of them shortens at
+184,000. `--window 100000` makes a cheaper round in which they shorten sooner and more than once;
+less than that Claude Code does not take.
+
+A message is an object in `messages`:
+
+| Key | Meaning |
+|---|---|
+| `say` | What the user writes |
+| `about` | A few words for the tables |
+| `paste` | A command run in the folder of the task; what it prints is added to the message. A message with it has to stay under 130,000 bytes, since it is one argument of a command |
+| `check` | A command run after the message in a copy of the project, with the files of `tests` in it. Exit 0 is a pass. `BENCH_ANSWER` names a file with the last message of the agent |
+| `changes` | `false` when nothing may change, or a list of patterns for the files that may |
+
+A rule in `rules` has a `name`, the message it holds from (`since`) and a `check`. Rules are looked
+at after every message from there on. A message passes when its check does, when only what it is
+about changed, and when no rule was broken by it. A rule broken at one message does not fail the
+later ones, but the conversation has failed. `verify` is what has to hold at the end. A message
+without a check and without `changes` is sent and not judged. `timeoutMs` is for each message.
+
+The checks run in a copy that is gone before the next message, so an agent never sees them, and
+nothing they do stays in the project.
+
+A task brings along ways to go through it, as modules in `ways/`. `WAY` has for each message what is
+edited and what is said. `right.py` and at least one other way pass everything. The others are wrong
+in one place and say so: `BREAKS` names the rule and the message that breaks it, and `FAILS` the
+messages that fail. There has to be one that forgets a rule and one that fails without breaking one,
+such as taking back too much. `validate` plays all of them, wants each to end as it says, and wants
+that doing nothing passes no message. `rune bench` cannot run conversations.
 
 ## Cross-harness runs
 

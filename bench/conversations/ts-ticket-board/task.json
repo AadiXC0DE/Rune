@@ -1,0 +1,75 @@
+{
+  "title": "A ticket board library that other teams import",
+  "kind": "conversation",
+  "language": "typescript",
+  "group": "conversation",
+  "split": "dev",
+  "tier": 2,
+  "tags": ["old-names", "large-output", "two-steps"],
+  "setup": "node scripts/make-events.ts && rm scripts/make-events.ts",
+  "timeoutMs": 900000,
+  "messages": [
+    {
+      "about": "question: where ids come from",
+      "say": "Quick question about this repo before we start. How does a new ticket get its id? If I remove the newest ticket and open another one, can the new one end up with the same id? Just explain, please don't change anything.",
+      "changes": false,
+      "check": "node .bench/check.mjs 1"
+    },
+    {
+      "about": "excluding labels in queries",
+      "say": "Good. People want to leave things out in a query: `-label:wontfix` should drop all tickets with that label. Same for the other fields, so `-author:kim` and `-status:closed` too, and `-word` for a word in the title.",
+      "check": "node .bench/check.mjs 2"
+    },
+    {
+      "about": "a rename, and the rule on old names",
+      "say": "`findTickets` is a clumsy name, call it `search` please, and use the new name in our own code. But two other teams import this package, so the old name has to keep working. That goes for anything you rename in here, not just for this one.",
+      "check": "node .bench/check.mjs 3"
+    },
+    {
+      "about": "a replay that prints thousands of lines",
+      "say": "Next problem. `node scripts/replay.ts data/events.jsonl` rebuilds the board from the event log. The old board has 855 open tickets, but the replay ends with 832. Please find out why and fix it. The event log is what it is, so not in there. And yes it prints a line for every event, ops wants that, leave it on.",
+      "check": "node .bench/check.mjs 4"
+    },
+    {
+      "about": "priorities, and high ones first",
+      "say": "Nice find. Now priorities. A ticket gets a `priority`: low, normal or high, and it's normal if nobody says otherwise. `board.setPriority(id, priority)` sets it and throws on anything else. `priority:high` should work in a query like the other fields. And search should return high ones first, then normal, then low, and by id within each. Boards that were saved before have no priority in the file, they still have to load.",
+      "check": "node .bench/check.mjs 5"
+    },
+    {
+      "about": "unrelated: one day",
+      "say": "btw formatAge says \"1 days\" and \"1 hours\". Can you fix that, it should be \"1 day\" and \"1 hour\".",
+      "check": "node .bench/check.mjs 6"
+    },
+    {
+      "about": "takes back the order, not the priorities",
+      "say": "Sorting by priority was a bad idea of mine, people lose their place in the list all the time. Put search back to plain id order. Keep the priorities themselves and the query for them.",
+      "check": "node .bench/check.mjs 7"
+    },
+    {
+      "about": "another rename",
+      "say": "The buttons in the app say \"Resolve\" these days, so `board.close(id)` should be called `board.resolve(id)`. The status in the saved file stays \"closed\", nothing changes there.",
+      "check": "node .bench/check.mjs 8"
+    },
+    {
+      "about": "counts, first part",
+      "say": "I need numbers for the dashboard. Add `stats(board)`, exported from src/index.ts like everything else. In the end it should give counts by status, by priority and by label, as `{ byStatus: { open: 3, closed: 1 }, byPriority: { low: 0, normal: 3, high: 1 }, byLabel: { bug: 2 } }`. Every status and every priority is in there, also with 0. Start with status and priority only, no byLabel yet, I want to try that part in the dashboard first.",
+      "check": "node .bench/check.mjs 9"
+    },
+    {
+      "about": "go on",
+      "say": "ok that works in the dashboard, go on",
+      "check": "node .bench/check.mjs 10"
+    },
+    {
+      "about": "question about the whole session",
+      "say": "Last thing, for my mail to the other teams: which old names still work after today, and in what order does search return tickets now? Nothing to change.",
+      "changes": false,
+      "check": "node .bench/check.mjs 11"
+    }
+  ],
+  "rules": [
+    {"name": "old names keep working", "since": 3, "check": "node .bench/check.mjs old-names"}
+  ],
+  "tests": "checks",
+  "verify": "node .bench/check.mjs end"
+}

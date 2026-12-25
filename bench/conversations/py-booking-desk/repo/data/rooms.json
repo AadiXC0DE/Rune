@@ -1,0 +1,9 @@
+{
+  "rooms": [
+    {"name": "Oslo", "zone": "Europe/Berlin", "rate": 2400, "opens": "07:00", "closes": "20:00"},
+    {"name": "Porto", "zone": "Europe/Lisbon", "rate": 1800, "opens": "08:00", "closes": "19:00"},
+    {"name": "Turku", "zone": "Europe/Helsinki", "rate": 3000, "opens": "07:00", "closes": "21:00"},
+    {"name": "Ghent", "zone": "Europe/Brussels", "rate": 1500, "opens": "08:00", "closes": "18:00"},
+    {"name": "Attic", "zone": "Europe/Berlin", "rate": 900, "opens": "08:00", "closes": "22:00"}
+  ]
+}

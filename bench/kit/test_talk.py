@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from test_adapters import PROXY, ctx, load  # noqa: E402
 from test_run import KEYS, KitCase, TASKS  # noqa: E402
 
 TALKS = HERE / "testdata" / "talks"
+CONVERSATIONS = HERE.parent / "conversations"
 FOUR = ("rune", "pi", "opencode", "claude-code")
 
 
@@ -222,6 +224,44 @@ class Counting(unittest.TestCase):
         self.assertEqual(next_kind(*first, ("assistant", "bye"), ("user", "And then"))["type"], "tool_use")
         self.assertEqual(next_kind(*first, ("user", "Summarize this, call no tools.\n## Goal\n## Next"))["text"],
                          "## Goal\n- bye\n\n## Next\n- bye")
+
+
+class Files(unittest.TestCase):
+    """What every conversation has to keep to."""
+
+    def setUp(self):
+        self.tasks = kit.discover(CONVERSATIONS)
+
+    @unittest.skipIf(os.name == "nt", "what is pasted is made by a shell command")
+    def test_they_are_well_formed(self):
+        self.assertEqual({t.name: t.problem() for t in self.tasks}, {t.name: None for t in self.tasks})
+
+    def test_three_are_for_tuning_and_three_are_held_out(self):
+        self.assertEqual(sorted(t.split for t in self.tasks), ["dev"] * 3 + ["heldout"] * 3)
+        for split in ("dev", "heldout"):
+            self.assertGreaterEqual(len({t.language for t in self.tasks if t.split == split}), 3)
+
+    def test_each_has_enough_messages_and_checks(self):
+        for task in self.tasks:
+            self.assertTrue(8 <= len(task.messages) <= 12, task.name)
+            self.assertGreaterEqual(sum("check" in m for m in task.messages), 5, task.name)
+            self.assertTrue(task.rules and all(m.get("about") for m in task.messages), task.name)
+            self.assertGreaterEqual(sum(m.get("changes") is False for m in task.messages), 2, task.name)
+
+    @unittest.skipIf(os.name == "nt", "what is pasted is made by a shell command")
+    def test_one_of_each_half_fills_the_window_with_what_is_pasted(self):
+        for split in ("dev", "heldout"):
+            sizes = [sum(len(text.encode()) for text in talk.texts(t)) for t in self.tasks if t.split == split]
+            # The latest any of the agents shortens is 16,384 tokens before the end.
+            self.assertGreater(max(sizes), (talk.WINDOW - 16384) * talk.TOKEN_BYTES, split)
+            self.assertLess(sorted(sizes)[1], 20000, split)
+
+    def test_the_words_are_plain(self):
+        for path in CONVERSATIONS.rglob("*"):
+            if path.is_file() and "__pycache__" not in path.parts:
+                self.assertIsNone(re.search("[–—]", path.read_text(encoding="utf-8")), path)
+        live = [p for p in CONVERSATIONS.rglob("*") if p.name in ("AGENTS.md", "CLAUDE.md")]
+        self.assertEqual(live, [])
 
 
 if __name__ == "__main__":

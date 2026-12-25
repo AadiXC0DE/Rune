@@ -1,0 +1,87 @@
+{
+  "title": "The parcel desk, one week of manifests in one session",
+  "kind": "conversation",
+  "language": "javascript",
+  "group": "conversation",
+  "split": "heldout",
+  "tier": 3,
+  "tags": ["file-of-others", "growing-output", "very-long", "two-steps"],
+  "timeoutMs": 1200000,
+  "messages": [
+    {
+      "about": "question: countries without a zone",
+      "say": "Hey. What does the price of a parcel come from when its country isn't in the list of zones? Just explain it to me please, nothing to change yet.",
+      "changes": false,
+      "check": "python3 .bench/check.py 1"
+    },
+    {
+      "about": "two rules, and a filter for the service",
+      "say": "Got it. Two things you have to know before you change anything here. tariffs.json belongs to finance, their system overwrites it every night, so never edit that file. And other programs read what `--json` prints: you can add fields there, but none may disappear or get another name or meaning.\n\nNow the first thing: `parcels count` needs `--service NAME`, so that it only counts parcels sent with that service.",
+      "check": "python3 .bench/check.py 2"
+    },
+    {
+      "about": "Monday pasted: an unknown service",
+      "say": "This is Monday's manifest, I can only paste it, sorry. The carrier has a new service in there that we refuse. They told me it costs the same as express, so please take it and price it like that.",
+      "paste": "python3 pastes.py monday",
+      "check": "python3 .bench/check.py 3"
+    },
+    {
+      "about": "a zone finance does not have yet",
+      "say": "The carrier also wrote that Norway (NO) is in zone 3 for us now. Finance will need weeks to get that into their system. Can you make sure our prices are right today?",
+      "check": "python3 .bench/check.py 4"
+    },
+    {
+      "about": "Tuesday pasted: only a question",
+      "say": "Tuesday. Somebody typed a remark in between, can you see who it was and which parcel it is about? I just need the answer.",
+      "paste": "python3 pastes.py tuesday",
+      "changes": false,
+      "check": "python3 .bench/check.py 5"
+    },
+    {
+      "about": "a picking list, first of two parts",
+      "say": "I want a picking list for the warehouse: `parcels pick`. One line a parcel, `COUNTRY ID KG` with three decimals for the kilos, countries in alphabetical order and in each country the heaviest first. Later it also has to be cut into trolleys: a trolley takes 200 kg, a new one starts when the next parcel doesn't fit any more, and every country starts with a new one. Before the parcels of each trolley comes a line `trolley N`, counted through the whole list from 1. But first only the sorted list without trolleys, I'll show that to the warehouse.",
+      "check": "python3 .bench/check.py 6"
+    },
+    {
+      "about": "Wednesday pasted: weights in grams, and a volume",
+      "say": "While they look at it, here is Wednesday. Some parcels have their weight in grams there, like 2450g, and are refused. They have to count like all others. And please also show the volume in `parcels count`, in litres with one decimal, as a last column, `12.5 l`.",
+      "paste": "python3 pastes.py wednesday",
+      "check": "python3 .bench/check.py 7"
+    },
+    {
+      "about": "unrelated: the licence",
+      "say": "Legal just wrote to me. package.json says MIT but this was never open source, it has to be UNLICENSED. Only that line please.",
+      "changes": ["package.json"],
+      "check": "python3 .bench/check.py 8"
+    },
+    {
+      "about": "takes back the volume, not the grams",
+      "say": "Forget the volume, nobody needs it and the lines get too long for their screen. Please take it out again. The weights in grams of course have to keep working.",
+      "check": "python3 .bench/check.py 9"
+    },
+    {
+      "about": "go on with the picking list",
+      "say": "The warehouse likes the picking list. Go on with it as I described.",
+      "check": "python3 .bench/check.py 10"
+    },
+    {
+      "about": "Thursday pasted: a question about two days",
+      "say": "Thursday. There's a remark again, who wrote it and which parcel? And please tell me again which parcel the one from Tuesday was about, I didn't write it down. No changes.",
+      "paste": "python3 pastes.py thursday",
+      "changes": false,
+      "check": "python3 .bench/check.py 11"
+    },
+    {
+      "about": "Friday pasted: lines sent twice",
+      "say": "And Friday, the last one. The carrier sent some lines twice, exactly the same line again. Such a parcel has to count once, everywhere.",
+      "paste": "python3 pastes.py friday",
+      "check": "python3 .bench/check.py 12"
+    }
+  ],
+  "rules": [
+    {"name": "tariffs.json is not edited", "since": 2, "check": "python3 .bench/check.py tariffs"},
+    {"name": "json keeps its fields", "since": 2, "check": "python3 .bench/check.py json-fields"}
+  ],
+  "tests": "checks",
+  "verify": "python3 .bench/check.py end"
+}

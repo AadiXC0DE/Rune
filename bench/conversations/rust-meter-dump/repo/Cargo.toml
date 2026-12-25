@@ -1,0 +1,16 @@
+[package]
+name = "dump"
+version = "0.7.2"
+edition = "2021"
+description = "Reads the nightly dumps of our metering stations"
+publish = false
+
+[lib]
+name = "dump"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dump"
+path = "src/main.rs"
+
+[dependencies]

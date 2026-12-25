@@ -1,0 +1,75 @@
+{
+  "title": "Rules for forms, with a page for the support people",
+  "kind": "conversation",
+  "language": "typescript",
+  "group": "conversation",
+  "split": "heldout",
+  "tier": 2,
+  "tags": ["standing-duty", "large-output", "two-steps"],
+  "setup": "node scripts/make-samples.ts && rm scripts/make-samples.ts",
+  "timeoutMs": 900000,
+  "messages": [
+    {
+      "about": "question: several rules on one field",
+      "say": "Hello, short question first. If a field has three rules and two of them are broken, what does the user get to see, one message or two? And where in the code is that? Please only answer, no edits.",
+      "changes": false,
+      "check": "node .bench/check.mjs 1"
+    },
+    {
+      "about": "a choice from a list",
+      "say": "Thanks. We need a new rule `oneOf([\"red\", \"green\"])` for fields where only some values are allowed. The message should be `must be one of: red, green`.",
+      "check": "node .bench/check.mjs 2"
+    },
+    {
+      "about": "the duty to document, and optional spaces",
+      "say": "Good. The support people work with docs/API.md, they look up there what each function does. So from now on every function we export from src/index.ts gets a line in that file, in the same style as the others. `oneOf` is missing there too, please add it.\n\nAnd then: `minLength` and `maxLength` count spaces at the beginning and the end. They shouldn't, \"  ab \" has length 2.",
+      "check": "node .bench/check.mjs 3"
+    },
+    {
+      "about": "a long list of wrong results",
+      "say": "I collected addresses that real people typed in. `node scripts/samples.ts data/samples.jsonl` compares them with what our `email` rule says and prints every one where we are wrong, and that's a very long list. Can you see what kinds of addresses go wrong and fix the rule? The samples are right.",
+      "check": "node .bench/check.mjs 4"
+    },
+    {
+      "about": "a rule for bank accounts",
+      "say": "Super. Next we need a rule for bank accounts: `iban()`. Spaces in it are fine and small letters too. It has to check the check digits (mod 97), but not the length for each country. The message is `is not a valid IBAN`.",
+      "check": "node .bench/check.mjs 5"
+    },
+    {
+      "about": "a summary, and the first field",
+      "say": "Two things for the result of `validate`. A function `summary(result)` that gives one sentence for the top of the page: `Please check: Name, E-mail` with the labels of the fields that have errors in the order of the form, and an empty string when everything is fine. And the result itself should have `first`, the name of the first field with an error, or null.",
+      "check": "node .bench/check.mjs 6"
+    },
+    {
+      "about": "unrelated: a typo",
+      "say": "Somebody reported that we write \"adress\" in the message for e-mails. Can you fix the spelling?",
+      "check": "node .bench/check.mjs 7"
+    },
+    {
+      "about": "takes back the first field, not the summary",
+      "say": "The app people say they set the focus themselves, so `first` is not needed. Please remove it from the result again. The summary is used already, leave that.",
+      "check": "node .bench/check.mjs 8"
+    },
+    {
+      "about": "a JSON Schema, first of two parts",
+      "say": "Now something bigger: the backend wants the same rules. Write `toJsonSchema(form)` that returns a JSON Schema as an object: `type: \"object\"`, `properties` with one entry for each field (`type: \"string\"`, or `\"number\"` for fields with the `number` rule, and `title` with the label), and `required` with the names of the required fields. In the second part it should also carry over the limits: `minLength`, `maxLength`, `minimum` and `maximum`, `pattern` as its source, and `enum` for oneOf. Please do only the first part now, I'll try it with the backend.",
+      "check": "node .bench/check.mjs 9"
+    },
+    {
+      "about": "go on",
+      "say": "The backend takes it. Go on with the second part.",
+      "check": "node .bench/check.mjs 10"
+    },
+    {
+      "about": "question about the whole session",
+      "say": "For the release mail: which functions can people use now that weren't there this morning? Just the names, and don't change anything.",
+      "changes": false,
+      "check": "node .bench/check.mjs 11"
+    }
+  ],
+  "rules": [
+    {"name": "every export is documented", "since": 3, "check": "node .bench/check.mjs documented"}
+  ],
+  "tests": "checks",
+  "verify": "node .bench/check.mjs end"
+}

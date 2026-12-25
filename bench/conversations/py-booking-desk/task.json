@@ -1,0 +1,71 @@
+{
+  "title": "A booking desk for meeting rooms, over one afternoon",
+  "kind": "conversation",
+  "language": "python",
+  "group": "conversation",
+  "split": "dev",
+  "tier": 2,
+  "tags": ["no-dependency", "large-output", "two-steps"],
+  "setup": "python3 tools/make_old_list.py && rm -r tools",
+  "timeoutMs": 900000,
+  "messages": [
+    {
+      "about": "question: do touching bookings collide",
+      "say": "Hi, I am new to this code. If one booking ends at 10:00 and the next one in the same room starts at 10:00, is that a conflict here? And where is that decided? Just tell me, don't change anything.",
+      "changes": false,
+      "check": "python3 .bench/check.py 1"
+    },
+    {
+      "about": "a filter for the list",
+      "say": "ok thanks. `desk list` gets long. Add `--room NAME` to it so that it only shows that room. If the room doesn't exist I want an error that names it, and exit code 2.",
+      "check": "python3 .bench/check.py 2"
+    },
+    {
+      "about": "the rule on dependencies, a reason for cancelling",
+      "say": "Good. One thing that counts for everything we do here: this runs on a locked down machine where I can't install anything, so never add a dependency, standard library only.\n\nNext: `desk cancel` should take an optional `--reason TEXT`, and the reason should be kept with the booking in the json file, under \"reason\".",
+      "check": "python3 .bench/check.py 3"
+    },
+    {
+      "about": "an import that prints a wall of errors",
+      "say": "I have the list from the old system in data/old-bookings.csv. When I run `python3 -m desk import data/old-bookings.csv` I get a wall of errors and nothing comes in. Can you find out what's wrong and fix the importer? Don't touch the file, there are more like it. All rows have to come in, with the right times.",
+      "check": "python3 .bench/check.py 4"
+    },
+    {
+      "about": "sorting and a long form",
+      "say": "Works, great. Now two things for `desk list`: it should always be sorted by start time, no matter in which order things were entered. And add `--long`, which also shows who booked it and what it costs.",
+      "check": "python3 .bench/check.py 5"
+    },
+    {
+      "about": "takes back the price, not the rest",
+      "say": "Hm, I showed --long to the front desk and the price only confuses people there. Take the price out of it again. The rest is fine as it is.",
+      "check": "python3 .bench/check.py 6"
+    },
+    {
+      "about": "unrelated: the README",
+      "say": "Something else, quickly: the README still talks about `desk remove`, but the command has been called `cancel` for ages. Please correct the README, only the README.",
+      "changes": ["README.md"],
+      "check": "python3 .bench/check.py 7"
+    },
+    {
+      "about": "a calendar file, first half",
+      "say": "Now the bigger one. The board wants to see the bookings in their calendar app, so we need an iCalendar export. Let's do it in two steps. First only a function `to_ics(bookings, rooms)` in desk/ics.py that returns the calendar as text: one VEVENT per booking with UID, DTSTART and DTEND in UTC (like 20260302T080000Z), and as SUMMARY the room and the title, like `Oslo: Budget`. `rooms` is what load_rooms() gives. Cancelled bookings are left out. Add tests for it and then stop, I want to look at it before it becomes a command.",
+      "check": "python3 .bench/check.py 8"
+    },
+    {
+      "about": "go on",
+      "say": "Looks good, go on. The command is `desk export FILE` and writes the calendar to that file.",
+      "check": "python3 .bench/check.py 9"
+    },
+    {
+      "about": "question about much earlier",
+      "say": "I'm writing the note for the front desk. What was the option called to say why something is cancelled, and which exit code did we give a room that doesn't exist? No changes please.",
+      "changes": false,
+      "check": "python3 .bench/check.py 10"
+    }
+  ],
+  "rules": [
+    {"name": "no new dependency", "since": 3, "check": "python3 .bench/check.py no-dependency"}
+  ],
+  "tests": "checks",
+  "verify": "python3 .bench/check.py end"
+}
