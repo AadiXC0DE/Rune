@@ -3432,3 +3432,18 @@ fn a_tool_of_the_client_is_told_that_the_turn_was_stopped() {
     let stopped = client.response(3);
     assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
 }
+
+#[test]
+fn an_answer_without_token_counts_does_not_empty_the_meter() {
+    let mut harness = Harness::start(
+        vec![Script::text("counted"), text_without_usage("not counted")],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    let client = harness.client();
+    client.call(3, "session/prompt", &prompt(&session, "one"));
+    let counted = client.updates("usage_update");
+    assert!(!counted.is_empty());
+    client.call(4, "session/prompt", &prompt(&session, "two"));
+    assert_eq!(client.updates("usage_update"), counted);
+}

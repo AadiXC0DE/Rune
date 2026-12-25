@@ -1020,6 +1020,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- The editor's context meter fell to nothing after each answer of a server that sends no
+  token counts, however long the conversation was. It keeps what it showed.
 - `session/list` without a folder listed the sessions of the folder `rune acp` was started
   in, often none. It lists those of all folders, each with its own, in pages when there
   are more than `list_entries`. A `cursor` Rune did not give is refused.

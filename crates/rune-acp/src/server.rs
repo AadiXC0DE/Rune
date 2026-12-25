@@ -2822,7 +2822,13 @@ impl<W: Write + Send + 'static> TurnHost<W> {
 
     /// Reports how full the context window is, which is the size of the request
     /// `last` and its answer, and what the session has cost.
+    ///
+    /// A provider that does not count has said nothing of the window, so the client
+    /// keeps what it shows.
     fn report_context(&self, last: Usage) {
+        let Some(tokens) = reported_tokens(last) else {
+            return;
+        };
         drop(self.spent());
         let cost = self
             .server
@@ -2832,7 +2838,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .and_then(|sessions| sessions.get(&self.session).ok()?.cost());
         self.server.send(&Message::Notification(usage_update(
             &self.session,
-            reported_tokens(last),
+            tokens,
             self.window(),
             cost,
         )));
@@ -3994,12 +4000,11 @@ fn turn_usage(usage: &Usage) -> Option<Value> {
     Some(said)
 }
 
-/// Returns the token count reported in a usage update.
-fn reported_tokens(usage: Usage) -> u64 {
-    usage
-        .input_tokens
-        .unwrap_or(0)
-        .saturating_add(usage.output_tokens.unwrap_or(0))
+/// Returns the token count reported in a usage update, when the provider counted the
+/// request.
+fn reported_tokens(usage: Usage) -> Option<u64> {
+    let input = usage.input_tokens?;
+    Some(input.saturating_add(usage.output_tokens.unwrap_or(0)))
 }
 
 /// Reads a required string member.
@@ -4454,8 +4459,8 @@ mod tests {
             output_tokens: Some(5),
             ..Usage::default()
         };
-        assert_eq!(reported_tokens(usage), 15);
-        assert_eq!(reported_tokens(Usage::default()), 0);
+        assert_eq!(reported_tokens(usage), Some(15));
+        assert_eq!(reported_tokens(Usage::default()), None);
     }
 
     #[test]
