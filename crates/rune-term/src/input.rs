@@ -579,10 +579,13 @@ impl KeyReader {
             focus: Tri::Unknown,
             keymap: Keymap::defaults(),
             context: Context::Menu,
-            // Bracketed paste covers other terminals, and keys written
-            // quickly by a test harness would otherwise look like a paste.
-            burst_enabled: cfg!(windows)
-                || std::env::var_os("RUNE_PASTE_BURST").is_some_and(|value| value == "1"),
+            // Bracketed paste covers other terminals. A program that types does it
+            // quickly too, and says with the variable that this is no paste.
+            burst_enabled: match std::env::var_os("RUNE_PASTE_BURST") {
+                Some(value) if value == "0" => false,
+                Some(value) if value == "1" => true,
+                _ => cfg!(windows),
+            },
             images_allowed: true,
             image_refused: false,
             side_keys: false,

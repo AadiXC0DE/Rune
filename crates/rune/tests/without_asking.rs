@@ -261,7 +261,8 @@ impl Terminal {
     }
 
     fn ends(&mut self) {
-        assert_eq!(self.console.wait_exit(WAIT), Some(0));
+        let code = self.console.wait_exit(WAIT);
+        assert_eq!(code, Some(0), "{}", self.console.screen());
     }
 }
 
@@ -353,11 +354,10 @@ impl Drop for Terminal {
 }
 
 impl Terminal {
-    /// Types a line, and presses Enter once it no longer looks like a paste.
+    /// Types a line, and presses Enter once it is drawn.
     fn enter(&mut self, line: &str) {
         self.write(line);
         self.wait_for(line);
-        std::thread::sleep(Duration::from_millis(300));
         self.write("\r");
     }
 }
@@ -421,6 +421,8 @@ impl Machine {
             ("HTTPS_PROXY", self.outside.address()),
             ("TERM", "xterm-256color".to_owned()),
             ("NO_COLOR", "1".to_owned()),
+            // What is typed here is never a paste, however fast it arrives.
+            ("RUNE_PASTE_BURST", "0".to_owned()),
         ]
         .map(|(name, value)| (name.to_owned(), value))
         .to_vec();
