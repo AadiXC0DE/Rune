@@ -723,22 +723,28 @@ impl Sessions {
     /// Lists stored sessions for this workspace, most recently active first.
     #[must_use]
     pub fn list(&self) -> Vec<SessionSummary> {
-        self.list_in(&self.workspace)
+        self.list_in(Some(&self.workspace), 0).0
     }
 
-    /// Lists the sessions stored for `workspace`, whichever host ran them.
+    /// Lists the sessions stored for `workspace`, or without one those of every
+    /// folder, whichever host ran them.
     ///
     /// Sessions without a recorded workspace are omitted because their scope
     /// cannot be determined from storage, and those in which nothing was said,
     /// unless something has them open.
     ///
     /// Looks at all stored sessions to determine recency, then limits the returned
-    /// summaries to the configured listing bound.
+    /// summaries to the configured listing bound. They start after the first `skip`,
+    /// and the number to skip for the rest is returned when there is more.
     #[must_use]
-    pub fn list_in(&self, workspace: &Utf8Path) -> Vec<SessionSummary> {
-        let wanted = rune_policy::trust::canonical_workspace(workspace);
+    pub fn list_in(
+        &self,
+        workspace: Option<&Utf8Path>,
+        skip: usize,
+    ) -> (Vec<SessionSummary>, Option<usize>) {
+        let wanted = workspace.map(rune_policy::trust::canonical_workspace);
         let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let dirs: Vec<Utf8PathBuf> = entries
             .flatten()
@@ -754,11 +760,13 @@ impl Sessions {
             }
             // Older editor sessions hold the folder as the client wrote it. A
             // child belongs to its parent's turn and is no conversation.
-            if log.parent.is_some()
-                || log
-                    .workspace
-                    .is_none_or(|stored| stored != wanted.as_str() && stored != workspace.as_str())
-            {
+            let Some(stored) = log.workspace.filter(|_| log.parent.is_none()) else {
+                continue;
+            };
+            let here = |folder: &Utf8Path| stored == folder.as_str();
+            let elsewhere = wanted.as_deref().is_some_and(|wanted| !here(wanted))
+                && workspace.is_some_and(|named| !here(named));
+            if elsewhere {
                 continue;
             }
             let title = if status.state == State::Damaged {
@@ -771,7 +779,7 @@ impl Sessions {
             };
             out.push(SessionSummary {
                 id: log.id.to_string(),
-                cwd: workspace.to_string(),
+                cwd: workspace.map_or(stored, Utf8Path::to_string),
                 title,
                 updated_at: (log.events > 0)
                     .then(|| format_timestamp(log.last_ms))
@@ -781,8 +789,10 @@ impl Sessions {
         rune_core::sort::by(&mut out, |left, right| {
             right.updated_at.cmp(&left.updated_at)
         });
-        out.truncate(self.cap);
-        out
+        let end = skip.saturating_add(self.cap);
+        let more = (out.len() > end).then_some(end);
+        out.truncate(end);
+        (out.split_off(skip.min(out.len())), more)
     }
 
     /// Closes a session, releasing its writer lock.

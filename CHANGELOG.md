@@ -1020,6 +1020,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- `session/list` without a folder listed the sessions of the folder `rune acp` was started
+  in, often none. It lists those of all folders, each with its own, in pages when there
+  are more than `list_entries`. A `cursor` Rune did not give is refused.
 - An editor that chose a model of a provider or account which is not connected any more was
   told yes, and the request went to the provider in use, with its key, for a model that is
   not there. It is refused now and says which one is not connected.

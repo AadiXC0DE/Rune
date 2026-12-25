@@ -1481,7 +1481,11 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
     drop(SessionStore::create(&paths, &legacy).expect("unscoped session"));
     let mock = MockEndpoint::start(vec![Script::text("unused")]);
 
-    for (workspace, id) in workspaces.into_iter().zip(ids) {
+    let expected = [
+        (ids[0].as_str(), workspaces[0].as_str()),
+        (ids[1].as_str(), workspaces[1].as_str()),
+    ];
+    for (workspace, id) in workspaces.clone().into_iter().zip(ids) {
         let config = ServerConfig::new(
             paths.clone(),
             workspace.clone(),
@@ -1501,7 +1505,8 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
             "initialize",
             &json!({"protocolVersion": PROTOCOL_VERSION}),
         );
-        let response = client.call(2, "session/list", &json!({}));
+        let response = client.call(2, "session/list", &json!({"cwd": workspace}));
+        let all = client.call(3, "session/list", &json!({}));
         client
             .to_server
             .shutdown(std::net::Shutdown::Both)
@@ -1512,6 +1517,16 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
         assert_eq!(listed.len(), 1, "{response}");
         assert_eq!(listed[0]["sessionId"], id.as_str());
         assert_eq!(listed[0]["cwd"], workspace.as_str());
+        // Without a folder those of both, each with its own.
+        let mut listed: Vec<(&str, &str)> = all["result"]["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .map(|row| (&row["sessionId"], &row["cwd"]))
+            .filter_map(|(id, cwd)| Some((id.as_str()?, cwd.as_str()?)))
+            .collect();
+        listed.sort_by_key(|(_, cwd)| *cwd);
+        assert_eq!(listed, expected);
     }
     assert_eq!(mock.request_count(), 0);
 }
@@ -3313,4 +3328,52 @@ fn a_refused_call_is_told_before_its_failure() {
     assert_eq!(told[1]["sessionUpdate"], "tool_call_update");
     assert_eq!(told[1]["status"], "failed");
     assert_eq!(told[0]["toolCallId"], told[1]["toolCallId"]);
+}
+
+#[test]
+fn a_long_list_of_sessions_comes_in_pages() {
+    let mut limits = BudgetSet::new();
+    limits
+        .set(LimitName::ListEntries, Budget::Bounded(2), Layer::User)
+        .expect("a page of two");
+    let mut harness = Harness::start_with(
+        vec![Script::text("fine")],
+        PermissionMode::Ask,
+        limits,
+        Vec::new(),
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    let mut made = Vec::new();
+    for id in [10, 20, 30] {
+        let opened = client.call(id, "session/new", &json!({"cwd": cwd, "mcpServers": []}));
+        let session = opened["result"]["sessionId"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        client.call(id + 1, "session/prompt", &prompt(&session, "go"));
+        client.call(id + 2, "session/close", &json!({"sessionId": session}));
+        made.push(session);
+    }
+    let first = client.call(40, "session/list", &json!({}))["result"].clone();
+    let rest = client.call(41, "session/list", &json!({"cursor": first["nextCursor"]}));
+    let rest = rest["result"].clone();
+    assert!(rest["nextCursor"].is_null(), "{rest}");
+    let mut seen: Vec<&str> = [&first, &rest]
+        .iter()
+        .flat_map(|page| page["sessions"].as_array().expect("sessions"))
+        .filter_map(|row| row["sessionId"].as_str())
+        .collect();
+    assert_eq!(first["sessions"].as_array().expect("sessions").len(), 2);
+    seen.sort_unstable();
+    made.sort_unstable();
+    assert_eq!(seen, made);
+    for (id, params) in [
+        (50, json!({"cursor": "elsewhere"})),
+        (51, json!({"cwd": "here"})),
+    ] {
+        let refused = client.call(id, "session/list", &params);
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
 }

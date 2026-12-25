@@ -1274,14 +1274,24 @@ impl<W: Write + Send + 'static> Server<W> {
         Ok(json!({}))
     }
 
-    /// Answers `session/list`, for the folder it names or the one the server
-    /// was started in.
+    /// Answers `session/list`, for the folder it names or for all of them.
     fn list_sessions(&self, params: &Value) -> std::result::Result<Value, RpcError> {
-        let workspace = optional_string(params, "cwd")?
-            .map_or_else(|| self.config.workspace.clone(), Utf8PathBuf::from);
-        let sessions = self.lock_sessions()?;
-        let listed: Vec<Value> = sessions
-            .list_in(&workspace)
+        let workspace = optional_string(params, "cwd")?.map(Utf8PathBuf::from);
+        if let Some(workspace) = &workspace {
+            require_absolute(workspace, "cwd")?;
+        }
+        // Where the page before ended, as it said itself.
+        let skip = match optional_string(params, "cursor")? {
+            None => 0,
+            Some(cursor) => cursor.parse::<usize>().map_err(|_| {
+                RpcError::from_rune(&RuneError::invalid_field(
+                    "cursor",
+                    "`cursor` is none that this server gave; list again without one",
+                ))
+            })?,
+        };
+        let (found, more) = self.lock_sessions()?.list_in(workspace.as_deref(), skip);
+        let listed: Vec<Value> = found
             .into_iter()
             .map(|summary| {
                 json!({
@@ -1292,7 +1302,11 @@ impl<W: Write + Send + 'static> Server<W> {
                 })
             })
             .collect();
-        Ok(json!({ "sessions": listed }))
+        let mut answer = json!({ "sessions": listed });
+        if let Some(more) = more {
+            answer["nextCursor"] = more.to_string().into();
+        }
+        Ok(answer)
     }
 
     /// Answers `session/set_config_option`, returning the resulting options.

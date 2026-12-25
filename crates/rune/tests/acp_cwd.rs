@@ -338,7 +338,8 @@ fn client_cwd_roots_reads_listing_and_project_instructions() {
         &json!({"sessionId": session, "modeId": "full_access"}),
     );
     note!("stage: session/list");
-    let listed = client.call(4, "session/list", &json!({}));
+    // It belongs to the folder the client named, not to the one Rune was started in.
+    let listed = client.call(4, "session/list", &json!({"cwd": workspace_a}));
     assert_eq!(listed["sessions"], json!([]));
     note!("stage: session/prompt (the step that makes provider requests)");
     let response = client.call(5, "session/prompt", &json!({"sessionId": session, "prompt": [{"type": "text", "text": "inspect the workspace"}]}));

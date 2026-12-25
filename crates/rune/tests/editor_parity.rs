@@ -203,9 +203,12 @@ fn every_host_lists_the_sessions_of_the_others() {
     seen.sort_by_key(ToString::to_string);
     assert_eq!(seen, ids);
     assert_eq!(ids.len(), 2, "{listed}");
-    // Nothing ran in the folder the server was started in.
-    let answer = editor.call(5, "session/list", &json!({}));
+    // Nothing ran in the folder the server was started in, and without a folder
+    // those of all are listed.
+    let answer = editor.call(5, "session/list", &json!({"cwd": fixture.root.path()}));
     assert_eq!(answer["sessions"], json!([]));
+    let answer = editor.call(6, "session/list", &json!({}));
+    assert_eq!(answer["sessions"].as_array().map(Vec::len), Some(2));
 }
 
 /// The messages of the newest request.
