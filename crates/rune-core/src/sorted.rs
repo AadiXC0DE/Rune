@@ -3,9 +3,12 @@
 //! The standard library's tree is written out again for every type it holds,
 //! 4 to 10 KB each time. These keep a plain list in the order of its keys and
 //! look things up in it by halves, which is as fast for the sizes they are meant
-//! for: settings, headers, open calls, the models of a session. An entry put in
-//! before others moves those after it, so what can grow with a repository or with
-//! a long session, and does not arrive in order, belongs in a `BTreeMap`.
+//! for: settings, headers, open calls, the models of a session.
+//!
+//! An entry put in before others moves those after it. What grows with a
+//! repository or a long session and does not arrive in order, such as the files
+//! or the calls by their ids, belongs in a `BTreeMap`: 8,000 calls put in one by
+//! one moved 380 MB.
 
 use std::borrow::Borrow;
 use std::fmt;

@@ -194,8 +194,8 @@ pub struct History {
     #[serde(default)]
     ledger: crate::ledger::Ledger,
     /// Call ids whose result was replaced by a receipt.
-    #[serde(default, skip_serializing_if = "rune_core::SortedSet::is_empty")]
-    pruned: rune_core::SortedSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pruned: std::collections::BTreeSet<String>,
     /// The tool-result turn whose checks last settled the ledger.
     #[serde(skip)]
     settled_turn: Option<u64>,
@@ -241,7 +241,7 @@ impl Default for History {
             check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: rune_core::SortedSet::new(),
+            pruned: std::collections::BTreeSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
@@ -268,7 +268,7 @@ impl History {
             check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: rune_core::SortedSet::new(),
+            pruned: std::collections::BTreeSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
@@ -355,7 +355,7 @@ impl History {
         let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
         let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
         let wanted = plain.as_deref().unwrap_or(text);
-        let mut calls = rune_core::SortedMap::new();
+        let mut calls = std::collections::BTreeMap::new();
         self.turns
             .iter()
             .flat_map(|turn| &turn.parts)
@@ -785,7 +785,7 @@ impl History {
             origin: None,
             effort: None,
         });
-        let mut commands = rune_core::SortedMap::new();
+        let mut commands = std::collections::BTreeMap::new();
         let mut messages: Vec<Message> = self
             .turns
             .iter()
@@ -1233,7 +1233,7 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
 /// command when the call before it says the same. `commands` holds the calls seen.
 fn without_echo<'a>(
     part: &'a ContentPart,
-    commands: &mut rune_core::SortedMap<&'a str, &'a str>,
+    commands: &mut std::collections::BTreeMap<&'a str, &'a str>,
 ) -> ContentPart {
     match part {
         ContentPart::ToolCall {
