@@ -1,7 +1,9 @@
 //! What the model knows of the files it changes, and which of them somebody else
 //! changed meanwhile, so that a whole write takes nothing away unseen.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+
+use rune_core::SortedSet;
 use std::hash::{Hash as _, Hasher as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -141,7 +143,7 @@ pub(crate) struct Views {
     /// The files, the one known longest first.
     files: Vec<Known>,
     /// Calls refused once, each with the file it would have replaced.
-    refused: BTreeSet<[u8; 32]>,
+    refused: SortedSet<[u8; 32]>,
     /// When the turn began.
     since: Option<SystemTime>,
 }
