@@ -3456,3 +3456,43 @@ fn an_answer_without_token_counts_does_not_empty_the_meter() {
     client.call(4, "session/prompt", &prompt(&session, "two"));
     assert_eq!(client.updates("usage_update"), counted);
 }
+
+#[test]
+fn a_reopened_session_shows_its_changes_and_its_plan() {
+    let plan = json!({"plan": [{"step": "write it", "status": "in_progress"}]}).to_string();
+    let edit = json!({"path": "notes.txt", "old_string": "alpha", "new_string": "beta"});
+    let mut harness = Harness::start_with(
+        vec![
+            Script::tool_call("p1", "update_plan", &plan),
+            Script::tool_call("r1", "read_file", r#"{"path":"notes.txt"}"#),
+            Script::tool_call("e1", "edit_file", &edit.to_string()),
+            Script::tool_call("w1", "write_file", r#"{"path":"new.txt","content":"new"}"#),
+            Script::text("done"),
+        ],
+        PermissionMode::FullAccess,
+        BudgetSet::new(),
+        vec![("notes.txt", "alpha\n")],
+    );
+    let session = harness.open_session();
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    client.call(3, "session/prompt", &prompt(&session, "go"));
+    client.call(4, "session/close", &json!({"sessionId": session}));
+    client.notifications.clear();
+    let named = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+    client.call(5, "session/load", &named);
+    let changes: Vec<Value> = client
+        .updates("tool_call_update")
+        .iter()
+        .filter_map(|frame| frame["params"]["update"]["content"].as_array().cloned())
+        .flatten()
+        .filter(|content| content["type"] == "diff")
+        .map(|change| json!([change["oldText"], change["newText"]]))
+        .collect();
+    assert_eq!(changes, [json!(["alpha", "beta"]), json!([null, "new"])]);
+    let plans = client.updates("plan");
+    assert_eq!(plans.len(), 1);
+    let entry = &plans[0]["params"]["update"]["entries"][0];
+    assert_eq!(entry["content"], "write it");
+    assert_eq!(entry["status"], "in_progress");
+}

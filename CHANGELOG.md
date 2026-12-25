@@ -1020,6 +1020,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- A conversation opened again in an editor shows what its edits and writes changed, the
+  reasoning of the model and the plan as it was left. They were gone.
 - A call that was running when the user stopped the turn stayed "in progress" for a program
   that does not close such calls itself. It is told as failed before the turn is answered.
   A stopped or failed turn told the size of the context twice.

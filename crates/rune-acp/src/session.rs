@@ -1352,10 +1352,13 @@ pub fn usage_update(session: &str, used: u64, size: u64, cost: Option<u64>) -> N
 /// Builds the updates that replay a stored conversation.
 ///
 /// The sequence is the conversation itself: what the user said, what the model
-/// answered, and every tool call followed by the result that answered it.
+/// thought and answered, and every tool call followed by the result that answered
+/// it. An edit shows its change as far as the call holds it, and the plan comes last,
+/// as it was left.
 #[must_use]
 pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) -> Vec<Notification> {
     let mut out = Vec::new();
+    let mut changes: SortedMap<String, Vec<Value>> = SortedMap::new();
     for turn in history.turns() {
         for part in &turn.parts {
             match part {
@@ -1374,6 +1377,7 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
                     ..
                 } => {
                     let raw = serde_json::from_str(arguments).unwrap_or(Value::Null);
+                    let change = past_change(name, &raw, workspace);
                     out.push(tool_call(
                         session,
                         id.as_str(),
@@ -1381,8 +1385,9 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
                         rune_agent::turn::infer_target(name, &raw).as_deref(),
                         &raw,
                         workspace,
-                        &[],
+                        &change,
                     ));
+                    changes.insert(id.to_string(), change);
                 }
                 ContentPart::ToolResult {
                     id,
@@ -1390,20 +1395,60 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
                     is_error,
                     ..
                 } => {
-                    let status = if *is_error { "failed" } else { "completed" };
+                    let change = changes.remove(id.as_str()).unwrap_or_default();
+                    // As when it ran: a call that failed changed nothing.
+                    let (status, change) = if *is_error {
+                        ("failed", Vec::new())
+                    } else {
+                        ("completed", change)
+                    };
                     out.push(tool_call_update(
                         session,
                         id.as_str(),
                         status,
-                        Vec::new(),
+                        change,
                         content,
                     ));
+                }
+                ContentPart::Reasoning { text } if !text.is_empty() => {
+                    out.push(message_chunk(session, "agent_thought_chunk", text));
                 }
                 ContentPart::Reasoning { .. } | ContentPart::Image { .. } => {}
             }
         }
     }
+    let plan = history.plan();
+    if !plan.plan.is_empty() {
+        out.push(plan_update(session, &plan));
+    }
     out
+}
+
+/// The change an edit or a write of the past made, by its arguments: the parts it
+/// replaced, or the text it wrote. What a written file held before is not kept.
+fn past_change(name: &str, arguments: &Value, workspace: &Utf8Path) -> Vec<Value> {
+    let Some(path) = arguments.get("path").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let change = |old_text, new_text| rune_tools::preview::ProposedChange {
+        path: path.to_owned(),
+        old_text,
+        new_text,
+    };
+    let changes: Vec<_> = match name {
+        "edit_file" => rune_tools::preview::edit_pairs(arguments)
+            .into_iter()
+            .map(|(old, new)| change(Some(old), new))
+            .collect(),
+        "write_file" => arguments
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|text| change(None, text.to_owned()))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    diffs(&changes, workspace)
 }
 
 /// Formats milliseconds since the epoch as an ISO 8601 timestamp.
