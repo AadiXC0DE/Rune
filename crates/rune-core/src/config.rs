@@ -15,6 +15,8 @@
 //! user chose. Every resolution records which layer supplied the value so
 //! `rune config --explain` can show it.
 
+mod reader;
+
 use std::borrow::Cow;
 use std::fmt;
 
@@ -26,6 +28,8 @@ use toml::de::{DeArray, DeTable, DeValue};
 use crate::SortedMap;
 use crate::budget::{Budget, BudgetSet, LimitName};
 use crate::error::{ErrorCode, Result, RuneError};
+
+pub use reader::from_text;
 
 /// Largest accepted configuration file.
 pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
@@ -2690,7 +2694,7 @@ fn deserialize_lenient<T: serde::de::DeserializeOwned>(
     let mut diagnostics = repair_rules(table.get_mut(), layer, path);
     let mut removals = 0;
     loop {
-        let mut err = match T::deserialize(toml::Deserializer::from(table.clone())) {
+        let mut err = match reader::from_table(table.clone()) {
             Ok(config) => return Ok((config, diagnostics)),
             Err(err) => err,
         };
@@ -2750,7 +2754,7 @@ fn repair_rules(table: &mut DeTable<'_>, layer: Layer, path: &Utf8Path) -> Vec<D
     };
     let mut usable = DeArray::new();
     for (index, rule) in written.into_iter().enumerate() {
-        let read = ConfiguredRule::deserialize(toml::de::ValueDeserializer::from(rule.clone()));
+        let read = reader::from_value::<ConfiguredRule>(rule.clone());
         let Err(err) = read else {
             usable.push(rule);
             continue;
@@ -2949,8 +2953,8 @@ pub fn read_project_hooks(
             .with_path(path)
             .with_hint("fix the file; until then none of its hooks run")
     };
-    let file: ProjectHooksFile = toml::from_str(&text)
-        .map_err(|err| invalid(format!("could not parse: {}", err.message())))?;
+    let file: ProjectHooksFile =
+        from_text(&text).map_err(|err| invalid(format!("could not parse: {}", err.message())))?;
     let mut hooks = file.hooks;
     for (index, hook) in hooks.iter_mut().enumerate() {
         if let Some(problem) = hook.validation_error() {

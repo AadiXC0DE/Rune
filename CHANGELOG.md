@@ -417,6 +417,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `/goal --budget` and `--judge` go in either order. A turn that ends by itself short of
   its goal says so with the reason, in the words of `rune ask`, and `/goal` without
   `--judge` names it once.
+- A setting that is a table, such as a server under `mcp_servers`, is refused when it is
+  written as a list, `db = []`. An empty list used to pass for a table without entries.
 
 ### Fixed
 

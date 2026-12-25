@@ -518,7 +518,7 @@ impl SessionHost {
         let block = project_rule_block(&rule);
         rune_policy::settings::update(&path, |old| {
             let text = format!("{}{block}", old.unwrap_or_default());
-            toml::from_str::<rune_core::config::UserConfig>(&text).map_err(|_| {
+            rune_core::config::from_text::<rune_core::config::UserConfig>(&text).map_err(|_| {
                 RuneError::new(
                     ErrorCode::InvalidConfiguration,
                     format!(

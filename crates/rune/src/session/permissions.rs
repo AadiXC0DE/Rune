@@ -280,7 +280,8 @@ fn delete_rule(host: &SessionHost, number: &str) -> String {
             )
         };
         let text = without_rule_block(old, &rule).ok_or_else(missing)?;
-        toml::from_str::<rune_core::config::UserConfig>(&text).map_err(|_| missing())?;
+        rune_core::config::from_text::<rune_core::config::UserConfig>(&text)
+            .map_err(|_| missing())?;
         Ok(text)
     });
     if let Err(err) = result {
@@ -317,7 +318,7 @@ fn without_rule_block(text: &str, rule: &rune_core::config::ConfiguredRule) -> O
                 index.saturating_add(1).saturating_add(offset)
             });
         let block = lines[index..end].concat();
-        let parsed = toml::from_str::<rune_core::config::UserConfig>(&block)
+        let parsed = rune_core::config::from_text::<rune_core::config::UserConfig>(&block)
             .ok()
             .and_then(|config| config.permission)
             .map(|table| table.rules);
