@@ -811,6 +811,52 @@ pub fn is_eager(setting: McpTools, tools: &[ProjectedTool]) -> bool {
     }
 }
 
+/// Whether every provider takes a tool with this schema.
+///
+/// Claude's API refuses a request, and with it every one after it, for one tool that has a
+/// parameter with other characters or a longer name, conditions at the top, or a keyword of
+/// an earlier version of JSON Schema. A tool found by search has its schema in the text of
+/// a result, where anything may stand.
+#[must_use]
+pub fn is_portable(schema: &Value) -> bool {
+    /// Nesting past which a schema is not looked at.
+    const MAX_DEPTH: usize = 64;
+    fn is_current(schema: &Value, depth: usize) -> bool {
+        match schema {
+            Value::Object(object) => {
+                !object.get("items").is_some_and(Value::is_array)
+                    && !["exclusiveMinimum", "exclusiveMaximum", "required"]
+                        .iter()
+                        .any(|key| object.get(*key).is_some_and(Value::is_boolean))
+                    && depth < MAX_DEPTH
+                    && object
+                        .values()
+                        .all(|part| is_current(part, depth.saturating_add(1)))
+            }
+            Value::Array(parts) => parts
+                .iter()
+                .all(|part| is_current(part, depth.saturating_add(1))),
+            _ => true,
+        }
+    }
+    let names_pass = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_none_or(|properties| {
+            properties.keys().all(|name| {
+                (1..=64).contains(&name.len())
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+                    })
+            })
+        });
+    names_pass
+        && ["anyOf", "oneOf", "allOf"]
+            .iter()
+            .all(|key| schema.get(*key).is_none())
+        && is_current(schema, 0)
+}
+
 /// Offers the connected tools to the model, deciding once how.
 ///
 /// While a server is starting whose tools are not known, `auto` finds tools by
@@ -828,7 +874,9 @@ pub fn attach(
     cancellation: Cancellation,
 ) -> Result<Option<Arc<Client>>> {
     let unlisted = settings.mcp_tools == McpTools::Auto && client.awaits_listing();
-    if !unlisted && is_eager(settings.mcp_tools, &client.tools()) {
+    let tools = client.tools();
+    let portable = tools.iter().all(|tool| is_portable(&tool.input_schema));
+    if !unlisted && portable && is_eager(settings.mcp_tools, &tools) {
         return Ok(Some(client));
     }
     let directory: Arc<dyn McpDirectory> = Arc::new(ClientDirectory(client, cancellation));
@@ -844,6 +892,10 @@ pub fn attach(
 /// Appends every connected tool's schema to an advertisement.
 pub fn append_tools(tools: &mut Vec<ToolSpec>, client: &Client) -> Result<()> {
     for tool in client.tools() {
+        // One that a server added later: without it the others go on working.
+        if !is_portable(&tool.input_schema) {
+            continue;
+        }
         if tools.iter().any(|existing| existing.name == tool.name) {
             return Err(RuneError::new(
                 ErrorCode::AlreadyExists,
@@ -1587,6 +1639,32 @@ pub fn decide_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each of the refused ones was tried on Claude's API.
+    #[test]
+    fn a_tool_a_provider_would_refuse_is_told_apart() {
+        let with = |properties: Value| json!({"type": "object", "properties": properties});
+        for schema in [
+            with(json!({"a": {"type": "string"}, "b-c.d_1": {"type": "integer"}})),
+            with(json!({"a": {"type": "object", "properties": {"$x": {"type": "string"}}}})),
+            with(json!({"a": {"type": "string", "nullable": true}})),
+            with(json!({"items": {"type": "string"}, "required": {"type": "boolean"}})),
+            json!({"type": "object"}),
+        ] {
+            assert!(is_portable(&schema), "{schema}");
+        }
+        for schema in [
+            with(json!({"$vectorSearch": {"type": "string"}})),
+            with(json!({"my name": {"type": "string"}})),
+            with(json!({"a".repeat(65): {"type": "string"}})),
+            with(json!({"": {"type": "string"}})),
+            with(json!({"a": {"type": "array", "items": [{"type": "string"}]}})),
+            with(json!({"a": {"type": "integer", "minimum": 0, "exclusiveMinimum": true}})),
+            json!({"type": "object", "anyOf": [{"required": ["a"]}]}),
+        ] {
+            assert!(!is_portable(&schema), "{schema}");
+        }
+    }
 
     #[test]
     fn an_approval_without_a_recorded_definition_is_not_called_a_change() {

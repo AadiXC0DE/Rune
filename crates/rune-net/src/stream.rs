@@ -357,6 +357,16 @@ pub fn protocol_violation(detail: impl Into<String>) -> RuneError {
     RuneError::new(ErrorCode::ProtocolViolation, detail)
 }
 
+/// The invariant that marks an answer the model spoiled itself.
+pub(crate) const SPOILED: &str = "spoiled_answer";
+
+/// Builds the error for an answer that ended and cannot be used, such as a call that is no
+/// JSON. The endpoint is fine, so asking again helps, but not for long.
+#[must_use]
+pub(crate) fn spoiled(message: impl Into<String>) -> RuneError {
+    RuneError::new(ErrorCode::RequestRejected, message).with_invariant(SPOILED)
+}
+
 /// Names a provider gives a transient failure, matched within its error type.
 const TRANSIENT_FAILURES: &[&str] = &[
     "overloaded",
@@ -368,14 +378,32 @@ const TRANSIENT_FAILURES: &[&str] = &[
     "timeout",
 ];
 
+/// Names a provider gives a request that fails the same way when it is sent again.
+const LASTING_FAILURES: &[&str] = &[
+    "invalid",
+    "bad_request",
+    "not_found",
+    "unsupported",
+    "not_supported",
+    "auth",
+    "permission",
+    "forbidden",
+    "billing",
+    "payment",
+    "too_large",
+    "too_long",
+    "context",
+    "length",
+];
+
 /// Builds the error for a failure the provider reported inside a stream.
 ///
-/// An overloaded endpoint, a server fault, or a rate limit is as transient
-/// when it arrives mid-stream as when it arrives as a status, so it is reported
-/// as a rejection the transport retries. Anything else, such as a request the
-/// endpoint refused, fails the same way when repeated and is reported as an
-/// invalid request, except a context overflow, which is reported so that
-/// overflow recovery sees it.
+/// The endpoint had taken the request when it began to answer, so what goes wrong after
+/// that is transient and reported as a rejection the transport retries, whatever a
+/// gateway calls it. Only a failure that is named for the request itself, or carries a
+/// status that says so, fails the same way when repeated and is reported as an invalid
+/// request, except a context overflow, which is reported so that overflow recovery sees
+/// it.
 #[must_use]
 pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
     let message = error
@@ -396,7 +424,8 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
     if let Some(limit) = crate::error::limit_in_stream(error, code, message) {
         return limit.to_rune_error();
     }
-    if is_transient_failure(error) {
+    let transient = is_transient_failure(error);
+    if transient == Some(true) {
         return RuneError::new(ErrorCode::RequestRejected, message.to_owned());
     }
     if crate::error::is_overflow(None, code, message) {
@@ -408,7 +437,12 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
             .with_hint(crate::error::refusal_hint(error))
             .to_rune_error();
     }
-    RuneError::new(ErrorCode::InvalidField, message.to_owned())
+    let code = if transient == Some(false) {
+        ErrorCode::InvalidField
+    } else {
+        ErrorCode::RequestRejected
+    };
+    RuneError::new(code, message.to_owned())
 }
 
 /// The names in a map of content filters that stopped something, as
@@ -425,31 +459,76 @@ pub(crate) fn filtered(filters: &serde_json::Value) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
-/// Returns true when a reported failure names a transient condition.
+/// Whether a reported failure names a transient condition, or one of the request itself.
+/// `None` when it names neither.
 ///
 /// Endpoints put the name under `type`, `code`, or `status`, and some give an
 /// HTTP status there instead, so every one of them is read.
-fn is_transient_failure(error: &serde_json::Value) -> bool {
-    let transient_status = |status: u64| status == 429 || (500..600).contains(&status);
-    ["type", "code", "status"]
+fn is_transient_failure(error: &serde_json::Value) -> Option<bool> {
+    let of_status = |status: u64| match status {
+        408 | 409 | 425 | 429 | 499 | 500..600 => Some(true),
+        400..500 => Some(false),
+        _ => None,
+    };
+    let told: Vec<bool> = ["type", "code", "status"]
         .iter()
         .filter_map(|key| error.get(*key))
-        .any(|value| match value {
-            serde_json::Value::Number(number) => number.as_u64().is_some_and(transient_status),
+        .filter_map(|value| match value {
+            serde_json::Value::Number(number) => number.as_u64().and_then(of_status),
             serde_json::Value::String(name) => {
                 let lower = name.to_ascii_lowercase();
-                lower.parse::<u64>().is_ok_and(transient_status)
-                    || TRANSIENT_FAILURES
-                        .iter()
-                        .any(|transient| lower.contains(transient))
+                let named = |names: &[&str]| names.iter().any(|name| lower.contains(name));
+                if let Ok(status) = lower.parse() {
+                    of_status(status)
+                } else if named(TRANSIENT_FAILURES) {
+                    Some(true)
+                } else {
+                    named(LASTING_FAILURES).then_some(false)
+                }
             }
-            _ => false,
+            _ => None,
         })
+        .collect();
+    if told.contains(&true) {
+        Some(true)
+    } else {
+        told.first().copied()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_breaks_off_in_an_answer_is_asked_for_again_unless_the_request_is_at_fault() {
+        use crate::error::{FailureKind, NetError};
+        use serde_json::json;
+        let kind = |error: &serde_json::Value| NetError::from(stream_failure(error, "x")).kind();
+        for error in [
+            json!({"type": "upstream_error", "message": "m"}),
+            json!({"code": "bad_gateway"}),
+            json!({"code": "stream_error"}),
+            json!({"type": "aborted"}),
+            json!({"message": "Connection closed."}),
+            json!({"code": 502}),
+            json!({"code": 499, "type": "weird"}),
+            json!(null),
+        ] {
+            assert_eq!(kind(&error), FailureKind::ProviderError, "{error}");
+        }
+        for error in [
+            json!({"type": "invalid_request_error", "message": "m"}),
+            json!({"code": 400, "message": "m"}),
+            json!({"code": "model_not_found"}),
+            json!({"type": "authentication_error"}),
+        ] {
+            assert_eq!(kind(&error), FailureKind::InvalidRequest, "{error}");
+        }
+        let spoiled = NetError::from(spoiled("no JSON"));
+        assert_eq!(spoiled.kind(), FailureKind::SpoiledAnswer);
+        assert!(spoiled.is_retryable());
+    }
 
     #[test]
     fn finish_reasons_have_distinct_names() {
@@ -679,8 +758,6 @@ mod tests {
             serde_json::json!({ "type": "invalid_request_error", "message": "bad field" }),
             serde_json::json!({ "code": "invalid_prompt", "message": "refused" }),
             serde_json::json!({ "code": 400, "message": "bad" }),
-            serde_json::json!({ "message": "no type given" }),
-            serde_json::json!("a bare explanation"),
         ] {
             let err = crate::error::NetError::from(stream_failure(&error, "failed"));
             assert!(!err.is_retryable(), "{error} was retried");

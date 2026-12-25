@@ -403,13 +403,11 @@ fn encode_assistant_blocks(message: &Message) -> Vec<serde_json::Value> {
                 // Arguments are an object here, not a JSON string. A malformed
                 // fragment becomes an empty object so the request still forms,
                 // and the tool layer reports the problem to the model.
-                let parsed: serde_json::Value =
-                    serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::json!({}));
                 blocks.push(serde_json::json!({
                     "type": "tool_use",
                     "id": shape_call_id(id.as_str(), CallIdShape::ClaudeSafe),
                     "name": name,
-                    "input": parsed,
+                    "input": input_of(arguments),
                 }));
             }
             _ => {}
@@ -417,6 +415,15 @@ fn encode_assistant_blocks(message: &Message) -> Vec<serde_json::Value> {
     }
 
     blocks
+}
+
+/// The arguments of a call as the object the endpoint wants. Anything else, a list or a
+/// broken text, becomes an empty one: sent back as it is, every later request is refused.
+fn input_of(arguments: &str) -> serde_json::Value {
+    serde_json::from_str(arguments)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// Encodes tool results as user content blocks.
@@ -712,6 +719,12 @@ impl Reducer {
                     .and_then(|delta| delta.get("stop_reason"))
                     .and_then(serde_json::Value::as_str)
                 {
+                    // Nothing of such an answer may be used, its calls least of all.
+                    if reason == "schema_enforcement_failed" {
+                        return Err(crate::stream::spoiled(
+                            "the model's answer did not fit the form it was asked for",
+                        ));
+                    }
                     self.stop_reason = Some(map_stop_reason(reason));
                 }
                 if let Some(category) = value
@@ -964,13 +977,11 @@ impl Reducer {
                 } else {
                     block.arguments.clone()
                 };
-                let input: serde_json::Value =
-                    serde_json::from_str(&arguments).unwrap_or_else(|_| serde_json::json!({}));
                 self.ordered.push(serde_json::json!({
                     "type": "tool_use",
                     "id": id.as_str(),
                     "name": block.name.as_deref().unwrap_or_default(),
-                    "input": input,
+                    "input": input_of(&arguments),
                 }));
                 out.push(crate::stream::ProviderEvent::ToolCallEnd { id, arguments });
             }
@@ -1110,6 +1121,20 @@ mod tests {
         plan.instructions = "be helpful".to_owned();
         plan.messages = vec![Message::user(text)];
         plan
+    }
+
+    /// The endpoint refuses the whole conversation for one of these.
+    #[test]
+    fn a_call_input_is_always_an_object() {
+        for (arguments, input) in [
+            ("[1,2]", serde_json::json!({})),
+            ("\"echo hi\"", serde_json::json!({})),
+            ("null", serde_json::json!({})),
+            ("{broken", serde_json::json!({})),
+            ("{\"a\":1}", serde_json::json!({"a": 1})),
+        ] {
+            assert_eq!(input_of(arguments), input, "{arguments}");
+        }
     }
 
     #[test]

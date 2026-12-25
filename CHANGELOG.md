@@ -1063,6 +1063,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
   passed after the last change count as such whatever the command does after them.
 - The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
   tests passed and failed first.
+- A provider that breaks off in the middle of an answer was often given up on, some with an
+  empty line and nothing else. It is asked again, whatever a gateway calls the failure. An
+  empty answer before any work is asked for again too, and then said.
+- One tool of an MCP server with a parameter like `$filter`, or a schema of an earlier version,
+  made Claude's API refuse every request of a session. Such a tool is found by search and
+  called that way.
+- A tool call whose input was a list or a text ended a session with a Claude model: every
+  later request was refused.
+- Two calls under one number, and a call without a name, as some servers send them, ended the
+  turn. The first are told apart, the second is answered.
 - On Windows with Git's shell, a command of more than about 8,000 characters ran only up to
   there and was reported as done, so a file written that way was cut off.
 - A script of many lines was held up before it ran: 1,600 lines for a minute. It is judged

@@ -50,6 +50,8 @@ pub enum FailureKind {
     ProtocolViolation,
     /// The provider reported an error in the stream.
     ProviderError,
+    /// The model ended its answer with something that cannot be used.
+    SpoiledAnswer,
     /// The provider blocked the request on policy grounds.
     ContentFiltered,
     /// Local policy forbids the request, such as when offline mode is enabled.
@@ -79,6 +81,7 @@ impl FailureKind {
             Self::IncompleteStream => "incomplete_stream",
             Self::ProtocolViolation => "protocol_violation",
             Self::ProviderError => "provider_error",
+            Self::SpoiledAnswer => "spoiled_answer",
             Self::ContentFiltered => "content_filtered",
             Self::PolicyDenied => "policy_denied",
             Self::Cancelled => "cancelled",
@@ -101,6 +104,7 @@ impl FailureKind {
                 | Self::Unreachable
                 | Self::IncompleteStream
                 | Self::ProviderError
+                | Self::SpoiledAnswer
         )
     }
 
@@ -135,7 +139,7 @@ impl FailureKind {
             Self::Timeout => ErrorCode::Timeout,
             Self::IncompleteStream => ErrorCode::IncompleteStream,
             Self::ProtocolViolation => ErrorCode::ProtocolViolation,
-            Self::ProviderError => ErrorCode::RequestRejected,
+            Self::ProviderError | Self::SpoiledAnswer => ErrorCode::RequestRejected,
             Self::ContentFiltered => ErrorCode::RequestRejected,
             Self::PolicyDenied => ErrorCode::PermissionDenied,
             Self::Cancelled => ErrorCode::Cancelled,
@@ -446,7 +450,10 @@ impl NetError {
             (FailureKind::RateLimited, None)
         } else if matches!(status, 408 | 504) {
             (FailureKind::Timeout, None)
-        } else if status == 409 || status >= 500 {
+        } else if matches!(status, 409 | 425 | 499)
+            || status >= 500
+            || status == 400 && has(FOR_NOW)
+        {
             (FailureKind::Unavailable, None)
         } else if status == 404 {
             let hint = if has(&["model"]) {
@@ -481,6 +488,9 @@ impl NetError {
         error
     }
 }
+
+/// How gateways say with a status for bad requests that nothing is wrong with this one.
+const FOR_NOW: &[&str] = &["temporarily unavailable", "try again later", "please retry"];
 
 /// How servers say that a model was not made for tools.
 const NO_TOOLS: &[&str] = &[
@@ -598,7 +608,8 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     r"range of input length should be",
     r"too many tokens",
     r"token limit exceeded",
-    r"request_too_large",
+    r"\brequest_too_large",
+    r"decoded body exceeds",
 ];
 
 /// Wordings that resemble an overflow but name a rate limit or a bad setting.
@@ -1054,6 +1065,11 @@ impl From<RuneError> for NetError {
             ErrorCode::TooLarge | ErrorCode::InvalidField => FailureKind::InvalidRequest,
             ErrorCode::RequestRejected if is_refusal(&err) => FailureKind::ContentFiltered,
             ErrorCode::LimitExceeded if is_limit(&err) => FailureKind::QuotaExceeded,
+            ErrorCode::RequestRejected
+                if err.detail().invariant.as_deref() == Some(crate::stream::SPOILED) =>
+            {
+                FailureKind::SpoiledAnswer
+            }
             ErrorCode::RequestRejected => FailureKind::ProviderError,
             _ => FailureKind::Decode,
         };
@@ -1289,6 +1305,28 @@ mod tests {
         let other = NetError::classify_status(400, r#"{"error":{"message":"bad field"}}"#);
         assert!(!is_refusal(&other.to_rune_error()));
         assert_eq!(other.hint(), None);
+        for (status, body, kind) in [
+            (425, "", FailureKind::Unavailable),
+            (499, "", FailureKind::Unavailable),
+            (
+                400,
+                "The model is temporarily unavailable",
+                FailureKind::Unavailable,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"plugin_request_too_large"}}"#,
+                FailureKind::InvalidRequest,
+            ),
+            (
+                400,
+                "decoded body exceeds the limit",
+                FailureKind::ContextTooLong,
+            ),
+        ] {
+            let error = NetError::classify_status(status, body);
+            assert_eq!(error.kind(), kind, "{status} {body}");
+        }
         let no_tools = r#"{"error":{"message":"m does not support tools"}}"#;
         let no_tools = NetError::classify_status(400, no_tools);
         assert_eq!(no_tools.hint(), Some(NO_TOOLS_HINT));

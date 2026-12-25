@@ -780,8 +780,10 @@ struct PartialCall {
 #[derive(Debug)]
 pub struct Reducer {
     limits: Limit,
-    /// Index into the tool-call table, because deltas address calls by index.
+    /// The tool calls in the order they came.
     calls: Vec<PartialCall>,
+    /// The call each index stands for, because deltas address calls by index.
+    slots: std::collections::BTreeMap<usize, usize>,
     content: String,
     usage: Usage,
     finish_reason: Option<FinishReason>,
@@ -821,6 +823,7 @@ impl Reducer {
         Self {
             limits: Limit::default(),
             calls: Vec::new(),
+            slots: std::collections::BTreeMap::new(),
             content: String::new(),
             usage: Usage::default(),
             finish_reason: None,
@@ -947,6 +950,15 @@ impl Reducer {
             .get("finish_reason")
             .and_then(serde_json::Value::as_str)
         {
+            // A gateway that loses its upstream says so here, some with the reason beside
+            // it. The answer is not a complete one, so it is asked for again.
+            if reason == "error" {
+                let error = choice.get("error").unwrap_or(&serde_json::Value::Null);
+                return Err(stream_failure(
+                    error,
+                    "the provider broke off its answer without a reason",
+                ));
+            }
             self.finish_reason = Some(map_finish_reason(reason));
             self.saw_terminal = true;
         }
@@ -1099,11 +1111,44 @@ impl Reducer {
         call: &serde_json::Value,
         out: &mut Vec<crate::stream::ProviderEvent>,
     ) -> Result<()> {
+        // Some servers send an empty identifier or name beside later deltas;
+        // an empty value says nothing, so it counts as absent.
+        let id = call
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty());
+        let name = call
+            .get("function")
+            .and_then(|function| function.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty());
+        let arguments = call
+            .get("function")
+            .and_then(|function| function.get("arguments"))
+            .and_then(serde_json::Value::as_str);
+
         let index = match call.get("index").filter(|index| !index.is_null()) {
-            Some(index) => index
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .ok_or_else(|| protocol_violation("a tool call delta carried no index"))?,
+            Some(index) => {
+                let index = index
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| protocol_violation("a tool call delta carried no index"))?;
+                let at = *self.slots.entry(index).or_insert(self.calls.len());
+                // Some servers give every call the same index. Another identifier with
+                // a name begins another call.
+                let another = self.calls.get(at).is_some_and(|slot| {
+                    slot.started
+                        && name.is_some()
+                        && id.is_some()
+                        && id != slot.id.as_ref().map(ToolCallId::as_str)
+                });
+                if another {
+                    self.slots.insert(index, self.calls.len());
+                    self.calls.len()
+                } else {
+                    at
+                }
+            }
             // Some servers omit the index; a repeated identifier then names the
             // call, and anything else starts a new one.
             None => call
@@ -1131,22 +1176,6 @@ impl Reducer {
         while self.calls.len() <= index {
             self.calls.push(PartialCall::default());
         }
-
-        // Some servers send an empty identifier or name beside later deltas;
-        // an empty value says nothing, so it counts as absent.
-        let id = call
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.is_empty());
-        let name = call
-            .get("function")
-            .and_then(|function| function.get("name"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty());
-        let arguments = call
-            .get("function")
-            .and_then(|function| function.get("arguments"))
-            .and_then(serde_json::Value::as_str);
 
         let Some(slot) = self.calls.get_mut(index) else {
             return Err(protocol_violation("tool call index out of range"));
@@ -1232,6 +1261,21 @@ impl Reducer {
     /// Emits completion events for every open tool call.
     fn close_tool_calls(&mut self, out: &mut Vec<crate::stream::ProviderEvent>) -> Result<()> {
         for slot in &mut self.calls {
+            // One that never got a name is answered like one for a tool that is not
+            // there, so the model hears of it and the turn goes on.
+            if !slot.started && (slot.id.is_some() || !slot.arguments.is_empty()) {
+                let id = slot.id.get_or_insert_with(ToolCallId::generate).clone();
+                slot.name = Some(UNNAMED.to_owned());
+                slot.started = true;
+                out.push(crate::stream::ProviderEvent::ToolCallStart {
+                    id: id.clone(),
+                    name: UNNAMED.to_owned(),
+                });
+                out.push(crate::stream::ProviderEvent::ToolCallDelta {
+                    id,
+                    delta: slot.arguments.clone(),
+                });
+            }
             if !slot.started || slot.ended {
                 continue;
             }
@@ -1482,6 +1526,9 @@ fn billed_micros(usage: &serde_json::Value) -> Option<u64> {
     crate::models_dev::micros(total)
 }
 
+/// What a call without a name is called.
+const UNNAMED: &str = "unnamed";
+
 /// Maps a dialect finish reason onto the normalized one.
 ///
 /// Compatible servers extend the vocabulary, and the reason arrives after the
@@ -1494,9 +1541,6 @@ fn map_finish_reason(raw: &str) -> FinishReason {
             FinishReason::MaxTokens
         }
         "content_filter" => FinishReason::ContentFilter,
-        // A gateway that loses its upstream mid-answer says so here, and the
-        // answer it ended is not a complete one.
-        "error" => FinishReason::ProviderError,
         _ => FinishReason::Stop,
     }
 }
@@ -2064,14 +2108,47 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_is_never_named_fails_the_response() {
-        let (_, reducer) = reduce(&[
+    fn a_call_that_is_never_named_is_answered_like_one_for_no_tool() {
+        let (events, reducer) = reduce(&[
             r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let err = reducer.finish().expect_err("an unnamed call cannot run");
-        assert!(err.message().contains("incomplete tool call"), "{err}");
+        assert_eq!(reducer.finish().expect("goes on"), FinishReason::ToolCalls);
+        assert!(events.iter().any(|event| {
+            matches!(event, ProviderEvent::ToolCallStart { name, .. } if name == UNNAMED)
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::ToolCallEnd { .. }))
+        );
+    }
+
+    #[test]
+    fn calls_that_share_an_index_are_told_apart_by_their_names() {
+        let (events, reducer) = reduce(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{\"x\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"two","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c","function":{"name":"three","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(reducer.finish().expect("whole"), FinishReason::ToolCalls);
+        let calls: Vec<(String, String)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolCallEnd { id, arguments } => {
+                    Some((id.to_string(), arguments.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [("a", "{\"x\":1}"), ("b", "{}"), ("c", "{}")]
+            .map(|(id, arguments)| (id.to_owned(), arguments.to_owned()));
+        assert_eq!(calls, expected);
     }
 
     #[test]
@@ -2535,15 +2612,23 @@ mod tests {
     }
 
     #[test]
-    fn an_error_finish_reason_is_not_a_success() {
-        let (_, reducer) = reduce(&[
-            r#"{"choices":[{"index":0,"delta":{"content":"par"},"finish_reason":"error"}]}"#,
-            "[DONE]",
-        ]);
-        assert_eq!(
-            reducer.finish().expect("finished"),
-            FinishReason::ProviderError
-        );
+    fn an_error_finish_reason_is_a_break_with_its_reason() {
+        for (frame, said) in [
+            (
+                r#"{"choices":[{"index":0,"delta":{"content":"par"},"finish_reason":"error"}]}"#,
+                "without a reason",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"code":502,"message":"upstream went away"}}]}"#,
+                "upstream went away",
+            ),
+        ] {
+            let error = Reducer::new()
+                .apply(Some(frame), &mut Vec::new())
+                .expect_err("not a complete answer");
+            assert!(error.message().contains(said), "{error}");
+            assert_eq!(error.code(), ErrorCode::RequestRejected);
+        }
     }
 
     #[test]
