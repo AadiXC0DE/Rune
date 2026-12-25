@@ -568,6 +568,12 @@ background, and secrets Rune recognizes are masked before a model sees them.
   M3.1, could use up the 200 tokens of a safety review before it decided, and the action
   was held. It has room to think now, and a review that ran out of it is asked once more
   with more. The same goes for the description of an image.
+- More of the efforts that exist can be chosen: low, medium and high on Mistral Large 4,
+  none and high on Mistral Small 4 and Medium 3.5, low, high and xhigh on Qwen4 at
+  Alibaba, all five of Kimi K3.2 Flash, and low, medium and high on llama.cpp.
+- Z.ai's weekly limit was asked again ten times and is now taken for the limit it is, a
+  conversation Kimi finds too long is summarized instead of given up, and Z.ai is no
+  longer sent a tool choice it does not take.
 
 #### Costs and limits
 

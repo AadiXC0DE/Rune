@@ -156,10 +156,14 @@ impl Provider for ChatCompletions {
                 })
                 .collect();
             body.insert("tools".to_owned(), serde_json::Value::Array(tools?));
-            body.insert(
-                "tool_choice".to_owned(),
-                serde_json::json!(plan.tool_choice.as_str()),
-            );
+            // Z.ai takes no other word than this one. Whether it refuses the others
+            // or passes them over nobody says, and what is asked for in the message
+            // is asked for either way.
+            let choice = match compat.thinking_format {
+                ThinkingFormat::Zai => "auto",
+                _ => plan.tool_choice.as_str(),
+            };
+            body.insert("tool_choice".to_owned(), serde_json::json!(choice));
             if compat.parallel_tool_calls_field {
                 body.insert(
                     "parallel_tool_calls".to_owned(),
@@ -752,6 +756,7 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
                     serde_json::json!(effort != Effort::None),
                 );
             }
+            insert_level(body, plan);
         }
         ThinkingFormat::ChatTemplate => {
             if effort != Effort::Auto {
@@ -760,12 +765,23 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
                     serde_json::json!({ "enable_thinking": effort != Effort::None }),
                 );
             }
+            insert_level(body, plan);
         }
     }
 }
 
-/// Writes Kimi's controls: `reasoning_effort` in three levels, except the
-/// K2 models, of which only K2.6 can switch thinking off.
+/// Writes the level beside a switch, for a model with more than on and off.
+fn insert_level(body: &mut serde_json::Map<String, serde_json::Value>, plan: &RequestPlan) {
+    if plan.effort != Effort::None
+        && plan.traits.efforts.contains(&Effort::Low)
+        && let Some(level) = effort_wire(clamp_effort(plan.effort, plan.traits.efforts))
+    {
+        body.insert("reasoning_effort".to_owned(), serde_json::json!(level));
+    }
+}
+
+/// Writes Kimi's controls: `reasoning_effort` in three levels, or five where the
+/// model has them, except the K2 models, of which only K2.6 can switch thinking off.
 fn insert_kimi_thinking(
     body: &mut serde_json::Map<String, serde_json::Value>,
     effort: Effort,
@@ -783,6 +799,8 @@ fn insert_kimi_thinking(
             return;
         }
         Effort::Minimal | Effort::Low => "low",
+        Effort::Medium if efforts_of(Family::Kimi, id).contains(&effort) => "medium",
+        Effort::Xhigh if efforts_of(Family::Kimi, id).contains(&effort) => "xhigh",
         Effort::Medium | Effort::High | Effort::Xhigh => "high",
         Effort::Max => "max",
     };
@@ -3498,6 +3516,17 @@ mod tests {
     }
 
     #[test]
+    fn z_ai_is_sent_the_only_tool_choice_it_takes() {
+        for (provider, choice) in [("zai", "auto"), ("opencode", "none")] {
+            let mut plan = default_body_plan();
+            (plan.compat, plan.traits) = crate::compat::resolve(provider, None, "glm-5.3");
+            plan.tool_choice = ToolChoice::None;
+            let body = ChatCompletions.build_request(&plan).expect("build");
+            assert_eq!(body["tool_choice"], choice, "{provider}");
+        }
+    }
+
+    #[test]
     fn glm_reads_a_level_from_5_2_on() {
         for (model, effort, level) in [
             ("glm-5.2", Effort::Low, Some("high")),
@@ -3604,7 +3633,109 @@ mod tests {
                 serde_json::json!({ "enable_thinking": true }),
                 "{effort}"
             );
-            assert!(body(effort).get("reasoning_effort").is_none(), "{effort}");
+        }
+        // The level goes to the template as well, which knows three of them.
+        assert_eq!(body(Effort::Low)["reasoning_effort"], "low");
+        assert_eq!(body(Effort::Medium)["reasoning_effort"], "medium");
+        assert_eq!(body(Effort::Max)["reasoning_effort"], "high");
+        assert!(body(Effort::None).get("reasoning_effort").is_none());
+        assert!(body(Effort::Auto).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_level_is_sent_wherever_the_vendor_has_one() {
+        let level = |provider: &str, base: Option<&str>, model: &str, effort| {
+            let body = thinking_body(provider, base, model, effort);
+            let level = body["reasoning_effort"].as_str().unwrap_or("-").to_owned();
+            format!("{level} {}", body["enable_thinking"])
+        };
+        let alibaba = Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let mistral = Some("https://api.mistral.ai/v1");
+        for (provider, base, model, effort, sent) in [
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::Low,
+                "low true",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::Xhigh,
+                "xhigh true",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::None,
+                "- false",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::Auto,
+                "- null",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen3.8-max",
+                Effort::Medium,
+                "medium true",
+            ),
+            // It has a switch and nothing between.
+            (
+                "chat_completions",
+                alibaba,
+                "qwen3.7-max",
+                Effort::High,
+                "- true",
+            ),
+            (
+                "mistral",
+                mistral,
+                "mistral-large-latest",
+                Effort::Medium,
+                "medium null",
+            ),
+            (
+                "mistral",
+                mistral,
+                "mistral-small-latest",
+                Effort::None,
+                "none null",
+            ),
+            (
+                "mistral",
+                mistral,
+                "devstral-medium-latest",
+                Effort::High,
+                "- null",
+            ),
+            (
+                "moonshot",
+                None,
+                "kimi-k3.2-flash",
+                Effort::Medium,
+                "medium null",
+            ),
+            (
+                "moonshot",
+                None,
+                "kimi-k3.2-flash",
+                Effort::Xhigh,
+                "xhigh null",
+            ),
+        ] {
+            assert_eq!(
+                level(provider, base, model, effort),
+                sent,
+                "{model} {effort}"
+            );
         }
     }
 

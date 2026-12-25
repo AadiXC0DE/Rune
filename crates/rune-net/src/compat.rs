@@ -774,6 +774,10 @@ fn mistral_api(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
 }
 
+fn reasoning_effort(compat: &mut EndpointCompat) {
+    compat.thinking_format = ThinkingFormat::ReasoningEffort;
+}
+
 fn claude(compat: &mut EndpointCompat) {
     compat.tool_call_id = CallIdShape::ClaudeSafe;
 }
@@ -811,6 +815,20 @@ const OPENROUTER_MARKED: &[&str] = &[
     "qwen/qwen3.6-plus",
     "qwen/qwen3-coder-plus",
     "qwen/qwen3-coder-flash",
+];
+
+/// The models at Mistral's own address that take a level, by the names its page on
+/// reasoning and its model cards give them. Any other refuses the field.
+const MISTRAL_LEVELS: &[&str] = &[
+    "mistral-large-latest",
+    "mistral-large-4",
+    "mistral-large-4-0",
+    "mistral-medium-latest",
+    "mistral-medium-3-5",
+    "mistral-small-latest",
+    "mistral-small-2603",
+    "zai-glm-5-3",
+    "zai-glm-5-3-flash",
 ];
 
 /// The endpoint rules, applied in order; a later rule overwrites an earlier one.
@@ -880,6 +898,10 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Family(Family::Mistral), mistral),
     on(Key::Preset("mistral"), mistral_api),
     on(Key::Host("api.mistral.ai"), mistral_api),
+    on(
+        Key::HostAndModels("api.mistral.ai", MISTRAL_LEVELS),
+        reasoning_effort,
+    ),
     on(Key::Family(Family::Claude), claude),
 ];
 
@@ -972,6 +994,8 @@ pub struct Resolution {
     pub applied: Vec<Applied>,
     /// The efforts of the model alone, before what the endpoint can carry.
     model_efforts: &'static [Effort],
+    /// Those Alibaba's own address takes for it.
+    alibaba_efforts: &'static [Effort],
 }
 
 impl Resolution {
@@ -981,7 +1005,12 @@ impl Resolution {
         let format = self.endpoint.thinking_format;
         self.model.efforts = match format {
             ThinkingFormat::None => FIXED,
-            ThinkingFormat::QwenEnable | ThinkingFormat::ChatTemplate => SWITCH,
+            ThinkingFormat::QwenEnable => self.alibaba_efforts,
+            // A template knows a level or passes it over, and these are the ones
+            // most of them know.
+            ThinkingFormat::ChatTemplate if self.model_efforts.len() == ALL_EFFORTS.len() => {
+                OFF_OR_LOW_TO_HIGH
+            }
             _ => self.model_efforts,
         };
         record(
@@ -1395,6 +1424,24 @@ const OFF_OR_LOW_HIGH_MAX: &[Effort] = &[
     Effort::Max,
 ];
 
+/// `none`, `low`, `high` and `xhigh`.
+const OFF_OR_LOW_HIGH_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::High,
+    Effort::Xhigh,
+];
+
+/// `none`, `low`, `medium` and `xhigh`.
+const OFF_OR_LOW_MEDIUM_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::Medium,
+    Effort::Xhigh,
+];
+
 /// `none`, `high` and `max`.
 const OFF_OR_HIGH_MAX: &[Effort] = &[Effort::Auto, Effort::None, Effort::High, Effort::Max];
 
@@ -1450,11 +1497,15 @@ pub(crate) fn efforts_of(family: Family, id: &str) -> &'static [Effort] {
         // Read from the thinking controls, with the rest of a Claude model.
         Family::Claude => LOW_TO_MAX,
         Family::DeepSeek => OFF_OR_LOW_HIGH_MAX,
+        // The small one took levels the others do not have.
+        Family::Kimi if has(&["k3.2-flash"]) => LOW_TO_MAX,
         Family::Kimi => match version_after(id, "kimi-k") {
             Some((2, 6)) => SWITCH,
             Some((2, _)) => FIXED,
             _ => LOW_HIGH_MAX,
         },
+        // As Mistral writes the name of the one it serves.
+        Family::Glm if has(&["glm-5-3"]) => LOW_HIGH_MAX,
         Family::Glm => match version_after(id, "glm-") {
             Some(version) if version < (5, 2) => SWITCH,
             Some((5, 2)) => OFF_OR_HIGH_MAX,
@@ -1474,7 +1525,20 @@ pub(crate) fn efforts_of(family: Family, id: &str) -> &'static [Effort] {
             Some(version) if version < (4, 3) => FIXED,
             _ => LOW_TO_XHIGH,
         },
+        Family::Mistral if has(&["large"]) => LOW_TO_HIGH,
+        Family::Mistral if has(&["medium", "small"]) => SWITCH,
         Family::Qwen | Family::Mistral | Family::Llama | Family::Other => ALL_EFFORTS,
+    }
+}
+
+/// The efforts of a model at Alibaba's own address, which has a level for some
+/// Qwen models and only a switch for the rest.
+fn alibaba_efforts(id: &str) -> &'static [Effort] {
+    match version_after(id, "qwen") {
+        Some((4, _)) => OFF_OR_LOW_HIGH_XHIGH,
+        Some((3, 8)) => OFF_OR_LOW_MEDIUM_XHIGH,
+        _ if id.contains("qwen3.6-flash") => OFF_OR_LOW_MEDIUM_XHIGH,
+        _ => SWITCH,
     }
 }
 
@@ -1660,6 +1724,7 @@ pub fn explain(provider: &str, base_url: Option<&str>, model: &str) -> Resolutio
         model: model_traits,
         applied,
         model_efforts: model_traits.efforts,
+        alibaba_efforts: alibaba_efforts(&target.model),
     };
     // A name that tells nothing about the model still goes through a dialect
     // that spells only some levels.
@@ -2014,6 +2079,18 @@ mod tests {
         ("chat_completions", GENERIC, "mistral-large-latest", "reasoning_replay", "none"),
         ("chat_completions", Some("https://api.mistral.ai/v1"), "my-model", "assistant_after_tool_result", "true"),
         ("chat_completions", Some("https://api.mistral.ai/v1"), "my-model", "thinking_format", "none"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "devstral-medium-latest", "efforts", "auto"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "mistral-large-latest", "efforts", "auto,low,medium,high"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "mistral-small-2603", "efforts", "auto,none,high"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "zai-glm-5-3", "efforts", "auto,low,high,max"),
+        ("chat_completions", GENERIC, "mistral-large-latest", "efforts", "auto"),
+        ("moonshot", None, "kimi-k3.2-flash", "efforts", "auto,low,medium,high,xhigh,max"),
+        ("moonshot", None, "kimi-k3.1-pro", "efforts", "auto,low,high,max"),
+        ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen4-max", "efforts", "auto,none,low,high,xhigh"),
+        ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen3.8-flash", "efforts", "auto,none,low,medium,xhigh"),
+        ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen3.7-max", "efforts", "auto,none,high"),
+        ("llamacpp", None, "my-model", "efforts", "auto,none,low,medium,high"),
+        ("llamacpp", None, "gpt-oss-20b", "efforts", "auto,low,medium,high"),
         ("chat_completions", GENERIC, "mistral-large-latest", "tool_call_id", "alnum9"),
         ("chat_completions", GENERIC, "claude-sonnet-5-5", "tool_call_id", "claude_safe"),
         ("groq", Some("https://api.groq.com/openai/v1"), "llama-4", "thinking_format", "reasoning_effort"),
@@ -2193,7 +2270,7 @@ mod tests {
             ("xai", "grok-4.3", "none,low,medium,high,xhigh"),
             ("xai", "grok-4.7", "low,medium,high,xhigh"),
             ("mistral", "mistral-large-latest", ""),
-            ("llamacpp", "my-model", "none,high"),
+            ("llamacpp", "my-model", "none,low,medium,high"),
             (
                 "chat_completions",
                 "my-model",
@@ -2216,7 +2293,7 @@ mod tests {
         let format =
             SortedMap::from([("thinking_format".to_owned(), "reasoning_effort".to_owned())]);
         apply_overrides(&mut resolution, "mistral", &format).expect("override");
-        assert_eq!(resolution.model.efforts, ALL_EFFORTS);
+        assert_eq!(resolution.model.efforts, LOW_TO_HIGH);
     }
 
     #[test]

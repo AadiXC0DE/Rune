@@ -556,3 +556,39 @@ fn a_reviewer_that_has_to_think_has_room_for_its_decision() {
         assert!(marked.contains('x'), "{provider}: {said}");
     }
 }
+
+#[test]
+fn a_limit_and_a_full_window_are_told_from_other_errors() {
+    // A plan that is used up for the week is not asked again.
+    let server = RouteServer::start(|asked| match asked.method.as_str() {
+        "GET" => Reply::missing(),
+        _ => Reply::error(
+            429,
+            &json!({"error":{"code":"1310",
+                "message":"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-28 10:00:00"}}),
+        ),
+    });
+    let result = Home::new().ask(&server, "zai", "glm-5.3", &[]);
+    assert_eq!(posts(&server).len(), 1, "{result}");
+    assert_ne!(result["exit_code"], 0, "{result}");
+
+    // A conversation Kimi finds too long is summarized, not given up.
+    let server = RouteServer::start(|asked| {
+        let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
+        if asked.method == "GET" {
+            return Reply::missing();
+        }
+        if asked.body.contains("Use exactly these headings") {
+            return chat(&[json!({"content":SUMMARY})], "stop", &usage);
+        }
+        if called(asked) {
+            return Reply::error(
+                400,
+                &json!({"error":{"type":"invalid_request_error","message":"Input token length too long"}}),
+            );
+        }
+        chat(&[reads()], "tool_calls", &usage)
+    });
+    let result = Home::new().ask(&server, "moonshot", "kimi-k3.1-pro", &[]);
+    assert_eq!(result["counters"]["compactions"], 1, "{result}");
+}
