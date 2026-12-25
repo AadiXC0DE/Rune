@@ -1956,6 +1956,7 @@ mod tests {
         original
             .set_config_option(&effort_only, "effort", "max")
             .expect("effort");
+        original.set_mode(&effort_only, "auto").expect("mode");
         drop(original);
 
         let mut reconnected = Sessions::new(
@@ -1965,16 +1966,22 @@ mod tests {
             &BudgetSet::new(),
             Vec::new(),
         );
-        for (id, model, effort) in [
-            (untouched, "test/model", Effort::Auto),
-            (model_only, "chosen/model", Effort::Auto),
-            (effort_only, "test/model", Effort::Max),
+        // The mode is the session's only where it was chosen for it.
+        for (id, model, effort, mode) in [
+            (untouched, "test/model", Effort::Auto, PermissionMode::Ask),
+            (
+                model_only,
+                "chosen/model",
+                Effort::Auto,
+                PermissionMode::Ask,
+            ),
+            (effort_only, "test/model", Effort::Max, PermissionMode::Auto),
         ] {
             assert!(reconnected.load(&id).expect("load").is_empty());
             let snapshot = reconnected.snapshot(&id).expect("snapshot");
             assert_eq!(snapshot.config.model, model);
             assert_eq!(snapshot.config.effort, effort);
-            assert_eq!(snapshot.config.mode, PermissionMode::Auto);
+            assert_eq!(snapshot.config.mode, mode);
         }
         // A stricter one holds against a looser default, and full access is not
         // taken over.

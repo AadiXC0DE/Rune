@@ -106,8 +106,8 @@ fn undo_preview_shows_file_diffs_and_preserves_bytes_and_journals() {
         let text = String::from_utf8(captured.lock().expect("lock").clone()).expect("utf8");
         for fragment in [
             "undo preview (files and mutation journal unchanged)",
-            changed.as_str(),
-            created.as_str(),
+            "would restore changed.txt",
+            "would remove created.txt",
             "-latest 界",
             "+original café",
             "-created",
@@ -160,12 +160,10 @@ fn undo_preview_of_a_rename_shows_restoration_and_removal_without_applying_them(
     let journal = host.undo.before.lock().expect("lock").clone();
     let preview = host.preview_undo().join("\n");
     for fragment in [
-        format!("would restore {source}\n--- /dev/null\n+++ {source}\n@@ -0,0 +1,1 @@\n+body"),
-        format!(
-            "would remove {destination}\n--- {destination}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-body"
-        ),
+        "would restore source\n--- /dev/null\n+++ source\n@@ -0,0 +1,1 @@\n+body",
+        "would remove destination\n--- destination\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-body",
     ] {
-        assert!(preview.contains(&fragment), "{preview}");
+        assert!(preview.contains(fragment), "{preview}");
     }
     assert!(!source.exists());
     assert_eq!(std::fs::read(&destination).expect("read"), b"body\n");

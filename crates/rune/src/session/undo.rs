@@ -87,7 +87,7 @@ impl SessionHost {
         // A file that is absent or unreadable is recorded as absent, so undoing
         // a creation removes the file and an unreadable file is not silently
         // reported as restored.
-        let before = std::fs::read(&path).ok();
+        let before = std::fs::read(self.at(&path)).ok();
         self.remember_as(path, before);
     }
 
@@ -103,6 +103,11 @@ impl SessionHost {
             self.leave(path.clone());
         }
         undo.insert(path, before);
+    }
+
+    /// Where the file of a record is.
+    fn at(&self, key: &Utf8Path) -> Utf8PathBuf {
+        self.context.workspace().join(key)
     }
 
     /// The one name a file has in these records, however a call spells it: from the
@@ -169,7 +174,7 @@ impl SessionHost {
 
     /// Notes what a file holds now, as what a tool left it with, and returns it.
     fn leave(&self, path: Utf8PathBuf) -> Option<u64> {
-        let now = hash_of(&path);
+        let now = hash(std::fs::read(self.at(&path)).ok().as_deref());
         let mut left = lock_value(&self.undo.left);
         left.retain(|(known, _)| *known != path);
         left.push((path, now));
@@ -184,7 +189,7 @@ impl SessionHost {
         before
             .iter()
             .filter(|(path, before)| {
-                let now = std::fs::read(path).ok();
+                let now = std::fs::read(self.at(path)).ok();
                 let left = left.iter().find(|(known, _)| known == *path);
                 now != **before && left.is_none_or(|(_, left)| *left != hash(now.as_deref()))
             })
@@ -325,7 +330,7 @@ impl SessionHost {
         let theirs = lock_value(&self.undo.theirs);
         for (path, original) in undo.iter() {
             let original = theirs.get(path).unwrap_or(original);
-            let current = match preview_snapshot(path) {
+            let current = match preview_snapshot(&self.at(path)) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     lines.push(format!("`{path}` could not be previewed: {err}"));
@@ -360,7 +365,7 @@ impl SessionHost {
         let mut theirs = lock_value(&self.undo.theirs);
         for (path, before) in undo.iter() {
             if let Some(Some(bytes)) = theirs.get(path) {
-                if let Err(err) = std::fs::write(path, bytes) {
+                if let Err(err) = std::fs::write(self.at(path), bytes) {
                     report.push(format!("`{path}` could not be restored: {err}"));
                     continue;
                 }
@@ -382,10 +387,12 @@ impl SessionHost {
                 continue;
             }
             let line = match before {
-                Some(bytes) => std::fs::write(path, bytes).map(|()| format!("restored {path}")),
+                Some(bytes) => {
+                    std::fs::write(self.at(path), bytes).map(|()| format!("restored {path}"))
+                }
                 // A file that did not exist before is removed, which is what
                 // undoing its creation means.
-                None => match std::fs::remove_file(path) {
+                None => match std::fs::remove_file(self.at(path)) {
                     Ok(()) => Ok(format!("removed {path}")),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         Ok(format!("{path} was already gone"))
@@ -536,13 +543,8 @@ pub(super) fn report_undo(
     Ok(())
 }
 
-/// A hash of what a file holds, `None` for one that is not there.
-fn hash_of(path: &Utf8Path) -> Option<u64> {
-    hash(std::fs::read(path).ok().as_deref())
-}
-
-/// The same for what was read of it. It is kept on disk, so another build of Rune has
-/// to come to the same.
+/// A hash of what was read of a file, `None` for one that is not there. It is kept on
+/// disk, so another build of Rune has to come to the same.
 fn hash(content: Option<&[u8]>) -> Option<u64> {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(content?);
