@@ -61,13 +61,17 @@ impl Home {
 
     /// What a session shows into which `lines` are typed.
     fn session(&self, server: &RouteServer, provider: &str, model: &str, lines: &str) -> String {
-        std::fs::write(
-            self.0.path().join("config.toml"),
+        self.talk(
+            &mut self.rune(server, provider, model),
             "effort = \"high\"\nsession_titles = false\n[limits]\ncompaction_keep_tokens = 0\n",
+            lines,
         )
-        .expect("settings");
-        let mut child = self
-            .rune(server, provider, model)
+    }
+
+    /// The same for a command that is ready, with settings of its own.
+    fn talk(&self, command: &mut Command, settings: &str, lines: &str) -> String {
+        std::fs::write(self.0.path().join("config.toml"), settings).expect("settings");
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -362,4 +366,137 @@ two
             assert_eq!(old == new, kept, "{provider}: {old} {new}");
         }
     }
+}
+
+#[test]
+fn a_turn_begun_elsewhere_goes_on_with_gemini() {
+    let server = RouteServer::start(|asked| {
+        if asked.method == "GET" {
+            return Reply::missing();
+        }
+        if !asked.path.contains("GenerateContent") {
+            return if called(asked) {
+                Reply::error(402, &json!({"error":{"message":"Insufficient Balance"}}))
+            } else {
+                chat(
+                    &[reads()],
+                    "tool_calls",
+                    &json!({"prompt_tokens":10,"completion_tokens":5}),
+                )
+            };
+        }
+        // The first call of a step may not come without a signature.
+        let unsigned = asked.json()["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|content| content["parts"].as_array())
+            .filter_map(|parts| parts.iter().find(|part| part.get("functionCall").is_some()))
+            .any(|part| part["thoughtSignature"] != "skip_thought_signature_validator");
+        if unsigned {
+            return Reply::error(
+                400,
+                &json!({"error":{"code":400,"status":"INVALID_ARGUMENT",
+                "message":"Function call `read_file` in the `1.` content block is missing a `thought_signature`."}}),
+            );
+        }
+        Reply::events(&[json!({
+            "candidates":[{"content":{"role":"model","parts":[{"text":"One line."}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}
+        })])
+    });
+    let home = Home::new();
+    let root = home.0.path();
+    let at = |version: &str| format!("{}/{version}", server.address());
+    let known = json!({"version": 1, "providers": {"gemini": {
+        "base_url": at("v1beta"), "anonymous": true, "models": [{"id": "gemini-helium"}],
+    }}});
+    let state = camino::Utf8PathBuf::from_path_buf(root.join("state")).expect("utf8");
+    rune_core::paths::create_dir_private(&state).expect("state");
+    rune_core::paths::write_private(&state.join("connections.json"), &known.to_string())
+        .expect("connections");
+    // No provider in the environment, which would hold for the whole session.
+    let settings = format!(
+        "provider = \"deepseek\"\nbase_url = \"{}\"\nanonymous = true\nsession_titles = false\n\
+         [models]\ndeepseek = \"deepseek-flash\"\n",
+        at("v1")
+    );
+    let mut command = home.rune(&server, "deepseek", "deepseek-flash");
+    command.arg("--accessible");
+    for name in ["PROVIDER", "BASE_URL", "MODEL", "API_KEY_ENV"] {
+        command.env_remove(format!("RUNE_{name}"));
+    }
+    let shown = home.talk(
+        &mut command,
+        &settings,
+        "Look at main.py.\n/model gemini::gemini-helium\n/retry",
+    );
+    let (_, after) = shown
+        .rsplit_once("Insufficient Balance")
+        .expect("a refusal");
+    assert!(after.contains("One line."), "{shown}");
+}
+
+#[test]
+fn what_a_model_thinks_after_it_spoke_stays_behind_what_it_said() {
+    let items = [
+        json!({"type":"reasoning","id":"rs_a","summary":[],"encrypted_content":"A=="}),
+        json!({"type":"message","id":"msg_a","role":"assistant","status":"completed","phase":"commentary",
+            "content":[{"type":"output_text","text":"Reading.","annotations":[]}]}),
+        json!({"type":"reasoning","id":"rs_b","summary":[],"encrypted_content":"B=="}),
+        json!({"type":"function_call","id":"fc_1","status":"completed","call_id":"call_1",
+            "name":"read_file","arguments":"{\"path\":\"main.py\"}"}),
+    ];
+    let came = items.clone();
+    let server = RouteServer::start(move |asked| {
+        if asked.method == "GET" {
+            return Reply::missing();
+        }
+        if asked.body.contains("function_call_output") {
+            return responds("One line.", "default");
+        }
+        let mut events = Vec::new();
+        for (at, item) in came.iter().enumerate() {
+            events.push(json!({"type":"response.output_item.added","output_index":at,"item":item}));
+            if item["type"] == "message" {
+                events.push(
+                    json!({"type":"response.output_text.delta","item_id":"msg_a",
+                    "output_index":at,"content_index":0,"delta":"Reading."}),
+                );
+            }
+            events.push(json!({"type":"response.output_item.done","output_index":at,"item":item}));
+        }
+        events.push(
+            json!({"type":"response.completed","response":{"id":"r","status":"completed",
+            "output":came,"usage":{"input_tokens":10,"output_tokens":5}}}),
+        );
+        Reply::events(&events)
+    });
+    let result = Home::new().ask(&server, "openai", "gpt-6.2-sol", &[]);
+    assert_eq!(result["output"], "One line.", "{result}");
+    let sent = posts(&server);
+    let input = sent[1]["input"].as_array().expect("items");
+    let from = input
+        .iter()
+        .position(|item| item["type"] == "reasoning")
+        .expect("reasoning");
+    // Every item as it came, but for the names of those Rune writes itself.
+    let named = |item: &Value| {
+        let mut item = item.clone();
+        let fields = item.as_object_mut().expect("an item");
+        if item_is_rewritten(fields) {
+            fields.remove("id");
+        }
+        if fields["type"] == "function_call" {
+            fields.remove("status");
+        }
+        item
+    };
+    let sent: Vec<Value> = input[from..from + 4].iter().map(named).collect();
+    let came: Vec<Value> = items.iter().map(named).collect();
+    assert_eq!(sent, came);
+}
+
+fn item_is_rewritten(item: &serde_json::Map<String, Value>) -> bool {
+    item["type"] != "reasoning"
 }

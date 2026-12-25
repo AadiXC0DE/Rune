@@ -791,8 +791,8 @@ fn replay_reasoning_content(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::ReasoningContent;
 }
 
-/// What a MiniMax model needs back on every route: its reasoning in the field
-/// it arrived in.
+/// What a MiniMax or a Qwen model needs back on every route: its reasoning in
+/// the field it arrived in.
 fn replay_as_observed(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::AsObserved;
 }
@@ -820,7 +820,17 @@ const OPENROUTER_MARKED: &[&str] = &[
 /// preset or host that is known to translate, such as a router with its own
 /// reasoning field, overrides it below. They set only the replay, never the
 /// vendor's thinking controls, which another route may not accept.
+///
+/// Before them stand the local servers, which hand to the template whatever field
+/// they sent reasoning in themselves; a family with a rule of its own keeps it there.
 const ENDPOINT_RULES: &[EndpointRule] = &[
+    on(Key::Preset("ollama"), replay_as_observed),
+    on(Key::Preset("lmstudio"), replay_as_observed),
+    on(Key::Preset("llamacpp"), replay_as_observed),
+    on(Key::Preset("vllm"), replay_as_observed),
+    on(Key::Preset("sglang"), replay_as_observed),
+    on(Key::Preset("jan"), replay_as_observed),
+    on(Key::Family(Family::Qwen), replay_as_observed),
     on(Key::Family(Family::DeepSeek), replay_reasoning_always),
     on(Key::Family(Family::Kimi), replay_reasoning_always),
     on(Key::Family(Family::Glm), replay_reasoning_content),
@@ -2009,7 +2019,11 @@ mod tests {
         ("groq", Some("https://api.groq.com/openai/v1"), "llama-4", "thinking_format", "reasoning_effort"),
         ("vercel", Some("https://ai-gateway.vercel.sh/v1"), "my-model", "prompt_cache_key", "false"),
         ("lmstudio", Some("http://127.0.0.1:1234/v1"), "my-model", "thinking_format", "reasoning_effort"),
-        ("ollama", Some("http://localhost:11434/v1"), "my-model", "reasoning_replay", "none"),
+        ("ollama", Some("http://localhost:11434/v1"), "my-model", "reasoning_replay", "as_observed"),
+        ("vllm", Some("http://localhost:8000/v1"), "glm-5.3", "reasoning_replay", "reasoning_content"),
+        ("chat_completions", GENERIC, "qwen4-max", "reasoning_replay", "as_observed"),
+        ("openrouter", ROUTER, "qwen/qwen4-max", "reasoning_replay", "reasoning_details"),
+        ("chat_completions", GENERIC, "my-model", "reasoning_replay", "none"),
         // A family's replay holds on routes with no rule of their own.
         ("opencode-go", None, "deepseek-v4.1-flash", "reasoning_replay", "reasoning_content"),
         ("opencode-go", None, "deepseek-v4.1-flash", "reasoning_always", "true"),

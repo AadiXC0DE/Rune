@@ -367,6 +367,34 @@ fn minimax_replays_split_reasoning_in_reasoning_content() {
 }
 
 #[test]
+fn a_local_server_and_qwen_get_reasoning_back_where_it_came_from() {
+    for (field, recorded) in FIXTURES.into_iter().take(2) {
+        let outcome = stream(recorded);
+        for (preset, model) in [
+            ("ollama", "gpt-oss:20b"),
+            ("llamacpp", "my-model"),
+            ("vllm", "Qwen/Qwen3.5-9B"),
+            ("chat_completions", "qwen4-max"),
+        ] {
+            let body = second_request(&outcome, preset, model, "call_1");
+            assert_eq!(
+                reasoning_fields(&body["messages"][2]),
+                vec![(field, &Value::String(REASONING.to_owned()))],
+                "{preset}"
+            );
+        }
+        let body = second_request(&outcome, "chat_completions", "my-model", "call_1");
+        assert!(reasoning_fields(&body["messages"][2]).is_empty(), "{body}");
+
+        // What Rune took out of the text itself was in no field.
+        let mut outcome = outcome;
+        outcome.replay = None;
+        let body = second_request(&outcome, "ollama", "my-model", "call_1");
+        assert!(reasoning_fields(&body["messages"][2]).is_empty(), "{body}");
+    }
+}
+
+#[test]
 fn openrouter_replays_details_unchanged() {
     let recorded = include_str!("fixtures/chat_completions/openrouter_two_step/response-1.txt");
     let expected = Value::Array(recorded_details(recorded));

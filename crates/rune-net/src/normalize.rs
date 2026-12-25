@@ -56,7 +56,13 @@ type Step = fn(&[Message], &RequestPlan, bool) -> Option<Vec<Message>>;
 fn dialect_of(replay: Option<&str>) -> &'static str {
     use serde_json::Value;
     match replay.and_then(|replay| serde_json::from_str(replay).ok()) {
-        Some(Value::Array(items)) if items.iter().any(|item| item["type"] == "reasoning") => {
+        Some(Value::Array(items))
+            if items.iter().any(|item| {
+                ["reasoning", "message", "function_call"]
+                    .iter()
+                    .any(|kind| item["type"] == *kind)
+            }) =>
+        {
             "responses"
         }
         Some(Value::Array(_)) => ANTHROPIC,

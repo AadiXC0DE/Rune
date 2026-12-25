@@ -251,36 +251,91 @@ fn replay_items(message: &Message) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// Encodes an assistant message as a message item plus any function calls.
+/// Encodes an assistant message as the items the answer came in: its reasoning,
+/// its text and its calls.
+///
+/// The stored items say in which order they came, because a model that speaks
+/// between two thoughts loses the second when its history is told differently.
+/// What has changed since no longer fits them, and then the reasoning goes first,
+/// as it does for an answer stored without an order.
 fn encode_assistant(message: &Message, out: &mut Vec<serde_json::Value>) {
-    // An opaque reasoning item is replayed before the message it belongs to.
-    out.extend(replay_items(message));
-
+    let items = replay_items(message);
     let text = message.text();
-    if !text.is_empty() {
-        out.push(serde_json::json!({
-            "type": "message",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{ "type": "output_text", "text": text, "annotations": [] }],
-        }));
+    let mut phase = None;
+    let mut said = 0_usize;
+    let mut fits = true;
+    for item in &items {
+        if let Some(length) = spoken(item) {
+            phase = item.get("phase").or(phase);
+            said = said.saturating_add(length);
+            fits &= text.is_char_boundary(said);
+        }
     }
+    fits &= said == text.len();
 
-    for part in &message.parts {
-        if let ContentPart::ToolCall {
-            id,
-            name,
-            arguments,
-        } = part
-        {
-            out.push(serde_json::json!({
+    let mut calls: Vec<(&str, serde_json::Value)> = message
+        .tool_calls()
+        .into_iter()
+        .map(|(id, name, arguments)| {
+            let item = serde_json::json!({
                 "type": "function_call",
                 "call_id": id.as_str(),
                 "name": name,
                 "arguments": arguments,
-            }));
+            });
+            (id.as_str(), item)
+        })
+        .collect();
+    let mut rest = text.as_str();
+    for item in &items {
+        if let Some(length) = spoken(item) {
+            if fits {
+                let (now, later) = rest.split_at(length);
+                rest = later;
+                push_message(now, item.get("phase"), out);
+            }
+        } else if item["type"] == CALL_PLACE {
+            let at = calls.iter().position(|(id, _)| item["call_id"] == *id);
+            if let Some(at) = at.filter(|_| fits) {
+                out.push(calls.remove(at).1);
+            }
+        } else {
+            out.push(item.clone());
         }
     }
+    push_message(rest, phase, out);
+    out.extend(calls.into_iter().map(|(_, call)| call));
+}
+
+/// The type of a stored item that says where a call stood. The call itself is a
+/// part of the message, as is the text a [`TEXT_PLACE`] stands for.
+const CALL_PLACE: &str = "function_call";
+
+/// The type of a stored item that says where a piece of the text stood, how long
+/// it is and which phase it was given.
+const TEXT_PLACE: &str = "message";
+
+/// The bytes of the text a stored item stands for, when it is one of these.
+fn spoken(item: &serde_json::Value) -> Option<usize> {
+    let length = item.get("length").filter(|_| item["type"] == TEXT_PLACE)?;
+    usize::try_from(length.as_u64()?).ok()
+}
+
+/// Adds a piece of the answer's text, with the phase it came with.
+fn push_message(text: &str, phase: Option<&serde_json::Value>, out: &mut Vec<serde_json::Value>) {
+    if text.is_empty() {
+        return;
+    }
+    let mut item = serde_json::json!({
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+    });
+    if let Some(phase) = phase {
+        item["phase"] = phase.clone();
+    }
+    out.push(item);
 }
 
 /// Encodes tool results as function call output items.
@@ -353,9 +408,12 @@ pub struct Reducer {
     /// Argument deltas name the output item, whose identifier differs from the
     /// call's own, so a delta is resolved through this map.
     item_calls: rune_core::SortedMap<String, String>,
-    /// Opaque reasoning items, in arrival order.
-    reasoning: Vec<serde_json::Value>,
+    /// What the answer is made of, in arrival order: opaque reasoning items, and
+    /// the places of its text and its calls.
+    items: Vec<serde_json::Value>,
     content: String,
+    /// How much of the content stands in `items`.
+    placed: usize,
     usage: Usage,
     /// Whether the answer is charged as fast: what was asked for, until the
     /// answer names the tier it was given, which can be the ordinary one.
@@ -381,8 +439,9 @@ impl Reducer {
             limits: Limit::default(),
             calls: rune_core::SortedMap::new(),
             item_calls: rune_core::SortedMap::new(),
-            reasoning: Vec::new(),
+            items: Vec::new(),
             content: String::new(),
+            placed: 0,
             usage: Usage::default(),
             fast: false,
             terminal: None,
@@ -631,12 +690,25 @@ impl Reducer {
         let Some(item) = value.get("item") else {
             return Ok(());
         };
-        if item.get("type").and_then(serde_json::Value::as_str) == Some("reasoning") {
+        match item.get("type").and_then(serde_json::Value::as_str) {
             // Taken when it finishes rather than when it is announced, because
             // only the finished item carries the encrypted content a replay
             // needs.
-            self.keep_reasoning(item);
-            return Ok(());
+            Some("reasoning") => {
+                self.keep_reasoning(item, usize::MAX);
+                return Ok(());
+            }
+            Some(TEXT_PLACE) => {
+                let length = self.content.len().saturating_sub(self.placed);
+                self.placed = self.content.len();
+                let mut place = serde_json::json!({ "type": TEXT_PLACE, "length": length });
+                if let Some(phase) = item.get("phase").filter(|phase| phase.is_string()) {
+                    place["phase"] = phase.clone();
+                }
+                self.items.push(place);
+                return Ok(());
+            }
+            _ => {}
         }
         let call_id = match item.get("call_id").and_then(serde_json::Value::as_str) {
             Some(call_id) => call_id.to_owned(),
@@ -656,6 +728,8 @@ impl Reducer {
             .id
             .clone()
             .ok_or_else(|| protocol_violation("a function call has no identifier"))?;
+        self.items
+            .push(serde_json::json!({ "type": CALL_PLACE, "call_id": id.as_str() }));
         out.push(crate::stream::ProviderEvent::ToolCallEnd {
             id,
             arguments: slot.arguments.clone(),
@@ -670,20 +744,20 @@ impl Reducer {
         error
     }
 
-    /// Retains a reasoning item verbatim for replay.
+    /// Retains a reasoning item verbatim for replay, one not seen before at `place`.
     ///
     /// The same item is reported when it finishes and again in the completed
     /// response, and a replay that carries it twice is rejected, so a later
     /// copy replaces the earlier one rather than being added beside it.
-    fn keep_reasoning(&mut self, item: &serde_json::Value) {
+    fn keep_reasoning(&mut self, item: &serde_json::Value, place: usize) {
         let id = item.get("id").and_then(serde_json::Value::as_str);
-        let existing = self.reasoning.iter_mut().find(|kept| match id {
+        let existing = self.items.iter_mut().find(|kept| match id {
             Some(id) => kept.get("id").and_then(serde_json::Value::as_str) == Some(id),
             None => *kept == item,
         });
         match existing {
             Some(existing) => existing.clone_from(item),
-            None => self.reasoning.push(item.clone()),
+            None => self.items.insert(place.min(self.items.len()), item.clone()),
         }
     }
 
@@ -722,13 +796,13 @@ impl Reducer {
             .and_then(|response| response.get("output"))
             .and_then(serde_json::Value::as_array)
         {
-            for item in items {
+            for (place, item) in items.iter().enumerate() {
                 if item
                     .get("type")
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|kind| kind == "reasoning")
                 {
-                    self.keep_reasoning(item);
+                    self.keep_reasoning(item, place);
                 }
             }
         }
@@ -833,10 +907,24 @@ impl StreamReducer for Reducer {
     }
 
     fn replay(&self) -> Option<String> {
-        if self.reasoning.is_empty() {
+        // Reasoning, then text, then calls is the order an answer is sent back in
+        // anyway. Where nothing else is to be told, only the reasoning is kept.
+        let rank = |item: &serde_json::Value| match item["type"].as_str() {
+            Some(TEXT_PLACE) => 1,
+            Some(CALL_PLACE) => 2,
+            _ => 0,
+        };
+        let told = self.items.iter().any(|item| item.get("phase").is_some())
+            || !self.items.is_sorted_by_key(rank);
+        let kept: Vec<&serde_json::Value> = self
+            .items
+            .iter()
+            .filter(|item| told || rank(item) == 0)
+            .collect();
+        if kept.is_empty() {
             return None;
         }
-        serde_json::to_string(&self.reasoning).ok()
+        serde_json::to_string(&kept).ok()
     }
 
     fn finish(&self) -> Result<FinishReason> {
@@ -1414,6 +1502,79 @@ mod tests {
             r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#,
         ]);
         assert!(reducer.replay().is_none());
+    }
+
+    #[test]
+    fn items_go_back_in_the_order_and_the_phase_they_came_in() {
+        let thought = |id: &str| serde_json::json!({ "type": "reasoning", "id": id, "summary": [], "encrypted_content": id });
+        let done = |item: &serde_json::Value| {
+            serde_json::json!({ "type": "response.output_item.done", "item": item }).to_string()
+        };
+        let spoke = |text: &str, phase: Option<&str>| {
+            let mut item = serde_json::json!({ "type": "message", "id": text });
+            if let Some(phase) = phase {
+                item["phase"] = serde_json::json!(phase);
+            }
+            let delta = serde_json::json!({ "type": "response.output_text.delta", "delta": text });
+            [delta.to_string(), done(&item)]
+        };
+        let call = serde_json::json!({ "type": "function_call", "id": "fc_1", "call_id": "c1", "name": "t", "arguments": "{}" });
+        let added =
+            serde_json::json!({ "type": "response.output_item.added", "item": call }).to_string();
+        let end = r#"{"type":"response.completed","response":{"status":"completed"}}"#.to_owned();
+        let sent = |frames: &[String], parts: Vec<ContentPart>| {
+            let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+            let (_, reducer) = reduce(&frames);
+            let mut message = Message::assistant(parts);
+            message.replay = reducer.replay();
+            let mut plan = RequestPlan::new("m");
+            plan.messages = vec![message];
+            let body = Responses.build_request(&plan).expect("build");
+            let items = body["input"].as_array().expect("items").clone();
+            let seen: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    let what = item["id"]
+                        .as_str()
+                        .or_else(|| item["content"][0]["text"].as_str())
+                        .or_else(|| item["call_id"].as_str());
+                    let phase = item["phase"].as_str().unwrap_or_default();
+                    format!("{}{phase}", what.expect("an item"))
+                })
+                .collect();
+            (seen, reducer.replay())
+        };
+        let text = |text: &str| ContentPart::Text {
+            text: text.to_owned(),
+        };
+        let called = || ContentPart::ToolCall {
+            id: ToolCallId::new("c1").expect("id"),
+            name: "t".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let mut frames = vec![done(&thought("rs_a"))];
+        frames.extend(spoke("Lesen: ä. ", Some("commentary")));
+        frames.push(done(&thought("rs_b")));
+        frames.extend(spoke("Now.", None));
+        frames.extend([added.clone(), done(&call), end.clone()]);
+        let (seen, _) = sent(&frames, vec![text("Lesen: ä. Now."), called()]);
+        assert_eq!(seen, ["rs_a", "Lesen: ä. commentary", "rs_b", "Now.", "c1"]);
+        // Text that is no longer the one that came has no place in between.
+        let (seen, _) = sent(&frames, vec![text("Now."), called()]);
+        assert_eq!(seen, ["rs_a", "rs_b", "Now.commentary", "c1"]);
+        // A call that was taken out leaves nothing.
+        let (seen, _) = sent(&frames, vec![text("Lesen: ä. Now.")]);
+        assert_eq!(seen, ["rs_a", "Lesen: ä. commentary", "rs_b", "Now."]);
+
+        // An answer in the usual order, of a server without phases, is stored and
+        // sent back as before.
+        let mut frames = vec![done(&thought("rs_a"))];
+        frames.extend(spoke("Now.", None));
+        frames.extend([added, done(&call), end]);
+        let (seen, stored) = sent(&frames, vec![text("Now."), called()]);
+        assert_eq!(seen, ["rs_a", "Now.", "c1"]);
+        let only = serde_json::to_string(&[thought("rs_a")]).expect("text");
+        assert_eq!(stored, Some(only));
     }
 
     #[test]

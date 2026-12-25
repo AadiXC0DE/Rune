@@ -555,6 +555,15 @@ background, and secrets Rune recognizes are masked before a model sees them.
   Gemini, Kimi, GPT and every model behind OpenRouter read the whole conversation again at
   the full price. They keep the effort there and are read from the cache. A conversation
   on an endpoint whose window is not known is summarized from the cache as well.
+- Going on with Gemini in the middle of a turn that another model began, as Rune offers
+  when a limit is reached, was refused by Google. It works.
+- What a GPT model thinks after it has spoken goes back in its place, and its words with
+  the note that they were a remark or the answer. Before, OpenAI dropped such reasoning,
+  and could take a remark for the answer.
+- Qwen models and local servers (Ollama, LM Studio, llama.cpp, vLLM, SGLang, Jan) get back
+  what the model thought, in the field it came in, as their documentation asks.
+  `reasoning_replay = "none"` under `[providers.<name>.compat]` turns it off for a server
+  that refuses it.
 
 #### Costs and limits
 

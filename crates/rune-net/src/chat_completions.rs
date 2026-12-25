@@ -498,6 +498,14 @@ fn encode_reasoning(
         put_thinking_first(value, stored);
         return;
     }
+    // Thinking a server left in the text came in no field, and only MiniMax is
+    // known to take it in one.
+    if compat.reasoning_replay == ReasoningReplay::AsObserved
+        && observed.is_none()
+        && plan.traits.family != Family::MiniMax
+    {
+        return;
+    }
     let merged = plan.traits.family == Family::Kimi
         && compat.reasoning_replay != ReasoningReplay::ReasoningDetails
         && !stored.details.is_empty();
