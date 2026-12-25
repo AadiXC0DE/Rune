@@ -167,15 +167,17 @@ pub fn encode_request(
         .iter()
         .find_map(|key| body.get(key).and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
-    let capacity = crate::tokens::usable_input_tokens(window.0, output);
+    let needed = crate::tokens::needed_output(window.0, output);
+    let capacity = crate::tokens::usable_input_tokens(window.0, needed);
     let (input_tokens, anchored) = estimate_input(
-        measure_body(bytes, plan),
+        measure_body(encoded.as_bytes(), plan),
         anchor,
         dialect.name(),
         &plan.model,
     );
     let mut estimate = Estimate::new(bytes, input_tokens, capacity);
     estimate.calibrated = anchored;
+    estimate.asked_output = output;
     Ok((encoded, estimate))
 }
 
@@ -316,7 +318,25 @@ pub const SUMMARY_OUTPUT_TOKENS: u64 = 8_192;
 /// Returns `None` when that request would not fit the window, when the window
 /// is unknown, or when the conversation holds images, whose bytes only the
 /// host's own preparation attaches.
+///
+/// What was added since the last request, such as a long message just sent, is left
+/// out when all of it would not fit. It stays in the conversation as it is, and the
+/// provider has the rest from before.
 fn shared_prefix_request(
+    history: &mut History,
+    host: &dyn Host,
+    limits: &BudgetSet,
+) -> Result<Option<RequestPlan>> {
+    if let Some(whole) = prefix_request(history, host, limits)? {
+        return Ok(Some(whole));
+    }
+    match history.before_unsent() {
+        Some(mut sent) => prefix_request(&mut sent, host, limits),
+        None => Ok(None),
+    }
+}
+
+fn prefix_request(
     history: &mut History,
     host: &dyn Host,
     limits: &BudgetSet,
@@ -788,6 +808,9 @@ const fn assumed_window(window: Window) -> Window {
 
 /// [`auto_compact`], also returning the request serialized as it now stands,
 /// for a host that sends it through `Host::take_encoded_request`.
+///
+/// When little room is left the request asks for a shorter answer. An endpoint may
+/// refuse one whose input and longest answer together are more than its window.
 pub fn auto_compact_encoded(
     history: &mut History,
     request: &mut RequestPlan,
@@ -795,18 +818,100 @@ pub fn auto_compact_encoded(
     client: &dyn Fetch,
     window: Window,
 ) -> Result<(Option<AutoCompaction>, String)> {
+    let (done, encoded, estimate) = make_room(history, request, host, client, window)?;
+    let limits = host.limits();
+    let window = assumed_window(bounded_window(window, history, &request.model));
+    let window = crate::tokens::effective_window(window.0, &limits);
+    // A little less than what is left, since the input is only estimated.
+    let input = estimate.input_tokens;
+    let left = window.saturating_sub(input.saturating_add(input / 20));
+    if window == 0 || estimate.asked_output <= left {
+        return Ok((done, encoded));
+    }
+    let needed = crate::tokens::needed_output(window, estimate.asked_output);
+    request.max_output_tokens = Some(left.max(needed));
+    let (encoded, _) = encode_request(host.dialect(), request, Window(window), history.anchor())?;
+    Ok((done, encoded))
+}
+
+/// Cuts each message of the user that alone, with the instructions and tools, takes more
+/// than `room`, so that it could never be sent. All of it is stored, to be read in parts.
+fn shorten_messages(
+    history: &mut History,
+    request: &RequestPlan,
+    host: &dyn Host,
+    room: u64,
+) -> Result<bool> {
+    // No text takes more than a token for each byte.
+    let least = usize::try_from(LEAST_MESSAGE_TOKENS).unwrap_or(usize::MAX);
+    let long = history.messages_over(least);
+    if long.is_empty() {
+        return Ok(false);
+    }
+    let allowed = room.saturating_sub(fixed_tokens(host, request)?);
+    let mut shortened = false;
+    for (seq, text) in long {
+        let tokens = crate::tokens::text_tokens(text.as_bytes());
+        if tokens <= allowed || allowed < LEAST_MESSAGE_TOKENS {
+            continue;
+        }
+        let bytes = bytes_of(&text, allowed);
+        let cut = cut_message(&text, bytes, &mut |message| store_message(history, message));
+        history.replace_message(seq, cut);
+        shortened = true;
+        host.emit(Event::Notice {
+            text: format!(
+                "your message has about {tokens} tokens, too many for what is left of the model's window: it is given the beginning and the end, and can read the rest in parts"
+            ),
+        });
+    }
+    Ok(shortened)
+}
+
+/// Least tokens of a message that is cut to fit.
+const LEAST_MESSAGE_TOKENS: u64 = 1_000;
+
+/// Bytes of a text that take about `tokens`.
+fn bytes_of(text: &str, tokens: u64) -> usize {
+    let all = crate::tokens::text_tokens(text.as_bytes());
+    let bytes = (text.len() as u64).saturating_mul(tokens).checked_div(all);
+    bytes
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// Stores a message of the user whole, and returns the handle it is read with.
+fn store_message(history: &mut History, message: &str) -> Option<String> {
+    let name = format!("user-message-{}", message.len());
+    let store = history.result_store_mut();
+    let kept = store.spill("user_message", &name, message.to_owned(), false, 0);
+    kept.ok().map(|preview| preview.handle.to_string())
+}
+
+fn make_room(
+    history: &mut History,
+    request: &mut RequestPlan,
+    host: &dyn Host,
+    client: &dyn Fetch,
+    window: Window,
+) -> Result<(Option<AutoCompaction>, String, Estimate)> {
     let limits = host.limits();
     let window = assumed_window(bounded_window(window, history, &request.model));
     let ceiling = crate::tokens::ceiling(window.0, &limits);
     let window = Window(crate::tokens::effective_window(window.0, &limits));
-    let (mut encoded, estimate) =
+    let (mut encoded, mut estimate) =
         encode_request(host.dialect(), request, window, history.anchor())?;
     let Some(ceiling) = ceiling else {
-        return Ok((None, encoded));
+        return Ok((None, encoded, estimate));
     };
     // Never inside a batch: the cut must not separate a call from its result.
     if !history.pending_tool_calls().is_empty() {
-        return Ok((None, encoded));
+        return Ok((None, encoded, estimate));
+    }
+    let room = ceiling.saturating_mul(9) / 10;
+    if estimate.input_tokens > room && shorten_messages(history, request, host, room)? {
+        request.messages = history.to_messages();
+        (encoded, estimate) = encode_request(host.dialect(), request, window, history.anchor())?;
     }
     // A request under the ceiling needs no look at the retained tail, which
     // costs a second serialization of nearly the whole conversation: the tail
@@ -819,7 +924,7 @@ pub fn auto_compact_encoded(
         && history.settled_turn().is_some()
         && history.settled_turn() == history.turns().last().map(|turn| turn.seq);
     if !required && !settled {
-        return Ok((None, encoded));
+        return Ok((None, encoded, estimate));
     }
     let keep = kept_tail_tokens(
         limits
@@ -855,7 +960,7 @@ pub fn auto_compact_encoded(
                 settled: false,
             };
             if after.input_tokens <= ceiling.saturating_mul(3) / 5 {
-                return Ok((Some(done), encoded));
+                return Ok((Some(done), encoded, after));
             }
             pruned = Some(done);
         }
@@ -876,15 +981,26 @@ pub fn auto_compact_encoded(
         } else {
             estimate
         };
+        // What is kept of a signed conversation is written into the summary, with its
+        // long texts cut, so its size as it stands says nothing.
+        let signed = compaction_plan.as_ref().is_some_and(|plan| plan.signed);
         match trigger(&estimate, &retained_estimate, ceiling) {
-            Trigger::NotNeeded | Trigger::Approaching => return Ok((pruned, encoded)),
-            Trigger::Impossible => return Err(cannot_fit_error()),
-            Trigger::Required => {}
+            Trigger::NotNeeded | Trigger::Approaching => return Ok((pruned, encoded, estimate)),
+            Trigger::Impossible if !signed => return Err(cannot_fit_error()),
+            Trigger::Impossible | Trigger::Required => {}
+        }
+        // Nearly all of it stays, so a summary would be asked for again at every step.
+        // It fits, and goes as it is for as long as it does.
+        if !signed
+            && estimate.total_tokens() <= estimate.capacity
+            && retained_estimate.input_tokens >= ceiling.saturating_mul(17) / 20
+        {
+            return Ok((pruned, encoded, estimate));
         }
     }
     let Some(compaction_plan) = compaction_plan else {
         // A short conversation can cross the ceiling while still fitting.
-        return Ok((pruned, encoded));
+        return Ok((pruned, encoded, estimate));
     };
     let cancellation = host.cancellation();
     let mut report = summarize_and_apply(
@@ -923,7 +1039,17 @@ pub fn auto_compact_encoded(
             settled,
         }),
         encoded,
+        after,
     ))
+}
+
+/// The tokens of a request beside its messages: instructions and tools.
+fn fixed_tokens(host: &dyn Host, request: &RequestPlan) -> Result<u64> {
+    let bare = RequestPlan {
+        messages: vec![Message::user("")],
+        ..request.clone()
+    };
+    Ok(crate::tokens::measure(host.dialect(), &bare)?.text_tokens)
 }
 
 /// Opening of the summarizer instruction for a first checkpoint.
@@ -1015,6 +1141,8 @@ pub struct Plan {
     pub signed: bool,
     /// Most bytes of the user's own messages that follow the summary.
     pub carried_bytes: usize,
+    /// Tokens of a message of the user that a signed plan writes out whole.
+    pub recent_tokens: u64,
 }
 
 impl Plan {
@@ -1074,6 +1202,7 @@ fn plan_with_tail(history: &History, keep: u64) -> Option<Plan> {
         removed_bytes,
         signed: false,
         carried_bytes: CARRIED_MESSAGES_BYTES,
+        recent_tokens: u64::MAX,
     })
 }
 
@@ -1114,6 +1243,7 @@ pub fn plan_for(history: &History, limits: &BudgetSet, dialect: &dyn Provider) -
 fn plan_keeping(history: &History, keep: u64, room: u64, dialect: &dyn Provider) -> Option<Plan> {
     let mut plan = plan_with_tail(history, keep)?;
     plan.carried_bytes = carried_bytes(room);
+    plan.recent_tokens = room / 2;
     plan.signed = history.is_signed(dialect);
     Some(plan)
 }
@@ -1192,12 +1322,7 @@ pub fn render_summary_request(history: &History, plan: &Plan) -> String {
 pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
     let messages = user_messages(history, plan.cut_at);
     let carried = carry(&messages, plan.carried_bytes, &mut |message| {
-        let name = format!("user-message-{}", message.len());
-        let kept =
-            history
-                .result_store_mut()
-                .spill("user_message", &name, message.to_owned(), false, 0);
-        kept.ok().map(|preview| preview.handle.to_string())
+        store_message(history, message)
     });
     let facts = {
         let live_plan = history.shared_live_plan();
@@ -1214,10 +1339,19 @@ pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
             .iter()
             .position(|turn| turn.seq >= plan.cut_at)
             .unwrap_or(history.len());
-        (
-            Some(render_recent_context(&history.turns()[start..])),
-            history.next_seq(),
-        )
+        let mut recent = history.turns()[start..].to_vec();
+        for turn in recent.iter_mut().filter(|turn| turn.role == Role::User) {
+            for part in &mut turn.parts {
+                if let ContentPart::Text { text } = part {
+                    let most = bytes_of(text, plan.recent_tokens);
+                    if text.len() > most {
+                        *text =
+                            cut_message(text, most, &mut |message| store_message(history, message));
+                    }
+                }
+            }
+        }
+        (Some(render_recent_context(&recent)), history.next_seq())
     } else {
         (None, plan.cut_at)
     };
@@ -1888,6 +2022,7 @@ mod tests {
             removed_bytes: 750,
             signed: false,
             carried_bytes: CARRIED_MESSAGES_BYTES,
+            recent_tokens: u64::MAX,
         };
         assert_eq!(plan.removed_percent(1000), 75);
         assert_eq!(plan.removed_percent(0), 0);
@@ -3010,7 +3145,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     fn a_request_without_room_for_a_long_answer_is_summarized_from_the_cache() {
         // The least room in which a summary is asked for from the whole conversation,
         // and a little less, in which old results go first.
-        for (room, whole) in [(20_000, true), (9_600, true), (8_300, false)] {
+        for (room, whole) in [(9_600, true), (8_300, false)] {
             let mut host = SummaryHost::new();
             let fetch = SummaryFetch::default();
             let mut history = bulky_history(24, 2048, 8192);
@@ -3032,6 +3167,119 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             assert!(!sent.contains(STANDALONE_PREFIX), "{room}");
             assert!(sent.contains(&"r".repeat(2048)), "{room}");
         }
+    }
+
+    /// A table as programs print them, about `tokens` long.
+    fn table(tokens: u64) -> String {
+        let line = "2026-03-01T00:00:00Z;NV-07AE2D;005787.937;kWh;OK;2a99d7185dda\n";
+        let each = crate::tokens::text_tokens(line.as_bytes());
+        line.repeat(usize::try_from(tokens.div_ceil(each)).expect("lines"))
+    }
+
+    fn notices(host: &SummaryHost) -> Vec<String> {
+        let events = host.events.lock().expect("events");
+        let notices = events.iter().filter_map(|event| match event {
+            Event::Notice { text } => Some(text.clone()),
+            _ => None,
+        });
+        notices.collect()
+    }
+
+    /// Sends what `history` holds in a window of 100,000 tokens, to a model that may
+    /// answer with 32,000, and returns the request, how often a summary was asked for and
+    /// what that request was.
+    fn sent(history: &mut History, host: &mut SummaryHost) -> (RequestPlan, usize, String) {
+        host.window = Some(100_000);
+        let fetch = SummaryFetch::default();
+        let mut request = request_for(host, history);
+        request.max_output_tokens = Some(32_000);
+        let window = Window(100_000);
+        auto_compact(history, &mut request, host, &fetch, window).expect("room was made");
+        let estimate = request_estimate(host.dialect(), &request, window, None).expect("estimate");
+        let asked = request.max_output_tokens.expect("a ceiling");
+        assert!(estimate.input_tokens.saturating_add(asked) <= 100_000);
+        let last = fetch.last.lock().expect("last").clone();
+        (request, fetch.requests(), last)
+    }
+
+    #[test]
+    fn a_long_message_is_sent_whole_while_there_is_room_for_an_answer() {
+        let mut host = SummaryHost::new();
+        let mut history = History::new();
+        history.push_user(format!("Which is wrong?\n{}", table(75_000)));
+        let (request, summaries, _) = sent(&mut history, &mut host);
+        assert_eq!(request.messages, history.to_messages());
+        assert!(history.turns()[0].text().len() > 100_000);
+        assert_eq!(summaries, 0);
+        assert!(request.max_output_tokens.expect("a ceiling") >= 6_000);
+        assert_eq!(notices(&host), [""; 0]);
+        // The answer and what is asked next need no summary at every step.
+        history.push_assistant(vec![call("a")]);
+        history.push_tool_results(vec![result("a")]);
+        let (_, summaries, _) = sent(&mut history, &mut host);
+        assert_eq!(summaries, 0);
+    }
+
+    #[test]
+    fn a_message_longer_than_the_window_is_cut_and_can_be_read_in_parts() {
+        let mut host = SummaryHost::new();
+        let mut history = History::new();
+        let message = format!("Which is wrong?\n{}The end.", table(150_000));
+        history.push_user(message.clone());
+        let (request, _, _) = sent(&mut history, &mut host);
+        assert_eq!(request.messages, history.to_messages());
+        let shown = history.turns()[0].text();
+        assert!(shown.starts_with("Which is wrong?") && shown.ends_with("The end."));
+        let (_, handle) = shown
+            .split_once("read_tool_result, handle ")
+            .expect("a handle");
+        let handle = handle.split(']').next().expect("its end");
+        let handle = rune_tools::result_store::Handle::parse(handle).expect("a handle");
+        assert!(history.result_store().is_available(&handle));
+        assert!(notices(&host)[0].contains("too many for what is left"));
+    }
+
+    /// A session that was closed has the message as it was written, and goes on.
+    #[test]
+    fn a_message_longer_than_the_window_is_no_obstacle_once_it_was_answered() {
+        for calls in [false, true] {
+            let mut host = SummaryHost::new();
+            let mut history = History::new();
+            history.push_user(format!(
+                "Which is wrong?
+{}The end.",
+                table(150_000)
+            ));
+            if calls {
+                history.push_assistant(vec![call("a")]);
+                history.push_tool_results(vec![result("a")]);
+            } else {
+                history.push_assistant(vec![ContentPart::Text {
+                    text: "The second.".into(),
+                }]);
+                history.push_user("And now?");
+            }
+            let (request, _, _) = sent(&mut history, &mut host);
+            assert_eq!(request.messages, history.to_messages());
+        }
+    }
+
+    /// The provider has all but the message. With it the request is too long, and a
+    /// transcript of both would be paid in full.
+    #[test]
+    fn a_long_message_after_a_long_conversation_is_not_part_of_the_summary_request() {
+        let mut host = SummaryHost::new();
+        let mut history = bulky_history(24, 2048, 8192);
+        let paste = table(60_000);
+        history.push_user(paste.clone());
+        let (request, summaries, summary) = sent(&mut history, &mut host);
+        assert_eq!(summaries, 1);
+        assert!(summary.contains("question 0 q") && summary.contains("answer 23"));
+        assert!(!summary.contains(STANDALONE_PREFIX));
+        assert!(!summary.contains("NV-07AE2D"));
+        // The message itself is there as it was written.
+        let last = request.messages.last().expect("a message");
+        assert_eq!(last.text(), paste);
     }
 
     fn user_text(history: &History) -> String {

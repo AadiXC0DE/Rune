@@ -2813,7 +2813,7 @@ fn stream_with_retry(
             encoded.filter(|_| extra_user.is_none() && host.objective_tokens_remaining().is_none());
         let mut accounting = ObjectiveAccounting::begin(host, &mut plan)?;
         let measure = match &encoded {
-            Some(body) => crate::tokens::measure_body(body.len() as u64, &plan),
+            Some(body) => crate::tokens::measure_body(body.as_bytes(), &plan),
             None => crate::tokens::measure(host.dialect(), &plan)?,
         };
 

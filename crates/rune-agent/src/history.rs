@@ -1034,6 +1034,47 @@ impl History {
             .map(|turn| turn.seq)
     }
 
+    /// The user's messages of more than `bytes`, each with its turn. Without those that
+    /// have images or more than one text.
+    pub(crate) fn messages_over(&self, bytes: usize) -> Vec<(u64, String)> {
+        let long = self.turns.iter().filter(|turn| turn.role == Role::User);
+        let long = long.filter_map(|turn| match turn.parts.as_slice() {
+            [ContentPart::Text { text }] if text.len() > bytes => Some((turn.seq, text.clone())),
+            _ => None,
+        });
+        long.collect()
+    }
+
+    /// Puts another text in the place of one of [`Self::messages_over`].
+    pub(crate) fn replace_message(&mut self, seq: u64, message: String) {
+        if let Some(turn) = self.turns.iter_mut().find(|turn| turn.seq == seq) {
+            turn.parts = vec![ContentPart::Text { text: message }];
+            self.clear_anchor();
+        }
+    }
+
+    /// The conversation as the last request had it, or with the answer to it when that
+    /// asked for nothing: without a message nobody has answered and without the results
+    /// of the last calls. None when that is all of it or nothing.
+    pub(crate) fn before_unsent(&self) -> Option<Self> {
+        let answer = self
+            .turns
+            .iter()
+            .rposition(|turn| turn.role == Role::Assistant)?;
+        let calls = !self.turns[answer].tool_calls().is_empty();
+        let last = if calls {
+            answer.checked_sub(1)?
+        } else {
+            answer
+        };
+        if last.saturating_add(1) == self.turns.len() {
+            return None;
+        }
+        let mut sent = self.clone();
+        sent.turns.truncate(last.saturating_add(1));
+        Some(sent)
+    }
+
     /// Returns a copy of the history containing only turns up to `seq`.
     ///
     /// Used to build a branch without disturbing the original.
@@ -1666,6 +1707,7 @@ mod tests {
             input_tokens: 100,
             measure: crate::tokens::Measure {
                 text_bytes: 400,
+                text_tokens: 100,
                 images: 0,
             },
         };

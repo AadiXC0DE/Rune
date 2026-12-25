@@ -1151,6 +1151,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A long conversation is summarized from the provider's cache with models that may answer at
   length, too. Old results were taken out just before, so the summary of 165,000 tokens was paid
   in full.
+- A long message, such as a pasted log, ended the conversation when it took more than about two
+  thirds of the model's window. Room is now kept for what an answer needs, not for the longest
+  one the model can give, and a table of numbers is no longer taken for a third of its tokens.
+  A message longer than the window is given in part, and the model can read the rest.
+- What was said before a long message is summarized from the provider's cache. Both together did
+  not fit, so the whole conversation was paid for once more, at every step.
+- With a low output ceiling, models that think within a budget had one token left for the answer.
 - A model that had only changed tests it had just written was told that it had changed existing
   ones, and one that had said which tests fail was told that a check failed. In seven real
   projects these two notes caused a fifth of the requests. A test counts as changed when it

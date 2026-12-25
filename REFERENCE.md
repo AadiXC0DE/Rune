@@ -2315,7 +2315,12 @@ the first run of the command name what was ignored.
 Before each request of an interactive session or a `rune ask` run, Rune estimates
 the serialized input, including instructions and tool schemas,
 and summarizes earlier turns at `compaction_trigger_percent` of usable input
-capacity. Requests above capacity remain eligible for compaction when the retained
+capacity. Of the output a request asks for, a sixteenth of the window, or 4,096 tokens
+where that is more, is kept free; with less than all of it left, the request asks for a
+shorter answer. The summary is asked for from what the provider has in its cache, without
+a long message just sent when both do not fit. A message that alone is longer than the
+window is sent with its beginning and its end, and the model is told where to read the
+rest. Requests above capacity remain eligible for compaction when the retained
 tail fits with instructions, tool schemas, and the output reserve. A failed summary,
 including one stopped at the token limit, preserves the conversation and stops
 that request with an explicit error. `rune ask` uses the configured

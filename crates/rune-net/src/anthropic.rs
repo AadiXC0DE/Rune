@@ -152,7 +152,9 @@ impl Provider for Anthropic {
             }
         } else if let Some(budget) = requested_budget {
             // Manual thinking needs at least 1024 tokens and a budget strictly
-            // below the total output ceiling. Keep an explicit ceiling intact.
+            // below the total output ceiling. Keep an explicit ceiling intact, and up
+            // to a third of it for the answer.
+            let most = max_tokens.saturating_sub((max_tokens / 3).min(DEFAULT_MAX_TOKENS));
             if max_tokens <= 1024 {
                 return Err(RuneError::invalid_field(
                     "max_output_tokens",
@@ -169,7 +171,7 @@ impl Provider for Anthropic {
                 "thinking".to_owned(),
                 serde_json::json!({
                     "type": "enabled",
-                    "budget_tokens": budget.min(max_tokens.saturating_sub(1)),
+                    "budget_tokens": budget.min(most).max(1024),
                 }),
             );
         } else if plan.effort == Effort::None {
@@ -1398,8 +1400,8 @@ mod tests {
         plan.effort = Effort::High;
         for (ceiling, budget) in [
             (1025, 1024),
-            (4096, 4095),
-            (16_384, 16_383),
+            (4096, 2731),
+            (16_384, 10_923),
             (32_768, 16_384),
             (u64::MAX, 16_384),
         ] {
