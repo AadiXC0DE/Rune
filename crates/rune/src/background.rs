@@ -12,11 +12,11 @@
 
 use std::io::Write as _;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::{self, Paths};
@@ -126,7 +126,7 @@ impl Listener {
         if std::fs::read_to_string(&path).is_ok_and(|asked| asked != me) {
             let _ = std::fs::remove_file(&path);
         }
-        let (end, ended): (Sender<()>, Receiver<()>) = channel();
+        let (end, ended): (Sender<()>, Receiver<()>) = unbounded();
         let request = path.clone();
         let thread = std::thread::Builder::new()
             .name("rune-stop".to_owned())
@@ -273,7 +273,7 @@ mod tests {
         let folder = tempfile::tempdir().expect("folder");
         let dir = Utf8Path::from_path(folder.path()).expect("text");
         std::fs::write(dir.join(STOP_FILE), asked).expect("request");
-        let (sender, stops) = channel();
+        let (sender, stops) = unbounded();
         let listener = Listener::start(dir, move || {
             let _ = sender.send(());
         });

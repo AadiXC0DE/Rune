@@ -21,6 +21,7 @@ pub mod text_calls;
 pub mod tokens;
 pub mod turn;
 pub mod verify;
+mod views;
 pub mod without;
 
 pub use compaction::{CompactionStats, Plan, Trigger};

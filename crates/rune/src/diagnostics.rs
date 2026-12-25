@@ -237,9 +237,17 @@ fn run_with(
         &rune_session::work_copy::Copies::new(paths).kept(),
     ));
     checks.extend(mcp_checks(settings, paths, workspace));
-    checks.extend(command_tool_checks(&crate::command_tools::load(
-        settings, paths, workspace,
-    )));
+    let command_tools = crate::command_tools::load(settings, paths, workspace);
+    checks.extend(command_tool_checks(&command_tools));
+    let idle = crate::permissions::idle_rules(settings, workspace, &command_tools.all_names());
+    if !idle.is_empty() {
+        checks.push(Check::warn("permissions", idle.join("; ")));
+    }
+    if let Ok((_, left_out)) = crate::parts::skills(settings, paths, workspace)
+        && !left_out.is_empty()
+    {
+        checks.push(Check::warn("instructions", left_out.join("; ")));
+    }
     checks.push(shell_check(rune_exec::command::shell()));
     checks.push(disk_check(
         rune_exec::disk::free_bytes(&paths.state_root).or_else(|| {

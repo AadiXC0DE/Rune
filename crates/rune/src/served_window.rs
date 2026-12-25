@@ -5,12 +5,12 @@
 //! it until there is something to send. By then a model that is not loaded has
 //! to be loaded anyway, and the question loads it.
 
-use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rune_agent::compaction::ServedWindow;
 use rune_agent::turn::{Event, Host};
+use rune_core::SortedMap;
 use rune_core::config::Settings;
 use rune_core::paths::Paths;
 use rune_net::error::FailureKind;
@@ -55,7 +55,7 @@ struct Answer {
 
 /// The answers of this process, by endpoint and model. Shared by the main loop
 /// and the children it starts, which send to the same server.
-static ANSWERS: Mutex<BTreeMap<(String, String), Answer>> = Mutex::new(BTreeMap::new());
+static ANSWERS: Mutex<SortedMap<(String, String), Answer>> = Mutex::new(SortedMap::new());
 
 /// Finds the window the next request of `host` has to fit, when its server is
 /// one that has to be asked.
@@ -200,7 +200,7 @@ fn notice(served: &Served, configured: Option<u64>, model: &str) -> Option<Strin
     })
 }
 
-fn lock() -> std::sync::MutexGuard<'static, BTreeMap<(String, String), Answer>> {
+fn lock() -> std::sync::MutexGuard<'static, SortedMap<(String, String), Answer>> {
     ANSWERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

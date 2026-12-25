@@ -1,11 +1,11 @@
 //! Converts ACP MCP server declarations (stdio, HTTP and SSE) to the shared,
 //! bounded MCP client.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use camino::Utf8Path;
 use rune_context::mcp::{Client, ServerConfig};
+use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,8 +36,8 @@ struct NameValue {
 }
 
 /// Collects `name`/`value` pairs, refusing a name given twice.
-fn pairs(entries: Vec<NameValue>, field: &str) -> Result<BTreeMap<String, String>, RpcError> {
-    let mut map = BTreeMap::new();
+fn pairs(entries: Vec<NameValue>, field: &str) -> Result<SortedMap<String, String>, RpcError> {
+    let mut map = SortedMap::new();
     for entry in entries {
         if map.insert(entry.name, entry.value).is_some() {
             return Err(RpcError::invalid_params(format!(
@@ -138,7 +138,7 @@ pub(crate) fn connect(
         .map_err(|err| RpcError::from_rune(&err))?;
     // Sanitized server names can collide even when the declarations are
     // distinct. Refuse ambiguity before advertising any tools.
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = rune_core::SortedSet::new();
     for tool in client.tools() {
         if !names.insert(tool.name) {
             return Err(RpcError::invalid_params(

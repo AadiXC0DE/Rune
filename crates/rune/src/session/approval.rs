@@ -5,10 +5,11 @@
 //! that waits with the call.
 
 use std::io::Write as _;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 
 use camino::Utf8Path;
 use rune_agent::turn::Host;
+use rune_core::channel;
 use rune_core::config::PermissionMode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_policy::approval::{ApprovalOutcome, Grants, SessionGrant};
@@ -36,7 +37,7 @@ pub(super) struct Approvals {
     /// failed without it, so it never asks twice.
     network_asked: std::sync::atomic::AtomicBool,
     /// Attached only while a terminal input loop can collect an answer.
-    pub(super) requests: Mutex<Option<mpsc::Sender<ApprovalRequest>>>,
+    pub(super) requests: Mutex<Option<channel::Sender<ApprovalRequest>>>,
     /// The change an edit awaiting a decision would make, for its prompt.
     pub(super) preview: Mutex<Vec<String>>,
     /// Where a command awaiting a decision would run, for its prompt.
@@ -66,7 +67,7 @@ pub(super) struct ApprovalRequest {
     pub(super) header: Option<String>,
     /// Where a command would run, for a shell request.
     pub(super) cwd: Option<String>,
-    pub(super) answer: mpsc::SyncSender<ApprovalAnswer>,
+    pub(super) answer: channel::Sender<ApprovalAnswer>,
 }
 
 /// Shows a subagent as waiting for approval until dropped.
@@ -362,7 +363,7 @@ impl SessionHost {
         let _asking = (!self.accessible)
             .then(|| self.asking(&rune_session::live::approval_question(tool, target)));
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
-        let (answer, response) = mpsc::sync_channel(1);
+        let (answer, response) = channel::bounded(1);
         let rememberable = rememberable(tool, target);
         let request = ApprovalRequest {
             tool: tool.to_owned(),
@@ -443,8 +444,8 @@ impl SessionHost {
                         denial_reason(&reason, tool, message.as_deref()),
                     );
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(channel::RecvTimeoutError::Timeout) => {}
+                Err(channel::RecvTimeoutError::Disconnected) => {
                     return (
                         Outcome::Deny,
                         format!("{reason}; approval input was closed"),
@@ -517,7 +518,7 @@ impl SessionHost {
         let block = project_rule_block(&rule);
         rune_policy::settings::update(&path, |old| {
             let text = format!("{}{block}", old.unwrap_or_default());
-            toml::from_str::<rune_core::config::UserConfig>(&text).map_err(|_| {
+            rune_core::config::from_text::<rune_core::config::UserConfig>(&text).map_err(|_| {
                 RuneError::new(
                     ErrorCode::InvalidConfiguration,
                     format!(

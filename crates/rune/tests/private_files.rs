@@ -322,8 +322,7 @@ fn the_sandbox_hides_every_location_on_the_list() {
         .expect("paths")
         .iter()
         .filter(|rule| rule["access"] == "hidden")
-        .filter_map(|rule| rule["path"].as_str())
-        .map(PathBuf::from)
+        .filter_map(|rule| PathBuf::from(rule["path"].as_str()?).canonicalize().ok())
         .collect();
     for name in &home.private {
         let path = home.work().join(name).canonicalize().expect("a real path");

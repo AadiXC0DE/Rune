@@ -5,9 +5,10 @@
 //! A message sent before there is anywhere to send it stays in the draft and is
 //! sent once there is.
 
-use std::sync::{Mutex, mpsc};
+use std::sync::Mutex;
 
 use camino::Utf8Path;
+use rune_core::channel;
 use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
@@ -61,7 +62,7 @@ pub(super) struct Setup {
     /// What this machine is already set up for, once it has been looked for.
     ready: Mutex<Option<Vec<Ready>>>,
     /// The look that is under way; the card opens when it ends.
-    looking: Mutex<Option<mpsc::Receiver<Vec<Ready>>>>,
+    looking: Mutex<Option<channel::Receiver<Vec<Ready>>>>,
     /// What the next card says went wrong.
     problem: Mutex<Option<String>>,
     /// A key given before its provider was chosen, and the one provider that
@@ -134,7 +135,7 @@ impl Setup {
         if looking.is_some() {
             return;
         }
-        let (send, found) = mpsc::channel();
+        let (send, found) = channel::unbounded();
         *looking = Some(found);
         // Without a thread the channel closes at once, and the card opens
         // without what it would have found.
@@ -154,8 +155,8 @@ impl Setup {
             };
             let ready = match found.try_recv() {
                 Ok(ready) => ready,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Vec::new(),
+                Err(channel::TryRecvError::Empty) => return,
+                Err(channel::TryRecvError::Disconnected) => Vec::new(),
             };
             *looking = None;
             ready
@@ -697,7 +698,7 @@ pub(super) fn meanwhile<T: Send + 'static>(
     doing: &[String],
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>> {
-    let (send, done) = mpsc::channel();
+    let (send, done) = channel::unbounded();
     std::thread::Builder::new()
         .name("connect".to_owned())
         .spawn(move || {
@@ -707,8 +708,8 @@ pub(super) fn meanwhile<T: Send + 'static>(
     loop {
         match done.try_recv() {
             Ok(value) => return Ok(Some(value)),
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
+            Err(channel::TryRecvError::Empty) => {}
+            Err(channel::TryRecvError::Disconnected) => {
                 return Err(RuneError::new(
                     ErrorCode::Internal,
                     "the provider could not be asked",

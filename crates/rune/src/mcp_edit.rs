@@ -5,7 +5,7 @@
 //! never written: what it asks for is decided by the project and allowed by
 //! `rune projects approve`.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use camino::Utf8Path;
 use rune_core::config::{Settings, UserMcpServer};
@@ -71,8 +71,8 @@ fn declaration(launch: &Launch) -> Result<(String, UserMcpServer)> {
     let [_, name, target, args @ ..] = launch.args.as_slice() else {
         return Err(usage());
     };
-    let pairs = |flag, separator| -> Result<BTreeMap<_, _>> {
-        let mut pairs = BTreeMap::new();
+    let pairs = |flag, separator| -> Result<SortedMap<_, _>> {
+        let mut pairs = SortedMap::new();
         for text in given(launch, flag) {
             let (name, value) = pair(text, separator)?;
             pairs.insert(name, value);
@@ -120,7 +120,7 @@ fn declaration(launch: &Launch) -> Result<(String, UserMcpServer)> {
 /// The lines a declaration is written as.
 fn edits(name: &str, server: &UserMcpServer) -> Vec<Edit> {
     let text = |value: &String| Value::String(value.clone());
-    let table = |values: &BTreeMap<String, String>| {
+    let table = |values: &SortedMap<String, String>| {
         let mut table = toml::Table::new();
         for (key, value) in values {
             table.insert(key.clone(), text(value));

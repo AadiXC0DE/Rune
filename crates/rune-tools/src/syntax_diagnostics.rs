@@ -1,8 +1,8 @@
 //! Rust syntax inspection through a bounded, supervised local rustfmt process.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_exec::command::{Exit, minimal_environment};
 use rune_exec::session::{Input, POLL_INTERVAL, Process, Reading};
@@ -41,7 +41,7 @@ impl Tool for SyntaxDiagnostics {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Rust file to check."},
@@ -183,7 +183,7 @@ fn inspect(
 }
 
 /// The environment rustfmt runs in.
-pub(crate) fn rustfmt_environment() -> Result<BTreeMap<String, String>> {
+pub(crate) fn rustfmt_environment() -> Result<SortedMap<String, String>> {
     let mut environment = checker_environment(minimal_environment())?;
     // A rustup proxy must use an installed checker, even when a workspace
     // requests another toolchain. Inspection must not download or install one.
@@ -199,7 +199,7 @@ pub(crate) fn supervise(
     directory: &std::path::Path,
     input: Option<&str>,
     cap: usize,
-    environment: &BTreeMap<String, String>,
+    environment: &SortedMap<String, String>,
     context: &ExecutionContext,
     timeout: Duration,
 ) -> Result<(Exit, Reading, Reading)> {
@@ -244,8 +244,8 @@ pub(crate) fn supervise(
 // Pin the proxy before entering the workspace. Neither rust-toolchain files nor
 // directory overrides may select an executable for this read-only tool.
 fn checker_environment(
-    mut environment: BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>> {
+    mut environment: SortedMap<String, String>,
+) -> Result<SortedMap<String, String>> {
     if environment
         .get("RUSTUP_TOOLCHAIN")
         .is_none_or(String::is_empty)
@@ -379,7 +379,7 @@ mod tests {
         let mut environment = minimal_environment();
         environment.remove("RUSTUP_TOOLCHAIN");
         environment.insert("RUSTUP_AUTO_INSTALL".to_owned(), "0".to_owned());
-        let run = |environment: &BTreeMap<String, String>| {
+        let run = |environment: &SortedMap<String, String>| {
             std::process::Command::new("rustfmt")
                 .arg("--version")
                 .current_dir(root)

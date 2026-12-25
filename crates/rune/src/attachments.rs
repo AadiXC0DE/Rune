@@ -1,12 +1,12 @@
 //! Bounded, explicit image attachments for a one-shot ask turn.
 
-use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_agent::turn::CallResult;
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_net::message::{ContentPart, ImageRef};
 use rune_net::provider::{Provider, ProviderCapabilities, RequestPlan, Routing};
@@ -19,7 +19,7 @@ const MAX_IMAGES: usize = 16;
 #[derive(Default)]
 pub struct Attachments {
     images: Vec<ImageRef>,
-    data: BTreeMap<u64, Arc<str>>,
+    data: SortedMap<u64, Arc<str>>,
 }
 
 impl Attachments {
@@ -97,7 +97,7 @@ impl Attachments {
     }
 
     /// The encoded image data by id.
-    pub const fn data(&self) -> &BTreeMap<u64, Arc<str>> {
+    pub const fn data(&self) -> &SortedMap<u64, Arc<str>> {
         &self.data
     }
 
@@ -123,7 +123,7 @@ impl Attachments {
 /// Hydrates references on every request, including retries and follow-up tool steps.
 struct AttachedProvider {
     dialect: Box<dyn Provider>,
-    data: BTreeMap<u64, Arc<str>>,
+    data: SortedMap<u64, Arc<str>>,
 }
 
 impl Provider for AttachedProvider {
@@ -175,7 +175,7 @@ impl Provider for AttachedProvider {
 
 /// The session's attached images, shared with the provider that puts them
 /// into every request.
-pub type SessionImages = Arc<Mutex<BTreeMap<u64, Arc<str>>>>;
+pub type SessionImages = Arc<Mutex<SortedMap<u64, Arc<str>>>>;
 
 /// Hydrates the images a session attached on every request.
 pub struct SharedImages {
@@ -245,7 +245,7 @@ const FIRST_TOOL_IMAGE_ID: u64 = 1 << 32;
 #[derive(Default)]
 pub struct ToolImages {
     next: AtomicU64,
-    data: Mutex<BTreeMap<u64, Arc<str>>>,
+    data: Mutex<SortedMap<u64, Arc<str>>>,
 }
 
 impl ToolImages {
@@ -306,7 +306,7 @@ mod tests {
         let attached = rune_net::provider::forwarding::unforwarded(|dialect| {
             Box::new(AttachedProvider {
                 dialect,
-                data: BTreeMap::new(),
+                data: SortedMap::new(),
             })
         });
         assert!(attached.is_empty(), "AttachedProvider drops {attached:?}");

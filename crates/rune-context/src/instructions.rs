@@ -28,7 +28,6 @@ use std::fmt::Write as _;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
 use rune_core::budget::LimitName;
-use rune_core::error::Result;
 use rune_core::paths::{Paths, names};
 
 use crate::resolve_limit;
@@ -43,7 +42,7 @@ pub struct InstructionFile {
     pub scope: Utf8PathBuf,
     /// Contents as read, cut at one byte past the per-file cap.
     pub content: String,
-    /// Size of the file on disk, which may exceed the content that was read.
+    /// Size of the whole file, which may exceed the content that was read.
     pub declared_bytes: u64,
 }
 
@@ -77,26 +76,45 @@ impl Options {
     ///
     /// Files below the root wait until their directory is touched, and are
     /// found then by [`nested`].
-    pub fn discover(&self) -> Result<Vec<InstructionFile>> {
-        let mut files = Vec::new();
+    pub fn discover(&self) -> rune_core::error::Result<Vec<InstructionFile>> {
+        let places = self.places().into_iter();
+        Ok(places
+            .filter_map(|(directory, scope)| file_in(directory, scope, directory))
+            .collect())
+    }
+
+    /// Names the files [`discover`](Self::discover) leaves out although they are
+    /// there, each with the reason: rules nobody reads are worse than none.
+    #[must_use]
+    pub fn left_out(&self) -> Vec<(Utf8PathBuf, &'static str)> {
+        let places = self.places().into_iter();
+        places
+            .filter_map(|(directory, _)| {
+                let path = candidate(directory);
+                let reason = read_candidate(&path, directory).err()??;
+                Some((path, reason))
+            })
+            .collect()
+    }
+
+    /// The directories looked in, the widest first, each with the one its file
+    /// applies to.
+    fn places(&self) -> Vec<(&Utf8Path, &Utf8Path)> {
         if !self.enabled {
-            return Ok(files);
+            return Vec::new();
         }
-        files.extend(file_in(
-            &self.config_root,
-            &self.workspace,
-            &self.config_root,
-        ));
-        self.push_ancestors(&mut files);
-        files.extend(file_in(&self.workspace, &self.workspace, &self.workspace));
-        Ok(files)
+        let workspace = self.workspace.as_path();
+        let mut places = vec![(self.config_root.as_path(), workspace)];
+        self.push_ancestors(&mut places);
+        places.push((workspace, workspace));
+        places
     }
 
     /// Records every ancestor of the workspace below the home directory.
     ///
     /// The home directory itself is excluded, so a file in `$HOME` never applies
     /// to work inside a workspace below it.
-    fn push_ancestors(&self, out: &mut Vec<InstructionFile>) {
+    fn push_ancestors<'a>(&'a self, out: &mut Vec<(&'a Utf8Path, &'a Utf8Path)>) {
         let Some(home) = self.home.as_deref() else {
             return;
         };
@@ -105,7 +123,7 @@ impl Options {
             if !below(home, directory) {
                 break;
             }
-            out.extend(file_in(directory, directory, directory));
+            out.push((directory, directory));
             current = directory.parent();
         }
     }
@@ -120,7 +138,7 @@ impl Options {
 /// request already opens with it.
 #[must_use]
 pub fn nested(workspace: &Utf8Path, targets: &[Utf8PathBuf]) -> Vec<InstructionFile> {
-    let mut looked_in = std::collections::BTreeSet::new();
+    let mut looked_in = rune_core::SortedSet::new();
     let mut files: Vec<InstructionFile> = Vec::new();
     for target in targets {
         let target = lexical(target);
@@ -156,20 +174,25 @@ pub fn nested(workspace: &Utf8Path, targets: &[Utf8PathBuf]) -> Vec<InstructionF
 fn file_in(directory: &Utf8Path, scope: &Utf8Path, root: &Utf8Path) -> Option<InstructionFile> {
     #[cfg(test)]
     LOOKED_IN.with(|looked| looked.borrow_mut().push(directory.to_owned()));
-    let primary = directory.join(names::INSTRUCTIONS_FILE);
-    let path = match std::fs::symlink_metadata(&primary) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            directory.join(names::FALLBACK_INSTRUCTIONS_FILE)
-        }
-        _ => primary,
-    };
-    let (content, declared_bytes) = read_candidate(&path, root)?;
+    let path = candidate(directory);
+    let (content, declared_bytes) = read_candidate(&path, root).ok()?;
     Some(InstructionFile {
         path,
         scope: scope.to_owned(),
         content,
         declared_bytes,
     })
+}
+
+/// The file of a directory that would hold its instructions.
+fn candidate(directory: &Utf8Path) -> Utf8PathBuf {
+    let primary = directory.join(names::INSTRUCTIONS_FILE);
+    match std::fs::symlink_metadata(&primary) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            directory.join(names::FALLBACK_INSTRUCTIONS_FILE)
+        }
+        _ => primary,
+    }
 }
 
 /// Names a file by its directory's spelling on disk.
@@ -209,7 +232,10 @@ fn lexical(path: &Utf8Path) -> Utf8PathBuf {
 }
 
 /// Discovers instructions for a workspace, using the process configuration root.
-pub fn discover(workspace: &Utf8Path, home: Option<&Utf8Path>) -> Result<Vec<InstructionFile>> {
+pub fn discover(
+    workspace: &Utf8Path,
+    home: Option<&Utf8Path>,
+) -> rune_core::error::Result<Vec<InstructionFile>> {
     let config_root = Paths::from_process().config_root;
     Options::new(workspace, home, &config_root).discover()
 }
@@ -399,45 +425,43 @@ fn escape(value: &str) -> String {
     out
 }
 
-/// Reads a candidate file, or returns `None` when it is unusable.
+/// Reads a candidate file, or says why it is unusable: nothing when there is no
+/// such file.
 ///
 /// At most one byte past the per-file cap is read, so a huge or hostile file
 /// cannot be loaded into memory merely because it is named `AGENTS.md`. The
 /// extra byte is what makes an over-cap file detectable.
 ///
-/// A missing, unreadable, non-regular, or non-UTF-8 file is skipped rather than
-/// failing the turn: a broken instruction file must not stop work in a
-/// repository that merely contains one. A read cut by the bound can end inside
-/// a character, and only then is a partial character at the tail dropped rather
-/// than taken for invalid text. A symlink whose target leaves `root` is skipped
-/// the same way.
-fn read_candidate(path: &Utf8Path, root: &Utf8Path) -> Option<(String, u64)> {
-    let link = std::fs::symlink_metadata(path).ok()?;
+/// UTF-16 and code pages are read as the text they are, as `read_file` does. A
+/// missing, unreadable or non-regular file, and one that is no text, is skipped
+/// rather than failing the turn: a broken instruction file must not stop work in
+/// a repository that merely contains one. A symlink whose target leaves `root`
+/// is skipped the same way.
+fn read_candidate(path: &Utf8Path, root: &Utf8Path) -> Result<(String, u64), Option<&'static str>> {
+    let link = std::fs::symlink_metadata(path).map_err(|_| None)?;
     if link.is_symlink() && !resolves_inside(path, root) {
-        return None;
+        return Err(Some("it is a link that leads out of its folder"));
     }
-    let meta = std::fs::metadata(path).ok()?;
+    let unreadable = |_| Some("it cannot be read");
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
     if !meta.is_file() {
-        return None;
+        return Err(Some("it is not a file"));
     }
     let bound = resolve_limit(LimitName::ProjectInstructionFileBytes).saturating_add(1);
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
     let mut handle = std::io::Read::take(file, u64::try_from(bound).unwrap_or(u64::MAX));
-    std::io::Read::read_to_end(&mut handle, &mut bytes).ok()?;
+    std::io::Read::read_to_end(&mut handle, &mut bytes).map_err(unreadable)?;
     let cut = meta.len() > u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let mut content = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) if cut && err.utf8_error().error_len().is_none() => {
-            let valid = err.utf8_error().valid_up_to();
-            let mut bytes = err.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).ok()?
-        }
-        Err(_) => return None,
+    let mut content = rune_core::encoding::text(&bytes, cut).ok_or(Some(crate::NOT_TEXT))?;
+    // In UTF-8, so that a file read whole is not taken for one that was cut.
+    let size = if cut {
+        meta.len()
+    } else {
+        content.len() as u64
     };
     rune_core::secrets::mask_typed_in(&mut content);
-    Some((content, meta.len()))
+    Ok((content, size))
 }
 
 #[cfg(test)]
@@ -542,6 +566,28 @@ mod tests {
             ]
         );
         assert!(chain[1].content.contains("nested rules"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_is_left_out_with_the_reason() {
+        let (_dir, root) = tree();
+        let home = root.join("home");
+        let workspace = under(&home, "work/proj");
+        let config = root.join("config");
+        write(&workspace.join("AGENTS.md"), "a\0b\n");
+        write(&under(&home, "work/AGENTS.md"), "fine\n");
+        std::fs::create_dir_all(config.join("AGENTS.md")).expect("folder");
+        let mut options = Options::new(&workspace, Some(&home), &config);
+        assert_eq!(options.discover().expect("discover").len(), 1);
+        assert_eq!(
+            options.left_out(),
+            [
+                (config.join("AGENTS.md"), "it is not a file"),
+                (workspace.join("AGENTS.md"), crate::NOT_TEXT),
+            ]
+        );
+        options.enabled = false;
+        assert!(options.left_out().is_empty());
     }
 
     #[test]
@@ -799,14 +845,16 @@ mod tests {
     }
 
     #[test]
-    fn a_short_file_ending_inside_a_character_is_skipped() {
+    fn a_short_file_ending_inside_a_character_is_read_in_a_code_page() {
         let (_dir, root) = tree();
         let home = root.join("home");
         let workspace = home.join("proj");
         std::fs::create_dir_all(&workspace).expect("create dir");
         std::fs::write(workspace.join("AGENTS.md"), b"rules \xc3").expect("write");
 
-        assert!(files_of(&workspace, &home, &root.join("config")).is_empty());
+        // Nothing was cut from it, so the byte is a character of its own.
+        let files = files_of(&workspace, &home, &root.join("config"));
+        assert_eq!(files[0].content, "rules \u{c3}");
     }
 
     /// Returns the paths of every discovered file.

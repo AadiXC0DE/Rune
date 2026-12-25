@@ -270,8 +270,8 @@ pub enum Polled {
 #[derive(Debug)]
 pub struct LineChannel {
     /// Asks the thread for one more line.
-    wanted: std::sync::mpsc::Sender<()>,
-    lines: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    wanted: rune_core::channel::Sender<()>,
+    lines: rune_core::channel::Receiver<std::io::Result<String>>,
     /// Whether a line was asked for and has not arrived.
     waiting: bool,
     /// Lines put back, read before anything newer.
@@ -282,8 +282,8 @@ pub struct LineChannel {
 impl LineChannel {
     /// Starts a thread that reads `reader` a line at a time, as asked.
     pub fn spawn<R: BufRead + Send + 'static>(mut reader: R) -> Self {
-        let (send, lines) = std::sync::mpsc::channel();
-        let (wanted, asked) = std::sync::mpsc::channel();
+        let (send, lines) = rune_core::channel::unbounded();
+        let (wanted, asked) = rune_core::channel::unbounded();
         std::thread::spawn(move || {
             while asked.recv().is_ok() {
                 let mut line = String::new();
@@ -362,8 +362,8 @@ impl InputSource for LineChannel {
                 self.ended = true;
                 Err(err.into())
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(Polled::Nothing),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(rune_core::channel::RecvTimeoutError::Timeout) => Ok(Polled::Nothing),
+            Err(rune_core::channel::RecvTimeoutError::Disconnected) => {
                 self.ended = true;
                 Ok(Polled::End)
             }

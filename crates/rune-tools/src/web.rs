@@ -1057,17 +1057,17 @@ impl Tool for WebFetch {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "url": { "type": "string" },
                 "allow_private": {
                     "type": "boolean",
-                    "description": "Ask the user to allow a loopback or private address.",
-                },
+                    "description": "Ask the user to allow a loopback or private address."
+                }
             },
             "required": ["url"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 
@@ -1248,16 +1248,16 @@ impl Tool for WebSearch {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "query": { "type": "string" },
                 "allowed_domains": { "type": "array", "items": { "type": "string" } },
                 "blocked_domains": { "type": "array", "items": { "type": "string" } },
-                "max_results": { "type": "integer", "minimum": 1 },
+                "max_results": { "type": "integer", "minimum": 1 }
             },
             "required": ["query"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 

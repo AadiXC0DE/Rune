@@ -307,7 +307,7 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
             | SessionEvent::ObjectiveSet { .. }
             | SessionEvent::ObjectiveBudgetSet { .. }
             | SessionEvent::ObjectiveTokensRecorded { .. }
-            | SessionEvent::ModelSet { .. }
+            | SessionEvent::ModelSet(_)
             | SessionEvent::WorkspaceSet { .. }
             | SessionEvent::WorkspaceCheckpoint { .. }
             | SessionEvent::Restored { .. }

@@ -1,7 +1,6 @@
 //! The `write_file` tool.
 
 use rune_core::error::Result;
-use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::mutation;
@@ -29,7 +28,7 @@ impl Tool for WriteFile {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {
@@ -88,6 +87,7 @@ mod tests {
     use super::*;
     use camino::Utf8PathBuf;
     use rune_core::error::ErrorCode;
+    use serde_json::json;
 
     fn workspace() -> (tempfile::TempDir, ExecutionContext) {
         let dir = tempfile::TempDir::new().expect("temp dir");

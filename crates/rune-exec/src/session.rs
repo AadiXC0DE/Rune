@@ -5,7 +5,6 @@
 //! Both share one process-group and exit-status vocabulary, so a caller never
 //! has to learn a second one.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -13,9 +12,12 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use crate::command::{Exit, apply_limits, own_group, resource_limits};
 use crate::network::Gate;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
+
+use rune_core::SortedMap;
+use rune_core::channel;
 
 /// Bytes read from a pipe in one call.
 const CHUNK_BYTES: usize = 8 * 1024;
@@ -478,14 +480,10 @@ impl Process {
     ) -> io::Result<Self> {
         // The host's own shell, the one the prompt tells the model it writes
         // commands for.
-        let argv = crate::command::shell_argv(&crate::command::default_shell(), command);
-        Self::start_argv(
-            &argv,
-            cwd,
-            capture_bytes,
-            &crate::command::minimal_environment(),
-            input,
-        )
+        let mut environment = crate::command::minimal_environment();
+        let shell = crate::command::default_shell();
+        let argv = crate::command::handed(&shell, command, &mut environment);
+        Self::start_argv(&argv, cwd, capture_bytes, &environment, input)
     }
 
     /// Starts a command from an explicit argv.
@@ -502,7 +500,7 @@ impl Process {
         argv: &[String],
         cwd: Option<&Path>,
         capture_bytes: usize,
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
         input: Input,
     ) -> io::Result<Self> {
         Self::start_argv_with(
@@ -522,7 +520,7 @@ impl Process {
         argv: &[String],
         cwd: Option<&Path>,
         capture_bytes: usize,
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
         input: Input,
         options: SpawnOptions,
     ) -> io::Result<Self> {
@@ -816,7 +814,7 @@ impl Process {
                 }
             }
         };
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = channel::unbounded();
         let inner = Arc::clone(&self.inner);
         let bytes = bytes.to_vec();
         let spawned = std::thread::Builder::new()
@@ -839,7 +837,7 @@ impl Process {
         }
         match receiver.recv_timeout(limit) {
             Ok(written) => written,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            Err(channel::RecvTimeoutError::Timeout) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "the process did not read its input within {} ms; the rest is written as \
@@ -847,7 +845,7 @@ impl Process {
                     limit.as_millis()
                 ),
             )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(channel::RecvTimeoutError::Disconnected) => {
                 Err(io::Error::other("the input writer stopped"))
             }
         }
@@ -1495,7 +1493,7 @@ mod tests {
             &echo_standard_input(),
             None,
             CAPTURE_BYTES,
-            &BTreeMap::new(),
+            &SortedMap::new(),
             Input::Piped,
         )
         .expect("start");
@@ -1515,7 +1513,7 @@ mod tests {
             &["/bin/cat".to_owned()],
             None,
             CAPTURE_BYTES,
-            &BTreeMap::new(),
+            &SortedMap::new(),
             Input::Piped,
         )
         .expect("start");
@@ -1546,7 +1544,7 @@ mod tests {
     fn run_in(
         shell: &str,
         command: &str,
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
     ) -> (Exit, String) {
         let process = Process::start_argv(
             &crate::command::shell_argv(shell, command),

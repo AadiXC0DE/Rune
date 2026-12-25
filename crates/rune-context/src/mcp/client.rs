@@ -39,19 +39,19 @@
 //! credential whose expiry is unknown is treated as valid: the server answers
 //! with a rejection if it disagrees, and only that answer triggers a reconnect.
 
-use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 
+use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
+use rune_core::channel::{Receiver, RecvTimeoutError, Sender};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::mcp::cache;
@@ -96,6 +96,10 @@ const UNAUTHORIZED_CODE: i64 = -32001;
 
 /// Bytes read from a pipe in one call.
 const CHUNK_BYTES: usize = 8 * 1024;
+
+/// How long a server that printed a broken message is still waited for. The line
+/// may have been its answer, and then no other comes.
+const BROKEN_ANSWER: Duration = Duration::from_secs(2);
 
 /// Time a terminated child is given to exit before it is killed outright.
 const TERMINATE_GRACE: Duration = Duration::from_millis(500);
@@ -395,7 +399,7 @@ impl Variables for ProcessEnvironment {
 
 /// A fixed set of variable values.
 #[derive(Clone, Debug, Default)]
-pub struct FixedEnvironment(BTreeMap<String, String>);
+pub struct FixedEnvironment(SortedMap<String, String>);
 
 impl FixedEnvironment {
     /// Builds a set from name and value pairs.
@@ -416,11 +420,11 @@ struct State {
     servers: Vec<ServerEntry>,
     shutdown: bool,
     /// Tool names each restricted server may expose, by server name.
-    allow: BTreeMap<String, Vec<String>>,
+    allow: SortedMap<String, Vec<String>>,
     /// Servers whose tools are refused without contacting them.
-    disabled: std::collections::BTreeSet<String>,
+    disabled: rune_core::SortedSet<String>,
     /// Bearer token sources, by server name.
-    authorizers: BTreeMap<String, Arc<dyn Authorizer>>,
+    authorizers: SortedMap<String, Arc<dyn Authorizer>>,
     /// Where tool listings are kept between sessions.
     cache: Option<Utf8PathBuf>,
     /// Set to end the servers that are still starting.
@@ -2320,7 +2324,7 @@ impl Session {
         if let Self::Http(session) = self
             && session.stateless
         {
-            let mut mirrored = BTreeMap::new();
+            let mut mirrored = SortedMap::new();
             let Projection {
                 tools, warnings, ..
             } = page;
@@ -2422,7 +2426,7 @@ impl Session {
             return self.request(method, Some(params), patience.limit);
         };
         // A server that floods the call with reports waits for them to be taken.
-        let (sender, events) = std::sync::mpsc::sync_channel(REPORTS_HELD);
+        let (sender, events) = rune_core::channel::bounded(REPORTS_HELD);
         let (asked, params) = (method.to_owned(), params.clone());
         let limit = patience.limit.saturating_add(MARGIN);
         let mut clock = Clock::start(patience);
@@ -2642,14 +2646,18 @@ impl StrayLines {
     /// Characters of the first line kept to show.
     const SHOWN: usize = 120;
 
+    /// The start of a line, fit to print.
+    fn shown(text: &str) -> String {
+        text.trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(Self::SHOWN)
+            .collect()
+    }
+
     fn note(&mut self, text: &str) {
         if self.count == 0 {
-            self.first = text
-                .trim()
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(Self::SHOWN)
-                .collect();
+            self.first = Self::shown(text);
         }
         self.count = self.count.saturating_add(1);
     }
@@ -2673,7 +2681,7 @@ impl StdioSession {
     fn open(
         server: &str,
         command: &[String],
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
         directory: Option<&Utf8Path>,
     ) -> Result<Self> {
         let program = command
@@ -2728,7 +2736,7 @@ impl StdioSession {
         if let Some(stderr) = child.stderr.take() {
             drain(stderr, stderr_tail.clone());
         }
-        let (sender, frames) = std::sync::mpsc::channel();
+        let (sender, frames) = rune_core::channel::unbounded();
         std::thread::spawn(move || read_frames(stdout, &sender));
         Ok(Self {
             server: server.to_owned(),
@@ -2819,6 +2827,9 @@ impl StdioSession {
         self.next_id = self.next_id.saturating_add(1);
         let timeout = patience.silence;
         let mut clock = Clock::start(patience);
+        // What was printed before the request is no answer to it.
+        let mut earlier: std::collections::VecDeque<Event> = self.frames.try_iter().collect();
+        let mut broken: Option<(Instant, String)> = None;
         self.write(
             protocol::request(id, method, params),
             method,
@@ -2837,12 +2848,30 @@ impl StdioSession {
                 self.give_up(id, method, TOOK_TOO_LONG);
                 return Err(self.with_stderr(clock.error(&self.server, method)));
             }
-            let wait = if cancelled.is_some() {
+            let mut wait = if cancelled.is_some() {
                 time_left.min(CANCELLATION_POLL)
             } else {
                 time_left
             };
-            let event = match self.frames.recv_timeout(wait) {
+            if let Some((since, line)) = &broken {
+                let grace = BROKEN_ANSWER.saturating_sub(since.elapsed());
+                if grace.is_zero() {
+                    return Err(RuneError::new(
+                        ErrorCode::ProtocolViolation,
+                        format!(
+                            "server `{}` answered `{method}` with a line that is not JSON: {line}",
+                            self.server
+                        ),
+                    )
+                    .with_hint("its work may be done; look before running it again"));
+                }
+                wait = wait.min(grace);
+            }
+            let fresh = earlier.is_empty();
+            let next = earlier
+                .pop_front()
+                .map_or_else(|| self.frames.recv_timeout(wait), Ok);
+            let event = match next {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -2856,7 +2885,12 @@ impl StdioSession {
                 Event::Line(line) => {
                     let text = String::from_utf8_lossy(&line);
                     match protocol::parse_incoming(&text) {
-                        Err(_) if !protocol::is_message(&text) => self.stray.note(&text),
+                        Err(_) if !protocol::is_message(&text) => {
+                            if fresh && protocol::is_broken_message(&text) {
+                                broken = Some((Instant::now(), StrayLines::shown(&text)));
+                            }
+                            self.stray.note(&text);
+                        }
                         Err(error) => return Err(error),
                         Ok(Incoming::Response { id: got, outcome }) if got == id => {
                             return outcome.map_err(|refusal| {
@@ -2885,6 +2919,7 @@ impl StdioSession {
                         }
                         Ok(Incoming::Progress(report)) => {
                             if heard.progress(&report) {
+                                broken = None;
                                 clock.heard();
                             }
                         }
@@ -2954,7 +2989,7 @@ impl StdioSession {
                 "the mcp input pipe is closed",
             ));
         };
-        let (sender, written) = std::sync::mpsc::sync_channel(1);
+        let (sender, written) = rune_core::channel::bounded(1);
         std::thread::Builder::new()
             .name("rune-mcp-write".to_owned())
             .spawn(move || {
@@ -3233,7 +3268,7 @@ struct HttpSession {
     /// What it refused the last request with.
     refusal: Option<RpcError>,
     /// The arguments each tool wants repeated in headers.
-    mirrored: Arc<BTreeMap<String, Vec<stateless::Mirrored>>>,
+    mirrored: Arc<SortedMap<String, Vec<stateless::Mirrored>>>,
     /// Longest a connection may stay silent.
     silence: Duration,
     /// Closes the connections of this session.
@@ -3246,8 +3281,8 @@ impl HttpSession {
     fn open(
         config: &ServerConfig,
         url: &str,
-        headers: &BTreeMap<String, String>,
-        header_env: &BTreeMap<String, String>,
+        headers: &SortedMap<String, String>,
+        header_env: &SortedMap<String, String>,
         variables: &Arc<dyn Variables>,
         bearer_token_env: Option<&str>,
         authorizer: Option<Arc<dyn Authorizer>>,
@@ -3864,7 +3899,7 @@ fn extra_roots() -> ureq::tls::TlsConfig {
 
 /// Copies a string map into request order.
 #[cfg(not(target_family = "wasm"))]
-fn pairs(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
+fn pairs(map: &SortedMap<String, String>) -> Vec<(String, String)> {
     map.iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
@@ -4235,7 +4270,7 @@ mod tests {
             let mut session = StdioSession::open(
                 "blocked",
                 &["/bin/sh".to_owned(), "-c".to_owned(), "sleep 3".to_owned()],
-                &BTreeMap::new(),
+                &SortedMap::new(),
                 None,
             )
             .expect("server");

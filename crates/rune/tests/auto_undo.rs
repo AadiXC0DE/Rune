@@ -411,17 +411,21 @@ fn redo_can_go_over_changes_made_outside() {
         project.read("draft.py").as_deref(),
         Some(b"first".as_slice())
     );
-    std::fs::write(project.path("notes.txt"), "from another editor\n").expect("file");
+    for name in ["notes.txt", "draft.py"] {
+        std::fs::write(project.path(name), "from another editor").expect("file");
+    }
 
     let go_on = ["--accessible", "resume", "last"];
     let refused = project.run(Vec::new(), &go_on, "/redo\n/quit\n");
     let shown = String::from_utf8_lossy(&refused.output.stdout);
-    assert!(shown.contains("M notes.txt"), "{shown}");
+    // The other file is not the session's, and stays without a word.
+    assert!(shown.contains("M draft.py"), "{shown}");
+    assert!(!shown.contains("notes.txt"), "{shown}");
     assert!(shown.contains("run /redo confirm"), "{shown}");
     assert!(!shown.contains("/undo confirm"), "{shown}");
     assert_eq!(
         project.read("draft.py").as_deref(),
-        Some(b"first".as_slice())
+        Some(b"from another editor".as_slice())
     );
 
     let done = project.run(Vec::new(), &go_on, "/redo confirm\n/quit\n");
@@ -433,6 +437,10 @@ fn redo_can_go_over_changes_made_outside() {
     assert_eq!(
         project.read("draft.py").as_deref(),
         Some(b"second".as_slice())
+    );
+    assert_eq!(
+        project.read("notes.txt").as_deref(),
+        Some(b"from another editor".as_slice())
     );
 }
 

@@ -19,7 +19,7 @@ pub struct Changes {
     /// Files created, changed or deleted, relative to the workspace, sorted.
     pub files: Vec<String>,
     /// The files among them whose text the caller asked to have compared and
-    /// that existed before and lost or changed a line.
+    /// that lack a line they had before anything changed them.
     pub rewritten: Vec<String>,
     /// When the last of `files` changed. None when that is not known, as for one that
     /// is gone.
@@ -63,6 +63,12 @@ impl Watcher {
     pub fn begin(&mut self) {}
     pub fn end(&mut self, _call: &str) {}
     pub fn touched(&mut self, _paths: &[camino::Utf8PathBuf]) {}
+    pub fn still_lacks_lines(&mut self, _path: &str) -> bool {
+        true
+    }
+    pub fn by_command(&mut self, _path: &camino::Utf8Path) -> Option<bool> {
+        None
+    }
     pub fn take(&mut self) -> Vec<(String, Changes)> {
         Vec::new()
     }
@@ -220,6 +226,39 @@ mod native {
             }
         }
 
+        /// Whether a file lacks a line now that it had before the first change to it, by a
+        /// command or an edit. True when that cannot be told.
+        pub fn still_lacks_lines(&mut self, path: &str) -> bool {
+            self.settle();
+            self.tree.as_ref().is_none_or(|tree| {
+                tree.files.is_none() || !tree.first.contains_key(path) || tree.loses_lines(path)
+            })
+        }
+
+        /// Whether a file is as a command of this turn left it. `None` when none
+        /// changed it, as far as is known.
+        pub fn by_command(&mut self, path: &Utf8Path) -> Option<bool> {
+            self.settle();
+            let tree = self.tree.as_ref()?;
+            let relative = path.strip_prefix(&tree.root).ok()?;
+            let relative = relative.as_str().replace('\\', "/");
+            if !tree.commands.contains(&relative) {
+                return None;
+            }
+            let theirs = !tree.others.contains(&relative);
+            let (directory, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
+            let listed = tree.files.as_ref()?.get(directory)?;
+            let stamp = std::fs::symlink_metadata(path)
+                .ok()
+                .map(|now| Stamp::of(&now));
+            Some(
+                theirs
+                    && listed
+                        .iter()
+                        .any(|(known, was)| known == name && Some(*was) == stamp),
+            )
+        }
+
         /// Returns the comparisons finished since the last call, each with the
         /// call it was for, after waiting for the one still running.
         pub fn take(&mut self) -> Vec<(String, Changes)> {
@@ -279,9 +318,14 @@ mod native {
         scanned: (u64, u32),
         /// Content of the files the index does not vouch for.
         known: HashMap<String, Known>,
+        /// What the changed files that are compared by line held before.
+        first: HashMap<String, First>,
         /// This program's own directories, when they lie in the workspace, as
         /// they do when that is the user's home.
         own: Vec<String>,
+        /// The files commands changed, and those of them somebody else has since.
+        commands: HashSet<String>,
+        others: HashSet<String>,
         /// Set once a scan was cut short. The next would be too, so none is
         /// made for the rest of the turn, nor for [`RETRY_AFTER`].
         cut: bool,
@@ -341,6 +385,15 @@ mod native {
             .map_or((0, 0), |age| (age.as_secs(), age.subsec_nanos()))
     }
 
+    /// What a file held before the first change to it that was seen.
+    #[derive(Debug)]
+    enum First {
+        /// It was not there.
+        Absent,
+        Text(String),
+        Unknown,
+    }
+
     /// The remembered content of a file, as it was at `stamp`.
     #[derive(Debug)]
     struct Known {
@@ -361,7 +414,10 @@ mod native {
                 files: None,
                 scanned: (0, 0),
                 known: HashMap::new(),
+                first: HashMap::new(),
                 own: own_directories(root),
+                commands: HashSet::new(),
+                others: HashSet::new(),
                 cut: too_large()
                     .iter()
                     .any(|(known, at)| known == root && at.elapsed() < RETRY_AFTER),
@@ -414,7 +470,8 @@ mod native {
                         continue;
                     }
                     left.insert((stamp.len, stamp.modified));
-                    if (self.keeps_text)(&path) {
+                    self.note_first(&path, Some(*stamp));
+                    if self.loses_lines(&path) {
                         changes.rewritten.push(path.clone());
                     }
                     changes.files.push(path);
@@ -445,19 +502,24 @@ mod native {
                 for (name, stamp) in files {
                     let path = join(directory, name);
                     let old = earlier.get(name.as_str()).copied();
-                    if old == Some(*stamp)
-                        || by_others(stamp)
-                        || old.is_some_and(|old| !self.differs(&path, old, *stamp))
-                    {
+                    if old == Some(*stamp) {
                         continue;
                     }
+                    if by_others(stamp) {
+                        self.others.insert(path);
+                        continue;
+                    }
+                    if old.is_some_and(|old| !self.differs(&path, old, *stamp)) {
+                        continue;
+                    }
+                    self.others.remove(&path);
+                    self.commands.insert(path.clone());
                     let last = stamp.modified.max(stamp.arrived);
                     times = Some(times.map_or((last, last), |(newest, oldest)| {
                         (newest.max(last), oldest.min(last))
                     }));
-                    if let Some(old) = old
-                        && self.loses_lines(&path, old)
-                    {
+                    self.note_first(&path, old);
+                    if self.loses_lines(&path) {
                         changes.rewritten.push(path.clone());
                     }
                     changes.files.push(path);
@@ -510,13 +572,22 @@ mod native {
                 .is_none_or(|digest| digest != <[u8; 32]>::from(Sha256::digest(&content)))
         }
 
-        /// Whether a changed file that is compared by line no longer has every
-        /// line it had, in order. Lines that were only added keep them all.
-        fn loses_lines(&self, path: &str, old: Stamp) -> bool {
-            if !(self.keeps_text)(path) {
-                return false;
+        /// Notes what a file that is compared by line held before the first change to it
+        /// that was seen, given its stamp then. `None` for a file that was not there.
+        fn note_first(&mut self, path: &str, old: Option<Stamp>) {
+            if !(self.keeps_text)(path) || self.first.contains_key(path) {
+                return;
             }
-            let earlier = if let Some(entry) = self.vouched(path, old) {
+            let first = match old {
+                None => First::Absent,
+                Some(old) => self.text_at(path, old).map_or(First::Unknown, First::Text),
+            };
+            self.first.insert(path.to_owned(), first);
+        }
+
+        /// The text of a file as it was listed as `stamp`, where that is known.
+        fn text_at(&self, path: &str, stamp: Stamp) -> Option<String> {
+            if let Some(entry) = self.vouched(path, stamp) {
                 crate::git_diff::git_output(
                     &self.root,
                     &["cat-file", "blob", &entry.id_hex()],
@@ -525,11 +596,21 @@ mod native {
             } else {
                 self.known
                     .get(path)
-                    .filter(|known| known.stamp == old)
+                    .filter(|known| known.stamp == stamp)
                     .and_then(|known| known.text.clone())
+            }
+        }
+
+        /// Whether a file that is compared by line no longer has every line, in order, that
+        /// it had before the first change to it. Lines that were only added since, and
+        /// changed again, are nobody's loss.
+        fn loses_lines(&self, path: &str) -> bool {
+            let earlier = match self.first.get(path) {
+                None | Some(First::Absent) => return false,
+                Some(First::Unknown) => return true,
+                Some(First::Text(text)) => text,
             };
-            let (Some(earlier), Ok(now)) = (earlier, std::fs::read_to_string(self.root.join(path)))
-            else {
+            let Ok(now) = std::fs::read_to_string(self.root.join(path)) else {
                 return true;
             };
             let mut now = now.lines();
@@ -603,6 +684,11 @@ mod native {
                 let relative = relative.as_str().replace('\\', "/");
                 let (directory, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
                 let listed = files.entry(directory.to_owned()).or_default();
+                let old = listed
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, stamp)| *stamp);
+                self.note_first(&relative, old);
                 listed.retain(|(known, _)| known != name);
                 if let Ok(metadata) = std::fs::symlink_metadata(path) {
                     let stamp = Stamp::of(&metadata);
@@ -1281,6 +1367,33 @@ mod native {
                 changes.rewritten,
                 ["tests/changed.py", "tests/deleted.py", "tests/dirty.py"]
             );
+        }
+
+        #[test]
+        fn lines_of_a_test_are_missed_against_the_first_state_and_not_the_last() {
+            let (_dir, root) = repository(&[("tests/a.py", "a\nb\n"), ("tests/b.py", "a\nb\n")]);
+            let mut watcher = Watcher::new(Some(&root), is_test);
+            let first = changed_in(&mut watcher, || {
+                write(&root, "tests/a.py", "a\nb\nmine\n");
+                write(&root, "tests/b.py", "b\n");
+                write(&root, "tests/new.py", "x\n");
+            });
+            assert_eq!(first.rewritten, ["tests/b.py"]);
+            // Its own lines, its own file, and a line put back.
+            let second = changed_in(&mut watcher, || {
+                write(&root, "tests/a.py", "a\nb\nbetter\n");
+                write(&root, "tests/b.py", "a\nb\n\n");
+                std::fs::remove_file(root.join("tests/new.py")).expect("remove");
+            });
+            assert_eq!(second.files.len(), 3, "{second:?}");
+            assert_eq!(second.rewritten, [""; 0]);
+            assert!(!watcher.still_lacks_lines("tests/a.py"));
+            assert!(!watcher.still_lacks_lines("tests/b.py"));
+            // An edit by a tool is told apart the same way.
+            write(&root, "tests/a.py", "b\nbetter\n");
+            watcher.touched(&[root.join("tests/a.py")]);
+            assert!(watcher.still_lacks_lines("tests/a.py"));
+            assert!(watcher.still_lacks_lines("tests/never-seen.py"));
         }
 
         #[test]

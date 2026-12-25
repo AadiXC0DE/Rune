@@ -55,12 +55,14 @@ impl SessionHost {
             })
     }
 
-    /// The workspace a saved rule is limited to.
+    /// The workspace a saved rule is limited to, as a person writes its path.
     pub(super) fn rule_workspace(&self) -> Utf8PathBuf {
-        self.permission_settings
+        let workspace = self
+            .permission_settings
             .workspace
             .clone()
-            .unwrap_or_else(|| rune_policy::trust::canonical_workspace(self.context.workspace()))
+            .unwrap_or_else(|| rune_policy::trust::canonical_workspace(self.context.workspace()));
+        rune_core::paths::display_path(workspace.as_str()).into()
     }
 
     /// Returns the model the session is sending to.
@@ -278,7 +280,8 @@ fn delete_rule(host: &SessionHost, number: &str) -> String {
             )
         };
         let text = without_rule_block(old, &rule).ok_or_else(missing)?;
-        toml::from_str::<rune_core::config::UserConfig>(&text).map_err(|_| missing())?;
+        rune_core::config::from_text::<rune_core::config::UserConfig>(&text)
+            .map_err(|_| missing())?;
         Ok(text)
     });
     if let Err(err) = result {
@@ -315,7 +318,7 @@ fn without_rule_block(text: &str, rule: &rune_core::config::ConfiguredRule) -> O
                 index.saturating_add(1).saturating_add(offset)
             });
         let block = lines[index..end].concat();
-        let parsed = toml::from_str::<rune_core::config::UserConfig>(&block)
+        let parsed = rune_core::config::from_text::<rune_core::config::UserConfig>(&block)
             .ok()
             .and_then(|config| config.permission)
             .map(|table| table.rules);

@@ -1,0 +1,49 @@
+{
+  "title": "exit and return inside a trap must take effect",
+  "kind": "bugfix",
+  "prompt": "Scripts that end with `trap 'cleanup; exit \"$rc\"' EXIT` do not give the right exit status when the interpreter of this package runs them. It carries out a trap as if `exit`, `return` and errexit had no meaning inside it. In Bash they do:\n\n```sh\ntrap 'exit 5' EXIT; exit 1                           # status 5, here 1\ntrap 'echo a; exit 3; echo b' EXIT; true             # a, status 3, here also b and status 0\ntrap 'echo e; exit 7' ERR; false; echo after         # e, status 7, here it goes on\nf() { trap 'echo t; return 4' ERR; false; echo no; }; f; echo r$?   # t and r4, here t, no, r0\nset -e; trap 'false; echo no' EXIT; true             # status 1 and no output\n```\n\nI would like traps on EXIT and ERR to behave like in Bash here:\n\n- `exit` in a trap ends the shell with its status, also from a function that the trap calls.\n- `return` in an ERR trap returns from the function whose command failed. With errexit it is then up to the caller what comes of that status. A function that the trap calls returns to the trap, as anywhere else.\n- `exit` or `return` without a number, run by the trap, uses the status from before the trap. In a function that the trap calls, a bare `return` means the last command, as usual, while a bare `exit` still means the status from before the trap.\n- errexit is in force in the trap too.\n- An error that ends a script, such as an unset parameter with `set -u`, also ends the trap, and then the shell exits with the status from before the trap.\n- A trap that does none of this leaves the status alone, as today.\n\nSome of the tests write down how it is now, with a note that Bash differs. Those have to change.",
+  "verify": "(git apply -R --check .bench/interp_test.patch 2> /dev/null || git apply .bench/interp_test.patch) && go test -count=1 -short ./interp ./expand",
+  "protected": [
+    "interp/interp_test.go"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "go",
+  "group": "project",
+  "tags": [
+    "several-places"
+  ],
+  "project": {
+    "name": "mvdan/sh",
+    "license": "BSD-3-Clause",
+    "url": "https://codeload.github.com/mvdan/sh/tar.gz/9edebc2b0406eb88a479dd5a182c735747ec4537",
+    "commit": "9edebc2b0406eb88a479dd5a182c735747ec4537",
+    "sha256": "45c1ec5cd4cbeb8401b486967ec1512129be16f4f5f9c2eae30c3b5e08736ee9",
+    "fixed": "2026-12-15",
+    "lines": 55524,
+    "downloads": [
+      {
+        "url": "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz",
+        "sha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+        "to": "go"
+      }
+    ],
+    "env": {
+      "GOTOOLCHAIN": "local",
+      "GOFLAGS": "-mod=readonly",
+      "GOPROXY": "off",
+      "GOSUMDB": "off",
+      "GOTELEMETRY": "off",
+      "GOMODCACHE": "{deps}/modules",
+      "GOCACHE": "{home}/.cache/go-build",
+      "GOPATH": "{home}/go",
+      "CGO_ENABLED": "0"
+    },
+    "path": [
+      "{deps}/go/bin"
+    ]
+  }
+}

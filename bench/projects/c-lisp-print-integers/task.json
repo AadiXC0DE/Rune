@@ -1,0 +1,31 @@
+{
+  "title": "Write 64-bit integers in the data notation",
+  "kind": "feature",
+  "prompt": "`(string/format \"%j\" x)` writes a value in Janet's data notation, so that `parse` can read it back. For the boxed integers it gives up:\n\n```janet\n(string/format \"%j\" (int/s64 -258))\n# error: could not print to jdn format\n```\n\nThe parser has a notation for them, with a suffix: `-258:s` is an `int/s64` and `3141592:u` an `int/u64`. I would like `%j` to write them that way, `-258:s` for the example, alone and inside of other values, so that reading the text gives an equal value for the whole range of both types. For other abstract types it should stay an error.",
+  "verify": "make -s -j3 build/janet && for suite in pp inttypes parse boot buffer; do ./build/janet test/suite-$suite.janet || exit 1; done",
+  "protected": [
+    "test/suite-pp.janet",
+    "test/suite-inttypes.janet",
+    "test/suite-parse.janet",
+    "test/helper.janet"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 1,
+  "split": "dev",
+  "language": "c",
+  "group": "project",
+  "tags": [
+    "feature"
+  ],
+  "project": {
+    "name": "janet-lang/janet",
+    "license": "MIT",
+    "url": "https://codeload.github.com/janet-lang/janet/tar.gz/820ad0780c32f4d33685eb644c6a31c7d4db4737",
+    "commit": "820ad0780c32f4d33685eb644c6a31c7d4db4737",
+    "sha256": "d40488e5b4e84c1703611b6077319d2f1ae79ed8dc36868017e0307da7810448",
+    "fixed": "2026-10-05",
+    "lines": 58899
+  }
+}

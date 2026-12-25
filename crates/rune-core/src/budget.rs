@@ -805,7 +805,7 @@ pub const fn window_result_bytes(configured: u64, context_window: Option<u64>) -
 /// A resolved set of limits with the source of each value.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BudgetSet {
-    overrides: std::collections::BTreeMap<LimitName, (Budget, crate::config::Layer)>,
+    overrides: crate::SortedMap<LimitName, (Budget, crate::config::Layer)>,
 }
 
 impl BudgetSet {

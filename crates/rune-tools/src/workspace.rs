@@ -180,6 +180,7 @@ pub fn resolve(context: &ExecutionContext, raw: &str) -> Result<ResolvedPath> {
         .collect::<Vec<_>>()
         .join(", ");
     let message = if permitted.iter().any(|root| contains(root, &path)) {
+        let real = display_separators(&rune_core::paths::display_path(real.as_str()));
         format!("`{raw}` leads through a link to `{real}`, outside every permitted root")
     } else {
         format!("`{raw}` resolves to `{path}`, outside every permitted root")
@@ -395,8 +396,11 @@ pub fn truncate_line(line: &str, length: usize, limit: usize) -> String {
         return line.to_owned();
     }
     let head = truncate_to_bytes(line, limit);
-    format!("{head}... [line truncated, the line is {length} bytes]")
+    format!("{head}{LINE_CUT}{length} bytes]")
 }
+
+/// What follows the part of a line that [`truncate_line`] keeps, before its length.
+pub const LINE_CUT: &str = "... [line truncated, the line is ";
 
 /// What one bounded line read found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -540,28 +544,90 @@ pub fn summarize(names: &[String], max: usize) -> String {
     format!("{shown} and {} more", names.len().saturating_sub(max))
 }
 
-/// Compiles a glob for matching paths relative to a walk root.
+/// Compiles a file name filter for a walk that starts at `root`.
 ///
 /// `*` and `?` never cross a path separator, and a pattern that names no
-/// separator also matches a file name at any depth, which is what `*.rs` is
-/// read to mean.
-pub fn compile_glob(pattern: &str) -> Result<GlobSet> {
-    compile_glob_as("pattern", pattern)
-}
-
-/// Compiles a glob, attributing a failure to the named argument.
-pub fn compile_glob_as(field: &str, pattern: &str) -> Result<GlobSet> {
-    if pattern.is_empty() {
+/// separator also matches at any depth, which is what `*.rs` is read to mean.
+/// Several patterns can be given with commas between them. A leading `./` says
+/// nothing, a full path below `root` counts from `root`, and a pattern that ends
+/// in a folder means every file below it.
+///
+/// A failure names `field`, the argument the pattern came from.
+pub fn compile_glob(field: &str, pattern: &str, root: &Utf8Path) -> Result<GlobSet> {
+    if pattern.trim().is_empty() {
         return Err(RuneError::invalid_field(field, "the glob is empty"));
     }
+    let root = display_separators(root.as_str());
+    let whole = display_separators(pattern);
+    // The folder's own name may hold a comma, so it goes before the split.
+    let whole = below(&root, &whole);
+    let parts = split_list(whole);
     let mut builder = GlobSetBuilder::new();
-    let _ = builder.add(build_glob(field, pattern)?);
-    if !pattern.contains('/') {
-        let _ = builder.add(build_glob(field, &format!("**/{pattern}"))?);
+    if parts.len() > 1 {
+        // A file name may hold a comma as well.
+        let _ = builder.add(build_glob(field, whole)?);
+    }
+    for part in parts {
+        let part = below(&root, part.trim());
+        if part.is_empty() {
+            let _ = builder.add(build_glob(field, "**")?);
+            continue;
+        }
+        let anywhere = if part.contains('/') { "" } else { "**/" };
+        let folder = part.trim_end_matches('/');
+        let last = folder.rsplit('/').next().unwrap_or(folder);
+        if folder == part {
+            let _ = builder.add(build_glob(field, &format!("{anywhere}{part}"))?);
+        }
+        if folder != part || !last.contains(['*', '?', '[', '{']) {
+            let _ = builder.add(build_glob(field, &format!("{anywhere}{folder}/**"))?);
+        }
     }
     builder
         .build()
         .map_err(|err| RuneError::invalid_field(field, format!("invalid glob `{pattern}`: {err}")))
+}
+
+/// `pattern` as it counts from `root`: without `root` in front of it and without
+/// a leading `./`. Empty when it names `root` itself.
+fn below<'a>(root: &str, pattern: &'a str) -> &'a str {
+    let root = root.trim_end_matches('/');
+    let mut rest = match pattern.split_at_checked(root.len()) {
+        Some((start, rest))
+            if !root.is_empty()
+                && (rest.is_empty() || rest.starts_with('/'))
+                && (start == root || cfg!(windows) && start.eq_ignore_ascii_case(root)) =>
+        {
+            rest.trim_start_matches('/')
+        }
+        _ => pattern,
+    };
+    while let Some(after) = rest.strip_prefix("./") {
+        rest = after.trim_start_matches('/');
+    }
+    if rest == "." { "" } else { rest }
+}
+
+/// The patterns of a list: `pattern` cut at the commas that stand outside
+/// braces and brackets, without empty parts.
+fn split_list(pattern: &str) -> Vec<&str> {
+    let mut depth = 0_usize;
+    let parts: Vec<&str> = pattern
+        .split(|character| {
+            match character {
+                '{' | '[' => depth = depth.saturating_add(1),
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            character == ',' && depth == 0
+        })
+        .filter(|part| !part.trim().is_empty())
+        .collect();
+    if parts.is_empty() {
+        vec![pattern]
+    } else {
+        parts
+    }
 }
 
 /// Builds one glob with the path separator treated literally.
@@ -1357,25 +1423,60 @@ mod tests {
 
     #[test]
     fn globs_do_not_cross_a_separator_but_match_a_name_at_any_depth() {
-        let nested = compile_glob("*.rs").expect("compile");
+        let root = Utf8Path::new("/work");
+        let nested = compile_glob("pattern", "*.rs", root).expect("compile");
         assert!(nested.is_match("src/main.rs"));
         assert!(nested.is_match("mod.rs"));
 
-        let rooted = compile_glob("src/*.rs").expect("compile");
+        let rooted = compile_glob("pattern", "src/*.rs", root).expect("compile");
         assert!(rooted.is_match("src/main.rs"));
         assert!(!rooted.is_match("src/deep/main.rs"));
 
-        let deep = compile_glob("**/*.rs").expect("compile");
+        let deep = compile_glob("pattern", "**/*.rs", root).expect("compile");
         assert!(deep.is_match("src/nested/deep/mod.rs"));
     }
 
     #[test]
+    fn a_pattern_is_read_the_way_people_write_it() {
+        let root = if cfg!(windows) {
+            r"C:\work\a,b"
+        } else {
+            "/work/a,b"
+        };
+        let full = format!("{root}/src/*.ts");
+        let every = &["src/a.ts", "src/b.tsx", "src/deep/c.ts", "lib/src/d.ts"][..];
+        for (pattern, wanted) in [
+            ("./src/*.ts", &["src/a.ts"][..]),
+            (&full, &["src/a.ts"]),
+            ("*.tsx, ./src/*.ts", &["src/a.ts", "src/b.tsx"]),
+            ("src/{a,b}.{ts,tsx},", &["src/a.ts", "src/b.tsx"]),
+            ("src/", &["src/a.ts", "src/b.tsx", "src/deep/c.ts"]),
+            ("src/deep", &["src/deep/c.ts"]),
+            ("src", every),
+            (root, every),
+            (".", every),
+            ("src/*", &["src/a.ts", "src/b.tsx"]),
+        ] {
+            let glob = compile_glob("pattern", pattern, Utf8Path::new(root)).expect("compile");
+            let found: Vec<&str> = every
+                .iter()
+                .copied()
+                .filter(|path| glob.is_match(path))
+                .collect();
+            assert_eq!(found, wanted, "{pattern}");
+        }
+        let glob = compile_glob("pattern", "a,b.txt", Utf8Path::new(root)).expect("compile");
+        assert!(glob.is_match("a,b.txt"), "a comma can be in a name");
+    }
+
+    #[test]
     fn an_empty_or_invalid_glob_is_refused() {
-        let err = compile_glob("").expect_err("refused");
+        let root = Utf8Path::new("/work");
+        let err = compile_glob("pattern", "", root).expect_err("refused");
         assert_eq!(err.code(), ErrorCode::InvalidField);
         assert_eq!(err.field(), Some("pattern"));
 
-        let err = compile_glob("[unclosed").expect_err("refused");
+        let err = compile_glob("pattern", "[unclosed", root).expect_err("refused");
         assert_eq!(err.code(), ErrorCode::InvalidField);
         assert!(err.message().contains("[unclosed"), "{}", err.message());
     }

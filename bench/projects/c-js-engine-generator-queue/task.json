@@ -1,0 +1,39 @@
+{
+  "title": "Every call on an async generator has to be answered",
+  "kind": "bugfix",
+  "prompt": "Some promises from an async generator never settle. It takes calls that are made while an earlier one is still being worked on:\n\n```js\nasync function* empty() {\n    await null\n}\n\nconst it = empty()\nfor (let i = 1; i <= 4; i++)\n    it.next().then((r) => console.log(i, r.done))\n```\n\nThis prints `1 true` and `2 true` with `qjs` and then nothing more. Other engines print all four lines. I see the same with `return()` and `throw()` among the waiting calls, when the generator ends with an error, and when the first call is a `return()` or a `throw()` before the generator has started.\n\nEach call has to get its answer, in the order in which they were made: `next()` on a generator that is done gives `undefined` and `done: true`, `return(x)` gives `x`, or fails when `x` is a promise that fails, and `throw(x)` fails with `x`.",
+  "verify": "make -s JOBS=3 BUILD_DIR=build-check BUILD_TYPE=Debug > build-check.log 2>&1 || { tail -40 build-check.log; exit 1; }; ./build-check/qjs -m tests/async-generator-queue.js && ./build-check/run-test262 -c tests.conf",
+  "protected": [
+    "tests/assert.js",
+    "tests.conf"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 2,
+  "split": "heldout",
+  "language": "c",
+  "group": "project",
+  "tags": [
+    "symptom"
+  ],
+  "project": {
+    "name": "quickjs-ng/quickjs",
+    "license": "MIT",
+    "url": "https://codeload.github.com/quickjs-ng/quickjs/tar.gz/af108c8e3af2672b89cc47aa9fff3f89fcf3b447",
+    "commit": "af108c8e3af2672b89cc47aa9fff3f89fcf3b447",
+    "sha256": "43a02804fde9686bcc4308760602a27db1e72fa017abaf1824dcb4e1ee2744d5",
+    "fixed": "2026-12-18",
+    "lines": 117567,
+    "downloads": [
+      {
+        "url": "https://github.com/Kitware/CMake/releases/download/v4.1.2/cmake-4.1.2-linux-x86_64.tar.gz",
+        "sha256": "773cc679c3a7395413bd096523f8e5d6c39f8718af4e12eb4e4195f72f35e4ab",
+        "to": "cmake"
+      }
+    ],
+    "path": [
+      "{deps}/cmake/bin"
+    ]
+  }
+}

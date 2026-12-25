@@ -195,7 +195,7 @@ Inspect, search, export, fork, migrate, recover, or delete one session
 | `--turn <n>` | Restore the workspace to its state before this turn. |
 | `--checkpoint <id>` | Restore the workspace to this checkpoint, by the id a run printed when it took it. |
 | `--dry-run` | List the files a restore would change, or the session a delete would remove, and change nothing. |
-| `--force` | Restore even when files changed outside the session since its last checkpoint. |
+| `--force` | Restore also the files that changed outside the session as well as in it. |
 | `--record <id|all>` | Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record. |
 | `--html` | Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout. |
 | `--json` | Emit JSON. Export always emits ordered JSONL event records. |

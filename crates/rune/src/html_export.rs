@@ -99,8 +99,8 @@ pub fn render(state: &SessionState) -> String {
         }
     }
     for frame in &state.events {
-        if let SessionEvent::ModelSet { model: id, .. } = &frame.event {
-            model = Some(id.as_str());
+        if let SessionEvent::ModelSet(choice) = &frame.event {
+            model = Some(choice.model.as_str());
         }
     }
 
@@ -547,11 +547,13 @@ mod tests {
             SessionEvent::TitleSet {
                 title: "Fix the <parser> & tests".into(),
             },
-            SessionEvent::ModelSet {
+            SessionEvent::ModelSet(rune_session::event::Choice {
                 model: "model-large".into(),
                 effort: rune_core::config::Effort::High,
                 provider: None,
-            },
+                mode: None,
+                planning: false,
+            }),
             SessionEvent::TurnStarted { turn: 1 },
             SessionEvent::UserMessage {
                 text: "Why does `parse` fail on <script>alert(1)</script>?\nSee https://example.com/issue for the report.".into(),

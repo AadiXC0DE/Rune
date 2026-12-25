@@ -1,0 +1,76 @@
+diff --git a/networkx/algorithms/centrality/betweenness.py b/networkx/algorithms/centrality/betweenness.py
+index b694606..6bd5c32 100644
+--- a/networkx/algorithms/centrality/betweenness.py
++++ b/networkx/algorithms/centrality/betweenness.py
+@@ -445,8 +445,9 @@ def _single_source_dijkstra_path_basic(G, s, weight):
+         sigma[v] += sigma[pred]  # count paths
+         S.append(v)
+         D[v] = dist
+-        for w, edgedata in G[v].items():
+-            vw_dist = dist + weight(v, w, edgedata)
++        costs = ((w, weight(v, w, edgedata)) for w, edgedata in G[v].items())
++        for w, cost in ((w, cost) for w, cost in costs if cost is not None):
++            vw_dist = dist + cost
+             if w not in D and (w not in seen or vw_dist < seen[w]):
+                 seen[w] = vw_dist
+                 heappush(Q, (vw_dist, next(c), v, w))
+diff --git a/networkx/algorithms/shortest_paths/weighted.py b/networkx/algorithms/shortest_paths/weighted.py
+index 71cf6b0..74f4e76 100644
+--- a/networkx/algorithms/shortest_paths/weighted.py
++++ b/networkx/algorithms/shortest_paths/weighted.py
+@@ -38,6 +38,19 @@ __all__ = [
+ ]
+ 
+ 
++def _hidden_is_infinite(weight):
++    """The same weight function, with an infinite weight for an edge it hides.
++
++    An infinite distance is never an improvement, so a relaxation skips it.
++    """
++
++    def visible(u, v, d):
++        cost = weight(u, v, d)
++        return float("inf") if cost is None else cost
++
++    return visible
++
++
+ def _weight_function(G, weight):
+     """Returns a function that returns the weight of an edge.
+ 
+@@ -1267,7 +1280,7 @@ def bellman_ford_predecessor_and_distance(
+     """
+     if source not in G:
+         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
+-    weight = _weight_function(G, weight)
++    weight = _hidden_is_infinite(_weight_function(G, weight))
+     if G.is_multigraph():
+         if any(
+             weight(u, v, {k: d}) < 0
+@@ -1359,6 +1372,7 @@ def _bellman_ford(
+         negative (di)cycle.  Note: any negative weight edge in an
+         undirected graph is a negative cycle
+     """
++    weight = _hidden_is_infinite(weight)
+     if pred is None:
+         pred = {v: [] for v in source}
+ 
+@@ -2040,7 +2054,7 @@ def goldberg_radzik(G, source, weight="weight"):
+     """
+     if source not in G:
+         raise nx.NodeNotFound(f"Node {source} is not found in the graph")
+-    weight = _weight_function(G, weight)
++    weight = _hidden_is_infinite(_weight_function(G, weight))
+     if G.is_multigraph():
+         if any(
+             weight(u, v, {k: d}) < 0
+@@ -2532,7 +2546,8 @@ def johnson(G, weight="weight"):
+     # Update the weight function to take into account the Bellman--Ford
+     # relaxation distances.
+     def new_weight(u, v, d):
+-        return weight(u, v, d) + dist_bellman[u] - dist_bellman[v]
++        cost = weight(u, v, d)
++        return None if cost is None else cost + dist_bellman[u] - dist_bellman[v]
+ 
+     def dist_path(v):
+         paths = {v: [v]}

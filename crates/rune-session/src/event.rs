@@ -223,16 +223,8 @@ pub enum SessionEvent {
         /// Exact text, independent of conversation compaction.
         text: String,
     },
-    /// The model settings for subsequent turns were saved.
-    ModelSet {
-        /// Selected model identifier.
-        model: String,
-        /// Selected reasoning effort.
-        effort: Effort,
-        /// The provider that serves the model, when the host has several.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider: Option<String>,
-    },
+    /// The model settings and the mode for subsequent turns were saved.
+    ModelSet(Choice),
     /// The session was created as a child of another.
     ///
     /// Recorded so the session can be kept out of ordinary discovery: a child is
@@ -278,6 +270,14 @@ pub enum SessionEvent {
         /// turn; absent for one at the turn's start or end.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
+        /// The files somebody else had changed during the turn, as far as is known:
+        /// the one a tool was about to replace, for a snapshot taken because of
+        /// that, or at the turn's end those that no call of it changed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outside: Vec<String>,
+        /// Whether the turn had changed them before that, so that they hold both.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mixed: bool,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -289,7 +289,30 @@ pub enum SessionEvent {
         target: String,
         /// Commit of the snapshot taken just before restoring.
         saved: String,
+        /// Commit of the files as the restore left them, where that is not
+        /// `target`: what somebody else changed stays as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<String>,
     },
+}
+
+/// What a session runs with, as it was chosen last. It goes on with that.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Choice {
+    /// Selected model identifier.
+    pub model: String,
+    /// Selected reasoning effort; `auto` where none was selected.
+    pub effort: Effort,
+    /// The provider that serves the model, when the host has several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The permission mode. Absent in a log of an earlier version, and as text, so
+    /// that one of a later version does not make the log unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Whether the session is in plan mode, which only reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planning: bool,
 }
 
 /// What asked for a workspace restore.
@@ -360,7 +383,7 @@ impl SessionEvent {
             Self::ObjectiveBudgetSet { .. } => "objective_budget_set",
             Self::ObjectiveTokensRecorded { .. } => "objective_tokens_recorded",
             Self::ConstraintPinned { .. } => "constraint_pinned",
-            Self::ModelSet { .. } => "model_set",
+            Self::ModelSet(_) => "model_set",
             Self::WorkspaceSet { .. } => "workspace_set",
             Self::WorkspaceCheckpoint { .. } => "workspace_checkpoint",
             Self::Restored { .. } => "restored",
@@ -721,6 +744,24 @@ fn is_message(line: &[u8]) -> bool {
     kind.starts_with(b"user_message\"") || kind.starts_with(b"assistant_message\"")
 }
 
+/// What a log says its session was left on; nothing for one of an earlier version.
+/// Only the lines that say it are read as events.
+pub fn last_choice(path: &Utf8Path) -> Option<Choice> {
+    let bytes = read_log_bytes(path, MAX_LOG_BYTES).ok()??;
+    let says = |line: &&[u8]| {
+        // A frame names its kind first of all that is in the event.
+        let head = line.get(..200).unwrap_or(line);
+        String::from_utf8_lossy(head).contains(r#""kind":"model_set""#)
+    };
+    bytes
+        .rsplit(|byte| *byte == b'\n')
+        .filter(says)
+        .find_map(|line| match decode_line(line).ok()?.event {
+            SessionEvent::ModelSet(choice) => Some(choice),
+            _ => None,
+        })
+}
+
 /// Tells when the last whole frame of a log was written, in milliseconds since
 /// the epoch, from the end of the file alone.
 ///
@@ -772,6 +813,23 @@ pub fn salvage_log(path: &Utf8Path) -> Result<LogSalvage> {
 pub fn salvage_log_limited(path: &Utf8Path, limit: u64) -> Result<LogSalvage> {
     let bytes = read_log_bytes(path, limit)?.unwrap_or_default();
     Ok(salvage_bytes(&bytes))
+}
+
+/// The frames of a damaged log that can be read, each with the bytes of its line. What
+/// follows a line that cannot is among them, as far as it goes on from there.
+pub(crate) fn readable(path: &Utf8Path) -> Result<Vec<(EventFrame, u64)>> {
+    let bytes = read_log_bytes(path, MAX_LOG_BYTES)?.unwrap_or_default();
+    let mut frames: Vec<(EventFrame, u64)> = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if let Some(text) = line.strip_suffix(b"\n")
+            && text.len() <= MAX_FRAME_BYTES
+            && let Ok(frame) = decode_line(text)
+            && frames.last().is_none_or(|(last, _)| last.seq < frame.seq)
+        {
+            frames.push((frame, line.len() as u64));
+        }
+    }
+    Ok(frames)
 }
 
 /// Rejects an append that would push the log past [`MAX_LOG_BYTES`].
@@ -972,7 +1030,7 @@ fn decode_line(line: &[u8]) -> Result<EventFrame> {
         let at = err.valid_up_to();
         RuneError::invariant(
             "frame_encoding",
-            format!("event frame at byte {at} is not valid UTF-8"),
+            format!("an event frame is not valid UTF-8 at its byte {at}"),
         )
         .with_observed(format!("byte {at}"))
     })?;
@@ -1156,11 +1214,13 @@ mod tests {
             SessionEvent::TitleSet {
                 title: "tidy the parser".to_owned(),
             },
-            SessionEvent::ModelSet {
+            SessionEvent::ModelSet(Choice {
                 model: "fixture/model".to_owned(),
                 effort: Effort::Max,
                 provider: Some("fixture".to_owned()),
-            },
+                mode: None,
+                planning: false,
+            }),
         ];
 
         for (index, event) in events.iter().enumerate() {
@@ -1185,12 +1245,15 @@ mod tests {
                 skipped: vec!["big.bin".to_owned()],
                 complete: false,
                 before: None,
+                outside: Vec::new(),
+                mixed: false,
             },
         );
         let line = original.encode().expect("encode");
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
         // As every version before the field wrote it.
         assert_eq!(value["event"].get("before"), None);
+        assert_eq!(value["event"].get("outside"), None);
         assert_eq!(value["event"]["kind"], "workspace_checkpoint");
         assert_eq!(value["event"]["boundary"], "end");
         assert_eq!(original.event.kind(), "workspace_checkpoint");

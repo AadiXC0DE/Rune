@@ -176,7 +176,7 @@ fn should_notify(focus: Tri, ran: std::time::Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use rune_core::channel;
 
     use rune_policy::approval::ApprovalOutcome;
 
@@ -211,7 +211,7 @@ mod tests {
         *host.turn_started.lock().expect("started") =
             std::time::Instant::now().checked_sub(std::time::Duration::from_secs(30));
         host.cancellation.cancel();
-        let (answer, _response) = mpsc::sync_channel(1);
+        let (answer, _response) = channel::bounded(1);
         let request = ApprovalRequest {
             tool: "shell".to_owned(),
             target: "printf SECRET_PROMPT".to_owned(),

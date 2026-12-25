@@ -198,14 +198,17 @@ class Wall:
     def environment(self, env):
         """The variables of a run, as they hold inside: only folders that exist there are on
         PATH, and cargo keeps its files in the run's own home."""
-        inside = dict(env, PATH=visible(env.get("PATH", ""), self.readable))
+        inside = dict(env, PATH=visible(env.get("PATH", ""), self.readable + self.folders))
         if "CARGO_HOME" in inside:
             inside["CARGO_HOME"] = env["HOME"] + "/.cargo"
         return inside
 
-    def command(self, argv, cwd, doors=False):
-        """`argv` behind the wall, with the doors opened only for the agent itself."""
+    def command(self, argv, cwd, doors=False, network=False):
+        """`argv` behind the wall, with the doors opened only for the agent itself. `network` is for
+        fetching what a task needs, before any agent is there."""
         out = _system()
+        if network:
+            out += ["--share-net", "--ro-bind", os.path.realpath("/etc/resolv.conf"), "/etc/resolv.conf"]
         for path in self.readable:
             real = os.path.realpath(path)
             # A script started through a link looks for its own files beside the

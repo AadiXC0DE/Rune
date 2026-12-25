@@ -1,7 +1,6 @@
 //! The `edit_file` tool.
 
 use rune_core::error::{Result, RuneError};
-use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::mutation::{self, LiteralEdit, Occurrence};
@@ -32,7 +31,7 @@ impl Tool for EditFile {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        json!({
+        let mut schema = rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {
@@ -43,7 +42,7 @@ impl Tool for EditFile {
                     "description": "Exact text, including indentation."
                 },
                 "new_string": {
-                    "type": "string",
+                    "type": "string"
                 },
                 "occurrence": {
                     "type": "integer",
@@ -51,12 +50,12 @@ impl Tool for EditFile {
                     "description": "Which match, counted from 1."
                 },
                 "replace_all": {
-                    "type": "boolean",
+                    "type": "boolean"
                 },
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": mutation::MAX_EDIT_HUNKS,
+                    "maxItems": 0,
                     "description": "Replacements applied in order; all must match.",
                     "items": {
                         "type": "object",
@@ -73,7 +72,9 @@ impl Tool for EditFile {
             },
             "required": ["path"],
             "additionalProperties": false
-        })
+        });
+        schema["properties"]["edits"]["maxItems"] = mutation::MAX_EDIT_HUNKS.into();
+        schema
     }
 
     fn activity(&self) -> Activity {
@@ -256,6 +257,7 @@ mod tests {
     use super::*;
     use camino::Utf8PathBuf;
     use rune_core::error::ErrorCode;
+    use serde_json::json;
 
     fn workspace() -> (tempfile::TempDir, ExecutionContext) {
         let dir = tempfile::TempDir::new().expect("temp dir");

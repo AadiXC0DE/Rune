@@ -1,13 +1,13 @@
 //! Bounded loopback callback and public-client code exchange. No remote body,
 //! callback, state, verifier, or token is included in diagnostics.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use camino::Utf8PathBuf;
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths;
 use serde::{Deserialize, Serialize};
@@ -211,7 +211,7 @@ impl LoopbackAuthorization {
         result
     }
 
-    fn read_callback(&self, stream: &mut TcpStream) -> Result<BTreeMap<String, String>> {
+    fn read_callback(&self, stream: &mut TcpStream) -> Result<SortedMap<String, String>> {
         let host = self
             .redirect_uri
             .strip_prefix("http://")
@@ -283,7 +283,7 @@ pub fn read_request(
     host: &str,
     most: usize,
     deadline: Instant,
-) -> Result<(String, BTreeMap<String, String>)> {
+) -> Result<(String, SortedMap<String, String>)> {
     let mut bytes = Vec::new();
     // Read only a bounded header. Refresh the socket timeout against the
     // absolute deadline so a trickling sender cannot keep the flow alive.
@@ -682,8 +682,8 @@ fn decode(value: &str) -> Result<String> {
     }
     String::from_utf8(out).map_err(|_| callback_io())
 }
-fn parse_form(query: &str) -> Result<BTreeMap<String, String>> {
-    let mut values = BTreeMap::new();
+fn parse_form(query: &str) -> Result<SortedMap<String, String>> {
+    let mut values = SortedMap::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if values.insert(decode(key)?, decode(value)?).is_some() {
@@ -708,8 +708,8 @@ mod tests {
     #[test]
     fn a_system_store_holds_tokens_by_binding() {
         use std::sync::{LazyLock, Mutex};
-        static SECRETS: LazyLock<Mutex<BTreeMap<String, String>>> =
-            LazyLock::new(|| Mutex::new(BTreeMap::new()));
+        static SECRETS: LazyLock<Mutex<SortedMap<String, String>>> =
+            LazyLock::new(|| Mutex::new(SortedMap::new()));
         fn read(account: &str) -> Option<String> {
             SECRETS.lock().expect("lock").get(account).cloned()
         }

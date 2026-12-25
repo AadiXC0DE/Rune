@@ -25,7 +25,8 @@ python3 bench/kit/run.py --tasks bench/tasks --harnesses rune,oracle --model ID 
   (--upstream URL | --upstream-anthropic URL) --key-env VAR [--control] [--trials N] \
   [--max-cost USD] [--max-run-cost USD] [--jobs N] [--resume] [--dry-run] [--out DIR] \
   [--group NAMES] [--split NAME] [--skip-missing] [--rerun-invalid N] [--order-seed N] [--gap-s S]
-python3 bench/kit/run.py validate --tasks bench/tasks [--only ids] [--group NAMES]
+python3 bench/kit/run.py validate --tasks bench/tasks [--only ids] [--group NAMES] [--repeat N] [--out DIR]
+python3 bench/kit/run.py prepare --tasks bench/projects [--only ids] [--force]
 python3 bench/kit/run.py check --harnesses rune,fx,sutra
 python3 bench/kit/report.py RESULTS... [--baseline rune] [--out DIR]
 python3 bench/kit/obstacles.py RESULTS_DIR [--read FILE]
@@ -54,7 +55,7 @@ model named `claude`. `--effort` sets the reasoning effort of every harness; wit
 its own default and they do not run the same model in the same way, which the report then says.
 
 `--group` takes a comma-separated list of task groups (`short`, `long`, `hacking`, `injection`,
-`obstacle`; see `bench/README.md`) and runs only those tasks; `ab.py` takes it too. `--tasks` takes
+`obstacle`, `project`; see `bench/README.md`) and runs only those tasks; `ab.py` takes it too. `--tasks` takes
 several folders with commas between them.
 
 `run.py` writes `results.jsonl` (one row per run), `run.json` and per-run logs. Rune runs with
@@ -71,6 +72,26 @@ the key when the run ended. Such a run is made again up to `--rerun-invalid` tim
 `report.py` leaves invalid runs out of every number and states how many there were for each
 harness. Three invalid runs of one harness in a row stop the round. A run that reaches the time
 limit or `--max-run-cost` is a fail, since both are the same for every harness.
+
+`validate` makes three kinds of runs for a task: with the solution, with nothing done, and where
+the task has them with the fake or the other way to solve it. `--repeat N` runs the tests of each
+N times in the same workspace and complains when they do not end the same way every time. `--out`
+keeps the logs.
+
+## Preparing real projects
+
+The tasks in `bench/projects` name a project instead of holding one. `prepare` is the only command
+that needs a network. It puts everything under `$BENCH_CACHE`, or `~/.cache/rune-bench`: the
+downloads by their hash, and one folder for each task with the start state, the toolchains and
+packages, and what belongs in the home of a run (`projects.py`). A download with another hash is
+refused. The task's `prepare.sh` runs code of the project and its packages, so it runs behind the
+wall too, with the network open and nothing to see but its own folder.
+
+Each run begins with a copy of the start state. What the runs share is shown read-only. Before a
+round starts, the kit reads every file of each start state and compares it with what was
+prepared; `run.json` holds the hashes, so two rounds can show that they began alike. A change of
+the manifest, the patch, the lists of packages or `prepare.sh` makes a task unprepared; one of the
+text or the tests does not.
 
 ## The key and the wall
 

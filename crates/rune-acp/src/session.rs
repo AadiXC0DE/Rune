@@ -9,7 +9,6 @@
 //! workspace is the default when no working directory was supplied, including
 //! for older stored sessions that have no recorded workspace.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -17,6 +16,7 @@ use rune_agent::earlier::Earlier;
 use rune_agent::history::History;
 use rune_agent::steering::SteeringQueue;
 use rune_context::mcp::Client;
+use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, MODEL_SEPARATOR, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -27,8 +27,9 @@ use rune_net::message::{ContentPart, Role};
 use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
-use rune_session::event::{SessionEvent, for_each_session};
-use rune_session::store::{SessionStore, load_read_only, read_metadata};
+use rune_session::event::{Choice, SessionEvent, for_each_session};
+use rune_session::live::{State, look};
+use rune_session::store::{SessionStore, load_read_only};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
@@ -80,11 +81,13 @@ impl SessionConfig {
 
     /// Records model settings together so changing one preserves the other.
     fn model_event(&self) -> SessionEvent {
-        SessionEvent::ModelSet {
+        SessionEvent::ModelSet(Choice {
             model: self.model.clone(),
             effort: self.effort,
             provider: self.provider.clone(),
-        }
+            mode: Some(self.mode.as_str().to_owned()),
+            planning: self.planning,
+        })
     }
 }
 
@@ -306,7 +309,7 @@ fn spelled_as(named: &Utf8Path, stored: &str) -> Utf8PathBuf {
 /// The sessions held by one connection.
 #[derive(Debug)]
 pub struct Sessions {
-    entries: BTreeMap<String, Session>,
+    entries: SortedMap<String, Session>,
     paths: Paths,
     workspace: Utf8PathBuf,
     defaults: Defaults,
@@ -326,7 +329,7 @@ impl Sessions {
     ) -> Self {
         let cap = limits.get_usize(LimitName::ListEntries).max(1);
         Self {
-            entries: BTreeMap::new(),
+            entries: SortedMap::new(),
             paths,
             defaults: Defaults {
                 config: defaults,
@@ -542,7 +545,7 @@ impl Sessions {
         let Some(state) = state else {
             return (None, None);
         };
-        let provider = last_model(&state.events).and_then(|(_, _, provider)| provider.clone());
+        let provider = last_choice(&state.events).and_then(|choice| choice.provider.clone());
         let workspace = state
             .workspace
             .map(|stored| spelled_as(named.unwrap_or(Utf8Path::new("")), &stored));
@@ -581,12 +584,14 @@ impl Sessions {
         let store = SessionStore::open(&self.paths.session_dir(&key))?;
         let state = store.read()?;
         let mut config = defaults.config.clone();
-        if let Some((model, effort, provider)) = last_model(&state.events) {
-            config.effort = *effort;
+        if let Some(choice) = last_choice(&state.events) {
+            config.effort = choice.effort;
             // Another provider does not serve it.
-            if provider.is_none() || *provider == config.provider {
-                config.model.clone_from(model);
+            if choice.provider.is_none() || choice.provider == config.provider {
+                config.model.clone_from(&choice.model);
             }
+            (config.mode, _) = config.mode.go_on(choice.mode.as_deref());
+            config.planning = choice.planning;
         }
         let mut history = history_from_events(&state.events);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
@@ -634,7 +639,8 @@ impl Sessions {
     /// Lists the sessions stored for `workspace`, whichever host ran them.
     ///
     /// Sessions without a recorded workspace are omitted because their scope
-    /// cannot be determined from storage.
+    /// cannot be determined from storage, and those in which nothing was said,
+    /// unless something has them open.
     ///
     /// Looks at all stored sessions to determine recency, then limits the returned
     /// summaries to the configured listing bound.
@@ -648,9 +654,14 @@ impl Sessions {
             .flatten()
             .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
             .collect();
-        let logs = for_each_session(&dirs, |dir| read_metadata(dir).ok());
+        let logs = for_each_session(&dirs, |dir| look(dir).ok());
         let mut out: Vec<SessionSummary> = Vec::new();
-        for log in logs.into_iter().flatten() {
+        for (log, glance, status) in logs.into_iter().flatten() {
+            // Opened and left again without a word, there is nothing to go back to.
+            // One that is open may get its first message any moment.
+            if log.first_prompt.is_none() && !glance.open && status.state != State::Damaged {
+                continue;
+            }
             // Older editor sessions hold the folder as the client wrote it. A
             // child belongs to its parent's turn and is no conversation.
             if log.parent.is_some()
@@ -660,10 +671,18 @@ impl Sessions {
             {
                 continue;
             }
+            let title = if status.state == State::Damaged {
+                Some(format!(
+                    "{} (damaged)",
+                    log.title.as_deref().unwrap_or("Untitled")
+                ))
+            } else {
+                log.title
+            };
             out.push(SessionSummary {
                 id: log.id.to_string(),
                 cwd: workspace.to_string(),
-                title: log.title,
+                title,
                 updated_at: (log.events > 0)
                     .then(|| format_timestamp(log.last_ms))
                     .flatten(),
@@ -820,8 +839,11 @@ impl Sessions {
             .entries
             .get_mut(id)
             .ok_or_else(|| unknown_session(id))?;
+        let mut config = session.config.clone();
         if mode == PLAN_MODE {
-            session.config.planning = true;
+            config.planning = true;
+            session.store.append(session.model_event(&config))?;
+            session.config = config;
             return Ok(());
         }
         let mode = PermissionMode::from_name(mode).ok_or_else(|| {
@@ -833,8 +855,10 @@ impl Sessions {
         {
             *grants = RuleSet::new();
         }
-        session.config.mode = mode;
-        session.config.planning = false;
+        config.mode = mode;
+        config.planning = false;
+        session.store.append(session.model_event(&config))?;
+        session.config = config;
         Ok(())
     }
 
@@ -939,16 +963,10 @@ fn effective_roots(defaults: &Defaults, additional_roots: Vec<Utf8PathBuf>) -> V
     roots
 }
 
-/// Returns the model, effort and provider a log set last.
-fn last_model(
-    frames: &[rune_session::event::EventFrame],
-) -> Option<(&String, &Effort, &Option<String>)> {
+/// Returns what a log says the session was left on.
+fn last_choice(frames: &[rune_session::event::EventFrame]) -> Option<&Choice> {
     frames.iter().rev().find_map(|frame| match &frame.event {
-        SessionEvent::ModelSet {
-            model,
-            effort,
-            provider,
-        } => Some((model, effort, provider)),
+        SessionEvent::ModelSet(choice) => Some(choice),
         _ => None,
     })
 }
@@ -1944,7 +1962,22 @@ mod tests {
             let snapshot = reconnected.snapshot(&id).expect("snapshot");
             assert_eq!(snapshot.config.model, model);
             assert_eq!(snapshot.config.effort, effort);
-            assert_eq!(snapshot.config.mode, PermissionMode::Ask);
+            assert_eq!(snapshot.config.mode, PermissionMode::Auto);
+        }
+        // A stricter one holds against a looser default, and full access is not
+        // taken over.
+        for (mode, default, expected) in [
+            ("ask", PermissionMode::FullAccess, PermissionMode::Ask),
+            ("full-access", PermissionMode::Auto, PermissionMode::Auto),
+            ("plan", PermissionMode::Auto, PermissionMode::Auto),
+        ] {
+            let id = reconnected.create(Vec::new()).expect("create");
+            reconnected.set_mode(&id, mode).expect("mode");
+            reconnected.close(&id).expect("close");
+            reconnected.defaults.config.mode = default;
+            reconnected.load(&id).expect("load");
+            let config = reconnected.snapshot(&id).expect("snapshot").config;
+            assert_eq!((config.mode, config.planning), (expected, mode == "plan"));
         }
     }
 
@@ -2105,11 +2138,13 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: "{}".to_owned(),
             },
-            SessionEvent::ModelSet {
+            SessionEvent::ModelSet(Choice {
                 model: "other/model".to_owned(),
                 effort: Effort::High,
                 provider: None,
-            },
+                mode: None,
+                planning: false,
+            }),
             SessionEvent::ToolCall {
                 call_id: "c2".to_owned(),
                 name: "read_file".to_owned(),
@@ -2337,8 +2372,8 @@ mod tests {
                     EventFrame::new(
                         EventSeq(2),
                         timestamp,
-                        SessionEvent::TitleSet {
-                            title: format!("activity {timestamp}"),
+                        SessionEvent::UserMessage {
+                            text: format!("activity {timestamp}"),
                         },
                     ),
                 ];
@@ -2378,12 +2413,18 @@ mod tests {
             &limits,
             Vec::new(),
         );
+        let say_and_close = |sessions: &mut Sessions, id: &str| {
+            let text = "work".to_owned();
+            let said = SessionEvent::UserMessage { text };
+            sessions.record(id, said).expect("a message");
+            sessions.close(id).expect("close session");
+        };
         let foreign = sessions
             .create_in(utf8_path(&root, "workspace-b"), Vec::new())
             .expect("foreign session");
-        sessions.close(&foreign).expect("close foreign session");
+        say_and_close(&mut sessions, &foreign);
         let id = sessions.create(Vec::new()).expect("matching session");
-        sessions.close(&id).expect("close matching session");
+        say_and_close(&mut sessions, &id);
         let listed = sessions.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, id);

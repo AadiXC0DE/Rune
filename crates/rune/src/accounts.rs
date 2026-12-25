@@ -51,11 +51,7 @@ pub fn left_on(paths: &Paths, id: &SessionId, current: &str) -> Option<(String, 
                 .into_iter()
                 .rev()
                 .find_map(|frame| match frame.event {
-                    SessionEvent::ModelSet {
-                        model,
-                        provider: Some(provider),
-                        ..
-                    } => Some((provider, model)),
+                    SessionEvent::ModelSet(choice) => Some((choice.provider?, choice.model)),
                     _ => None,
                 })?
         }
@@ -63,6 +59,14 @@ pub fn left_on(paths: &Paths, id: &SessionId, current: &str) -> Option<(String, 
     };
     (provider != current && (is_account(&provider) || is_account(current)))
         .then_some((provider, model))
+}
+
+/// What a saved session was left on, when that is a model of another provider than
+/// the one in the settings. Accounts are told by [`left_on`], more strictly.
+fn moved(paths: &Paths, id: &SessionId, current: &str) -> Option<(String, String)> {
+    let left = crate::goes_on::left_on(paths, id)?;
+    let provider = left.provider.filter(|provider| provider != current)?;
+    Some((provider, left.model))
 }
 
 /// What to say of a session whose account is not there any more.
@@ -78,7 +82,7 @@ pub fn back_to(
     id: &SessionId,
 ) -> Option<std::result::Result<String, String>> {
     let current = provider_key(&settings.provider);
-    let (provider, model) = left_on(paths, id, &current)?;
+    let (provider, model) = left_on(paths, id, &current).or_else(|| moved(paths, id, &current))?;
     Some(if usable(settings, paths, &provider).is_some() {
         Ok(format!("{provider}{MODEL_SEPARATOR}{model}"))
     } else {
@@ -159,6 +163,13 @@ pub fn settle(
         let said = format!("{}; it goes on with {current}", gone(&provider));
         settings.notices.push(said);
         return Ok(None);
+    }
+    // Where that one is not connected any more, the line about what the session goes
+    // on with says so.
+    if let Some((provider, model)) = session.and_then(|id| moved(paths, id, &current)) {
+        return Ok(
+            usable(settings, paths, &provider).map(|target| to(settings, &target, Some(model)))
+        );
     }
     // One that stays where it is was not begun by this project's wish.
     if session.is_some_and(|id| {

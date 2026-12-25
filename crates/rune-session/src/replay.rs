@@ -4,11 +4,9 @@
 //! boundary, without manufacturing usage or a completed provider response.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-
-use rune_core::sort;
 
 use crate::event::{EventFrame, SessionEvent};
+use rune_core::{SortedMap, SortedSet};
 
 /// Projects journal records into conversation events, borrowing settled frames.
 /// Synthetic frames retain the last delta's position and timestamp; they are
@@ -16,23 +14,31 @@ use crate::event::{EventFrame, SessionEvent};
 pub fn replay_events(frames: &[EventFrame]) -> impl Iterator<Item = Cow<'_, EventFrame>> {
     // Old logs ended at AssistantMessage. Journalled turns require an explicit
     // outcome, including when the process dies while writing its final message.
-    let journalled = sort::set(frames.iter().filter_map(|frame| match frame.event {
-        SessionEvent::AssistantDelta { turn, .. }
-        | SessionEvent::AssistantReset { turn }
-        | SessionEvent::TurnFinished { turn } => Some(turn),
-        _ => None,
-    }));
-    let settled = sort::set(frames.iter().filter_map(|frame| match frame.event {
-        SessionEvent::TurnFinished { turn }
-        | SessionEvent::TurnCancelled { turn }
-        | SessionEvent::TurnFailed { turn, .. } => Some(turn),
-        SessionEvent::AssistantMessage { turn, .. } if !journalled.contains(&turn) => Some(turn),
-        _ => None,
-    }));
+    let journalled: SortedSet<u64> = frames
+        .iter()
+        .filter_map(|frame| match frame.event {
+            SessionEvent::AssistantDelta { turn, .. }
+            | SessionEvent::AssistantReset { turn }
+            | SessionEvent::TurnFinished { turn } => Some(turn),
+            _ => None,
+        })
+        .collect();
+    let settled: SortedSet<u64> = frames
+        .iter()
+        .filter_map(|frame| match frame.event {
+            SessionEvent::TurnFinished { turn }
+            | SessionEvent::TurnCancelled { turn }
+            | SessionEvent::TurnFailed { turn, .. } => Some(turn),
+            SessionEvent::AssistantMessage { turn, .. } if !journalled.contains(&turn) => {
+                Some(turn)
+            }
+            _ => None,
+        })
+        .collect();
     // A response saved while its turn still runs covers the text streamed
     // before it, and the message written beside it is part of that response.
     let saved = saved_responses(frames);
-    let mut partials: BTreeMap<u64, (usize, String)> = BTreeMap::new();
+    let mut partials: SortedMap<u64, (usize, String)> = SortedMap::new();
     let mut running = None;
     for (index, frame) in frames.iter().enumerate() {
         match &frame.event {
@@ -97,17 +103,19 @@ pub fn replay_events(frames: &[EventFrame]) -> impl Iterator<Item = Cow<'_, Even
 
 /// Positions of the assistant messages written as part of a saved response:
 /// those that directly follow its `AssistantContent` record.
-fn saved_responses(frames: &[EventFrame]) -> BTreeSet<usize> {
+fn saved_responses(frames: &[EventFrame]) -> SortedSet<usize> {
     let pairs = frames.windows(2).enumerate();
-    sort::set(pairs.filter_map(|(index, pair)| match pair {
-        [first, second]
-            if matches!(first.event, SessionEvent::AssistantContent { .. })
-                && matches!(second.event, SessionEvent::AssistantMessage { .. }) =>
-        {
-            Some(index.saturating_add(1))
-        }
-        _ => None,
-    }))
+    pairs
+        .filter_map(|(index, pair)| match pair {
+            [first, second]
+                if matches!(first.event, SessionEvent::AssistantContent { .. })
+                    && matches!(second.event, SessionEvent::AssistantMessage { .. }) =>
+            {
+                Some(index.saturating_add(1))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

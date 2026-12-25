@@ -14,11 +14,11 @@
 //! than raised as a cancellation, and delivered at a boundary where the child
 //! can act on it.
 
-use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use camino::Utf8PathBuf;
+use rune_core::SortedMap;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -901,8 +901,8 @@ impl Feedback {
 /// The children one process has registered, grouped by parent.
 #[derive(Debug)]
 pub struct Registry {
-    children: BTreeMap<ChildId, Child>,
-    by_parent: BTreeMap<SessionId, Vec<ChildId>>,
+    children: SortedMap<ChildId, Child>,
+    by_parent: SortedMap<SessionId, Vec<ChildId>>,
     cap: usize,
     next_seq: u64,
 }
@@ -912,8 +912,8 @@ impl Registry {
     #[must_use]
     pub fn new(cap: usize) -> Self {
         Self {
-            children: BTreeMap::new(),
-            by_parent: BTreeMap::new(),
+            children: SortedMap::new(),
+            by_parent: SortedMap::new(),
             cap: cap.max(1),
             next_seq: 0,
         }

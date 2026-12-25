@@ -3,10 +3,10 @@
 //! A flat table of action id to a key name or a list of key names. An action
 //! named there loses its default keys; every other action keeps them.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use camino::Utf8Path;
+use rune_core::SortedMap;
 use rune_core::error::{Result, RuneError};
 use rune_term::keys::{ACTIONS, Keymap};
 
@@ -29,12 +29,12 @@ pub fn load(path: &Utf8Path) -> Result<Option<Keymap>> {
 }
 
 /// Turns the file's table into action ids and key names.
-fn parse(text: &str) -> std::result::Result<BTreeMap<String, Vec<String>>, String> {
+fn parse(text: &str) -> std::result::Result<SortedMap<String, Vec<String>>, String> {
     let table: toml::Table = text.parse().map_err(|err: toml::de::Error| {
         format!("the keys file is not valid TOML: {}", err.message())
     })?;
     let not_keys = |id: &str| format!("`{id}` needs a key name or a list of key names");
-    let mut overrides = BTreeMap::new();
+    let mut overrides = SortedMap::new();
     for (id, value) in table {
         let keys = match value {
             toml::Value::String(name) => vec![name],

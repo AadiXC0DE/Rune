@@ -116,7 +116,7 @@ impl Tool for LoadSkill {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "location": {
@@ -296,7 +296,7 @@ impl Tool for CapabilitySearch {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "query": {
@@ -451,7 +451,7 @@ impl Tool for InstallSkill {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "name": {

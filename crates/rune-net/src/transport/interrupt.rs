@@ -8,10 +8,10 @@ use std::cell::RefCell;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rune_core::channel::{Receiver, RecvTimeoutError, bounded};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 
 use super::{STREAM_CHUNK_BYTES, STREAM_CHUNKS_AHEAD, STREAM_POLL};
@@ -125,7 +125,7 @@ pub(super) fn send_cancellable(
     }
     let control = Arc::new(Control::default());
     std::thread::scope(|scope| {
-        let (sender, result) = sync_channel(1);
+        let (sender, result) = bounded(1);
         let helper = control.clone();
         std::thread::Builder::new()
             .name("rune-request".to_owned())
@@ -168,7 +168,7 @@ impl StreamReader {
     pub(super) fn spawn(mut body: Box<dyn Read + Send>) -> io::Result<Self> {
         let control = Arc::new(Control::default());
         let reader_control = control.clone();
-        let (sender, chunks) = sync_channel(STREAM_CHUNKS_AHEAD);
+        let (sender, chunks) = bounded(STREAM_CHUNKS_AHEAD);
         let thread = std::thread::Builder::new()
             .name("rune-stream-read".to_owned())
             .spawn(move || {

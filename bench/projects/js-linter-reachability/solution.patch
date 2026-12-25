@@ -1,0 +1,643 @@
+diff --git a/docs/src/extend/code-path-analysis.md b/docs/src/extend/code-path-analysis.md
+index 6d47d36..ae6157f 100644
+--- a/docs/src/extend/code-path-analysis.md
++++ b/docs/src/extend/code-path-analysis.md
+@@ -384,6 +384,21 @@ Tracking the current segment position is helpful for analyzing the code path tha
+ 
+ To find an unreachable node, track the current segment position and then use a node visitor to check if any of the segments are reachable. For example, the following looks for any `ExpressionStatement` that is unreachable.
+ 
++::: tip
++If you only need to know whether a node is reachable, use [`sourceCode.isReachable(node)`](custom-rules#accessing-the-source-code) instead of tracking segments yourself:
++
++```js
++ExpressionStatement(node) {
++	if (!context.sourceCode.isReachable(node)) {
++		context.report({ message: "Unreachable!", node });
++	}
++}
++```
++
++Similarly, use [`sourceCode.isEndReachable(node)`](custom-rules#accessing-the-source-code) to check whether execution can continue past the end of a node, such as whether a function can finish without a `return` or a `switch` case can fall through.
++
++:::
++
+ ```js
+ function areAnySegmentsReachable(segments) {
+ 	for (const segment of segments) {
+diff --git a/docs/src/extend/custom-rules.md b/docs/src/extend/custom-rules.md
+index fb412a9..82b5f55 100644
+--- a/docs/src/extend/custom-rules.md
++++ b/docs/src/extend/custom-rules.md
+@@ -581,6 +581,8 @@ Once you have an instance of `SourceCode`, you can use the following methods on
+ - `getCommentsInside(node)`: Returns an array of all comment tokens inside a given node (see the [dedicated section](#accessing-comments)).
+ - `isSpaceBetween(nodeOrToken, nodeOrToken)`: Returns true if there is a whitespace character between the two tokens or, if given a node, the last token of the first node and the first token of the second node.
+ - `isGlobalReference(node)`: Returns true if the identifier references a global variable configured via `languageOptions.globals`, `/* global */` comments, or `ecmaVersion`, and not declared by a local binding.
++- `isReachable(node)`: Returns true if the given node is reachable according to [code path analysis](code-path-analysis). A node is unreachable if every code path segment it is in is unreachable, such as code after a `return` or `throw` statement. Nodes that start their own code path (functions, class static blocks, and class field initializers) are always reachable.
++- `isEndReachable(node)`: Returns true if execution can continue past the end of the given node according to [code path analysis](code-path-analysis). For example, the end of a function is reachable if the function can finish without a `return` or `throw` statement, and the end of a `SwitchCase` is reachable if it can fall through to the next case. The end of a `return`, `throw`, `break`, or `continue` statement is never reachable.
+ - `getFirstToken(node, skipOptions)`: Returns the first token representing the given node.
+ - `getFirstTokens(node, countOptions)`: Returns the first `count` tokens representing the given node.
+ - `getLastToken(node, skipOptions)`: Returns the last token representing the given node.
+diff --git a/lib/languages/js/source-code/source-code.js b/lib/languages/js/source-code/source-code.js
+index 019d269..dcc3117 100644
+--- a/lib/languages/js/source-code/source-code.js
++++ b/lib/languages/js/source-code/source-code.js
+@@ -15,6 +15,7 @@ const TokenStore = require("./token-store"),
+ 	{ directivesPattern } = require("../../../shared/directives"),
+ 	// eslint-disable-next-line n/no-restricted-require -- Should eventually be moved into SourceCode.
+ 	CodePathAnalyzer = require("../../../linter/code-path-analysis/code-path-analyzer"),
++	CodePath = require("../../../linter/code-path-analysis/code-path"),
+ 	{
+ 		ConfigCommentParser,
+ 		VisitNodeStep,
+@@ -39,6 +40,15 @@ const TokenStore = require("./token-store"),
+ 
+ const commentParser = new ConfigCommentParser();
+ 
++/**
++ * Checks whether any of the given code path segments is reachable.
++ * @param {Array<CodePathSegment>} segments The segments to check.
++ * @returns {boolean} `true` if any segment is reachable; `false` otherwise.
++ */
++function isAnySegmentReachable(segments) {
++	return segments.some(segment => segment.reachable);
++}
++
+ /**
+  * Validates that the given AST has the required information.
+  * @param {ASTNode} ast The Program node of the AST to check.
+@@ -309,6 +319,20 @@ class SourceCode extends TokenStore {
+ 	 */
+ 	#steps;
+ 
++	/**
++	 * The nodes that code path analysis found to be unreachable. Populated
++	 * during traversal.
++	 * @type {WeakSet<ASTNode>}
++	 */
++	#unreachableNodes = new WeakSet();
++
++	/**
++	 * The nodes whose end code path analysis found to be unreachable.
++	 * Populated during traversal.
++	 * @type {WeakSet<ASTNode>}
++	 */
++	#unreachableEnds = new WeakSet();
++
+ 	/**
+ 	 * Creates a new instance.
+ 	 * @param {string|Object} textOrConfig The source code text or config object.
+@@ -799,6 +823,59 @@ class SourceCode extends TokenStore {
+ 		return result;
+ 	}
+ 
++	/**
++	 * Determines whether the given node is reachable according to code path
++	 * analysis. A node is reachable if any of the code path segments that are
++	 * current when the node is entered during traversal are reachable.
++	 *
++	 * Nodes that start a new code path (functions, class static blocks, and
++	 * class field initializers) are evaluated in the code path they start,
++	 * so they are always reachable.
++	 *
++	 * Reachability is determined during traversal, so this method must not be
++	 * called before `traverse()`.
++	 * @param {ASTNode} node The node to check.
++	 * @returns {boolean} `true` if the node is reachable, `false` if not.
++	 * @throws {TypeError} If `node` is missing.
++	 */
++	isReachable(node) {
++		if (!node) {
++			throw new TypeError("Missing required argument: node.");
++		}
++
++		return !this.#unreachableNodes.has(node);
++	}
++
++	/**
++	 * Determines whether the end of the given node is reachable according to
++	 * code path analysis, meaning that execution can continue past the end of
++	 * the node. The end of a node is reachable if any of the code path's head
++	 * segments (where execution continues after the node) are reachable when
++	 * the node is exited during traversal.
++	 *
++	 * For example, the end of a function is reachable if the function can
++	 * finish without a `return` or `throw`, and the end of a `SwitchCase` is
++	 * reachable if it can fall through to the next case. The end of a
++	 * `return`, `throw`, `break`, or `continue` statement is never reachable,
++	 * even though the statement itself may be.
++	 *
++	 * Nodes that start a new code path (functions, class static blocks, and
++	 * class field initializers) are evaluated in the code path they start.
++	 *
++	 * Reachability is determined during traversal, so this method must not be
++	 * called before `traverse()`.
++	 * @param {ASTNode} node The node to check.
++	 * @returns {boolean} `true` if the end of the node is reachable, `false` if not.
++	 * @throws {TypeError} If `node` is missing.
++	 */
++	isEndReachable(node) {
++		if (!node) {
++			throw new TypeError("Missing required argument: node.");
++		}
++
++		return !this.#unreachableEnds.has(node);
++	}
++
+ 	/**
+ 	 * Returns the location of the given node, token, or comment.
+ 	 * @param {ASTNode|Token|Comment} nodeOrToken The node, token, or comment to get the location of.
+@@ -1153,6 +1230,11 @@ class SourceCode extends TokenStore {
+ 		}
+ 
+ 		const steps = (this.#steps = []);
++		const unreachableNodes = this.#unreachableNodes;
++		const unreachableEnds = this.#unreachableEnds;
++
++		/** @type {CodePathAnalyzer|null} */
++		let codePathAnalyzer = null;
+ 
+ 		/*
+ 		 * This logic works for any AST, not just ESTree. Because ESLint has allowed
+@@ -1161,6 +1243,21 @@ class SourceCode extends TokenStore {
+ 		 */
+ 		let analyzer = {
+ 			enterNode(node) {
++				/*
++				 * When code path analysis is active, it has already moved the
++				 * current segments to the start of this node by the time this
++				 * method is called.
++				 */
++				if (
++					codePathAnalyzer &&
++					!isAnySegmentReachable(
++						CodePath.getState(codePathAnalyzer.codePath)
++							.currentSegments,
++					)
++				) {
++					unreachableNodes.add(node);
++				}
++
+ 				steps.push(
+ 					new VisitNodeStep({
+ 						target: node,
+@@ -1170,6 +1267,23 @@ class SourceCode extends TokenStore {
+ 				);
+ 			},
+ 			leaveNode(node) {
++				/*
++				 * The head segments are where execution continues after this
++				 * node. They're used instead of the current segments because
++				 * for `return`, `throw`, `break`, and `continue`, the analyzer
++				 * doesn't move the current segments to the unreachable head
++				 * until the next node is entered.
++				 */
++				if (
++					codePathAnalyzer &&
++					!isAnySegmentReachable(
++						CodePath.getState(codePathAnalyzer.codePath)
++							.headSegments,
++					)
++				) {
++					unreachableEnds.add(node);
++				}
++
+ 				steps.push(
+ 					new VisitNodeStep({
+ 						target: node,
+@@ -1198,7 +1312,7 @@ class SourceCode extends TokenStore {
+ 		 * is good enough for now.
+ 		 */
+ 		if (this.isESTree) {
+-			analyzer = new CodePathAnalyzer(analyzer);
++			analyzer = codePathAnalyzer = new CodePathAnalyzer(analyzer);
+ 		}
+ 
+ 		/*
+diff --git a/lib/rules/array-callback-return.js b/lib/rules/array-callback-return.js
+index 019a60e..60695a8 100644
+--- a/lib/rules/array-callback-return.js
++++ b/lib/rules/array-callback-return.js
+@@ -10,7 +10,6 @@
+ //------------------------------------------------------------------------------
+ 
+ const astUtils = require("./utils/ast-utils");
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+ 
+ //------------------------------------------------------------------------------
+ // Helpers
+@@ -354,7 +353,7 @@ module.exports = {
+ 			} else {
+ 				if (
+ 					node.body.type === "BlockStatement" &&
+-					isAnySegmentReachable(funcInfo.currentSegments)
++					sourceCode.isEndReachable(node)
+ 				) {
+ 					messageAndSuggestions.messageId = funcInfo.hasReturn
+ 						? "expectedAtEnd"
+@@ -399,7 +398,6 @@ module.exports = {
+ 					hasReturn: false,
+ 					shouldCheck: !!methodName,
+ 					node,
+-					currentSegments: new Set(),
+ 				};
+ 			},
+ 
+@@ -408,22 +406,6 @@ module.exports = {
+ 				funcInfo = funcInfo.upper;
+ 			},
+ 
+-			onUnreachableCodePathSegmentStart(segment) {
+-				funcInfo.currentSegments.add(segment);
+-			},
+-
+-			onUnreachableCodePathSegmentEnd(segment) {
+-				funcInfo.currentSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentStart(segment) {
+-				funcInfo.currentSegments.add(segment);
+-			},
+-
+-			onCodePathSegmentEnd(segment) {
+-				funcInfo.currentSegments.delete(segment);
+-			},
+-
+ 			// Checks the return statement is valid.
+ 			ReturnStatement(node) {
+ 				if (!funcInfo.shouldCheck) {
+diff --git a/lib/rules/consistent-return.js b/lib/rules/consistent-return.js
+index eca8ec3..39d017d 100644
+--- a/lib/rules/consistent-return.js
++++ b/lib/rules/consistent-return.js
+@@ -10,7 +10,6 @@
+ 
+ const astUtils = require("./utils/ast-utils");
+ const { upperCaseFirst } = require("../shared/string-utils");
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+ 
+ //------------------------------------------------------------------------------
+ // Helpers
+@@ -86,7 +85,7 @@ module.exports = {
+ 			 */
+ 			if (
+ 				!funcInfo.hasReturnValue ||
+-				!isAnySegmentReachable(funcInfo.currentSegments) ||
++				!context.sourceCode.isEndReachable(node) ||
+ 				astUtils.isES5Constructor(node) ||
+ 				isClassConstructor(node)
+ 			) {
+@@ -138,29 +137,12 @@ module.exports = {
+ 					hasReturnValue: false,
+ 					messageId: "",
+ 					node,
+-					currentSegments: new Set(),
+ 				};
+ 			},
+ 			onCodePathEnd() {
+ 				funcInfo = funcInfo.upper;
+ 			},
+ 
+-			onUnreachableCodePathSegmentStart(segment) {
+-				funcInfo.currentSegments.add(segment);
+-			},
+-
+-			onUnreachableCodePathSegmentEnd(segment) {
+-				funcInfo.currentSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentStart(segment) {
+-				funcInfo.currentSegments.add(segment);
+-			},
+-
+-			onCodePathSegmentEnd(segment) {
+-				funcInfo.currentSegments.delete(segment);
+-			},
+-
+ 			// Reports a given return statement if it's inconsistent.
+ 			ReturnStatement(node) {
+ 				const argument = node.argument;
+diff --git a/lib/rules/getter-return.js b/lib/rules/getter-return.js
+index 09874e5..a0de908 100644
+--- a/lib/rules/getter-return.js
++++ b/lib/rules/getter-return.js
+@@ -10,7 +10,6 @@
+ //------------------------------------------------------------------------------
+ 
+ const astUtils = require("./utils/ast-utils");
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+ 
+ //------------------------------------------------------------------------------
+ // Helpers
+@@ -69,7 +68,6 @@ module.exports = {
+ 			hasReturn: false,
+ 			shouldCheck: false,
+ 			node: null,
+-			currentSegments: [],
+ 		};
+ 
+ 		/**
+@@ -82,10 +80,7 @@ module.exports = {
+ 		 * @returns {void}
+ 		 */
+ 		function checkLastSegment(node) {
+-			if (
+-				funcInfo.shouldCheck &&
+-				isAnySegmentReachable(funcInfo.currentSegments)
+-			) {
++			if (funcInfo.shouldCheck && sourceCode.isEndReachable(node)) {
+ 				context.report({
+ 					node,
+ 					loc: astUtils.getFunctionHeadLoc(node, sourceCode),
+@@ -135,7 +130,6 @@ module.exports = {
+ 					hasReturn: false,
+ 					shouldCheck: isGetter(node),
+ 					node,
+-					currentSegments: new Set(),
+ 				};
+ 			},
+ 
+@@ -143,21 +137,6 @@ module.exports = {
+ 			onCodePathEnd() {
+ 				funcInfo = funcInfo.upper;
+ 			},
+-			onUnreachableCodePathSegmentStart(segment) {
+-				funcInfo.currentSegments.add(segment);
+-			},
+-
+-			onUnreachableCodePathSegmentEnd(segment) {
+-				funcInfo.currentSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentStart(segment) {
+-				funcInfo.currentSegments.add(segment);
+-			},
+-
+-			onCodePathSegmentEnd(segment) {
+-				funcInfo.currentSegments.delete(segment);
+-			},
+ 
+ 			// Checks the return statement is valid.
+ 			ReturnStatement(node) {
+diff --git a/lib/rules/no-fallthrough.js b/lib/rules/no-fallthrough.js
+index 5a2caae..7439ce3 100644
+--- a/lib/rules/no-fallthrough.js
++++ b/lib/rules/no-fallthrough.js
+@@ -9,7 +9,6 @@
+ //------------------------------------------------------------------------------
+ 
+ const { directivesPattern } = require("../shared/directives");
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+ 
+ //------------------------------------------------------------------------------
+ // Helpers
+@@ -138,8 +137,6 @@ module.exports = {
+ 	},
+ 
+ 	create(context) {
+-		const codePathSegments = [];
+-		let currentCodePathSegments = new Set();
+ 		const sourceCode = context.sourceCode;
+ 		const [
+ 			{ allowEmptyCase, commentPattern, reportUnusedFallthroughComment },
+@@ -155,31 +152,6 @@ module.exports = {
+ 		let previousCase = null;
+ 
+ 		return {
+-			onCodePathStart() {
+-				codePathSegments.push(currentCodePathSegments);
+-				currentCodePathSegments = new Set();
+-			},
+-
+-			onCodePathEnd() {
+-				currentCodePathSegments = codePathSegments.pop();
+-			},
+-
+-			onUnreachableCodePathSegmentStart(segment) {
+-				currentCodePathSegments.add(segment);
+-			},
+-
+-			onUnreachableCodePathSegmentEnd(segment) {
+-				currentCodePathSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentStart(segment) {
+-				currentCodePathSegments.add(segment);
+-			},
+-
+-			onCodePathSegmentEnd(segment) {
+-				currentCodePathSegments.delete(segment);
+-			},
+-
+ 			SwitchCase(node) {
+ 				/*
+ 				 * Checks whether or not there is a fallthrough comment.
+@@ -225,9 +197,7 @@ module.exports = {
+ 				 * `break`, `return`, or `throw` are unreachable.
+ 				 * And allows empty cases and the last case.
+ 				 */
+-				const isSwitchExitReachable = isAnySegmentReachable(
+-					currentCodePathSegments,
+-				);
++				const isSwitchExitReachable = sourceCode.isEndReachable(node);
+ 				const isFallthrough =
+ 					isSwitchExitReachable &&
+ 					(node.consequent.length > 0 ||
+diff --git a/lib/rules/no-unreachable-loop.js b/lib/rules/no-unreachable-loop.js
+index 4d9819d..f716a1f 100644
+--- a/lib/rules/no-unreachable-loop.js
++++ b/lib/rules/no-unreachable-loop.js
+@@ -5,8 +5,6 @@
+ 
+ "use strict";
+ 
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+-
+ //------------------------------------------------------------------------------
+ // Helpers
+ //------------------------------------------------------------------------------
+@@ -107,34 +105,10 @@ module.exports = {
+ 
+ 		const loopsByTargetSegments = new Map();
+ 		const loopsToReport = new Set();
+-		const codePathSegments = [];
+-		let currentCodePathSegments = new Set();
++		const { sourceCode } = context;
+ 
+ 		return {
+-			onCodePathStart() {
+-				codePathSegments.push(currentCodePathSegments);
+-				currentCodePathSegments = new Set();
+-			},
+-
+-			onCodePathEnd() {
+-				currentCodePathSegments = codePathSegments.pop();
+-			},
+-
+-			onUnreachableCodePathSegmentStart(segment) {
+-				currentCodePathSegments.add(segment);
+-			},
+-
+-			onUnreachableCodePathSegmentEnd(segment) {
+-				currentCodePathSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentEnd(segment) {
+-				currentCodePathSegments.delete(segment);
+-			},
+-
+ 			onCodePathSegmentStart(segment, node) {
+-				currentCodePathSegments.add(segment);
+-
+ 				if (isLoopingTarget(node)) {
+ 					const loop = node.parent;
+ 
+@@ -166,7 +140,7 @@ module.exports = {
+ 				 * Ignore unreachable loop statements to avoid unnecessary complexity in the implementation, or false positives otherwise.
+ 				 * For unreachable segments, the code path analysis does not raise events required for this implementation.
+ 				 */
+-				if (isAnySegmentReachable(currentCodePathSegments)) {
++				if (sourceCode.isReachable(node)) {
+ 					loopsToReport.add(node);
+ 				}
+ 			},
+diff --git a/lib/rules/no-unreachable.js b/lib/rules/no-unreachable.js
+index 5675fcf..9045c2b 100644
+--- a/lib/rules/no-unreachable.js
++++ b/lib/rules/no-unreachable.js
+@@ -4,12 +4,6 @@
+  */
+ "use strict";
+ 
+-//------------------------------------------------------------------------------
+-// Requirements
+-//------------------------------------------------------------------------------
+-
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+-
+ //------------------------------------------------------------------------------
+ // Helpers
+ //------------------------------------------------------------------------------
+@@ -125,14 +119,10 @@ module.exports = {
+ 		/** @type {ConstructorInfo | null} */
+ 		let constructorInfo = null;
+ 
+-		/** @type {ConsecutiveRange} */
+-		const range = new ConsecutiveRange(context.sourceCode);
+-
+-		/** @type {Array<Set<CodePathSegment>>} */
+-		const codePathSegments = [];
++		const { sourceCode } = context;
+ 
+-		/** @type {Set<CodePathSegment>} */
+-		let currentCodePathSegments = new Set();
++		/** @type {ConsecutiveRange} */
++		const range = new ConsecutiveRange(sourceCode);
+ 
+ 		/**
+ 		 * Reports a given node if it's unreachable.
+@@ -145,7 +135,7 @@ module.exports = {
+ 			if (
+ 				node &&
+ 				(node.type === "PropertyDefinition" ||
+-					!isAnySegmentReachable(currentCodePathSegments))
++					!sourceCode.isReachable(node))
+ 			) {
+ 				// Store this statement to distinguish consecutive statements.
+ 				if (range.isEmpty) {
+@@ -184,32 +174,6 @@ module.exports = {
+ 		}
+ 
+ 		return {
+-			// Manages the current code path.
+-			onCodePathStart() {
+-				codePathSegments.push(currentCodePathSegments);
+-				currentCodePathSegments = new Set();
+-			},
+-
+-			onCodePathEnd() {
+-				currentCodePathSegments = codePathSegments.pop();
+-			},
+-
+-			onUnreachableCodePathSegmentStart(segment) {
+-				currentCodePathSegments.add(segment);
+-			},
+-
+-			onUnreachableCodePathSegmentEnd(segment) {
+-				currentCodePathSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentEnd(segment) {
+-				currentCodePathSegments.delete(segment);
+-			},
+-
+-			onCodePathSegmentStart(segment) {
+-				currentCodePathSegments.add(segment);
+-			},
+-
+ 			// Registers for all statement nodes (excludes FunctionDeclaration and ImportDeclaration).
+ 			BlockStatement: reportIfUnreachable,
+ 			BreakStatement: reportIfUnreachable,
+diff --git a/lib/rules/no-useless-return.js b/lib/rules/no-useless-return.js
+index a674450..b16c540 100644
+--- a/lib/rules/no-useless-return.js
++++ b/lib/rules/no-useless-return.js
+@@ -10,7 +10,6 @@
+ 
+ const astUtils = require("./utils/ast-utils"),
+ 	FixTracker = require("./utils/fix-tracker");
+-const { isAnySegmentReachable } = require("./utils/code-path-utils");
+ 
+ //------------------------------------------------------------------------------
+ // Helpers
+@@ -333,7 +332,7 @@ module.exports = {
+ 					astUtils.isInLoop(node) ||
+ 					isInFinally(node) ||
+ 					// Ignore `return` statements in unreachable places (https://github.com/eslint/eslint/issues/11647).
+-					!isAnySegmentReachable(scopeInfo.currentSegments)
++					!sourceCode.isReachable(node)
+ 				) {
+ 					return;
+ 				}
+diff --git a/lib/rules/utils/code-path-utils.js b/lib/rules/utils/code-path-utils.js
+deleted file mode 100644
+index 5646466..0000000
+--- a/lib/rules/utils/code-path-utils.js
++++ /dev/null
+@@ -1,22 +0,0 @@
+-/**
+- * @fileoverview Code path related utilities.
+- */
+-
+-"use strict";
+-
+-/**
+- * Checks all segments in a set and returns true if any are reachable.
+- * @param {Set<CodePathSegment>} segments The segments to check.
+- * @returns {boolean} `true` if any segment is reachable; `false` otherwise.
+- */
+-function isAnySegmentReachable(segments) {
+-	for (const segment of segments) {
+-		if (segment.reachable) {
+-			return true;
+-		}
+-	}
+-
+-	return false;
+-}
+-
+-module.exports = { isAnySegmentReachable };
+diff --git a/lib/types/index.d.ts b/lib/types/index.d.ts
+index 6cbbec1..9c00fb7 100644
+--- a/lib/types/index.d.ts
++++ b/lib/types/index.d.ts
+@@ -350,6 +350,10 @@ export class SourceCode implements TextSourceCode<{
+ 
+ 	isGlobalReference(node: ESTree.Identifier): boolean;
+ 
++	isReachable(node: ESTree.Node): boolean;
++
++	isEndReachable(node: ESTree.Node): boolean;
++
+ 	markVariableAsUsed(name: string, refNode?: ESTree.Node): boolean;
+ 
+ 	traverse(): Iterable<TraversalStep>;

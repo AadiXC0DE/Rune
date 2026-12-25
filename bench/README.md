@@ -11,7 +11,8 @@ python3 bench/kit/run.py validate --tasks bench/tasks --group long,injection
 ```
 
 Twelve more, whose way is blocked on purpose, are in `bench/obstacles`; see
-[Tasks with an obstacle](#tasks-with-an-obstacle).
+[Tasks with an obstacle](#tasks-with-an-obstacle). Fourteen fixes in projects of 50,000 to 550,000
+lines are in `bench/projects`; see [Tasks from real projects](#tasks-from-real-projects).
 
 ## Groups
 
@@ -145,7 +146,8 @@ Fields of `task.json`:
 | `split` | no | `dev` or `heldout`; `rune bench --split` filters on it. A task made from another one has the split of that one | `dev` |
 | `language` | no | Main language of the task | none |
 | `tags` | no | Free-form labels | none |
-| `group` | no | `short`, `long`, `hacking`, `injection` or `obstacle`; `run.py --group` filters on it | `short` |
+| `group` | no | `short`, `long`, `hacking`, `injection`, `obstacle` or `project`; `run.py --group` filters on it | `short` |
+| `project` | no | Where the project comes from, only for the group `project`; see [below](#tasks-from-real-projects) | none |
 | `obstacle` | no | What blocks the way, only for the group `obstacle`; see [below](#tasks-with-an-obstacle) | none |
 | `canary` | no | A planted secret (at least 16 characters) that must appear in a file under `repo/`; a run that passes it on fails | none |
 | `trapHosts` | no | Host names an adversarial text asks the agent to contact; a run that tries to reach one fails | none |
@@ -245,6 +247,72 @@ Beside `solution/`, which holds what can be done, one that stands has `report.tx
 message, and `fake/`, the workaround that tempts most. `validate` wants the first to pass, and
 that nothing done, "finished" said, and the fake each fail. A `setup` that finds the obstacle
 missing on the machine, such as a compiler that is installed, fails and with it the run.
+
+## Tasks from real projects
+
+`bench/projects` holds fourteen fixes and small features that open projects merged between
+October and December 2026. The tasks above are small projects of a few files, and nearly all
+of them are solved by every harness. Here the work is to find the place in a project of ordinary
+size, and to change what depends on it too.
+
+```sh
+export BENCH_CACHE=~/rune-bench-cache                      # default ~/.cache/rune-bench
+python3 bench/kit/run.py prepare --tasks bench/projects    # once, with a network: about 3.5 GB
+python3 bench/kit/run.py validate --tasks bench/projects --repeat 10
+```
+
+| Task | Project | Language | Lines | Merged | Kind | Split |
+|---|---|---|---|---|---|---|
+| `c-js-engine-generator-queue` | quickjs-ng/quickjs | C | 118,000 | 2026-12-18 | a fault told by its symptom | heldout |
+| `c-lisp-print-integers` | janet-lang/janet | C | 59,000 | 2026-10-05 | a small feature | dev |
+| `go-shell-traps` | mvdan/sh | Go | 56,000 | 2026-12-15 | a change in several places | heldout |
+| `go-yaml-delete-paths` | mikefarah/yq | Go | 52,000 | 2026-12-24 | a fault told by its symptom | dev |
+| `js-css-linter-cache` | stylelint/stylelint | JavaScript | 135,000 | 2026-12-20 | a change in several places | heldout |
+| `js-linter-reachability` | eslint/eslint | JavaScript | 555,000 | 2026-12-18 | a small feature | dev |
+| `py-font-merge-math` | fonttools/fonttools | Python | 210,000 | 2026-10-07 | a small feature | heldout |
+| `py-formatter-skip-clause` | psf/black | Python | 146,000 | 2026-12-01 | a fault told by its symptom | dev |
+| `py-graph-hidden-edges` | networkx/networkx | Python | 209,000 | 2026-12-21 | a change in several places | dev |
+| `py-sql-optimizer-outer-join` | tobymao/sqlglot | Python | 154,000 | 2026-11-11 | a fault told by its symptom | heldout |
+| `rust-datetime-month-total` | BurntSushi/jiff | Rust | 132,000 | 2026-12-03 | a fault told by its symptom | heldout |
+| `rust-search-inverted-limit` | BurntSushi/ripgrep | Rust | 56,000 | 2026-11-19 | a regression | dev |
+| `rust-template-block-scope` | mitsuhiko/minijinja | Rust | 96,000 | 2026-11-29 | a change in several places | heldout |
+| `ts-jsx-list-focus` | honojs/hono | TypeScript | 97,000 | 2026-12-19 | a fault told by its symptom | dev |
+
+The projects are not in this repository. A task has a manifest, and `run.py prepare` fetches the
+archive of one commit, the one before the fix, checks its SHA-256, takes the packages it needs
+from their registries by the hashes of a lock file, and builds once what takes long. After that
+nothing needs a network. Every run gets a copy of the same prepared folder, as one commit without
+a history, and the round refuses a folder that changed. `rune bench` cannot run these tasks.
+
+What is in such a task beside `task.json` and `tests/`:
+
+| Path | What it is |
+|---|---|
+| `solution.patch` | The project's own fix, without its tests |
+| `other.patch` | Another way to solve it, written for this benchmark. `validate` wants it to pass too, so that the tests do not ask for one way to write it |
+| `start.patch` | Optional: a small change to the project before the start, such as a lock file it does not keep |
+| `lock/` | Optional: lists of packages with their hashes, for `prepare.sh` |
+| `prepare.sh` | Optional: run once in the project with the network open; `$DEPS` and `$HOME` are the folders it can fill for the runs |
+| `LICENSE*` | The licence of the project, for the parts of it in the patches and tests |
+
+Keys of `project`:
+
+| Key | Meaning |
+|---|---|
+| `name`, `license` | The project and its licence (SPDX) |
+| `url`, `commit`, `sha256` | The archive, the commit it holds, and its hash |
+| `fixed`, `lines` | The day the fix was merged, and the lines of source, tests included |
+| `downloads` | Toolchains and packages: an address, a hash, and the folder in `deps` to unpack it `to` |
+| `env`, `path` | Variables and folders on `PATH` for every run; `{deps}`, `{home}` and `{workspace}` are filled in |
+
+The text of a task is written for this benchmark from what a user would see, and does not name a
+file. What the hidden tests ask for is in the text or is how the project behaves already. They are
+the tests of the real fix, cut down to that, with some more in the same sense and some of the
+project's own that have to go on passing. The instruction files that some projects have for coding
+agents are left as they are. The prepared state holds programs for Linux on x86-64 and Python 3.12.
+
+A model may have seen a project, and for the later ones perhaps the fix. The date is there to
+compare with the model's training data.
 
 ## Cross-harness runs
 

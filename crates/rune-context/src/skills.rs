@@ -492,8 +492,7 @@ fn unquote(value: &str) -> String {
 ///
 /// A file longer than the bound is cut, and a trailing partial character is
 /// dropped rather than reported: the bound exists to keep the read cheap, not to
-/// reject the file. Short files are decoded strictly, so invalid UTF-8 is an
-/// error rather than silently shortened text.
+/// reject the file.
 fn read_prefix(path: &Utf8Path) -> std::result::Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
     let bound = u64::try_from(FRONTMATTER_MAX_BYTES).unwrap_or(u64::MAX);
@@ -502,18 +501,8 @@ fn read_prefix(path: &Utf8Path) -> std::result::Result<String, String> {
         .take(bound.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| err.to_string())?;
-    if bytes.len() <= FRONTMATTER_MAX_BYTES {
-        return String::from_utf8(bytes).map_err(|_| "file is not utf-8".to_owned());
-    }
-    let valid = match std::str::from_utf8(&bytes) {
-        Ok(text) => text.len(),
-        Err(err) => err.valid_up_to(),
-    };
-    bytes
-        .get(..valid)
-        .and_then(|head| std::str::from_utf8(head).ok())
-        .map(str::to_owned)
-        .ok_or_else(|| "file is not utf-8".to_owned())
+    rune_core::encoding::text(&bytes, bytes.len() > FRONTMATTER_MAX_BYTES)
+        .ok_or_else(|| crate::NOT_TEXT.to_owned())
 }
 
 #[cfg(test)]
@@ -952,18 +941,18 @@ description: shared
     }
 
     #[test]
-    fn non_utf8_content_is_refused_with_a_warning() {
+    fn content_that_is_no_text_is_refused_with_a_warning() {
         let (_dir, root) = tree();
         let workspace = root.join("proj");
         let path = workspace.join("skills/raw").join(SKILL_FILE);
         std::fs::create_dir_all(workspace.join("skills/raw")).expect("create dir");
-        std::fs::write(&path, [0x2d, 0x2d, 0x2d, 0xff, 0xfe, 0x0a]).expect("write");
+        std::fs::write(&path, [0x2d, 0x2d, 0x2d, 0x00, 0xfe, 0x0a]).expect("write");
 
         let discovery = scan_of(&workspace, &root.join("home"), &root.join("config"));
         assert!(discovery.skills.is_empty());
         assert!(matches!(
             discovery.warnings.first(),
-            Some(Warning::Malformed { .. })
+            Some(Warning::Malformed { detail, .. }) if detail == crate::NOT_TEXT
         ));
     }
 

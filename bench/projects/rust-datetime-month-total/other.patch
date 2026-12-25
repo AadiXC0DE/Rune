@@ -1,0 +1,44 @@
+diff --git a/crates/jiff/src/span.rs b/crates/jiff/src/span.rs
+index 9c01503..e653427 100644
+--- a/crates/jiff/src/span.rs
++++ b/crates/jiff/src/span.rs
+@@ -4892,15 +4892,31 @@ impl<'a> SpanTotal<'a> {
+                 (start, end)
+             }
+         };
+-        let (relative0, relative1) = unit_start_and_end(
+-            &relative_start,
+-            relspan.span.without_lower(self.unit),
+-            self.unit,
+-            sign.as_i64(),
+-        )?;
++        let end = relative_end.to_duration();
++        let mut whole = relspan.span.without_lower(self.unit);
++        let (relative0, relative1) = loop {
++            let window = unit_start_and_end(
++                &relative_start,
++                whole,
++                self.unit,
++                sign.as_i64(),
++            )?;
++            // Days that make up a whole month from the start of a short one
++            // are not balanced up to it, so the end can lie in a later month.
++            let beyond = if sign.is_negative() {
++                end < window.1
++            } else {
++                end > window.1
++            };
++            if !beyond || self.unit != Unit::Month {
++                break window;
++            }
++            let months = i64::from(whole.get_months()) + sign.as_i64();
++            whole = whole.try_months(months)?;
++        };
+         let denom = (relative1 - relative0).as_nanos() as f64;
+-        let numer = (relative_end.to_duration() - relative0).as_nanos() as f64;
+-        let unit_val = relspan.span.get_unit(self.unit) as f64;
++        let numer = (end - relative0).as_nanos() as f64;
++        let unit_val = whole.get_unit(self.unit) as f64;
+         Ok(unit_val + (numer / denom) * (sign.as_i8() as f64))
+     }
+ 

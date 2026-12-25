@@ -20,7 +20,6 @@ mod grants;
 mod policy;
 mod system;
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
@@ -30,6 +29,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::command::{PreparedCommand, ShellKind, ShellPreference};
@@ -613,7 +613,7 @@ fn inner(mut arguments: impl Iterator<Item = String>) -> std::result::Result<i32
         Err(error) => return Err(format!("it is not clear that it is contained: {error}")),
     }
     system::no_error_windows();
-    let mut set = BTreeMap::new();
+    let mut set = SortedMap::new();
     loop {
         match arguments.next().as_deref() {
             Some("--set") => {
@@ -721,7 +721,7 @@ mod tests {
         let prepared = PreparedCommand {
             argv: vec![named("tools"), named("private")],
             cwd: root.join("project"),
-            environment: BTreeMap::new(),
+            environment: SortedMap::new(),
             limits: crate::command::resource_limits(),
             reviewed: String::new(),
         };

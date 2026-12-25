@@ -9,7 +9,7 @@
 //! A limit set to `off` stays `off` in a report and still resolves to the
 //! emergency ceiling, so no setting can make a path unbounded.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use serde::Serialize;
 
@@ -39,8 +39,8 @@ pub struct LimitRow {
 /// The limits in force, checked once and then read without revalidating.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Limits {
-    values: BTreeMap<LimitName, Budget>,
-    sources: BTreeMap<LimitName, Layer>,
+    values: SortedMap<LimitName, Budget>,
+    sources: SortedMap<LimitName, Layer>,
 }
 
 impl Limits {
@@ -52,8 +52,8 @@ impl Limits {
     /// through this function, and it stops there with the limit, the value, and
     /// the range named.
     pub fn resolve(set: &BudgetSet) -> Result<Self> {
-        let mut values = BTreeMap::new();
-        let mut sources = BTreeMap::new();
+        let mut values = SortedMap::new();
+        let mut sources = SortedMap::new();
         for name in LimitName::all().iter().copied() {
             let value = set.get(name);
             check(name, value)?;

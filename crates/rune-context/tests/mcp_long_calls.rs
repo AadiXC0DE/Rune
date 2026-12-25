@@ -13,7 +13,6 @@
 #[path = "fixtures/long_calls.rs"]
 mod long_calls;
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -23,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use long_calls::{After, Script};
 use rune_context::mcp::{CallOutcome, Client, ServerConfig, Transport};
+use rune_core::SortedMap;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::config::Layer;
 use rune_core::error::{ErrorCode, Result};
@@ -60,7 +60,7 @@ impl Server {
         ];
         let transport = Transport::Stdio {
             command,
-            environment: BTreeMap::new(),
+            environment: SortedMap::new(),
         };
         Self {
             config: config(transport),
@@ -82,8 +82,8 @@ impl Server {
         });
         let transport = Transport::Http {
             url: format!("http://127.0.0.1:{port}/mcp"),
-            headers: BTreeMap::new(),
-            header_env: BTreeMap::new(),
+            headers: SortedMap::new(),
+            header_env: SortedMap::new(),
             bearer_token_env: None,
         };
         Self {

@@ -2,11 +2,11 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
+use rune_core::SortedMap;
 use rune_exec::{SandboxPolicy, detect, prepare_shell, run};
 
 #[test]
@@ -39,7 +39,7 @@ fn a_cache_root_is_writable_and_its_neighbours_are_not() {
 
     let policy = SandboxPolicy::new(workspace.clone(), Vec::new(), false)
         .with_cache_roots(vec![home.join(".cache")]);
-    let mut environment = BTreeMap::new();
+    let mut environment = SortedMap::new();
     environment.insert(
         "PATH".to_owned(),
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),

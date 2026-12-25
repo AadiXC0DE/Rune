@@ -15,7 +15,6 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +27,7 @@ use rune_context::mcp::client::{
     Client, Credential, Expiry, FixedEnvironment, OnFailure, Variables,
 };
 use rune_context::mcp::{ServerConfig, Transport};
+use rune_core::SortedMap;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::config::Layer;
 use rune_core::error::ErrorCode;
@@ -86,7 +86,7 @@ impl Fixture {
             name: name.to_owned(),
             transport: Transport::Stdio {
                 command,
-                environment: BTreeMap::new(),
+                environment: SortedMap::new(),
             },
             enabled: true,
             required: false,
@@ -129,7 +129,7 @@ fn missing_config(name: &str) -> ServerConfig {
         name: name.to_owned(),
         transport: Transport::Stdio {
             command: vec!["/nonexistent/mcp-binary".to_owned()],
-            environment: BTreeMap::new(),
+            environment: SortedMap::new(),
         },
         enabled: true,
         required: false,
@@ -349,6 +349,46 @@ fn ordinary_lines_on_a_servers_output_are_skipped_and_noted() {
         warnings[0].contains("fixture server v1 listening on stdio"),
         "{warnings:?}"
     );
+    client.shutdown();
+}
+
+#[test]
+fn a_server_that_sends_ids_back_as_text_is_understood() {
+    let fixture = Fixture::new("text-ids");
+    let client = Client::new(&budget());
+    let report = client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    assert!(report.is_complete(), "{report:?}");
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    client.shutdown();
+}
+
+#[test]
+fn an_answer_that_is_no_json_fails_its_call_and_not_the_next() {
+    let fixture = Fixture::new("garbled");
+    let client = Client::new(&budget());
+    client
+        .connect_all(&[fixture.config("fixture")])
+        .expect("connected");
+    // Waited out, the call would end as a timeout and take the server along.
+    let error = client
+        .call("mcp_fixture_greet", &json!({ "who": "broken" }))
+        .expect_err("no answer");
+    assert_eq!(error.code(), ErrorCode::ProtocolViolation, "{error}");
+    assert!(
+        error.message().contains("not JSON: {\"jsonrpc\""),
+        "{error}"
+    );
+    // A line like that before an answer is only passed over.
+    let outcome = client
+        .call("mcp_fixture_greet", &json!({ "who": "world" }))
+        .expect("called");
+    assert_eq!(outcome.text, "hello from the fixture");
+    assert_eq!(client.server("fixture").expect("status").restarts, 0);
     client.shutdown();
 }
 
@@ -1277,7 +1317,7 @@ fn a_server_whose_command_disappears_fails_at_once_after_one_notice() {
                 "exit-after-call".to_owned(),
                 marker.to_string_lossy().into_owned(),
             ],
-            environment: BTreeMap::new(),
+            environment: SortedMap::new(),
         },
         enabled: true,
         required: false,
@@ -1591,8 +1631,8 @@ fn remote_config(name: &str, url: &str) -> ServerConfig {
         name: name.to_owned(),
         transport: Transport::Http {
             url: url.to_owned(),
-            headers: BTreeMap::new(),
-            header_env: BTreeMap::new(),
+            headers: SortedMap::new(),
+            header_env: SortedMap::new(),
             bearer_token_env: None,
         },
         enabled: true,
@@ -1885,10 +1925,10 @@ fn write_json_with(mut stream: TcpStream, body: &Value, extra: &str) -> std::io:
 
 /// Reads one HTTP request, returning its JSON body and its headers, with
 /// lower-case names.
-fn read_request(stream: TcpStream) -> std::io::Result<(Value, BTreeMap<String, String>)> {
+fn read_request(stream: TcpStream) -> std::io::Result<(Value, SortedMap<String, String>)> {
     let mut reader = BufReader::new(stream);
     let mut content_length = 0_usize;
-    let mut headers = BTreeMap::new();
+    let mut headers = SortedMap::new();
     let mut line = String::new();
     loop {
         line.clear();

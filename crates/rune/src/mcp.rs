@@ -1,7 +1,6 @@
 //! Inspect and connect user and project MCP declarations without granting project trust.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,6 +10,7 @@ use camino::Utf8Path;
 use rune_agent::steering::Cancellation;
 use rune_context::mcp::{Client, Failure, OnFailure, ProjectedTool, ServerConfig, ServerStatus};
 use rune_context::mcp_trust::{self, Decision};
+use rune_core::SortedMap;
 use rune_core::budget::LimitName;
 use rune_core::config::{McpTools, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -92,28 +92,30 @@ pub struct Configured {
 
 /// The user servers of the settings as entries in the project file shape.
 #[must_use]
-pub fn user_entries(settings: &Settings) -> BTreeMap<String, Value> {
+pub fn user_entries(settings: &Settings) -> SortedMap<String, Value> {
     let servers = settings.mcp_servers.iter();
-    rune_core::sort::map(servers.map(|(name, server)| {
-        let mut entry = serde_json::Map::new();
-        if let Some(command) = &server.command {
-            entry.insert("command".to_owned(), json!(command));
-            entry.insert("args".to_owned(), json!(server.args));
-            entry.insert("env".to_owned(), json!(server.env));
-            entry.insert("type".to_owned(), json!("stdio"));
-        }
-        if let Some(url) = &server.url {
-            entry.insert("url".to_owned(), json!(url));
-            entry.insert("headers".to_owned(), json!(server.headers));
-            entry.insert("type".to_owned(), json!("http"));
-        }
-        entry.insert("enabled".to_owned(), json!(server.enabled));
-        entry.insert("required".to_owned(), json!(server.required));
-        if let Some(tools) = &server.tools {
-            entry.insert("tools".to_owned(), json!(tools));
-        }
-        (name.clone(), Value::Object(entry))
-    }))
+    servers
+        .map(|(name, server)| {
+            let mut entry = serde_json::Map::new();
+            if let Some(command) = &server.command {
+                entry.insert("command".to_owned(), json!(command));
+                entry.insert("args".to_owned(), json!(server.args));
+                entry.insert("env".to_owned(), json!(server.env));
+                entry.insert("type".to_owned(), json!("stdio"));
+            }
+            if let Some(url) = &server.url {
+                entry.insert("url".to_owned(), json!(url));
+                entry.insert("headers".to_owned(), json!(server.headers));
+                entry.insert("type".to_owned(), json!("http"));
+            }
+            entry.insert("enabled".to_owned(), json!(server.enabled));
+            entry.insert("required".to_owned(), json!(server.required));
+            if let Some(tools) = &server.tools {
+                entry.insert("tools".to_owned(), json!(tools));
+            }
+            (name.clone(), Value::Object(entry))
+        })
+        .collect()
 }
 
 /// The tool allow list of an entry, when it has one.
@@ -1075,12 +1077,14 @@ fn changed_warning(
 pub fn project_server_digests(
     workspace: &Utf8Path,
     settings: &Settings,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<SortedMap<String, String>> {
     let entries = project_entries(workspace, settings)?.into_iter();
-    Ok(rune_core::sort::map(entries.map(|(name, entry)| {
-        let digest = crate::project_trust::definition_digest(&entry);
-        (name, digest)
-    })))
+    Ok(entries
+        .map(|(name, entry)| {
+            let digest = crate::project_trust::definition_digest(&entry);
+            (name, digest)
+        })
+        .collect())
 }
 
 fn transport_kind(entry: &Value) -> &str {
@@ -1100,9 +1104,9 @@ fn transport_kind(entry: &Value) -> &str {
 pub fn project_entries(
     workspace: &Utf8Path,
     settings: &Settings,
-) -> Result<BTreeMap<String, Value>> {
+) -> Result<SortedMap<String, Value>> {
     let Some(text) = mcp_trust::read_project_document(workspace)? else {
-        return Ok(BTreeMap::new());
+        return Ok(SortedMap::new());
     };
     let document: Value = serde_json::from_str(&text).map_err(|_| {
         RuneError::new(
@@ -1111,7 +1115,7 @@ pub fn project_entries(
         )
     })?;
     let Some(entries) = document.get("mcpServers") else {
-        return Ok(BTreeMap::new());
+        return Ok(SortedMap::new());
     };
     let entries = entries.as_object().ok_or_else(|| {
         RuneError::invalid_field("mcpServers", "expected an object of server declarations")
@@ -1125,7 +1129,17 @@ pub fn project_entries(
             "servers",
         ));
     }
-    Ok(rune_core::sort::map(entries.clone()))
+    Ok(entries.clone().into_iter().collect())
+}
+
+/// What the tool names of every server configured here begin with, approved,
+/// enabled or not.
+pub fn server_prefixes(workspace: &Utf8Path, settings: &Settings) -> Vec<String> {
+    let project = project_entries(workspace, settings).unwrap_or_default();
+    let names = settings.mcp_servers.keys().chain(project.keys());
+    names
+        .map(|name| rune_context::mcp::schema::wire_name(name, ""))
+        .collect()
 }
 
 /// Only diagnostic fields are serialized, never transport configuration.
@@ -1687,7 +1701,7 @@ mod tests {
         // A recorded definition that differs is a change.
         approvals.approve_servers(
             workspace,
-            BTreeMap::from([("db".to_owned(), "other".to_owned())]),
+            SortedMap::from([("db".to_owned(), "other".to_owned())]),
         );
         let refused = refusal(&trust, &approvals, workspace, "db");
         assert!(
@@ -1697,7 +1711,7 @@ mod tests {
         // The recorded definition itself runs.
         approvals.approve_servers(
             workspace,
-            BTreeMap::from([(
+            SortedMap::from([(
                 "db".to_owned(),
                 crate::project_trust::definition_digest(&entry),
             )]),

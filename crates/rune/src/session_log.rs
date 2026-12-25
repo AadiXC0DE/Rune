@@ -15,8 +15,8 @@ use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::conversation::{history_from_events, usage_event};
-use rune_session::event::{SessionEvent, for_each_session, last_written, read_messages};
-use rune_session::live::{Glance, Status, look};
+use rune_session::event::{Choice, SessionEvent, for_each_session, last_written, read_messages};
+use rune_session::live::{Glance, State, Status, look};
 use rune_session::store::{Metadata, SessionState, SessionStore, load_read_only, saved_metadata};
 use rune_session::tree::{Node, Tree};
 
@@ -149,6 +149,12 @@ impl Summary {
         Some(summarize(log, dir.to_owned(), glance, status))
     }
 
+    /// Whether its log cannot be read, so that it cannot be opened.
+    #[must_use]
+    pub fn is_damaged(&self) -> bool {
+        self.status.state == State::Damaged
+    }
+
     /// Returns the last activity in milliseconds since the epoch.
     #[must_use]
     pub const fn updated_at_ms(&self) -> u64 {
@@ -168,7 +174,7 @@ struct LiveTurn {
     /// Calls of the written responses.
     calls: Vec<String>,
     /// Calls whose results were written.
-    answered: std::collections::BTreeSet<String>,
+    answered: rune_core::SortedSet<String>,
     /// Corrections written where they entered the conversation.
     corrections: usize,
 }
@@ -190,6 +196,11 @@ pub struct Recorder {
     no_room: std::cell::Cell<bool>,
     /// Initial estimate and its source, populated only when resuming.
     resumed_context: (u64, Option<&'static str>),
+    /// What the log says the session runs with.
+    choice: Option<Choice>,
+    /// What it was opened with, which is written only once a message is sent: looking
+    /// at a session leaves its log as it was.
+    opened_with: Option<Choice>,
 }
 
 impl Recorder {
@@ -251,6 +262,8 @@ impl Recorder {
             metadata_warning: std::cell::RefCell::new(None),
             no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
+            choice: None,
+            opened_with: None,
         })
     }
 
@@ -262,6 +275,23 @@ impl Recorder {
         // many streamed deltas were synced. A later successful refresh repairs
         // the summary and clears the pending warning.
         *self.metadata_warning.borrow_mut() = report.metadata_warning;
+        Ok(())
+    }
+
+    /// Tells what the session is opened with.
+    pub fn opens_with(&mut self, choice: Choice) {
+        self.opened_with = Some(choice);
+    }
+
+    /// Notes what the session runs with, for when it is opened again. Without a
+    /// message being sent it is noted when it was changed since, and there is a
+    /// conversation to go on with.
+    pub fn chose(&mut self, choice: Choice, sending: bool) -> Result<()> {
+        let changed = self.turn > 0 && self.opened_with.as_ref() != Some(&choice);
+        if (sending || changed) && self.choice.as_ref() != Some(&choice) {
+            self.append(SessionEvent::ModelSet(choice.clone()))?;
+            self.choice = Some(choice);
+        }
         Ok(())
     }
 
@@ -328,8 +358,10 @@ impl Recorder {
         let mut objective = None;
         let mut objective_budget = None;
         let mut objective_tokens = 0_u64;
+        let mut choice = None;
         for frame in &state.events {
             match &frame.event {
+                SessionEvent::ModelSet(chosen) => choice = Some(chosen.clone()),
                 SessionEvent::ObjectiveSet { objective: text } => {
                     objective = Some(text.clone());
                     objective_budget = None;
@@ -361,6 +393,8 @@ impl Recorder {
             metadata_warning: std::cell::RefCell::new(None),
             no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
+            choice,
+            opened_with: None,
         }
     }
 
@@ -1011,9 +1045,11 @@ fn list_matching(
     });
     out.extend(under_way.into_iter().flatten());
 
-    // An unreadable or absent timestamp sorts last rather than first, so a
-    // damaged session never displaces a usable one.
-    rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
+    // An absent timestamp sorts last rather than first, and a damaged session after
+    // the one it was recovered into, which is as old.
+    rune_core::sort::by_key(&mut out, |row| {
+        (std::cmp::Reverse(row.updated_at_ms), row.is_damaged())
+    });
     out
 }
 
@@ -1120,7 +1156,7 @@ pub fn tree_of(state: &SessionState) -> Tree {
             | SessionEvent::ObjectiveTokensRecorded { .. }
             | SessionEvent::ConstraintPinned { .. }
             | SessionEvent::Typed { .. }
-            | SessionEvent::ModelSet { .. }
+            | SessionEvent::ModelSet(_)
             | SessionEvent::WorkspaceSet { .. }
             | SessionEvent::WorkspaceCheckpoint { .. }
             | SessionEvent::Restored { .. }
@@ -1276,7 +1312,7 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
     first
         .into_iter()
         .next()
-        .filter(|row| row.first_prompt.is_some())
+        .filter(|row| row.first_prompt.is_some() && !row.is_damaged())
         .or_else(|| {
             let rows = list_scoped(paths, Some(workspace));
             rows.into_iter().find(|row| row.first_prompt.is_some())
@@ -1523,7 +1559,15 @@ pub fn resolve_target(
                     RuneError::new(ErrorCode::NotFound, NONE_HERE)
                         .with_hint("`rune sessions --all` lists those of every folder")
                 })
-                .and_then(|row| row.id.parse())
+                .and_then(|row| {
+                    // Going on with an older one would be another conversation.
+                    if row.is_damaged() {
+                        let message = format!("the last session here, {}, is damaged", row.id);
+                        return Err(RuneError::new(ErrorCode::CorruptRecord, message)
+                            .with_hint(row.status.note.unwrap_or_default()));
+                    }
+                    row.id.parse()
+                })
         }
     }
 }
@@ -2733,7 +2777,7 @@ mod tests {
         let rows = list_scoped(&paths, Some(here));
         assert_eq!(rows.len(), 6);
         assert_eq!(rows[0].id, last);
-        assert_eq!(rows[0].status.state, rune_session::live::State::Done);
+        assert_eq!(rows[0].status.state, State::Done);
         assert_eq!(latest_in(&paths, here).expect("one").id, last);
         assert_eq!(crate::resume_picker::rows(&paths, None).len(), 12);
         assert_eq!(logs_read() - before, 0, "logs read to list");
@@ -3138,11 +3182,13 @@ mod tests {
         for model in ["first-model", "second-model"] {
             recorder
                 .store
-                .append(SessionEvent::ModelSet {
+                .append(SessionEvent::ModelSet(Choice {
                     model: model.to_owned(),
                     effort: rune_core::config::Effort::Max,
                     provider: None,
-                })
+                    mode: None,
+                    planning: false,
+                }))
                 .expect("model");
         }
         recorder

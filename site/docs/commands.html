@@ -221,7 +221,7 @@
 <tr><td><code>--turn &lt;n&gt;</code></td><td>Restore the workspace to its state before this turn.</td></tr>
 <tr><td><code>--checkpoint &lt;id&gt;</code></td><td>Restore the workspace to this checkpoint, by the id a run printed when it took it.</td></tr>
 <tr><td><code>--dry-run</code></td><td>List the files a restore would change, or the session a delete would remove, and change nothing.</td></tr>
-<tr><td><code>--force</code></td><td>Restore even when files changed outside the session since its last checkpoint.</td></tr>
+<tr><td><code>--force</code></td><td>Restore also the files that changed outside the session as well as in it.</td></tr>
 <tr><td><code>--record &lt;id|all&gt;</code></td><td>Retrieve exact original messages archived by manual compaction. IDs are stable within the session; all lists every archived record.</td></tr>
 <tr><td><code>--html</code></td><td>Export as one self-contained HTML page with secrets redacted, written to the path after the selector or to stdout.</td></tr>
 <tr><td><code>--json</code></td><td>Emit JSON. Export always emits ordered JSONL event records.</td></tr>

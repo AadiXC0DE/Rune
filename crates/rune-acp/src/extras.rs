@@ -6,7 +6,7 @@ use rune_agent::turn::{
     Appendix, Arrival, CallResult, Host, PostToolEffect, PreToolOutcome, PreparedCall, TurnOutcome,
 };
 use rune_core::config::PermissionMode;
-use rune_core::error::Result;
+use rune_core::error::{Result, RuneError};
 use rune_net::message::ToolSpec;
 use rune_policy::rules::RuleSet;
 use rune_session::event::SessionEvent;
@@ -227,8 +227,8 @@ pub trait Extras: Send + Sync {
     /// See [`LateWork::wait`](rune_agent::turn::LateWork::wait).
     fn late_wait(&self, turn: &TurnScope<'_>) -> bool;
 
-    /// Called when the turn is over, with why it failed when it did.
-    fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>);
+    /// Called when the turn is over, with what came of it.
+    fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>);
 
     /// What the result of a finished turn rests on, when it changed something.
     fn proof(&self, outcome: &TurnOutcome) -> Option<Proof>;
@@ -239,6 +239,9 @@ pub trait Extras: Send + Sync {
 
     /// See [`Host::pre_tool_outcome`].
     fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome>;
+
+    /// See [`Host::before_replacing`].
+    fn before_replacing(&self, turn: &TurnScope<'_>, raw: &str, path: &Utf8Path, mixed: bool);
 
     /// See [`Host::post_tool_effect`].
     fn post_tool(&self, turn: &TurnScope<'_>, result: &CallResult) -> Option<PostToolEffect>;

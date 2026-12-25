@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use rune_core::channel;
 
 use rune_agent::Host;
 use rune_agent::turn::Event;
@@ -58,7 +58,7 @@ fn a_wait_for_the_user_pauses_the_progress_indicator() {
     let mut host = test_host();
     host.screen.progress_supported = true;
     host.cancellation.cancel();
-    let (answer, _response) = mpsc::sync_channel(1);
+    let (answer, _response) = channel::bounded(1);
     let request = ApprovalRequest {
         tool: "shell".to_owned(),
         target: "touch file".to_owned(),

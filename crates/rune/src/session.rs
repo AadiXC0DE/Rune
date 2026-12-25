@@ -149,6 +149,8 @@ pub struct SessionConfig {
     pub resume: Option<SessionId>,
     /// A line to say at the start, about what the launch asked for.
     pub note: Option<String>,
+    /// Whether the session opens in plan mode, as it was left.
+    pub planning: bool,
     /// The prompt given on the command line, sent before anything is typed.
     pub first_prompt: Option<String>,
     /// Primary workspace.
@@ -207,7 +209,7 @@ struct SessionHost {
     /// otherwise the model's default applies.
     effort_set: std::sync::atomic::AtomicBool,
     /// The model and requested level pairs whose clamping was already told.
-    effort_noticed: Mutex<std::collections::BTreeSet<(String, &'static str)>>,
+    effort_noticed: Mutex<rune_core::SortedSet<(String, &'static str)>>,
     fast_mode: bool,
     limits: BudgetSet,
     context: ExecutionContext,
@@ -241,7 +243,7 @@ struct SessionHost {
     /// Workspace paths offered by `@` mentions and Tab completion.
     files: crate::file_index::SharedIndex,
     /// Workspace-relative paths this session read, changed or mentioned.
-    touched: Mutex<std::collections::BTreeSet<String>>,
+    touched: Mutex<rune_core::SortedSet<String>>,
     drafts: Drafts,
     events: Arc<Mutex<Vec<Event>>>,
     /// The pending or active retry, drawn only through the live footer.
@@ -352,7 +354,7 @@ struct SessionHost {
     /// next request: it shortens a conversation the new one cannot hold.
     earlier: Mutex<Option<rune_agent::earlier::Earlier>>,
     /// Custom commands whose ignored directives were already reported.
-    ignored_reported: Mutex<std::collections::BTreeSet<String>>,
+    ignored_reported: Mutex<rune_core::SortedSet<String>>,
     /// The agent profile in force; its allow list filters the advertised tools.
     agent: Mutex<Option<rune_core::agent_profile::AgentProfile>>,
     /// Whether there is a connection, and the card that sets one up.
@@ -813,6 +815,7 @@ fn converse(live: Live) -> Result<Ended> {
 
     host.stop_warming();
     host.absorb_helper_usage();
+    host.note_choice(false)?;
 
     if let Some(to) = moving {
         // The session goes on, so its end hooks do not run.
@@ -935,6 +938,7 @@ fn assemble(
         parts: parts::ready(&place, settings, endpoint, start)?,
         accessible: false,
         note: None,
+        planning: false,
         first_prompt: None,
         paths: paths.clone(),
         resume: None,

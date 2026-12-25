@@ -5,9 +5,9 @@
 //! comes from are reported, so a user can see what the harness will use without
 //! reading the stored secret.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use rune_core::SortedMap;
 use rune_core::config::{Provider, Settings, account_of, is_account};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
@@ -642,7 +642,7 @@ pub struct CompatSource {
     provider: String,
     base_url: Option<String>,
     name: String,
-    overrides: BTreeMap<String, String>,
+    overrides: SortedMap<String, String>,
     data_policy: Option<String>,
 }
 

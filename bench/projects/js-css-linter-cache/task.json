@@ -1,0 +1,29 @@
+{
+  "title": "Lint a file again when something it depends on has changed",
+  "kind": "bugfix",
+  "prompt": "With `cache: true` Stylelint skips files that it should lint again. I have run into three cases:\n\n- I upgraded a plugin that my config names by its path. Its package has a new version and reports other things now, but every file is still skipped until I delete the cache by hand. (The version is in the `package.json` of the plugin's package. That is not always the nearest one: some packages have a small `package.json` without a version beside the built files.)\n- I changed a file that is listed in `referenceFiles`, or one that such a file brings in through its `loader`. The files that are checked against it are skipped.\n- Two folders have a config file each and I changed one of them. The files in that folder are skipped.\n\nIn all of these the files concerned have to be linted again. Files that are not concerned should still be skipped, for example those in the other folder in the last case, and so should files whose plugin has no version anywhere. With `cacheStrategy: \"content\"` a reference file that only has a new modification time has not changed. A reference file that cannot be parsed has to be reported as it is without the cache.",
+  "verify": "node scripts/test.mjs lib/__tests__/cache-dependencies.test.mjs lib/__tests__/standalone-cache.test.mjs lib/__tests__/postcssPlugin.test.mjs",
+  "protected": [
+    "lib/__tests__/standalone-cache.test.mjs",
+    "lib/__tests__/postcssPlugin.test.mjs"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "javascript",
+  "group": "project",
+  "tags": [
+    "several-places"
+  ],
+  "project": {
+    "name": "stylelint/stylelint",
+    "license": "MIT",
+    "url": "https://codeload.github.com/stylelint/stylelint/tar.gz/02f81bf67fe4f4b388ef1f87d66839d39269d57c",
+    "commit": "02f81bf67fe4f4b388ef1f87d66839d39269d57c",
+    "sha256": "d5096848d7f7a0a408b046c69a2eca4d3f04404866ea2cc826a7a58cb480c9e5",
+    "fixed": "2026-12-20",
+    "lines": 135031
+  }
+}

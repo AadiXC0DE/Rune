@@ -376,6 +376,11 @@ pub fn explain(
     Ok(report)
 }
 
+/// A path the sandbox resolved, as a person writes it.
+fn shown(path: &Utf8Path) -> String {
+    rune_core::paths::display_path(path.as_str())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn report(
     backend: &dyn Sandbox,
@@ -388,7 +393,6 @@ fn report(
 ) -> Result<Report> {
     let mut paths = backend.paths(prepared, policy)?;
     // Cache roots are reported on their own lines, with their own sources.
-    let shown = |path: &Utf8Path| rune_core::paths::display_path(path.as_str());
     paths
         .writable_roots
         .retain(|path| !caches.iter().any(|cache| shown(&cache.path) == shown(path)));
@@ -410,15 +414,15 @@ fn report(
         Err(error) => ("refused", Some(error.to_string())),
     };
     let protected_paths = paths.protected_paths.iter().map(|path| PathRule {
-        path: path.to_string(),
+        path: shown(path),
         access: "read_only",
         source: "sandbox PROTECTED_REPOSITORY_PATHS (paths under writable roots; Linux protects .git when hooks are absent; macOS protects absent hooks destinations)".into(),
     }).chain(paths.credential_paths.iter().map(|path| PathRule {
-        path: path.to_string(),
+        path: shown(path),
         access: "hidden",
         source: "private files, private_files and Rune's own directories (existing paths)".into(),
     })).chain(paths.service_sockets.iter().map(|path| PathRule {
-        path: path.to_string(),
+        path: shown(path),
         access: "hidden",
         source: "sockets of host services (sandbox_expose opens one)".into(),
     })).collect();
@@ -431,7 +435,7 @@ fn report(
         .iter()
         .enumerate()
         .map(|(index, path)| PathRule {
-            path: path.to_string(),
+            path: shown(path),
             access: "writable_except_protected_paths",
             source: if index == 0 {
                 "process working directory (workspace)".into()
@@ -510,7 +514,7 @@ fn report(
             .temporary_writable_roots()
             .iter()
             .map(|path| PathRule {
-                path: path.to_string(),
+                path: shown(path),
                 access: "writable",
                 source: temporary_source.into(),
             })
@@ -519,7 +523,7 @@ fn report(
             .writable_device_paths()
             .iter()
             .map(|path| PathRule {
-                path: path.to_string(),
+                path: shown(path),
                 access: "writable",
                 source: format!("{} backend device write grants", backend.name()),
             })
@@ -549,7 +553,7 @@ fn report(
             .readable_roots
             .iter()
             .map(|path| PathRule {
-                path: path.to_string(),
+                path: shown(path),
                 access: "read_only",
                 source: "PATH, a toolchain variable or git's own settings".into(),
             })
@@ -558,7 +562,7 @@ fn report(
         cache_roots: caches
             .iter()
             .map(|cache| CacheRule {
-                path: cache.path.to_string(),
+                path: shown(&cache.path),
                 source: cache.rule.clone(),
             })
             .collect(),
@@ -800,7 +804,7 @@ mod tests {
             "echo fixture",
             workspace,
             None,
-            std::collections::BTreeMap::default(),
+            rune_core::SortedMap::default(),
         )
         .expect("prepare");
         let policy = rune_exec::SandboxPolicy::new(workspace.to_owned(), vec![], false);

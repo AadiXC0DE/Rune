@@ -175,7 +175,7 @@ impl Metadata {
             }
             SessionEvent::WorkspaceSet { workspace } => self.workspace = Some(workspace.clone()),
             SessionEvent::ChildOf { parent } => self.parent = Some(parent.clone()),
-            SessionEvent::ModelSet { model, .. } => self.model = Some(model.clone()),
+            SessionEvent::ModelSet(choice) => self.model = Some(choice.model.clone()),
             SessionEvent::UserMessage { text } if self.first_prompt.is_none() => {
                 // Masked whole, as half a secret is not known for one. A log of an
                 // earlier version can hold what is masked today.
@@ -696,9 +696,31 @@ fn follow_whole(dir: &Utf8Path, each: &mut dyn FnMut(EventFrame)) -> Result<(Met
     let (end, torn) = event::follow_log(&dir.join(EVENTS_FILE), &mut |frame| {
         metadata.add(&frame);
         each(frame);
+    })
+    .map_err(|error| match error.code() {
+        ErrorCode::CorruptRecord => {
+            let hint = recover_hint(&metadata.id);
+            error.with_hint(hint)
+        }
+        _ => error,
     })?;
     metadata.log_bytes = end;
     Ok((metadata, torn))
+}
+
+/// What helps with a session whose log is damaged.
+#[must_use]
+pub fn recover_hint(id: &SessionId) -> String {
+    format!("`rune session recover {id}` saves what can be read as a new session")
+}
+
+/// What the readable part of a damaged log tells of its session, for a list.
+pub(crate) fn damaged_metadata(dir: &Utf8Path) -> Result<Metadata> {
+    let mut metadata = Metadata::new(id_from_dir(dir)?);
+    for (frame, _) in event::readable(&dir.join(EVENTS_FILE))? {
+        metadata.add(&frame);
+    }
+    Ok(metadata)
 }
 
 /// Tells what a session's log adds up to, from `session.json` where it can.
@@ -924,7 +946,9 @@ pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
         return Ok(());
     }
     // Only a session that had a turn has children.
-    let had_turns = read_metadata(&dir).is_ok_and(|metadata| metadata.turns > 0);
+    let had_turns = read_metadata(&dir)
+        .or_else(|_| damaged_metadata(&dir))
+        .is_ok_and(|metadata| metadata.turns > 0);
     remove(&dir, id)?;
     if !had_turns {
         return Ok(());
@@ -1355,11 +1379,13 @@ mod tests {
             SessionEvent::WorkspaceSet {
                 workspace: "/work/rune".to_owned(),
             },
-            SessionEvent::ModelSet {
+            SessionEvent::ModelSet(event::Choice {
                 model: "m".to_owned(),
                 effort: rune_core::config::Effort::High,
                 provider: None,
-            },
+                mode: None,
+                planning: false,
+            }),
             user(&"long ".repeat(1_000)),
             SessionEvent::TurnStarted { turn: 1 },
             SessionEvent::AssistantMessage {

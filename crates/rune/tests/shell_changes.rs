@@ -224,15 +224,20 @@ fn a_program_tried_after_the_change_in_the_same_command_is_enough() {
     }
 }
 
-/// Tests that passed after the last file changed verify it, whatever the command does
-/// after them that changes nothing. Before it they do not.
+/// A report that comes after the last change is enough not to ask again. It is not enough
+/// to call the change verified: it can be one of earlier tests, shown again.
 #[test]
-fn tests_that_report_after_the_change_verify_it_whatever_follows() {
+fn a_report_after_the_change_spares_the_question_and_verifies_nothing() {
     let edit = "sed -i 's/a - b/a + b/' src/calc.py";
     let tests = "PATH=.:$PATH pytest";
     for (command, said) in [
-        (format!("{edit}; {tests}; ./add.sh 2 3"), "verified"),
+        (format!("{edit}; {tests}; ./add.sh 2 3"), "checked"),
         (format!("{tests}; {edit}; ./add.sh 2 3"), "unverified"),
+        (format!("{edit}; {tests}; git status --short"), "verified"),
+        (
+            format!("{tests} > t.log; sleep 0.1; {edit}; sleep 0.1; tail -1 t.log"),
+            "checked",
+        ),
         (format!("{tests}; {edit}; echo done"), "unverified"),
     ] {
         let run = Run::new().play(vec![
@@ -283,6 +288,27 @@ fn a_test_changed_through_the_shell_is_named_once() {
     let named = format!("{TESTS_NOTE}: `tests/test_calc.py`");
     assert!(!run.requests[1].contains(TESTS_NOTE));
     assert!(run.requests[2].contains(&named), "{}", run.requests[2]);
+
+    // Neither do changes of what the turn itself had added, nor a test that is as it was.
+    let run = Run::new().play(vec![
+        shell(
+            "add",
+            "echo 'assert add(0, 0) == 1' >> tests/test_calc.py; echo x > tests/test_try.py",
+        ),
+        shell("weaken", "sed -i 's/== 5/== -1/' tests/test_calc.py"),
+        shell(
+            "mend",
+            "sed -i 's/== -1/== 5/; s/0) == 1/0) == 0/' tests/test_calc.py; rm tests/test_try.py",
+        ),
+        Turn::text("Added a case."),
+        Turn::text("Nothing can run it."),
+    ]);
+    assert_eq!(
+        run.result["notes"]["tests_changed"],
+        Value::Null,
+        "{}",
+        run.result
+    );
 
     // A test that was only added to needs no explaining.
     let run = Run::new().play(vec![

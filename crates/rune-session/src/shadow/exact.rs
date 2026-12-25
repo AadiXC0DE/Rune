@@ -9,7 +9,7 @@
 //! and are read here as a snapshot of today would hold the same files.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -17,6 +17,7 @@ use rune_core::error::Result;
 use rune_core::paths;
 
 use super::first::{ATTRIBUTES, IMPORT, push_blob, windows_lines};
+use super::touched::Entry;
 use super::{DEFAULT_DEADLINE, READ_AT_ONCE, Shadow, WRITE_DEADLINE, blob_id, trimmed};
 
 /// Every conversion git knows, turned off. An encoding is only unset: git takes
@@ -202,18 +203,29 @@ impl Shadow {
         if entries.is_empty() {
             return Ok(Cow::Borrowed(tree));
         }
-        let mut listed = Vec::new();
-        for (path, (mode, object)) in &entries {
-            listed.extend_from_slice(format!("{mode} {object}\t{path}\0").as_bytes());
+        scratch.tree_of(&entries).map(Cow::Owned)
+    }
+
+    /// `tree` with these files as given, `None` for one it is not to have.
+    pub(super) fn with_files(
+        &self,
+        tree: &str,
+        files: &HashMap<&str, Option<&Entry>>,
+    ) -> Result<String> {
+        if files.is_empty() {
+            return Ok(tree.to_owned());
         }
-        scratch.shadow.snapshot_git_with(
-            &["update-index", "-z", "--index-info"],
-            None,
-            Some(&|process| Ok(process.write(&listed, DEFAULT_DEADLINE)?)),
-            DEFAULT_DEADLINE,
-        )?;
-        let tree = scratch.shadow.git(&["write-tree"], DEFAULT_DEADLINE)?;
-        Ok(Cow::Owned(trimmed(&tree)))
+        let scratch = Scratch::new(self)?;
+        scratch.shadow.git(&["read-tree", tree], DEFAULT_DEADLINE)?;
+        let entries: Vec<Change> = files
+            .iter()
+            .map(|(path, entry)| {
+                let gone = || ("000000".to_owned(), "0".repeat(40));
+                let is = |entry: &&Entry| (entry.mode.clone(), entry.object.clone());
+                ((*path).to_owned(), entry.as_ref().map_or_else(gone, is))
+            })
+            .collect();
+        scratch.tree_of(&entries)
     }
 
     /// The paths two trees differ in.
@@ -433,6 +445,22 @@ struct Scratch {
 }
 
 impl Scratch {
+    /// The tree its index holds once these files are as given.
+    fn tree_of(&self, entries: &[Change]) -> Result<String> {
+        let mut listed = Vec::new();
+        for (path, (mode, object)) in entries {
+            listed.extend_from_slice(format!("{mode} {object}\t{path}\0").as_bytes());
+        }
+        self.shadow.snapshot_git_with(
+            &["update-index", "-z", "--replace", "--index-info"],
+            None,
+            Some(&|process| Ok(process.write(&listed, DEFAULT_DEADLINE)?)),
+            DEFAULT_DEADLINE,
+        )?;
+        let tree = self.shadow.git(&["write-tree"], DEFAULT_DEADLINE)?;
+        Ok(trimmed(&tree))
+    }
+
     fn new(store: &Shadow) -> Result<Self> {
         let folder = store
             .git_dir

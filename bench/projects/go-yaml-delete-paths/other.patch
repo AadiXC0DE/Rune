@@ -1,0 +1,87 @@
+diff --git a/pkg/yqlib/operator_delete.go b/pkg/yqlib/operator_delete.go
+index 7fee0fd..f2b4e95 100644
+--- a/pkg/yqlib/operator_delete.go
++++ b/pkg/yqlib/operator_delete.go
+@@ -11,13 +11,25 @@ func deleteChildOperator(d *dataTreeNavigator, context Context, expressionNode *
+ 	if err != nil {
+ 		return Context{}, err
+ 	}
+-	//need to iterate backwards to ensure correct indices when deleting multiple
+-	for el := nodesToDelete.MatchingNodes.Back(); el != nil; el = el.Prev() {
++	return deleteAll(context, nodesToDelete.MatchingNodes)
++}
++
++// deleteAll removes the nodes, each of them once, and the documents among them last.
++func deleteAll(context Context, nodesToDelete *list.List) (Context, error) {
++	gone := map[*CandidateNode]bool{}
++	documents := []*CandidateNode{}
++
++	for el := nodesToDelete.Front(); el != nil; el = el.Next() {
+ 		candidate := el.Value.(*CandidateNode)
++		if gone[candidate] {
++			continue
++		}
++		gone[candidate] = true
+ 
+ 		if candidate.Parent == nil {
+ 			// must be a top level thing, delete it
+-			return removeFromContext(context, candidate)
++			documents = append(documents, candidate)
++			continue
+ 		}
+ 		log.Debugf("processing deletion of candidate %v", NodeToString(candidate))
+ 
+@@ -35,6 +47,12 @@ func deleteChildOperator(d *dataTreeNavigator, context Context, expressionNode *
+ 			return Context{}, fmt.Errorf("cannot delete nodes from parent of tag %v", parentNode.Tag)
+ 		}
+ 	}
++	var err error
++	for _, document := range documents {
++		if context, err = removeFromContext(context, document); err != nil {
++			return Context{}, err
++		}
++	}
+ 	return context, nil
+ }
+ 
+diff --git a/pkg/yqlib/operator_path.go b/pkg/yqlib/operator_path.go
+index 3fb8f8d..9c00c0b 100644
+--- a/pkg/yqlib/operator_path.go
++++ b/pkg/yqlib/operator_path.go
+@@ -115,7 +115,8 @@ func delPathsOperator(d *dataTreeNavigator, context Context, expressionNode *Exp
+ 		return Context{}, fmt.Errorf("DELPATHS: expected a sequence of sequences, but found %v", pathArraysNode.Tag)
+ 	}
+ 
+-	updatedContext := context
++	// All of them are looked up before the first one is deleted.
++	nodesToDelete := list.New()
+ 
+ 	for i, child := range pathArraysNode.Content {
+ 
+@@ -129,23 +130,14 @@ func delPathsOperator(d *dataTreeNavigator, context Context, expressionNode *Exp
+ 		}
+ 
+ 		childTraversalExp := createTraversalTree(childPath, traversePreferences{}, false)
+-		deleteChildOp := &Operation{OperationType: deleteChildOpType}
+-
+-		deleteChildOpNode := &ExpressionNode{
+-			Operation: deleteChildOp,
+-			RHS:       childTraversalExp,
+-		}
+-
+-		updatedContext, err = d.GetMatchingNodes(updatedContext, deleteChildOpNode)
+-
++		found, err := d.GetMatchingNodes(context.ReadOnlyClone(), childTraversalExp)
+ 		if err != nil {
+ 			return Context{}, err
+ 		}
+-
++		nodesToDelete.PushBackList(found.MatchingNodes)
+ 	}
+ 
+-	return updatedContext, nil
+-
++	return deleteAll(context, nodesToDelete)
+ }
+ 
+ func getPathOperator(_ *dataTreeNavigator, context Context, _ *ExpressionNode) (Context, error) {

@@ -140,7 +140,7 @@ pub struct Bridge {
     known: Mutex<Known>,
     background: Background,
     /// The models the user was told children run on.
-    told: Mutex<std::collections::BTreeSet<String>>,
+    told: Mutex<rune_core::SortedSet<String>>,
 }
 
 /// The children of a session as [`Bridge`] remembers them.

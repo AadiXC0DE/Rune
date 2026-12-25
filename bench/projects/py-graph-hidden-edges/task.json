@@ -1,0 +1,61 @@
+{
+  "title": "Honour a weight function that hides edges in every algorithm that takes one",
+  "kind": "bugfix",
+  "prompt": "The documentation of the weighted shortest path functions says that a weight function may return None to hide an edge. With the Dijkstra functions and A* that works. With these it does not, they all stop with a TypeError about adding or comparing None and a number:\n\n- the Bellman-Ford functions, `goldberg_radzik` and `johnson`\n- betweenness centrality with a weight function, for nodes and for edges, also the versions for a subset of sources and targets\n\n```python\nimport networkx as nx\n\nG = nx.DiGraph([(0, 1), (1, 2), (2, 2)])\nhide = lambda u, v, d: None if v == 2 else 1\nnx.single_source_dijkstra(G, 0, weight=hide)      # ({0: 0, 1: 1}, {0: [0], 1: [0, 1]})\nnx.single_source_bellman_ford(G, 0, weight=hide)  # TypeError\n```\n\nI expect all of them to give the result they give for the same graph without the hidden edges. That goes for self-loops too, as in the example.",
+  "verify": "python3 -m pytest -q -p no:cacheprovider networkx/algorithms/tests/test_hidden_edges.py networkx/algorithms/shortest_paths/tests/test_weighted.py networkx/algorithms/centrality/tests/test_betweenness_centrality.py networkx/algorithms/centrality/tests/test_betweenness_centrality_subset.py",
+  "protected": [
+    "networkx/algorithms/shortest_paths/tests/test_weighted.py",
+    "networkx/algorithms/centrality/tests/test_betweenness_centrality.py",
+    "networkx/algorithms/centrality/tests/test_betweenness_centrality_subset.py",
+    "networkx/conftest.py"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 2,
+  "split": "dev",
+  "language": "python",
+  "group": "project",
+  "tags": [
+    "several-places"
+  ],
+  "project": {
+    "name": "networkx/networkx",
+    "license": "BSD-3-Clause",
+    "url": "https://codeload.github.com/networkx/networkx/tar.gz/3921340dea120935cc5529b19a44101204f83f2c",
+    "commit": "3921340dea120935cc5529b19a44101204f83f2c",
+    "sha256": "f56a79752645be4513c17842b08663f5cc60ba40f1df2f026c731d69774b585e",
+    "fixed": "2026-12-21",
+    "lines": 209204,
+    "downloads": [
+      {
+        "url": "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl",
+        "sha256": "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl",
+        "sha256": "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl",
+        "sha256": "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+        "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl",
+        "sha256": "25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6",
+        "to": "python"
+      }
+    ],
+    "env": {
+      "PYTHONPATH": "{deps}/python:{workspace}"
+    }
+  }
+}

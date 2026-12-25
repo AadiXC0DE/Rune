@@ -19,6 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
 use rune_core::private_files::{self, Below, PrivateFiles};
@@ -120,7 +121,7 @@ pub enum Return {
 #[derive(Clone, Debug)]
 pub struct Copies {
     folder: Utf8PathBuf,
-    environment: BTreeMap<String, String>,
+    environment: SortedMap<String, String>,
 }
 
 /// A project repository as git describes it.
@@ -168,7 +169,7 @@ impl Copies {
 
     /// Runs git with exactly this environment instead of the user's.
     #[must_use]
-    pub fn with_environment(mut self, environment: BTreeMap<String, String>) -> Self {
+    pub fn with_environment(mut self, environment: SortedMap<String, String>) -> Self {
         self.environment = environment;
         self
     }
@@ -1302,7 +1303,7 @@ fn file_error(path: &str, error: &std::io::Error) -> RuneError {
 /// What git gets of this process's environment: what it needs to start and to
 /// find the user's own settings, which say what is ignored and whose folders
 /// are trusted.
-fn user_environment() -> BTreeMap<String, String> {
+fn user_environment() -> SortedMap<String, String> {
     const INHERITED: &[&str] = &[
         "PATH",
         "SystemRoot",
@@ -1324,7 +1325,7 @@ fn user_environment() -> BTreeMap<String, String> {
     let inherited = INHERITED
         .iter()
         .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)));
-    let mut environment: BTreeMap<String, String> = rune_core::sort::map(inherited);
+    let mut environment: SortedMap<String, String> = inherited.into_iter().collect();
     for (name, value) in [
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
@@ -1347,7 +1348,7 @@ mod tests {
         copies: Copies,
     }
 
-    fn environment(base: &Utf8Path) -> BTreeMap<String, String> {
+    fn environment(base: &Utf8Path) -> SortedMap<String, String> {
         let mut environment = user_environment();
         for name in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"] {
             environment.insert(name.to_owned(), base.join("home").to_string());
@@ -1471,8 +1472,8 @@ mod tests {
     }
 
     /// Every file under a folder with its bytes, `.git` included.
-    fn snapshot(root: &Utf8Path) -> BTreeMap<String, Vec<u8>> {
-        let mut files = BTreeMap::new();
+    fn snapshot(root: &Utf8Path) -> SortedMap<String, Vec<u8>> {
+        let mut files = SortedMap::new();
         let mut pending = vec![root.to_owned()];
         while let Some(folder) = pending.pop() {
             for entry in folder.read_dir_utf8().expect("folder") {

@@ -127,7 +127,7 @@ pub fn load(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use rune_core::SortedMap;
 
     use super::*;
 
@@ -136,7 +136,7 @@ mod tests {
             name: name.to_owned(),
             transport: Transport::Stdio {
                 command: command.iter().map(|part| (*part).to_owned()).collect(),
-                environment: BTreeMap::from([("TOKEN".to_owned(), secret.to_owned())]),
+                environment: SortedMap::from([("TOKEN".to_owned(), secret.to_owned())]),
             },
             enabled: true,
             required: false,
@@ -199,8 +199,8 @@ mod tests {
         let http = |url: &str, header: &str| ServerConfig {
             transport: Transport::Http {
                 url: url.to_owned(),
-                headers: BTreeMap::from([("authorization".to_owned(), header.to_owned())]),
-                header_env: BTreeMap::new(),
+                headers: SortedMap::from([("authorization".to_owned(), header.to_owned())]),
+                header_env: SortedMap::new(),
                 bearer_token_env: None,
             },
             ..base.clone()

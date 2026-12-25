@@ -66,11 +66,11 @@ fn a_cautioning_review_without_a_person_holds_the_action_with_its_reason() {
 /// Answers every approval `host` raises with `outcome`, and returns what
 /// was asked once the host lets go of the channel.
 fn answering(host: &SessionHost, outcome: ApprovalOutcome) -> std::thread::JoinHandle<Vec<String>> {
-    let (sender, requests) = mpsc::channel::<ApprovalRequest>();
+    let (sender, requests) = channel::unbounded::<ApprovalRequest>();
     *host.approvals.requests.lock().expect("slot") = Some(sender);
     std::thread::spawn(move || {
         requests
-            .iter()
+            .into_iter()
             .map(|request| {
                 let shown = approval_lines(&request, usize::MAX).join("\n");
                 let _ = request.answer.send(outcome.into());
@@ -210,7 +210,7 @@ fn a_failed_review_asks_the_user_with_a_notice() {
         reason: "the reviewer could not be reached".to_owned(),
     });
     *host.screen.live_out.lock().expect("lock") = Some(out);
-    let (answers, requests) = mpsc::channel::<ApprovalRequest>();
+    let (answers, requests) = channel::unbounded::<ApprovalRequest>();
     *host.approvals.requests.lock().expect("approvals") = Some(answers);
     let user = std::thread::spawn(move || {
         let request = requests.recv().expect("an approval prompt");
@@ -316,7 +316,7 @@ fn private_network_access_requires_a_user_answer_in_every_mode() {
             host.decide_private_network(Some("domain:localhost")).0,
             Outcome::Ask
         );
-        let (requests, pending) = mpsc::channel();
+        let (requests, pending) = channel::unbounded();
         *host.approvals.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -374,7 +374,7 @@ fn leaving_the_sandbox_is_asked_every_time_in_every_mode() {
         let ask = || host.decide_outside_sandbox(Some("touch x"), &arguments);
         // Nobody to ask leaves it open, which the loop does not run.
         assert_eq!(ask().0, Outcome::Ask, "{mode}");
-        let (requests, pending) = mpsc::channel();
+        let (requests, pending) = channel::unbounded();
         *host.approvals.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| (ask(), ask()));
@@ -413,7 +413,7 @@ fn a_refused_host_is_the_users_question_in_every_mode() {
         host.permission_settings.project_network_hosts = vec!["a.test".to_owned()];
         // Nobody to ask is no answer, so a later question is still put.
         assert_eq!(host.ask_about_host("a.test:443"), HostAnswer::Unanswered);
-        let (requests, pending) = mpsc::channel();
+        let (requests, pending) = channel::unbounded();
         *host.approvals.requests.lock().expect("lock") = Some(requests);
         for (answer, expected) in [
             (ApprovalOutcome::Deny, HostAnswer::No),
@@ -486,7 +486,7 @@ fn only_an_explicit_user_private_network_rule_can_grant_access() {
         .get_mut()
         .expect("rules")
         .push(Rule::deny("web_fetch_private", "*", Layer::User));
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host.approvals.requests.lock().expect("lock") = Some(requests);
     assert_eq!(
         host.decide_private_network(Some("domain:localhost")).0,
@@ -509,7 +509,7 @@ fn a_terminal_answer_resolves_only_the_displayed_call() {
             "*",
             rune_policy::decision::Layer::Session,
         ));
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host.approvals.requests.lock().expect("lock") = Some(requests);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
@@ -555,7 +555,7 @@ fn cancellation_wakes_a_worker_waiting_for_approval() {
             "*",
             rune_policy::decision::Layer::Session,
         ));
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host.approvals.requests.lock().expect("lock") = Some(requests);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| host.decide("shell", Some("touch AUDIT_SHELL_OK")));
@@ -596,7 +596,7 @@ fn closed_approval_input_never_allows_a_call() {
             "*",
             rune_policy::decision::Layer::Session,
         ));
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host.approvals.requests.lock().expect("lock") = Some(requests);
     std::thread::scope(|scope| {
         let worker = scope.spawn(|| host.decide("shell", Some("touch AUDIT_SHELL_OK")));
@@ -638,7 +638,7 @@ fn terminal_approval_does_not_override_a_rule_or_approve_without_input() {
         host.decide("shell", Some("touch AUDIT_SHELL_OK")).0,
         Outcome::Ask
     );
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host.approvals.requests.lock().expect("lock") = Some(requests);
     assert_eq!(
         host.decide("read_file", Some("src/main.rs")).0,
@@ -691,6 +691,17 @@ fn saving_a_project_rule_appends_to_the_user_file() {
     let (outcome, _) = host.decide("shell", Some("docker ps"));
     assert_eq!(outcome, Outcome::Allow);
 
+    // A resolved Windows path is shown and saved as people write it.
+    let windows = root.join("windows.toml");
+    let mut host = project_rule_host(&windows);
+    host.permission_settings.workspace = Some(Utf8PathBuf::from(r"\\?\C:\work\app"));
+    let shown = host
+        .save_project_rule("shell", "docker ps -a")
+        .expect("saved");
+    assert_eq!(shown, r#"allow shell "docker ps *" in C:\work\app"#);
+    let text = std::fs::read_to_string(&windows).expect("created");
+    assert!(text.contains(r"workspace = 'C:\work\app'"), "{text}");
+
     // A user file that does not exist yet is created, private.
     let fresh = root.join("fresh.toml");
     let host = project_rule_host(&fresh);
@@ -710,7 +721,7 @@ fn saving_a_project_rule_appends_to_the_user_file() {
 }
 
 fn shell_request(target: &str) -> ApprovalRequest {
-    let (answer, _response) = mpsc::sync_channel(1);
+    let (answer, _response) = channel::bounded(1);
     let rememberable = rememberable("shell", target);
     ApprovalRequest {
         tool: "shell".to_owned(),
@@ -1013,7 +1024,7 @@ fn destructive_actions_get_the_warning_label() {
     );
     let lines = approval_lines(&shell_request("ls -la"), 80);
     assert_eq!(lines, ["shell wants to run:", "  ls -la", "  in /w"]);
-    let (answer, _response) = mpsc::sync_channel(1);
+    let (answer, _response) = channel::bounded(1);
     let edit = ApprovalRequest {
         tool: "write_file".to_owned(),
         target: "src/main.rs".to_owned(),
@@ -1063,7 +1074,7 @@ fn an_unextendable_file_is_left_alone() {
 
 #[test]
 fn approval_lines_show_hidden_characters_and_leave_a_backslash_alone() {
-    let (answer, _response) = mpsc::sync_channel(1);
+    let (answer, _response) = channel::bounded(1);
     let request = ApprovalRequest {
         tool: "shell".to_owned(),
         target: "printf 'a\\b'\n\t\u{1b}[2J\u{202e}TAIL-END".to_owned(),
@@ -1097,7 +1108,7 @@ fn approval_lines_show_hidden_characters_and_leave_a_backslash_alone() {
 #[test]
 fn an_approval_prompt_that_cannot_be_displayed_denies() {
     let host = test_host();
-    let (answer, _response) = mpsc::sync_channel(1);
+    let (answer, _response) = channel::bounded(1);
     let request = ApprovalRequest {
         tool: "shell".to_owned(),
         target: "touch AUDIT_SHELL_OK".to_owned(),
@@ -1153,12 +1164,12 @@ impl rune_tools::Tool for NetworkShell {
 }
 
 /// A host whose `shell` is [`NetworkShell`], with approval input attached.
-fn network_host() -> (SessionHost, mpsc::Receiver<ApprovalRequest>) {
+fn network_host() -> (SessionHost, channel::Receiver<ApprovalRequest>) {
     let mut host = test_host();
     host.registry
         .insert(Box::new(NetworkShell))
         .expect("register");
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host.approvals.requests.lock().expect("approvals") = Some(requests);
     (host, pending)
 }
@@ -1262,7 +1273,7 @@ fn an_action_that_cannot_be_remembered_runs_only_after_enter_confirms_it() {
         preview: Vec::new(),
         header: None,
         cwd: None,
-        answer: mpsc::sync_channel(1).0,
+        answer: channel::bounded(1).0,
     };
     let mut menu = ApprovalMenu::for_request(&request);
     assert!(menu.confirm);
@@ -1328,7 +1339,7 @@ fn an_edit_awaiting_approval_shows_the_lines_it_would_change() {
             "*",
             rune_policy::decision::Layer::Session,
         ));
-    let (sender, requests) = mpsc::channel::<ApprovalRequest>();
+    let (sender, requests) = channel::unbounded::<ApprovalRequest>();
     *host.approvals.requests.lock().expect("slot") = Some(sender);
     let answerer = std::thread::spawn(move || {
         let request = requests
@@ -1360,7 +1371,7 @@ fn an_edit_awaiting_approval_shows_the_lines_it_would_change() {
 #[test]
 fn a_remembered_approval_covers_the_same_action_and_nothing_else() {
     let host = test_host();
-    let (sender, requests) = mpsc::channel::<ApprovalRequest>();
+    let (sender, requests) = channel::unbounded::<ApprovalRequest>();
     *host.approvals.requests.lock().expect("slot") = Some(sender);
     let answerer = std::thread::spawn(move || {
         let request = requests.recv().expect("one request");

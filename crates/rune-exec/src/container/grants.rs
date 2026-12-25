@@ -1,10 +1,10 @@
 //! What a contained command is given: folders to change, folders to read, and
 //! the variables that make tools work with them.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{home_directory, plain_spelling};
 
@@ -95,7 +95,7 @@ pub fn real(path: &Utf8Path, what: &str) -> Result<Utf8PathBuf> {
 /// Everything a command may reach under `policy`. `programs` are what it
 /// starts, whose own folders it must read.
 pub fn paths(
-    environment: &BTreeMap<String, String>,
+    environment: &SortedMap<String, String>,
     programs: &[String],
     policy: &SandboxPolicy,
 ) -> Result<PolicyPaths> {
@@ -213,7 +213,7 @@ fn shared_git(root: &Utf8Path) -> Option<Utf8PathBuf> {
 
 /// The folders whose programs a command can start, and what those read.
 fn readable(
-    environment: &BTreeMap<String, String>,
+    environment: &SortedMap<String, String>,
     programs: &[String],
     home: Option<&Utf8Path>,
     writable: &[Utf8PathBuf],
@@ -516,7 +516,7 @@ mod tests {
         let drive = home.ancestors().last().expect("drive").to_owned();
         for whole in [home.parent().expect("users").to_owned(), home, drive] {
             let policy = SandboxPolicy::new(whole.clone(), Vec::new(), false);
-            let error = paths(&BTreeMap::new(), &[], &policy).expect_err("refused");
+            let error = paths(&SortedMap::new(), &[], &policy).expect_err("refused");
             assert_eq!(error.code(), ErrorCode::UnsafePath, "{whole}: {error}");
         }
     }
@@ -529,7 +529,7 @@ mod tests {
         std::fs::create_dir_all(&history).expect("objects");
         let policy = SandboxPolicy::new(project, Vec::new(), false)
             .with_read_roots(vec![history.clone(), root.join("gone")]);
-        let paths = paths(&BTreeMap::new(), &[], &policy).expect("paths");
+        let paths = paths(&SortedMap::new(), &[], &policy).expect("paths");
         assert!(paths.readable_roots.contains(&history), "{paths:?}");
         assert!(!paths.writable_roots.contains(&history), "{paths:?}");
         assert!(!paths.readable_roots.contains(&root.join("gone")));
@@ -543,7 +543,7 @@ mod tests {
         let policy = SandboxPolicy::new(project.clone(), Vec::new(), false);
         let tools = root.join("tools/bin");
         std::fs::create_dir_all(&tools).expect("tools");
-        let environment = BTreeMap::from([(
+        let environment = SortedMap::from([(
             "PATH".to_owned(),
             format!(
                 "{tools};{};bin;{}",

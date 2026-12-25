@@ -275,7 +275,7 @@ impl Tool for AskUserQuestion {
     fn input_schema(&self) -> serde_json::Value {
         // The schema literals mirror the constants above, which is what the
         // decoder enforces; a drift test below keeps the two in step.
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "questions": {

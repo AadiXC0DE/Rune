@@ -22,9 +22,9 @@
 //! parse, and the per-turn budget, so the policy can be tested against a
 //! scripted reviewer instead of a network.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
+use rune_core::SortedSet;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
@@ -442,7 +442,7 @@ pub struct ReviewBudget {
     limit: usize,
     holds: usize,
     attempts: usize,
-    spent: BTreeSet<String>,
+    spent: SortedSet<String>,
 }
 
 impl ReviewBudget {
@@ -453,7 +453,7 @@ impl ReviewBudget {
             limit: limits.get_usize(LimitName::ReviewHoldsPerTurn),
             holds: 0,
             attempts: 0,
-            spent: BTreeSet::new(),
+            spent: SortedSet::new(),
         }
     }
 

@@ -1,0 +1,36 @@
+{
+  "title": "Total months of a span near the end of a month",
+  "kind": "bugfix",
+  "prompt": "Totals in months are wrong for some spans when the date they are relative to is at the end of a month:\n\n```rust\nuse jiff::{civil::date, ToSpan, Unit};\n\nlet span = 1.month().hours(10);\nlet total = span.total((Unit::Month, date(2020, 1, 31)))?;\n// is        1.014367816091954\n// should be 1.0134408602150538\n```\n\nOne month after 31 January is 29 February, so that is one whole month. The 10 hours that are left lie in the month from 29 February to 31 March, which has 31 days, and 10 hours are 0.01344 of it. The result I get has them as a part of 29 days. JavaScript's `Temporal.Duration.prototype.total` gives the second number.\n\nIt should be right for all such dates, for spans that go backwards, and also when the reference is a zoned datetime.",
+  "verify": "cargo test --locked -p jiff --test integration && cargo test --locked -p jiff --lib span::",
+  "protected": [
+    "crates/jiff/tests/lib.rs",
+    "crates/jiff/tests/tc39_262"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "rust",
+  "group": "project",
+  "tags": [
+    "symptom"
+  ],
+  "project": {
+    "name": "BurntSushi/jiff",
+    "license": "MIT",
+    "url": "https://codeload.github.com/BurntSushi/jiff/tar.gz/66efa74d13959e91fe00802703e52899e63961f7",
+    "commit": "66efa74d13959e91fe00802703e52899e63961f7",
+    "sha256": "d6d7a45b1658897ff87ae10872895fa176511c8769c38cf516bac1d2c3474576",
+    "fixed": "2026-12-03",
+    "lines": 132043,
+    "env": {
+      "CARGO_HOME": "{home}/.cargo",
+      "CARGO_NET_OFFLINE": "true",
+      "CARGO_BUILD_JOBS": "3",
+      "CARGO_PROFILE_DEV_DEBUG": "0",
+      "CARGO_PROFILE_TEST_DEBUG": "0"
+    }
+  }
+}

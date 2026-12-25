@@ -2,10 +2,10 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
+use rune_core::SortedMap;
 use rune_exec::{SandboxPolicy, detect, prepare_shell, run};
 
 #[test]
@@ -13,7 +13,7 @@ fn the_folder_of_the_users_own_services_is_empty_in_the_sandbox() {
     let backend = detect();
     let listed = |sandboxed: bool| {
         let workspace = Utf8PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        let environment = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let environment = SortedMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
         let mut command = prepare_shell(
             "ls -A \"/run/user/$(id -u)\"; echo listed",
             &workspace,

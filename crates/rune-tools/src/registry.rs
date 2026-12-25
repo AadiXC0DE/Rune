@@ -1,6 +1,6 @@
 //! The tool registry.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::tool::ToolSpec;
@@ -10,9 +10,9 @@ use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, model_spec};
 /// The set of tools available to the model.
 #[derive(Default)]
 pub struct Registry {
-    tools: BTreeMap<String, Box<dyn Tool>>,
+    tools: SortedMap<String, Box<dyn Tool>>,
     /// Whether a tool is offered, where it differs from the tool's own default.
-    advertised: BTreeMap<String, bool>,
+    advertised: SortedMap<String, bool>,
     /// Replacement descriptions applied to the advertised schemas.
     text: crate::tool_text::ToolText,
 }

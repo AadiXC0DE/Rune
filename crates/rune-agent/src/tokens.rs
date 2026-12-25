@@ -5,9 +5,9 @@
 //! added since; with no report yet it is four bytes per token for the whole
 //! request.
 
+use rune_core::SortedMap;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
-use std::collections::BTreeMap;
 
 use rune_net::message::{ContentPart, Role};
 use rune_net::provider::{Provider, RequestPlan};
@@ -408,9 +408,9 @@ pub struct ContextBreakdown {
     /// Tokens left under the ceiling, when the window is known.
     pub free_tokens: Option<u64>,
     /// Tokens by part; every key is present, zero when empty.
-    pub parts: BTreeMap<&'static str, u64>,
+    pub parts: SortedMap<&'static str, u64>,
     /// Tool result tokens by tool name.
-    pub tool_results: BTreeMap<String, u64>,
+    pub tool_results: SortedMap<String, u64>,
 }
 
 /// Bytes and images counted under one part.
@@ -435,9 +435,9 @@ pub fn context_breakdown(
     let now = measure(dialect, plan)?;
     let (total, anchored) = estimate_input(now, anchor, dialect.name(), &plan.model);
 
-    let mut parts: BTreeMap<&'static str, Share> =
-        rune_core::sort::map(CONTEXT_PARTS.map(|key| (key, Share::default())));
-    let mut tools: BTreeMap<String, Share> = BTreeMap::new();
+    let mut parts: SortedMap<&'static str, Share> =
+        CONTEXT_PARTS.map(|key| (key, Share::default())).into();
+    let mut tools: SortedMap<String, Share> = SortedMap::new();
     let mut add = |key: &'static str, bytes: u64, images: u64| {
         let share = parts.entry(key).or_default();
         share.bytes = share.bytes.saturating_add(bytes);
@@ -539,14 +539,14 @@ pub fn context_breakdown(
         u64::try_from(share).unwrap_or(u64::MAX)
     };
 
-    let mut tool_results = BTreeMap::new();
+    let mut tool_results = SortedMap::new();
     let mut results_sum = 0_u64;
     for (name, share) in &tools {
         let tokens = take(text_share(share.bytes).saturating_add(image_tokens(share)));
         results_sum = results_sum.saturating_add(tokens);
         tool_results.insert(name.clone(), tokens);
     }
-    let mut report: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut report: SortedMap<&'static str, u64> = SortedMap::new();
     for (key, share) in &parts {
         let tokens = match *key {
             "tool_results" => results_sum,

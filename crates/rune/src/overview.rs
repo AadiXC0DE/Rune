@@ -5,10 +5,10 @@
 //! and keeps them current. What a session is doing comes from
 //! [`rune_session::live`].
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedSet;
 use rune_core::paths::Paths;
 use rune_session::event::for_each_session;
 use rune_session::live::{Glance, State, Status};
@@ -34,7 +34,7 @@ pub const fn rank(state: State) -> u8 {
     match state {
         State::Waiting => 0,
         State::Working | State::WaitingForLimit => 1,
-        State::Failed | State::Stopped | State::Done | State::New => 2,
+        State::Failed | State::Stopped | State::Done | State::New | State::Damaged => 2,
     }
 }
 
@@ -242,9 +242,9 @@ pub fn elsewhere_line(count: usize) -> Option<String> {
 /// The directories of every stored session that has said something: the first
 /// thing in a log is the folder it belongs to.
 #[must_use]
-pub fn session_dirs(paths: &Paths) -> BTreeSet<Utf8PathBuf> {
+pub fn session_dirs(paths: &Paths) -> SortedSet<Utf8PathBuf> {
     let dirs = all_dirs(paths).into_iter();
-    rune_core::sort::set(dirs.filter(|dir| log_size(dir) > 0))
+    dirs.filter(|dir| log_size(dir) > 0).collect()
 }
 
 /// The directories of every stored session.

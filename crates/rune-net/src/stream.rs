@@ -361,7 +361,8 @@ pub fn protocol_violation(detail: impl Into<String>) -> RuneError {
 pub(crate) const SPOILED: &str = "spoiled_answer";
 
 /// Builds the error for an answer that ended and cannot be used, such as a call that is no
-/// JSON. The endpoint is fine, so asking again helps, but not for long.
+/// JSON, or that broke off for a reason nobody knows. Asking again may help, but not for
+/// long.
 #[must_use]
 pub(crate) fn spoiled(message: impl Into<String>) -> RuneError {
     RuneError::new(ErrorCode::RequestRejected, message).with_invariant(SPOILED)
@@ -376,6 +377,11 @@ const TRANSIENT_FAILURES: &[&str] = &[
     "internal",
     "unavailable",
     "timeout",
+    "upstream",
+    "gateway",
+    "stream_error",
+    "aborted",
+    "connection",
 ];
 
 /// Names a provider gives a request that fails the same way when it is sent again.
@@ -437,12 +443,11 @@ pub fn stream_failure(error: &serde_json::Value, fallback: &str) -> RuneError {
             .with_hint(crate::error::refusal_hint(error))
             .to_rune_error();
     }
-    let code = if transient == Some(false) {
-        ErrorCode::InvalidField
-    } else {
-        ErrorCode::RequestRejected
-    };
-    RuneError::new(code, message.to_owned())
+    if transient == Some(false) {
+        return RuneError::new(ErrorCode::InvalidField, message.to_owned());
+    }
+    // It may be a break, or a model that does not fit into memory and never will.
+    spoiled(message)
 }
 
 /// The names in a map of content filters that stopped something, as
@@ -510,12 +515,18 @@ mod tests {
             json!({"code": "bad_gateway"}),
             json!({"code": "stream_error"}),
             json!({"type": "aborted"}),
-            json!({"message": "Connection closed."}),
             json!({"code": 502}),
             json!({"code": 499, "type": "weird"}),
-            json!(null),
         ] {
             assert_eq!(kind(&error), FailureKind::ProviderError, "{error}");
+        }
+        // What names nothing may last, so it is not tried for long.
+        for error in [
+            json!({"message": "Connection closed."}),
+            json!({"message": "model requires more system memory than is available"}),
+            json!(null),
+        ] {
+            assert_eq!(kind(&error), FailureKind::SpoiledAnswer, "{error}");
         }
         for error in [
             json!({"type": "invalid_request_error", "message": "m"}),

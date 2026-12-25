@@ -2,12 +2,12 @@
 //! not compiler name resolution. Rebuilding from current bytes avoids stale
 //! references after edits, deletions, or ignore-rule changes.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 
 use camino::Utf8Path;
 use ignore::WalkBuilder;
+use rune_core::SortedMap;
 
 /// Independent work bounds, including files that contribute no symbols.
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +83,7 @@ pub fn generate(workspace: &Utf8Path, limits: Limits) -> RepositoryMap {
     }
     let mut truncated = false;
     let sources = read_sources(workspace, limits, &mut truncated);
-    let mut symbols: BTreeMap<&str, Symbol<'_>> = BTreeMap::new();
+    let mut symbols: SortedMap<&str, Symbol<'_>> = SortedMap::new();
     let mut count = 0_usize;
     for (file, source) in sources.iter().enumerate() {
         let mut kind = None;
@@ -253,7 +253,7 @@ fn read_sources(workspace: &Utf8Path, limits: Limits, truncated: &mut bool) -> V
 
 fn render(
     sources: &[Source],
-    symbols: &BTreeMap<&str, Symbol<'_>>,
+    symbols: &SortedMap<&str, Symbol<'_>>,
     cap: usize,
     mut truncated: bool,
 ) -> RepositoryMap {

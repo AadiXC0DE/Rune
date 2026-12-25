@@ -8,10 +8,10 @@
 //! than resolved, because silently preferring one of two commands with the same
 //! name is how a workflow stops being the one that runs.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::budget::LimitName;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
@@ -102,14 +102,16 @@ impl Command {
     ///
     /// `$ARGUMENTS` becomes every argument joined by a space. `$1` through `$9`
     /// become the positional arguments, and a trailing `:default` in the
-    /// placeholder supplies a value when that position is absent. `{{name}}`
+    /// placeholder supplies a value when that position is absent. An amount such
+    /// as `$20` or `$5.50` is no placeholder, and `\$` is a dollar sign whatever
+    /// follows it. `{{name}}`
     /// becomes the value of a `name=value` argument, or the default in
     /// `{{name:default}}`; such arguments are not positional and are left out
     /// of `$ARGUMENTS`. The body is read once, so a value is never expanded
     /// again.
     pub fn expand(&self, arguments: &[String]) -> Result<String> {
         let names = named_placeholders(&self.body);
-        let mut named = BTreeMap::new();
+        let mut named = SortedMap::new();
         let mut positional: Vec<String> = Vec::with_capacity(arguments.len());
         for argument in arguments {
             match argument.split_once('=') {
@@ -124,9 +126,16 @@ impl Command {
         let mut out = String::with_capacity(self.body.len().saturating_add(joined.len()));
 
         let mut rest = self.body.as_str();
-        while let Some(index) = rest.find(['$', '{']) {
+        while let Some(index) = rest.find(['$', '{', '\\']) {
             out.push_str(&rest[..index]);
             rest = &rest[index..];
+
+            if let Some(after) = rest.strip_prefix('\\') {
+                let dollar = after.strip_prefix('$');
+                out.push(if dollar.is_some() { '$' } else { '\\' });
+                rest = dollar.unwrap_or(after);
+                continue;
+            }
 
             if rest.starts_with('{') {
                 if let Some((name, default, length)) = parse_named(rest) {
@@ -165,7 +174,9 @@ impl Command {
             let mut chars = rest.chars();
             chars.next();
             match chars.next() {
-                Some(digit) if digit.is_ascii_digit() && digit != '0' => {
+                Some(digit)
+                    if digit.is_ascii_digit() && digit != '0' && !goes_on(chars.as_str()) =>
+                {
                     let position = usize::try_from(digit.to_digit(10).unwrap_or(0))
                         .unwrap_or(1)
                         .saturating_sub(1);
@@ -219,6 +230,14 @@ impl Command {
     }
 }
 
+/// Whether `rest`, what follows a digit, goes on with the number: `$20`, `$5.50`
+/// and `$1,000` are amounts and not the second, fifth and first argument.
+fn goes_on(rest: &str) -> bool {
+    rest.strip_prefix(['.', ','])
+        .unwrap_or(rest)
+        .starts_with(|next: char| next.is_ascii_digit())
+}
+
 /// Reads a `{{name}}` or `{{name:default}}` placeholder at the start of
 /// `text`: the name, the default, and the placeholder's length in bytes. A
 /// name is a letter or `_` followed by letters, digits, `_` or `-`.
@@ -245,7 +264,7 @@ fn parse_named(text: &str) -> Option<(&str, Option<&str>, usize)> {
 /// appear: `issue=<value>` for a required one and `[branch=<value>]` for one
 /// with a default. `None` when the body names none.
 fn named_hint(body: &str) -> Option<String> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = rune_core::SortedSet::new();
     let mut parts = Vec::new();
     let mut rest = body;
     while let Some(index) = rest.find("{{") {
@@ -268,8 +287,8 @@ fn named_hint(body: &str) -> Option<String> {
 }
 
 /// The names of every `{{name}}` placeholder in a body.
-fn named_placeholders(body: &str) -> std::collections::BTreeSet<String> {
-    let mut names = std::collections::BTreeSet::new();
+fn named_placeholders(body: &str) -> rune_core::SortedSet<String> {
+    let mut names = rune_core::SortedSet::new();
     let mut rest = body;
     while let Some(index) = rest.find("{{") {
         rest = &rest[index..];
@@ -328,7 +347,7 @@ pub struct Discovery {
 /// Discovers the commands visible from a workspace.
 pub fn discover(workspace: &Utf8Path, config_root: &Utf8Path) -> Result<Discovery> {
     let mut out = Discovery::default();
-    let mut seen: BTreeMap<String, Origin> = BTreeMap::new();
+    let mut seen: SortedMap<String, Origin> = SortedMap::new();
 
     for root in WORKSPACE_ROOTS {
         scan_root(&workspace.join(root), Origin::Project, &mut seen, &mut out);
@@ -348,7 +367,7 @@ pub fn discover(workspace: &Utf8Path, config_root: &Utf8Path) -> Result<Discover
 fn scan_root(
     root: &Utf8Path,
     origin: Origin,
-    seen: &mut BTreeMap<String, Origin>,
+    seen: &mut SortedMap<String, Origin>,
     out: &mut Discovery,
 ) {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -378,7 +397,7 @@ fn load_one(
     path: &Utf8Path,
     name: &str,
     origin: Origin,
-    seen: &mut BTreeMap<String, Origin>,
+    seen: &mut SortedMap<String, Origin>,
     out: &mut Discovery,
 ) {
     let warn = |reason: String, out: &mut Discovery| {
@@ -475,7 +494,7 @@ fn read_command(path: &Utf8Path) -> std::result::Result<String, String> {
     if bytes.len() > MAX_COMMAND_BYTES {
         return Err(format!("the file is larger than {MAX_COMMAND_BYTES} bytes"));
     }
-    String::from_utf8(bytes).map_err(|_| String::from("the file is not UTF-8 text"))
+    rune_core::encoding::text(&bytes, false).ok_or_else(|| String::from(crate::NOT_TEXT))
 }
 
 /// Frontmatter fields a command file may declare.
@@ -846,6 +865,25 @@ mod tests {
             .expand(&[])
             .expect("expanded");
         assert_eq!(expanded, "$0 is the program");
+    }
+
+    #[test]
+    fn an_amount_is_no_placeholder_and_a_backslash_makes_a_dollar_sign() {
+        for (body, wanted) in [
+            ("Budget is $20 for $ARGUMENTS", "Budget is $20 for a b"),
+            ("Costs $5.50 or $1,000.", "Costs $5.50 or $1,000."),
+            ("$1. Then $2, and $2.", "a. Then b, and b."),
+            (
+                r"\$1 of \$ARGUMENTS for \$5, $1",
+                "$1 of $ARGUMENTS for $5, a",
+            ),
+            (r"C:\dir\$x \n \\ \", r"C:\dir$x \n \\ \"),
+        ] {
+            let expanded = command("pay", body)
+                .expand(&["a".to_owned(), "b".to_owned()])
+                .expect("expanded");
+            assert_eq!(expanded, wanted, "{body}");
+        }
     }
 
     #[test]

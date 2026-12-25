@@ -8,7 +8,6 @@
 //! still waiting on it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::LimitName;
+use rune_core::SortedMap;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
@@ -90,7 +90,7 @@ const NOTICE_COMMAND_CHARS: usize = 80;
 /// tool the caller holds, which need not be the instance that owns the session.
 /// Input sent to a session is judged together with the command it goes to, so
 /// that command is kept where every view can read it.
-static COMMANDS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static COMMANDS: Mutex<SortedMap<String, String>> = Mutex::new(SortedMap::new());
 
 /// Idle interactions in a row after which each one carries [`IDLE_HINT`].
 const IDLE_POLLS_BEFORE_HINT: u32 = 4;
@@ -166,7 +166,7 @@ pub struct Shell {
     state: Mutex<State>,
     /// The last log of each test command that finished in its call, by the
     /// folder it ran in and its text, so a repeat can be shown as what changed.
-    runs: Mutex<BTreeMap<String, String>>,
+    runs: Mutex<SortedMap<String, String>>,
 }
 
 /// Test commands whose last log is kept for a delta.
@@ -188,7 +188,7 @@ fn ended_by(process: u32) -> String {
 /// The sessions one tool instance owns.
 #[derive(Debug, Default)]
 struct State {
-    sessions: BTreeMap<String, Arc<Session>>,
+    sessions: SortedMap<String, Arc<Session>>,
     /// Commands that are starting but do not yet have a session entry.
     starting: usize,
     /// Finished commands whose groups still have processes running, oldest
@@ -197,7 +197,7 @@ struct State {
     /// What the commands of each conversation see as `/tmp`, made with its first
     /// command.
     #[cfg(target_os = "linux")]
-    scratch: BTreeMap<Option<Arc<str>>, Option<crate::scratch::Scratch>>,
+    scratch: SortedMap<Option<Arc<str>>, Option<crate::scratch::Scratch>>,
 }
 
 /// A finished command whose group still has processes running.
@@ -418,7 +418,7 @@ impl Shell {
             limits: FileLimits::from_budget(budget),
             max_sessions: budget.get_usize(LimitName::ParallelToolCalls).max(1),
             state: Mutex::new(State::default()),
-            runs: Mutex::new(BTreeMap::new()),
+            runs: Mutex::new(SortedMap::new()),
         }
     }
 
@@ -464,12 +464,16 @@ impl Shell {
             return None;
         }
         let owner = context.owner().map(Arc::from);
-        lock(&self.state)
+        let mut state = lock(&self.state);
+        let scratch = state
             .scratch
             .entry(owner)
-            .or_insert_with(crate::scratch::Scratch::make)
-            .as_ref()
-            .map(|scratch| scratch.path().to_owned())
+            .or_insert_with(crate::scratch::Scratch::make);
+        // A command cannot start on a folder that is gone.
+        if scratch.as_ref().is_some_and(|scratch| !scratch.is_there()) {
+            *scratch = crate::scratch::Scratch::make();
+        }
+        scratch.as_ref().map(|scratch| scratch.path().to_owned())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -992,70 +996,72 @@ impl Tool for Shell {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        let mut schema = serde_json::json!({
+        let mut schema = rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["run", "interact", "stop"],
+                    "enum": ["run", "interact", "stop"]
                 },
                 "command": {
                     "type": "string",
-                    "description": "For `run`.",
+                    "description": "For `run`."
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Default: workspace root.",
+                    "description": "Default: workspace root."
                 },
                 "interactive": {
                     "type": "boolean",
-                    "description": "Keep stdin open.",
+                    "description": "Keep stdin open."
                 },
                 "pty": {
                     "type": "boolean",
-                    "description": "Run in a terminal; Linux only.",
+                    "description": "Run in a terminal; Linux only."
                 },
                 "rows": {
-                    "type": "integer",
+                    "type": "integer"
                 },
                 "cols": {
-                    "type": "integer",
+                    "type": "integer"
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "From `run`.",
+                    "description": "From `run`."
                 },
                 "chars": {
                     "type": "string",
-                    "description": "Input, newline included.",
+                    "description": "Input, newline included."
                 },
                 "yield_time_ms": {
                     "type": "integer",
-                    "maximum": MAX_YIELD_MS,
-                    "description": "Wait before returning.",
+                    "maximum": 0,
+                    "description": "Wait before returning."
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "maximum": MAX_TIMEOUT_MS,
-                    "description": "Kill it after this long.",
+                    "maximum": 0,
+                    "description": "Kill it after this long."
                 },
                 "wait_for": {
                     "type": "string",
-                    "description": "Return once output matches this regex.",
+                    "description": "Return once output matches this regex."
                 },
                 "until": {
                     "type": "string",
                     "enum": ["output", "exit"],
-                    "description": "`exit`: wait until it ends.",
+                    "description": "`exit`: wait until it ends."
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Kill at once.",
-                },
+                    "description": "Kill at once."
+                }
             },
             "required": ["action"],
-            "additionalProperties": false,
+            "additionalProperties": false
         });
+        schema["properties"]["yield_time_ms"]["maximum"] = MAX_YIELD_MS.into();
+        schema["properties"]["timeout_ms"]["maximum"] = MAX_TIMEOUT_MS.into();
         // Offered only where there is a sandbox the user can let one command out of.
         if rune_exec::sandbox::windows_container_chosen() {
             schema["properties"][OUTSIDE_SANDBOX] = serde_json::json!({
@@ -1488,7 +1494,7 @@ fn observe(
     state: &str,
     seen: &mut Position,
     cap: usize,
-    runs: Option<(&Mutex<BTreeMap<String, String>>, &Utf8Path)>,
+    runs: Option<(&Mutex<SortedMap<String, String>>, &Utf8Path)>,
 ) -> (String, Option<String>, Option<CheckRun>) {
     // Standard error shares the standard output pipe, so this one stream holds
     // everything in the order the command wrote it.
@@ -4576,6 +4582,38 @@ mod tests {
                 restricted,
                 "external_access={external_access}, offline={offline}"
             );
+        }
+    }
+
+    /// What runs is what was judged. Git's shell on Windows made one backslash of two, and
+    /// the second line below ran `touch`.
+    #[test]
+    fn a_command_reaches_the_shell_letter_by_letter() {
+        if !matches!(
+            rune_exec::command::shell().1,
+            rune_exec::ShellKind::Bash | rune_exec::ShellKind::Posix
+        ) {
+            return;
+        }
+        let (dir, context) = workspace();
+        std::fs::write(dir.path().join("x.txt"), "x").expect("write");
+        let tool = Shell::default();
+        for (command, printed) in [
+            (
+                r"printf '%s\n' 'a\\b' 'c\d' '\\\\e'",
+                "a\\\\b\nc\\d\n\\\\\\\\e\n",
+            ),
+            (r"echo \\\;touch pwned", "\\;touch pwned\n"),
+            (r#"echo "\\\$(touch pwned)""#, "\\$(touch pwned)\n"),
+            ("cat<x.txt';touch>pwned;'", ""),
+            ("echo'a'*?[b]{c,d}~", ""),
+            (r#"printf %s "it's" 'say "hi"'"#, "it'ssay \"hi\""),
+        ] {
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            let output = tool.call(&arguments, &context).expect("runs");
+            let shown = output.text.split_once('\n').expect("the command first").1;
+            assert!(shown.starts_with(printed), "{command}: {shown}");
+            assert!(!dir.path().join("pwned").exists(), "{command}");
         }
     }
 

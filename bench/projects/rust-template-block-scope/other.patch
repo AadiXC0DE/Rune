@@ -1,0 +1,152 @@
+diff --git a/minijinja/src/compiler/codegen.rs b/minijinja/src/compiler/codegen.rs
+index 3d6d184..79df21a 100644
+--- a/minijinja/src/compiler/codegen.rs
++++ b/minijinja/src/compiler/codegen.rs
+@@ -62,6 +62,13 @@ enum PendingBlock {
+     },
+ }
+ 
++/// Leaves a block whose output is captured, without the output.
++const LEAVE_CAPTURE: &[Instruction<'static>] = &[
++    Instruction::PopFrame,
++    Instruction::EndCapture,
++    Instruction::DiscardTop,
++];
++
+ const CODEGEN_POOL_MAX_ITEMS: usize = 64;
+ const CODEGEN_POOLED_MAX_CAPACITY: usize = 64;
+ 
+@@ -119,6 +126,8 @@ pub struct CodeGenerator<'source> {
+     instructions: Instructions<'source>,
+     blocks: BTreeMap<&'source str, Instructions<'source>>,
+     pending_block: Vec<PendingBlock>,
++    /// What has to be undone to leave each open block; `None` stands for a loop.
++    open: Vec<Option<&'static [Instruction<'static>]>>,
+     current_line: u16,
+     span_stack: Vec<Span>,
+     filter_local_ids: BTreeMap<&'source str, LocalId>,
+@@ -133,6 +142,7 @@ impl<'source> CodeGenerator<'source> {
+             instructions: Instructions::new(file, source),
+             blocks: BTreeMap::new(),
+             pending_block: take_pending_block_buffer(),
++            open: Vec::new(),
+             current_line: 0,
+             span_stack: take_span_stack_buffer(),
+             filter_local_ids: BTreeMap::new(),
+@@ -211,6 +221,7 @@ impl<'source> CodeGenerator<'source> {
+         }
+         self.add(Instruction::PushLoop(flags));
+         let instr = self.add(Instruction::Iterate(!0));
++        self.open.push(None);
+         self.pending_block.push(PendingBlock::Loop {
+             iter_instr: instr,
+             jump_instrs: Vec::new(),
+@@ -219,6 +230,7 @@ impl<'source> CodeGenerator<'source> {
+ 
+     /// Ends the open for loop
+     pub fn end_for_loop(&mut self, push_did_not_iterate: bool) {
++        self.open.pop();
+         if let Some(PendingBlock::Loop {
+             iter_instr,
+             jump_instrs,
+@@ -346,9 +358,7 @@ impl<'source> CodeGenerator<'source> {
+                     self.compile_expr(expr);
+                     self.compile_assignment(target);
+                 }
+-                for node in &with_block.body {
+-                    self.compile_stmt(node);
+-                }
++                self.compile_inside(&with_block.body, &[Instruction::PopFrame]);
+                 self.add(Instruction::PopFrame);
+             }
+             ast::Stmt::Set(set) => {
+@@ -359,9 +369,7 @@ impl<'source> CodeGenerator<'source> {
+             ast::Stmt::SetBlock(set_block) => {
+                 self.set_line_from_span(set_block.span());
+                 self.add(Instruction::BeginCapture(CaptureMode::Capture));
+-                for node in &set_block.body {
+-                    self.compile_stmt(node);
+-                }
++                self.compile_scope(&set_block.body, LEAVE_CAPTURE);
+                 self.add(Instruction::EndCapture);
+                 if let Some(ref filter) = set_block.filter {
+                     self.compile_expr(filter);
+@@ -372,17 +380,16 @@ impl<'source> CodeGenerator<'source> {
+                 self.set_line_from_span(auto_escape.span());
+                 self.compile_expr(&auto_escape.enabled);
+                 self.add(Instruction::PushAutoEscape);
+-                for node in &auto_escape.body {
+-                    self.compile_stmt(node);
+-                }
++                self.compile_scope(
++                    &auto_escape.body,
++                    &[Instruction::PopFrame, Instruction::PopAutoEscape],
++                );
+                 self.add(Instruction::PopAutoEscape);
+             }
+             ast::Stmt::FilterBlock(filter_block) => {
+                 self.set_line_from_span(filter_block.span());
+                 self.add(Instruction::BeginCapture(CaptureMode::Capture));
+-                for node in &filter_block.body {
+-                    self.compile_stmt(node);
+-                }
++                self.compile_scope(&filter_block.body, LEAVE_CAPTURE);
+                 self.add(Instruction::EndCapture);
+                 self.compile_expr(&filter_block.filter);
+                 self.add_with_span(Instruction::Emit, filter_block.filter_span);
+@@ -440,6 +447,7 @@ impl<'source> CodeGenerator<'source> {
+             #[cfg(feature = "loop_controls")]
+             ast::Stmt::Continue(cont) => {
+                 self.set_line_from_span(cont.span());
++                self.leave_to_loop();
+                 for pending_block in self.pending_block.iter().rev() {
+                     if let PendingBlock::Loop { iter_instr, .. } = pending_block {
+                         self.add(Instruction::Jump(*iter_instr));
+@@ -450,6 +458,7 @@ impl<'source> CodeGenerator<'source> {
+             #[cfg(feature = "loop_controls")]
+             ast::Stmt::Break(brk) => {
+                 self.set_line_from_span(brk.span());
++                self.leave_to_loop();
+                 let instr = self.add(Instruction::Jump(0));
+                 for pending_block in self.pending_block.iter_mut().rev() {
+                     if let &mut PendingBlock::Loop {
+@@ -468,6 +477,39 @@ impl<'source> CodeGenerator<'source> {
+         }
+     }
+ 
++    /// Compiles a body with a frame of its own.
++    fn compile_scope(
++        &mut self,
++        body: &[ast::Stmt<'source>],
++        leave: &'static [Instruction<'static>],
++    ) {
++        self.add(Instruction::PushWith);
++        self.compile_inside(body, leave);
++        self.add(Instruction::PopFrame);
++    }
++
++    /// Compiles a body, and remembers how a jump out of it has to leave it.
++    fn compile_inside(
++        &mut self,
++        body: &[ast::Stmt<'source>],
++        leave: &'static [Instruction<'static>],
++    ) {
++        self.open.push(Some(leave));
++        for node in body {
++            self.compile_stmt(node);
++        }
++        self.open.pop();
++    }
++
++    /// Leaves everything that was opened inside the current loop.
++    #[cfg(feature = "loop_controls")]
++    fn leave_to_loop(&mut self) {
++        let inside: Vec<_> = self.open.iter().rev().map_while(|x| *x).collect();
++        for instr in inside.into_iter().flatten() {
++            self.add(instr.clone());
++        }
++    }
++
+     #[cfg(feature = "multi_template")]
+     fn compile_block(&mut self, block: &ast::Spanned<ast::Block<'source>>) {
+         self.set_line_from_span(block.span());

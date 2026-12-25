@@ -1,7 +1,6 @@
 //! Starting a session: everything that is read, asked and drawn once before the
 //! first prompt.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal as _};
 use std::sync::{Arc, Mutex};
 
@@ -210,15 +209,15 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
         checkpoints.follow_log(&config.paths, id, false);
     }
-    let (preimage_dir, preimage_count, resumed_undo) = if no_repository {
+    let (preimage_dir, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
-        let loaded = load_preimages(&dir);
+        let mut loaded = load_preimages(&dir);
         if let Ok(mut notices) = checkpoint_notices.lock() {
-            notices.extend(loaded.notices);
+            notices.append(&mut loaded.notices);
         }
-        (Some(dir), loaded.count, loaded.undo)
+        (Some(dir), loaded)
     } else {
-        (None, 0, BTreeMap::new())
+        (None, super::undo::LoadedPreimages::default())
     };
     let live_tail = Arc::new(Mutex::new(Vec::new()));
     let context = context.with_live_tail(Arc::clone(&live_tail));
@@ -286,7 +285,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         effort_set: std::sync::atomic::AtomicBool::new(
             settings.source_of("effort") != rune_core::config::Layer::Default,
         ),
-        effort_noticed: Mutex::new(std::collections::BTreeSet::new()),
+        effort_noticed: Mutex::new(rune_core::SortedSet::new()),
         fast_mode: settings.fast_mode,
         limits: limits.clone(),
         turn_context: Mutex::new(context.fork()),
@@ -305,7 +304,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         refusal: Mutex::new(None),
         plan_block: PlanBlock::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
         files: crate::file_index::SharedIndex::default(),
-        touched: Mutex::new(std::collections::BTreeSet::new()),
+        touched: Mutex::new(rune_core::SortedSet::new()),
         drafts: Drafts::default(),
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
@@ -383,23 +382,17 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         turn_started: Mutex::new(None),
         review,
         helper_usage,
-        undo: Undo::new(
-            checkpoints,
-            checkpoint_notices,
-            preimage_dir,
-            resumed_undo,
-            preimage_count,
-        ),
+        undo: Undo::new(checkpoints, checkpoint_notices, preimage_dir, resumed_undo),
         hook_notices: Arc::default(),
         warming: Warming::new(crate::cache_warming::WARM_INTERVAL),
         asides: Arc::default(),
         pending_model: Mutex::new(None),
         earlier: Mutex::new(None),
-        ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
+        ignored_reported: Mutex::new(rune_core::SortedSet::new()),
         agent: Mutex::new(settings.agent.clone()),
         setup: setup::Setup::new(config.connected),
         had_turn: std::sync::atomic::AtomicBool::new(false),
-        planning: std::sync::atomic::AtomicBool::new(false),
+        planning: std::sync::atomic::AtomicBool::new(config.planning),
         left_to_plan: Mutex::new(None),
         unsandboxed: settings.allow_unsandboxed && !rune_exec::detect().support().is_full(),
         branch: Mutex::new(git_branch(&config.workspace)),
@@ -421,6 +414,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if let Ok(mut inline) = host.screen.inline.lock() {
         inline.set_synchronized(host.caps.env.term.as_deref() != Some("dumb"));
     }
+    host.opens_with_choice();
     if context_source.is_none() {
         host.estimate_context(&history)?;
     }
@@ -442,6 +436,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if config.connected && !settings.offline {
         resolve_context_window(&host, &settings, &config.paths);
     }
+
+    let unlisted = config
+        .resume
+        .as_ref()
+        .and_then(|_| crate::goes_on::unlisted(&settings, &config.paths, &settings.model));
 
     // A draft a session in this workspace could not send comes back.
     let restored_notice = if keyed && !config.accessible {
@@ -509,6 +508,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(place.iter().map(Entry::notice))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
+            .chain(unlisted.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
             .chain(restored_notice.iter().map(|text| Entry::notice(*text)))
             .chain(console_notice.iter().map(|text| Entry::notice(*text)))

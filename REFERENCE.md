@@ -5,7 +5,7 @@ The complete description of Rune's commands, configuration and behaviour. The
 every command and flag.
 
 The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
-stripped, measured 7.92 MiB. Every published binary is held to an 8 MiB ceiling.
+stripped, measured 7.47 MiB. Every published binary is held to an 8 MiB ceiling.
 The build also enforces startup work budgets based on baseline-subtracted
 minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
@@ -784,7 +784,10 @@ told there that the call was interrupted.
 
 A line a stdio server prints on its standard output that is not a protocol
 message, such as a start banner or a log line, is skipped; `/mcp` and
-`rune mcp check` show how many and the first one.
+`rune mcp check` show how many and the first one. A line that looks like broken JSON of
+a program, so one that begins with `{"` or `{` and a letter, may have been the answer: when
+nothing else comes for two seconds, the call that waits fails and shows it. The server stays
+connected.
 
 A server that stops during a session is reconnected by the next call. A stdio
 server that has exited is started again before the call is sent, and a call
@@ -893,6 +896,25 @@ default. An interactive session keeps the choice made at its start. A shell
 command that is only `apply_patch <<'EOF'` ... `EOF` (optionally after
 `cd <dir> && `) is applied as a patch, under the same policy as the edit
 tools, whichever tool is offered.
+
+Text an edit wants to replace has to be in the file. Where it is there in other quotes,
+line endings or indentation, the edit is made all the same, and the new
+text gets the quotes, line endings and tabs or spaces the file has at that place. Lines it
+does not change stay as they are, byte for byte, and the result names what was levelled.
+Text found exactly as given is replaced exactly as given, except that new lines take the
+line endings of a CRLF file.
+
+`write_file` replaces a whole file, so it is refused once when that would take away what
+the model has not seen: a file it has not read, the lines a read left out, or what changed
+on disk since it last saw the file. The answer has those lines when they are few, so the
+next write can keep them. A write over a file the model knows in full goes through at once,
+and so does one that keeps every line it has not seen.
+
+When a file tool is about to replace a file you saved while the turn ran, Rune first keeps
+it as you saved it, in a checkpoint, and prints the command that brings it back. A file no
+checkpoint takes, such as one git ignores, is copied to `replaced` in the session's folder,
+but for a `.env` file or another private one. A run with `--no-save` keeps nothing. Both are
+said.
 
 A `shell` command still running when its call stops waiting (30 s by default,
 `yield_time_ms` up to 600 s) keeps running as a session the model can read
@@ -1280,6 +1302,17 @@ the sessions to choose from. A session you said nothing in is in none of these, 
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`.
 
+A saved session goes on as it was left: with its provider, model, effort and permission
+mode, plan mode included. A flag of this run comes first, and a variable such as
+`RUNE_MODEL`; the settings come after the session's own values. One line says what it goes
+on with where that is not what the settings say. Full access is not taken over and has to
+be given again. A session left in `ask` or in plan mode stays there whatever the settings
+or `RUNE_PERMISSION_MODE` say, and only `--permission-mode`, `/permissions` or `/plan off`
+change that. A model that is no longer in its provider's list is named. All of this holds
+for `rune ask --resume` and `--continue`, for `/resume` and in editors too, where the flags
+of `rune acp` count as settings. `rune ask` only reads in a session left in plan mode. A
+session of an earlier version goes on with the settings.
+
 ### Reviews
 
 `rune review` looks at the changes that are not committed yet, untracked files
@@ -1479,7 +1512,7 @@ with the keys.
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
 | `/retry` | send the last failed or interrupted message again |
-| `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although files changed outside the session |
+| `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although you changed one of them since |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
 | `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
 | `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
@@ -1559,6 +1592,11 @@ between the workspace root and the path the tool named, and is sent as it reads
 at that moment. Only the primary workspace is read, hidden directories and
 symlinked directories are skipped, a symlinked file must resolve inside the
 directory it was found in, and `context = false` turns reading off.
+
+These files, skills, commands and agent profiles may be in UTF-8, in UTF-16 with its mark,
+which `>` in Windows PowerShell writes, or in an older encoding, which is read as
+Windows-1252. One that is there and is no text, or cannot be read, is named with the reason
+when a session or `rune ask` starts, and by `rune doctor`.
 
 Workspaces containing `Cargo.toml` also receive a Rust repository symbol map with
 declaration locations and lexical identifier references. The map is built at the
@@ -1993,6 +2031,12 @@ named, in `failed` with `--json`, the others still go, and the exit status is 1.
 removed by itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
 `rune session recover <id>` saves what can be read of a damaged one as a new session.
 
+A session with a line in its log that cannot be read is listed as `damaged`, with that
+command, and is not opened; `rune -c` does not go on with an older one in its place. The new
+session has what comes after the bad line too, where that still makes a conversation: else
+it goes on from your next message, and at the least it has all that was before. The damaged
+one is left as it is, and `rune session delete` removes it.
+
 `rune session <last|id> --search "symbol"` searches the saved conversation,
 including original records removed from model context by compaction. It matches
 case-insensitive literal fragments in user and assistant messages, saved streaming
@@ -2245,7 +2289,8 @@ Arguments follow shell quoting, so `/fix "two words" three` passes two arguments
 In the body, `$ARGUMENTS` is every argument, `$1` to `$9` one each (`$1:main`
 gives a default), and `{{name}}` the value of a `name=value` argument
 (`{{name:main}}` gives a default); `name=value` arguments are not counted as
-positional. A command without an `argument-hint` gets one from its named
+positional. An amount, such as `$20` or `$5.50`, stays as it is, and `\$` is a dollar sign
+whatever follows it: `\$5`. A command without an `argument-hint` gets one from its named
 placeholders, such as `issue=<value> [branch=<value>]`.
 Files in `.claude/commands` load too. Of the frontmatter, `description`,
 `argument-hint` and `model` are honoured; `model` applies to the one turn the
@@ -2313,9 +2358,24 @@ files that cannot be read show a per-file error.
 In a git repository undo goes through the session's checkpoints, which hold what
 commands changed too, and lists each file with what happens to it: `delete` for a
 file the turn created, `restore` with the lines that come back and go for one it
-changed or deleted. Outside one, what commands change is not tracked, and a session
+changed or deleted. Outside one, what commands change is not tracked. A file you saved
+between two changes of the session goes back to that first, and with another `/undo` to
+before the session changed it. One that changed after the session's last change to it is
+named, and only `/undo confirm` replaces it, for good. A session
 that `/fork` or `/rewind` starts has nothing to undo yet: `/resume` the earlier one to
 take back what was done there.
+
+Going back takes away what the session's turns changed and nothing else. What changed
+between two turns, or since the last one, is yours: a file only you touched stays as it is,
+also with several `/undo` in a row. A file you had changed before a turn did goes back to
+your version, and so does one you saved while the turn ran, if the turn had not touched it
+before. One the turn did not touch at all stays, as long as the turn used only file tools:
+a command can change any file, so after one what changed during the turn goes back with it.
+Where you changed a file after a turn had, nothing is written: the file is named, and
+`/undo confirm`, `confirm` after `/rewind` or `--force` goes ahead. The same holds for what a
+turn changed that was cut off by a crash, since nothing says which changes were its own. The
+files as they were are kept in any case, and `/redo` brings them back.
+
 `rune session restore --dry-run` says the same, and with
 `--json` gives it as each change's `action`. It goes back to before a turn with
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
@@ -2329,6 +2389,11 @@ the project's own repository, which is only read: the objects the checkpoint nee
 copied into Rune's store, so a later `git gc` takes nothing from it. Files git does not
 track are read and stored once, which takes longer the more there are. A home folder or
 a whole drive gets no checkpoints, since that would copy everything in it.
+
+A turn waits up to 15 seconds for its checkpoint before it changes anything, and then goes
+on. Until it is there, Rune keeps what the files hold that file tools change, so the turn
+can be undone all the same. After a command it cannot, since that can change any file, and
+Rune says so.
 
 A checkpoint holds files byte for byte, whatever `.gitattributes` says about line
 endings, encodings or filters. A checkpoint an earlier version took holds what git made
@@ -2385,12 +2450,13 @@ says which of them led to changed files. For the one you choose, the conversatio
 files or both go back to before it. The conversation goes on in a new session, with the
 message in the prompt to edit unless you pick `fork here`; `/resume <id>` returns to the
 earlier session, which is left as it was. Before files are restored you see what would
-change, files changed outside the session named first, and are asked. When the
+change, files you changed after a turn had named first, and are asked. Files only you
+changed stay. When the
 conversation cannot go back, the files stay as well. `/redo` brings
 them back. A message sent while a turn ran has no checkpoint of its own, so only the
 conversation can go back to it, as in a folder that is not a git repository.
 `/rewind <n> [conversation|files|both]` does it at once, where 1 is the newest message;
-files changed outside the session are only replaced with `confirm` at the end. In a
+files you changed after a turn had are only replaced with `confirm` at the end. In a
 session that reads whole lines, `/rewind` prints the numbered list.
 
 A call you interrupt tells the model that you stopped it and what it had printed
@@ -2426,6 +2492,13 @@ path permissions apply. The checker uses the existing process supervisor with
 resource limits, cancellation, a 30-second deadline, and bounded output. Optional
 `max_bytes` lowers the host output budget; incomplete output has a truncation
 marker. Missing rustfmt returns an explicit checker startup error.
+
+`glob_files` and the `include` of `grep_files` take a glob that counts from the folder
+searched. `*` stays within one folder, `**` goes through any number of them, and a pattern
+without a `/`, such as `*.rs` or `tests`, holds at any depth. `./src/*.ts` is `src/*.ts`,
+and a full path below that folder works too. Commas separate several patterns, as in
+`*.ts,*.tsx`, and a folder, `src/`, means every file in it. When no file name passes
+`include`, the result says that nothing was searched.
 
 `edit_file`, `write_file` and `apply_patch` check what they wrote and add one line to
 their result when a file has a syntax error it did not have before, with the line and
@@ -3131,7 +3204,11 @@ settings folders, at the workspace root or below it. In `auto` mode the
 rule cannot set `workspace` or `saved`, and an empty `match` is reported and the
 rule ignored. `rune permissions --explain shell:'npm test'` names the deciding
 rule and where it came from: the user file, a prompt, the project file or the
-built-in set. The file tools also ask before reading or writing a
+built-in set. When a settings file cannot be read, the answer says that it is left out,
+in JSON under `unread_settings`. A rule whose `tool` is the name of no tool of Rune, of no
+command tool and of no configured MCP server holds nothing, and is named when a session or
+`rune ask` starts and by `rune doctor`. Letters may be large or small, and `Bash` is the
+shell tool. The file tools also ask before reading or writing a
 [private file](#private-files), and so does a command that names one, whatever
 built-in rule would allow it otherwise.
 
@@ -3466,7 +3543,8 @@ settings of that folder and the flags `rune acp` was started with, the tools,
 skills, subagents and MCP servers beside those the editor brings (one the editor brings
 replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
-lists the sessions of every way of running Rune there. `session/delete` removes one, with
+lists the sessions of every way of running Rune there, but for those nothing was said in
+unless something has them open. `session/delete` removes one, with
 the children its turns started; a session another process has open stays. A client that says
 it can show a form (`elicitation.form`) is asked what the model wants to know with
 `ask_user_question`, and waited for as for an approval; any other client's model is not

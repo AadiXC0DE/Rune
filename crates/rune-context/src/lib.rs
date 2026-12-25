@@ -31,7 +31,59 @@ pub use limits::{LimitRow, Limits, describe, effective};
 pub use skill_invocation::{LoadedSkill, load_by_location, load_whole, resolve_reference};
 pub use skills::{Discovery, SKILL_FILE, Skill, USER_ROOTS, WORKSPACE_ROOTS, Warning};
 
+use camino::Utf8Path;
 use rune_core::budget::LimitName;
+use rune_core::error::{ErrorCode, Result, RuneError};
+
+/// Why a file that has to be text is left out.
+pub(crate) const NOT_TEXT: &str = "it is not text; save it as UTF-8";
+
+/// Reads a file whole, in whatever encoding `read_file` reads.
+pub(crate) fn read_text(path: &Utf8Path) -> Result<String> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        RuneError::new(
+            ErrorCode::InvalidField,
+            format!("{path} could not be read: {err}"),
+        )
+    })?;
+    rune_core::encoding::text(&bytes, false)
+        .ok_or_else(|| RuneError::new(ErrorCode::InvalidField, format!("{path}: {NOT_TEXT}")))
+}
+
+/// One line for each file of instructions, each command and each skill that is
+/// there and is left out because it cannot be read. `skills` are the warnings
+/// of the scan that found the skills.
+#[must_use]
+pub fn left_out(options: &Options, skills: &[Warning]) -> Vec<String> {
+    let system = options
+        .config_root
+        .join(rune_core::paths::names::SYSTEM_PROMPT_FILE);
+    let mut found = options.left_out();
+    if std::fs::read(&system).is_ok_and(|bytes| rune_core::encoding::text(&bytes, false).is_none())
+    {
+        found.push((system, NOT_TEXT));
+    }
+    let commands = commands::discover(&options.workspace, &options.config_root).unwrap_or_default();
+    let commands = commands.warnings.into_iter();
+    found.extend(
+        commands
+            .filter(|warning| warning.reason == NOT_TEXT)
+            .map(|warning| (warning.path, NOT_TEXT)),
+    );
+    found.extend(skills.iter().filter_map(|warning| match warning {
+        Warning::Malformed { path, detail } if detail == NOT_TEXT => Some((path.clone(), NOT_TEXT)),
+        _ => None,
+    }));
+    found
+        .into_iter()
+        .map(|(path, reason)| {
+            // Components, so that Windows is not shown two kinds of separators.
+            let path: camino::Utf8PathBuf = path.components().collect();
+            let path = rune_core::paths::display_path(path.as_str());
+            format!("{path} is left out: {reason}")
+        })
+        .collect()
+}
 
 /// Resolves a limit to a byte or item count from its compiled default.
 ///

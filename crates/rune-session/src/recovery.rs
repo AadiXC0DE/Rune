@@ -1,8 +1,9 @@
 //! Recovery of a damaged session into a new one.
 //!
-//! Recovery never repairs in place. A damaged log is read for the longest valid
-//! prefix of events, that prefix is written into a fresh session, and the
-//! original is left exactly as it was found. Keeping the original is the point:
+//! Recovery never repairs in place. A damaged log is read for its events up to the
+//! damage, and for those after it where they still make a valid conversation. They
+//! are written into a fresh session, and the original is left exactly as it was
+//! found. Keeping the original is the point:
 //! the damage is evidence, and a repair that rewrote it in place could destroy
 //! the only remaining copy of an event that a later fix could still read.
 
@@ -13,7 +14,8 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::{EventSeq, SessionId};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{self, LogStop};
+use crate::conversation::history_from_events;
+use crate::event::{self, EventFrame, LogSalvage, LogStop, SessionEvent};
 use crate::store::{self, EVENTS_FILE, SessionStore};
 
 /// What was wrong with the source session.
@@ -39,7 +41,7 @@ pub struct RecoveryReport {
     pub id: SessionId,
     /// Events carried into the new session.
     pub salvaged: u64,
-    /// Events dropped, counting the frame the read stopped on.
+    /// Events dropped, counting the frames that cannot be read.
     pub dropped_frames: u64,
     /// Bytes dropped.
     pub dropped_bytes: u64,
@@ -114,7 +116,10 @@ pub fn recover(source: &Path, destination: &Path) -> Result<RecoveryReport> {
     }
 
     let id = session_id_of(&destination)?;
-    let salvage = event::salvage_log(&log)?;
+    let mut salvage = event::salvage_log(&log)?;
+    if matches!(salvage.stop, Some(LogStop::Rejected(_))) {
+        go_on_after_the_damage(&mut salvage, event::readable(&log)?);
+    }
 
     let (truncated, defect) = match &salvage.stop {
         Some(LogStop::TornTail) => (true, None),
@@ -149,6 +154,52 @@ pub fn recover(source: &Path, destination: &Path) -> Result<RecoveryReport> {
         first_seq: salvage.events.first().map(|frame| frame.seq),
         last_seq: salvage.events.last().map(|frame| frame.seq),
     })
+}
+
+/// Adds the readable events after the damage: all of them, else those from the next
+/// message of the user on, else none, whichever first makes a valid conversation.
+///
+/// Those that name a place in the conversation by its number are left out. A lost
+/// message moves every place after it.
+fn go_on_after_the_damage(salvage: &mut LogSalvage, readable: Vec<(EventFrame, u64)>) {
+    let by_place = |event: &SessionEvent| {
+        matches!(
+            event,
+            SessionEvent::HarnessNote { .. }
+                | SessionEvent::Checkpoint { .. }
+                | SessionEvent::Compaction { .. }
+                | SessionEvent::ResultReplaced { .. }
+                | SessionEvent::EffortSet { .. }
+        )
+    };
+    let rest: Vec<(EventFrame, u64)> = readable
+        .into_iter()
+        .skip(salvage.events.len())
+        .filter(|(frame, _)| !by_place(&frame.event))
+        .collect();
+    let message =
+        |(frame, _): &(EventFrame, u64)| matches!(frame.event, SessionEvent::UserMessage { .. });
+    let next = rest.iter().position(message).unwrap_or(rest.len());
+    for from in [0, next] {
+        let rest = rest.get(from..).unwrap_or_default();
+        let mut events = salvage.events.clone();
+        for (frame, _) in rest {
+            let seq = events
+                .last()
+                .map_or(EventSeq::FIRST, |last| last.seq.next());
+            events.push(EventFrame {
+                seq,
+                ..frame.clone()
+            });
+        }
+        if history_from_events(&events).validate().is_ok() {
+            salvage.events = events;
+            let kept: u64 = rest.iter().map(|(_, bytes)| bytes).sum();
+            salvage.dropped_bytes = salvage.dropped_bytes.saturating_sub(kept);
+            salvage.dropped_frames = salvage.dropped_frames.saturating_sub(rest.len() as u64);
+            return;
+        }
+    }
 }
 
 /// Returns the session identifier a recovery destination is named after.
@@ -188,7 +239,6 @@ fn named_seq(err: &RuneError) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::SessionEvent;
     use crate::store::load_read_only;
     use rune_core::paths::Paths;
     use std::str::FromStr;
@@ -305,12 +355,88 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_recovers_the_prefix_and_reports_the_defect() {
+    fn what_follows_a_line_that_cannot_be_read_is_kept_where_it_fits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths_for(&root);
+        let store = SessionStore::create(&paths, &id("sessionaaaaa")).expect("create");
+        let call = |name: &str| SessionEvent::ToolCall {
+            call_id: format!("call-{name}"),
+            name: "read_file".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let result = |name: &str| SessionEvent::ToolResult {
+            call_id: format!("call-{name}"),
+            ok: true,
+            output: format!("what {name} holds"),
+        };
+        let note = SessionEvent::HarnessNote {
+            at: 5,
+            placement: event::NotePlacement::UserTurn,
+            text: "by place".to_owned(),
+        };
+        let written = [
+            user("first"),
+            call("a"),
+            result("a"),
+            user("second"),
+            call("b"),
+            result("b"),
+            note,
+            user("third"),
+        ];
+        for event in written {
+            store.append(event).expect("append");
+        }
+        let source = store.dir().to_path_buf();
+        drop(store);
+        let log = source.join(EVENTS_FILE);
+        let good = std::fs::read_to_string(&log).expect("read");
+
+        for (at, texts) in [
+            // The question is lost, and what came of it is not.
+            (3, vec!["first", "what a holds", "what b holds", "third"]),
+            // A result without its call is no conversation. The next message begins one.
+            (4, vec!["first", "what a holds", "second", "third"]),
+            // A call without its result is told to be interrupted.
+            (
+                5,
+                vec!["first", "what a holds", "second", "interrupted", "third"],
+            ),
+        ] {
+            let mut lines: Vec<&[u8]> =
+                good.as_bytes().split_inclusive(|it| *it == b'\n').collect();
+            lines[at] = b"\xff\xfe{broken\n";
+            std::fs::write(&log, lines.concat()).expect("write");
+            let destination = paths.session_dir(&SessionId::generate());
+            let report = recover(source.as_std_path(), destination.as_std_path()).expect("recover");
+            let recovered = load_read_only(&destination).expect("read");
+            assert_eq!(report.salvaged, recovered.len() as u64, "{at}");
+            assert_eq!(report.salvaged + report.dropped_frames, 8, "{at}");
+            assert!(report.dropped_bytes > 10 && report.defect.is_some(), "{at}");
+            let history = history_from_events(&recovered.events);
+            history.validate().expect("a conversation");
+            let turns = history.turns().iter();
+            let parts: Vec<_> = turns.flat_map(|turn| &turn.parts).collect();
+            let said = format!("{parts:?}");
+            let mut rest = said.as_str();
+            for text in &texts {
+                let (_, after) = rest
+                    .split_once(text)
+                    .unwrap_or_else(|| panic!("{at}: {text} {said}"));
+                rest = after;
+            }
+            assert_eq!(said.contains("second"), texts.contains(&"second"), "{said}");
+            assert!(!said.contains("by place"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_gap_recovers_what_is_there_and_reports_the_defect() {
         let root = tempfile::tempdir().expect("tempdir");
         let (paths, source) = seeded(&root);
 
         let log = source.join(EVENTS_FILE);
-        let gap = event::EventFrame::new(EventSeq(9), event::now_millis(), user("out of order"))
+        let gap = EventFrame::new(EventSeq(9), event::now_millis(), user("out of order"))
             .encode()
             .expect("encode");
         let mut text = std::fs::read_to_string(&log).expect("read");
@@ -322,9 +448,10 @@ mod tests {
         let destination = paths.session_dir(&id("sessionddddd"));
         let report = recover(source.as_std_path(), destination.as_std_path()).expect("recover");
 
-        assert!(!report.truncated);
-        assert_eq!(report.salvaged, 3);
-        assert_eq!(report.dropped_frames, 1);
+        // Events are missing before the last one, which is still read.
+        assert!(!report.truncated && !report.is_complete());
+        assert_eq!(report.salvaged, 4);
+        assert_eq!(report.dropped_frames, 0);
         let defect = report.defect.clone().expect("defect");
         assert_eq!(defect.code, ErrorCode::CorruptRecord);
         assert!(defect.message.contains("missing event 4"));
@@ -332,7 +459,7 @@ mod tests {
         assert!(report.loss_summary().contains("missing event 4"));
         assert_eq!(hash(&log), damaged, "the source log was rewritten");
 
-        assert_eq!(load_read_only(&destination).expect("read").len(), 3);
+        assert_eq!(load_read_only(&destination).expect("read").len(), 4);
     }
 
     #[test]

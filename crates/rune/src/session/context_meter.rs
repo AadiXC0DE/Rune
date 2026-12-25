@@ -1,12 +1,12 @@
 //! How full the context window is: the reading the status line shows and the
 //! parts `/context` draws.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use rune_agent::history::History;
 use rune_agent::turn::{self, Host};
+use rune_core::SortedMap;
 use rune_core::error::Result;
 use rune_term::footer;
 use rune_term::theme::{ColorDepth, Slot, Theme};
@@ -204,7 +204,7 @@ fn context_label(part: &str) -> String {
 /// A part too small for one cell goes to `other`. The parts' cells and the
 /// free cells always add up to `cells`.
 fn context_cells(
-    parts: &BTreeMap<&'static str, u64>,
+    parts: &SortedMap<&'static str, u64>,
     ceiling: u64,
     cells: usize,
 ) -> (Vec<(char, usize)>, usize) {
@@ -469,7 +469,7 @@ mod tests {
         );
     }
 
-    fn parts(entries: &[(&'static str, u64)]) -> BTreeMap<&'static str, u64> {
+    fn parts(entries: &[(&'static str, u64)]) -> SortedMap<&'static str, u64> {
         rune_agent::tokens::CONTEXT_PARTS
             .iter()
             .map(|key| (*key, 0))

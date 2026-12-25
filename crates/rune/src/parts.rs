@@ -200,7 +200,7 @@ struct Tools {
     /// The skills, for the search that covers servers as well.
     catalog: Arc<dyn Catalog>,
     rules: RuleSet,
-    /// Why command tools were left out.
+    /// Why command tools and files of instructions were left out.
     notices: Vec<String>,
 }
 
@@ -222,11 +222,15 @@ impl Tools {
         settings.read_only_tools = command_tools.read_only_names();
         // Checked here, so a bad rule stops the session from opening, not a turn.
         let rules = crate::permissions::validated(settings)?;
-        let catalog: Arc<dyn Catalog> = Arc::new(Fixed::new(rune_context::skills::discover(
+        let (skills, left_out) = skills(settings, paths, workspace)?;
+        let mut notices = command_tools.notices();
+        notices.extend(left_out);
+        notices.extend(crate::permissions::idle_rules(
+            settings,
             workspace,
-            rune_core::paths::home_directory().as_deref(),
-            &paths.config_root,
-        )?));
+            &command_tools.all_names(),
+        ));
+        let catalog: Arc<dyn Catalog> = Arc::new(Fixed::new(skills));
         let file_limits = FileLimits::from_budget(&settings.limits);
         let mut registry = inventory::builtin_with_vision(
             &file_limits,
@@ -269,9 +273,26 @@ impl Tools {
             subagent,
             catalog,
             rules,
-            notices: command_tools.notices(),
+            notices,
         })
     }
+}
+
+/// The skills of a workspace, and a line for each file of instructions, command
+/// and skill that is left out because it cannot be read.
+pub fn skills(
+    settings: &Settings,
+    paths: &Paths,
+    workspace: &Utf8Path,
+) -> Result<(Vec<rune_context::Skill>, Vec<String>)> {
+    let home = rune_core::paths::home_directory();
+    let found = rune_context::skills::scan(workspace, home.as_deref(), &paths.config_root)?;
+    let options = rune_context::Options {
+        enabled: settings.context,
+        ..rune_context::Options::new(workspace, home.as_deref(), &paths.config_root)
+    };
+    let left_out = rune_context::left_out(&options, &found.warnings);
+    Ok((found.skills, left_out))
 }
 
 /// The settings a session of `place` runs with and the tools it offers before any

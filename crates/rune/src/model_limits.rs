@@ -145,7 +145,7 @@ const MAX_OBSERVED_LIMITS: usize = 256;
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct ObservedLimits {
     version: u32,
-    limits: std::collections::BTreeMap<String, ObservedLimit>,
+    limits: rune_core::SortedMap<String, ObservedLimit>,
 }
 
 /// One model's observed bound.

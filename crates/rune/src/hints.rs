@@ -4,7 +4,7 @@
 //! once its feature is known, across sessions. A hint is offered at most once
 //! per session even while unused.
 
-use std::collections::BTreeSet;
+use rune_core::SortedSet;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -44,14 +44,14 @@ impl Hint {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Stored {
     #[serde(default)]
-    used: BTreeSet<Hint>,
+    used: SortedSet<Hint>,
 }
 
 /// The hints used so far and those shown in this session.
 #[derive(Debug)]
 pub struct Hints {
-    used: BTreeSet<Hint>,
-    shown_this_session: BTreeSet<Hint>,
+    used: SortedSet<Hint>,
+    shown_this_session: SortedSet<Hint>,
     path: Utf8PathBuf,
 }
 
@@ -68,7 +68,7 @@ impl Hints {
             .unwrap_or_default();
         Self {
             used,
-            shown_this_session: BTreeSet::new(),
+            shown_this_session: SortedSet::new(),
             path,
         }
     }

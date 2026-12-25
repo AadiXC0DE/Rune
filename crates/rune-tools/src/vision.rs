@@ -270,21 +270,21 @@ impl Tool for Vision {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "image_ids": {
                     "type": "array",
                     "items": { "type": "integer", "minimum": 0 },
-                    "description": "Identifiers of images attached to the session.",
+                    "description": "Identifiers of images attached to the session."
                 },
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Paths to image files, relative to the workspace root.",
-                },
+                    "description": "Paths to image files, relative to the workspace root."
+                }
             },
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 

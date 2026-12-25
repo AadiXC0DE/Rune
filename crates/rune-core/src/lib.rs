@@ -11,7 +11,9 @@
 
 pub mod agent_profile;
 pub mod budget;
+pub mod channel;
 pub mod config;
+pub mod encoding;
 pub mod error;
 pub mod experiment;
 pub mod frontmatter;
@@ -22,6 +24,7 @@ pub mod paths;
 pub mod private_files;
 pub mod secrets;
 pub mod sort;
+pub mod sorted;
 pub mod time;
 pub mod tls;
 pub mod tool;
@@ -29,3 +32,4 @@ pub mod tool;
 pub use budget::{Budget, BudgetSet, LimitName};
 pub use error::{ErrorCode, Result, RuneError};
 pub use id::{EventSeq, SessionId, ToolCallId, TurnId};
+pub use sorted::{SortedMap, SortedSet};

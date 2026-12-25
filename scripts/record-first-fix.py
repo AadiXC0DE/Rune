@@ -206,8 +206,9 @@ def record(options):
             begins = len(session.events)
             session.type(SENTENCE)
             session.pause(0.5)
+            titles = len(session.screen.titles)
             session.type("\r")
-            session.wait_for("the turn to begin", lambda: not session.idle())
+            session.wait_for("the turn to begin", lambda: session.screen.turn_since(titles))
             session.wait_for("the turn to end", session.idle)
             session.pause(1.0)
         finally:
@@ -252,7 +253,7 @@ class Screen:
         self.cells = [self.blank() for _ in range(rows)]
         self.row = self.column = 0
         self.style = PLAIN
-        self.title = ""
+        self.title, self.titles = "", []
         self.caret = True
         self.left = ""
 
@@ -261,6 +262,15 @@ class Screen:
 
     def text(self):
         return "\n".join("".join(cell[0] for cell in row).rstrip() for row in self.cells).rstrip()
+
+    def turn_since(self, titles):
+        """Whether a turn began after the first `titles` titles.
+
+        A short one is over before anybody looks: then only the titles in between tell of
+        it, or, when it fitted between two frames, the line with its tokens.
+        """
+        began = any(not title.endswith("idle") for title in self.titles[titles:])
+        return began or re.search(r"\d\S* in\b.* \d\S* out\b", self.text()) is not None
 
     def frame(self):
         caret = (self.row, min(self.column, self.columns - 1)) if self.caret else None
@@ -292,6 +302,7 @@ class Screen:
                         frames.append(self.frame())
                 elif found[3] is not None and found[3][:2] in ("0;", "2;"):
                     self.title = found[3][2:].strip()
+                    self.titles.append(self.title)
                 continue
             self.put(data[at])
             at += 1

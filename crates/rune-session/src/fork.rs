@@ -1,6 +1,6 @@
 //! Independent saved branches made from an explicit inclusive event boundary.
 
-use std::collections::BTreeSet;
+use rune_core::SortedSet;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::{EventSeq, SessionId};
@@ -84,8 +84,8 @@ fn copy(
             RuneError::invalid_field("at", format!("no saved event at sequence {at}"))
         })?;
     let prefix = &state.events[..=end];
-    let mut pending = BTreeSet::new();
-    let mut content_calls = BTreeSet::new();
+    let mut pending = SortedSet::new();
+    let mut content_calls = SortedSet::new();
     let mut partial_results = false;
     for frame in prefix {
         // The text of a response stands between its content and its calls.

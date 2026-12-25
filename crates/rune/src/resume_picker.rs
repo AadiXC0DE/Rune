@@ -9,11 +9,11 @@
 //! changed state.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_session::event::SessionEvent;
@@ -115,7 +115,7 @@ impl ResumeRow {
 struct Listed {
     rows: Vec<ResumeRow>,
     /// Every stored session when the rows were read, to notice a new one.
-    known: BTreeSet<Utf8PathBuf>,
+    known: SortedSet<Utf8PathBuf>,
     /// Sessions waiting for the user in other folders.
     elsewhere: usize,
     looks: u32,
@@ -198,7 +198,7 @@ pub fn row_text(row: &ResumeRow, everywhere: bool, now_ms: u64, width: usize) ->
 #[must_use]
 pub fn value_label(summary: &Summary) -> String {
     let state = summary.status.state;
-    let doing = if state.is_live() || state == State::Failed {
+    let doing = if state.is_live() || matches!(state, State::Failed | State::Damaged) {
         format!("  {}", state.label())
     } else {
         String::new()
@@ -548,11 +548,13 @@ mod tests {
                 text: prompt.to_owned(),
             });
         }
-        events.push(SessionEvent::ModelSet {
+        events.push(SessionEvent::ModelSet(rune_session::event::Choice {
             model: "fixture-model".to_owned(),
             effort: rune_core::config::Effort::Max,
             provider: None,
-        });
+            mode: None,
+            planning: false,
+        }));
         let (_dir, paths, _) = stored(events);
         let mut listed = session_log::list_all(&paths);
         assert_eq!(listed.len(), 1);

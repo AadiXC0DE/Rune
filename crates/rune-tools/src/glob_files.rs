@@ -43,25 +43,25 @@ impl Tool for GlobFiles {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "For example `**/*.rs`.",
+                    "description": "For example `**/*.rs`."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Defaults to the workspace root.",
+                    "description": "Defaults to the workspace root."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["matches", "count"],
-                    "description": "`count` returns only the total.",
-                },
+                    "description": "`count` returns only the total."
+                }
             },
             "required": ["pattern"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 
@@ -85,7 +85,6 @@ impl Tool for GlobFiles {
         let pattern = string_arg(arguments, "pattern")?
             .ok_or_else(|| RuneError::missing_field("pattern"))?
             .to_owned();
-        let matcher = compile_glob(&pattern)?;
         let mode = mode_of(arguments)?;
         let limits = self.limits;
 
@@ -93,6 +92,7 @@ impl Tool for GlobFiles {
             Some(raw) => resolve(context, raw)?.path,
             None => default_root(context)?.path,
         };
+        let matcher = compile_glob("pattern", &pattern, &search_root)?;
         let normalised = roots(context);
         let label = display_in(&normalised, &search_root);
 
@@ -234,6 +234,34 @@ mod tests {
             "{}",
             from_nested.text
         );
+    }
+
+    #[test]
+    fn a_pattern_may_be_a_list_a_full_path_or_begin_with_a_dot() {
+        let repo = Repo::new();
+        let full = format!("{}/src/*.rs", repo.path());
+        for pattern in ["./src/*.rs", &full, "*.none, src/*.rs"] {
+            let output = GlobFiles::default()
+                .call(&serde_json::json!({ "pattern": pattern }), &repo.context())
+                .expect("call");
+            assert!(
+                output.text.contains(
+                    "
+src/main.rs
+"
+                ),
+                "{pattern}: {}",
+                output.text
+            );
+        }
+        // A full path counts from the folder that was named, too.
+        let output = GlobFiles::default()
+            .call(
+                &serde_json::json!({ "pattern": full, "path": "src" }),
+                &repo.context(),
+            )
+            .expect("call");
+        assert!(output.text.contains("src/main.rs"), "{}", output.text);
     }
 
     #[test]

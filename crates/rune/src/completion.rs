@@ -442,12 +442,12 @@ mod tests {
                     .chain(command.flags.iter())
                     .flat_map(|flag| flag.name.split(','))
                     .map(str::trim)
-                    .collect::<std::collections::BTreeSet<_>>();
+                    .collect::<rune_core::SortedSet<_>>();
                 assert_eq!(
                     offered
                         .iter()
                         .map(String::as_str)
-                        .collect::<std::collections::BTreeSet<_>>(),
+                        .collect::<rune_core::SortedSet<_>>(),
                     expected,
                     "{name} completion flags"
                 );

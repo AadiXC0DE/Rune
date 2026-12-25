@@ -179,19 +179,14 @@ pub struct History {
     /// taken when the result was kept. A later identical read of a file whose
     /// digest is unchanged can point at that result instead of running.
     #[serde(skip)]
-    read_digests: std::collections::BTreeMap<String, [u8; 32]>,
-    /// Digest of each file as the model last saw it: after its last successful
-    /// read, write, edit or patch of that path. Keyed by resolved path. Not
-    /// persisted: a resumed session starts with none.
+    read_digests: rune_core::SortedMap<String, [u8; 32]>,
+    /// The files as the model last saw them, by resolved path.
     #[serde(skip)]
-    file_views: std::collections::BTreeMap<camino::Utf8PathBuf, [u8; 32]>,
-    /// Digests of `write_file` calls refused once by the overwrite guard.
-    #[serde(skip)]
-    refused_overwrites: std::collections::BTreeSet<[u8; 32]>,
+    pub(crate) views: crate::views::Views,
     /// The background generation (`rune_tools::shell::background`) when each
     /// repeatable check command finished, by call id.
     #[serde(skip)]
-    check_generations: std::collections::BTreeMap<String, u64>,
+    check_generations: rune_core::SortedMap<String, u64>,
     /// Reported input of the latest completed request, for the next estimate.
     #[serde(skip)]
     anchor: Option<crate::tokens::Anchor>,
@@ -199,8 +194,8 @@ pub struct History {
     #[serde(default)]
     ledger: crate::ledger::Ledger,
     /// Call ids whose result was replaced by a receipt.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pruned: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "rune_core::SortedSet::is_empty")]
+    pruned: rune_core::SortedSet<String>,
     /// The tool-result turn whose checks last settled the ledger.
     #[serde(skip)]
     settled_turn: Option<u64>,
@@ -217,8 +212,8 @@ pub struct History {
     window_bound: Option<(String, u64)>,
     /// What a host delivered on a tool result, by key, with the turn that
     /// carries it.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    delivered: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    delivered: rune_core::SortedMap<String, u64>,
     /// How many pins the front message carries, once a host has frozen it;
     /// pins added later reach the model another way. `None`: every pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,9 +222,6 @@ pub struct History {
 
 /// Reads whose file digest is kept; past this, one is dropped to make room.
 const MAX_READ_DIGESTS: usize = 256;
-
-/// Files whose last seen digest is kept; past this, one is dropped to make room.
-const MAX_FILE_VIEWS: usize = 1024;
 
 fn new_result_store() -> Arc<Store> {
     Arc::new(Store::new(rune_core::id::SessionId::generate().to_string()))
@@ -244,18 +236,17 @@ impl Default for History {
             next_seq: u64::default(),
             result_store: new_result_store(),
             live_plan: Arc::default(),
-            read_digests: std::collections::BTreeMap::new(),
-            file_views: std::collections::BTreeMap::new(),
-            refused_overwrites: std::collections::BTreeSet::new(),
-            check_generations: std::collections::BTreeMap::new(),
+            read_digests: rune_core::SortedMap::new(),
+            views: crate::views::Views::default(),
+            check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: std::collections::BTreeSet::new(),
+            pruned: rune_core::SortedSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
             window_bound: None,
-            delivered: std::collections::BTreeMap::new(),
+            delivered: rune_core::SortedMap::new(),
             pinned_frozen: None,
         }
     }
@@ -272,18 +263,17 @@ impl History {
             next_seq: 1,
             result_store: new_result_store(),
             live_plan: Arc::default(),
-            read_digests: std::collections::BTreeMap::new(),
-            file_views: std::collections::BTreeMap::new(),
-            refused_overwrites: std::collections::BTreeSet::new(),
-            check_generations: std::collections::BTreeMap::new(),
+            read_digests: rune_core::SortedMap::new(),
+            views: crate::views::Views::default(),
+            check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: std::collections::BTreeSet::new(),
+            pruned: rune_core::SortedSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
             window_bound: None,
-            delivered: std::collections::BTreeMap::new(),
+            delivered: rune_core::SortedMap::new(),
             pinned_frozen: None,
         }
     }
@@ -356,35 +346,28 @@ impl History {
         self.check_generations.get(call_id).copied()
     }
 
-    /// Records a file's digest as the model now knows it.
-    pub(crate) fn record_view(&mut self, path: camino::Utf8PathBuf, digest: [u8; 32]) {
-        if self.file_views.len() >= MAX_FILE_VIEWS && !self.file_views.contains_key(&path) {
-            self.file_views.pop_first();
-        }
-        self.file_views.insert(path, digest);
-    }
-
-    /// Returns the digest of a file as the model last saw it, if it has.
-    pub(crate) fn view(&self, path: &camino::Utf8Path) -> Option<[u8; 32]> {
-        self.file_views.get(path).copied()
-    }
-
     /// Whether a command in the conversation printed all of this text, line by line,
-    /// whatever the line endings. A text of a line or two counts only when the command
-    /// names the file, `name`: any output may hold a line that another file is.
+    /// whatever the line endings, or was given it to write. A text of a line or two
+    /// counts only when the command names the file, `name`: any output may hold a line
+    /// that another file is.
     pub(crate) fn has_shown(&self, text: &str, name: &str) -> bool {
         let text = text.trim_end();
         let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
         let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
         let wanted = plain.as_deref().unwrap_or(text);
-        let mut calls = std::collections::BTreeMap::new();
+        let mut calls = rune_core::SortedMap::new();
         self.turns
             .iter()
             .flat_map(|turn| &turn.parts)
             .any(|part| match part {
                 ContentPart::ToolCall { id, arguments, .. } => {
                     calls.insert(id.as_str(), arguments.as_str());
-                    false
+                    arguments.contains(name)
+                        && serde_json::from_str::<serde_json::Value>(arguments).is_ok_and(|call| {
+                            call.get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|command| holds_lines(command, wanted))
+                        })
                 }
                 ContentPart::ToolResult { id, content, .. } => {
                     let named = || {
@@ -396,16 +379,6 @@ impl History {
                 }
                 _ => false,
             })
-    }
-
-    /// Drops the record of a file, returning it.
-    pub(crate) fn forget_view(&mut self, path: &camino::Utf8Path) -> Option<[u8; 32]> {
-        self.file_views.remove(path)
-    }
-
-    /// Notes a refused overwrite; false when the same call was refused before.
-    pub(crate) fn refuse_overwrite(&mut self, digest: [u8; 32]) -> bool {
-        self.refused_overwrites.insert(digest)
     }
 
     /// Returns the full tool results spilled from this live conversation.
@@ -812,7 +785,7 @@ impl History {
             origin: None,
             effort: None,
         });
-        let mut commands = std::collections::BTreeMap::new();
+        let mut commands = rune_core::SortedMap::new();
         let mut messages: Vec<Message> = self
             .turns
             .iter()
@@ -965,7 +938,7 @@ impl History {
     /// Sequence numbers are positions, not identities, so they stay contiguous
     /// after a history is modified. A gap would look like a corrupt log.
     fn renumber(&mut self) {
-        let mut moved = std::collections::BTreeMap::new();
+        let mut moved = rune_core::SortedMap::new();
         for (index, turn) in self.turns.iter_mut().enumerate() {
             let seq = u64::try_from(index).unwrap_or(0).saturating_add(1);
             if turn.seq != 0 {
@@ -975,9 +948,9 @@ impl History {
         }
         // Deliveries follow their turn; those whose turn is gone are forgotten.
         let delivered = std::mem::take(&mut self.delivered).into_iter();
-        self.delivered = rune_core::sort::map(
-            delivered.filter_map(|(key, seq)| moved.get(&seq).map(|moved| (key, *moved))),
-        );
+        self.delivered = delivered
+            .filter_map(|(key, seq)| moved.get(&seq).map(|moved| (key, *moved)))
+            .collect();
         self.next_seq = u64::try_from(self.turns.len())
             .unwrap_or(0)
             .saturating_add(1);
@@ -1081,8 +1054,7 @@ impl History {
             result_store: self.result_store.clone(),
             live_plan: Arc::default(),
             read_digests: self.read_digests.clone(),
-            file_views: self.file_views.clone(),
-            refused_overwrites: self.refused_overwrites.clone(),
+            views: self.views.clone(),
             check_generations: self.check_generations.clone(),
             anchor: None,
             ledger: self.ledger.clone(),
@@ -1261,7 +1233,7 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
 /// command when the call before it says the same. `commands` holds the calls seen.
 fn without_echo<'a>(
     part: &'a ContentPart,
-    commands: &mut std::collections::BTreeMap<&'a str, &'a str>,
+    commands: &mut rune_core::SortedMap<&'a str, &'a str>,
 ) -> ContentPart {
     match part {
         ContentPart::ToolCall {

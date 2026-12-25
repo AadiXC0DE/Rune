@@ -783,7 +783,7 @@ pub struct Reducer {
     /// The tool calls in the order they came.
     calls: Vec<PartialCall>,
     /// The call each index stands for, because deltas address calls by index.
-    slots: std::collections::BTreeMap<usize, usize>,
+    slots: rune_core::SortedMap<usize, usize>,
     content: String,
     usage: Usage,
     finish_reason: Option<FinishReason>,
@@ -823,7 +823,7 @@ impl Reducer {
         Self {
             limits: Limit::default(),
             calls: Vec::new(),
-            slots: std::collections::BTreeMap::new(),
+            slots: rune_core::SortedMap::new(),
             content: String::new(),
             usage: Usage::default(),
             finish_reason: None,

@@ -71,7 +71,11 @@ impl Rule {
     /// Returns true when this rule applies to a tool.
     #[must_use]
     pub fn covers_tool(&self, tool: &str) -> bool {
-        self.tool == "*" || self.tool == tool || same_tool(&self.tool, tool)
+        self.tool == "*"
+            || self.tool == tool
+            // A permission is for the tool it names and no other: `exec` can be a command
+            // tool of the user's.
+            || self.outcome != Outcome::Allow && same_tool(&self.tool, tool)
     }
 
     /// Returns the specificity of the target pattern.
@@ -182,7 +186,8 @@ impl Rule {
 
 /// Whether two names are of one tool: in other letters, or by a name the shell tool has
 /// elsewhere. A refusal that is written `Bash` would do nothing without a word.
-fn same_tool(one: &str, other: &str) -> bool {
+#[must_use]
+pub fn same_tool(one: &str, other: &str) -> bool {
     const SHELL: [&str; 5] = ["bash", "exec", "execute_command", "run_command", "sh"];
     fn known(name: &str) -> String {
         let name = name.to_lowercase();
@@ -957,6 +962,12 @@ mod tests {
         }
         assert!(Rule::deny("Read_File", "*", Layer::User).covers_tool("read_file"));
         assert!(!Rule::deny("shel", "*", Layer::User).covers_tool("shell"));
+        // `exec` can be a command tool of the user's, and allowing it opens nothing else.
+        for name in ["exec", "sh", "bash", "Shell"] {
+            assert!(Rule::ask(name, "*", Layer::User).covers_tool("shell"));
+            assert!(!Rule::allow(name, "*", Layer::User).covers_tool("shell"));
+            assert!(Rule::allow(name, "*", Layer::User).covers_tool(name));
+        }
     }
 
     /// Twice the commands took four times as long: 1,600 of them a minute.

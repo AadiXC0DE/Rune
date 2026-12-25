@@ -44,7 +44,7 @@ const REWIND_FILE_ACTIONS: [&str; 5] = [
 ];
 
 /// How `/rewind` is asked with arguments.
-const REWIND_USAGE: &str = "usage: /rewind [<n> [conversation|files|both]], where 1 is the newest message; add confirm to restore over files changed outside this session";
+const REWIND_USAGE: &str = "usage: /rewind [<n> [conversation|files|both]], where 1 is the newest message; add confirm to restore files that changed outside this session too";
 
 /// How the restore of a rewind's files was asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

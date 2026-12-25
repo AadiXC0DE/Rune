@@ -15,6 +15,7 @@
 //! itself, and a byte order mark is kept through edits and whole-file writes. A
 //! file in UTF-16 or a code page is matched as text and written back as it was.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
@@ -23,11 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::encoding::decode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::secrets;
 use sha2::{Digest, Sha256};
-
-use crate::encoding::decode;
 
 /// Largest postimage accepted by one mutation.
 pub const MAX_WRITE_BYTES: usize = 4 * 1024 * 1024;
@@ -679,7 +679,7 @@ fn replace_literal(
     preimage_len: usize,
     quote: bool,
 ) -> Result<(String, usize, crate::matching::Tier)> {
-    use crate::matching::{Tiers, search};
+    use crate::matching::{Tier, Tiers, View, changes, replacement, search};
     let LiteralEdit {
         old,
         new,
@@ -714,27 +714,38 @@ fn replace_literal(
             vec![matches.spans[index.saturating_sub(1)].clone()]
         }
     };
-    // An indentation-tier match writes the replacement at the file's
-    // indentation; one that cannot be re-indented does not match at all.
-    let replacement = match &matches.reindent {
-        Some(reindent) => crate::matching::reindented(new, reindent)
-            .ok_or_else(|| not_found(path, before, old, new, quote))?,
-        None => new.to_owned(),
-    };
     // Text that brings no `\r` of its own takes the ending of the line it
     // lands in, span by span.
-    let crlf = replacement.replace('\n', "\r\n");
-    let keeps_its_endings = endings_only || replacement.contains('\r');
-    let inserted: Vec<&str> = chosen
-        .iter()
-        .map(|span| {
-            if !keeps_its_endings && region_ending(before, span.start) == Ending::Crlf {
-                crlf.as_str()
-            } else {
-                replacement.as_str()
-            }
-        })
-        .collect();
+    let crlf = |span: &Range<usize>| region_ending(before, span.start) == Ending::Crlf;
+    let inserted: Vec<Cow<'_, str>> = if matches.tier == Tier::Exact {
+        let keeps_its_endings = endings_only || new.contains('\r');
+        chosen
+            .iter()
+            .map(|span| {
+                if !keeps_its_endings && crlf(span) {
+                    Cow::Owned(new.replace('\n', "\r\n"))
+                } else {
+                    Cow::Borrowed(new)
+                }
+            })
+            .collect()
+    } else {
+        // What the search was forgiven the new text is forgiven too, and gets
+        // the file's spelling. One that cannot be indented does not match.
+        let (old_lines, new_lines) = (View::line_endings(old).text, View::line_endings(new).text);
+        let lines = changes(
+            &old_lines.split('\n').collect::<Vec<_>>(),
+            &new_lines.split('\n').collect::<Vec<_>>(),
+        );
+        chosen
+            .iter()
+            .map(|span| {
+                let ending = if crlf(span) { "\r\n" } else { "\n" };
+                replacement(before, span, &lines, ending).map(Cow::Owned)
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| not_found(path, before, old, new, quote))?
+    };
     let removed: usize = chosen.iter().map(ExactSizeIterator::len).sum();
     let added: usize = inserted.iter().map(|text| text.len()).sum();
     let postimage_len = before.len().saturating_sub(removed).saturating_add(added);
@@ -785,7 +796,12 @@ fn region_ending(source: &str, start: usize) -> Ending {
 ///
 /// The ranges are non-overlapping and in order; everything between them is
 /// copied as it was.
-fn splice(source: &str, spans: &[Range<usize>], replacements: &[&str], capacity: usize) -> String {
+fn splice(
+    source: &str,
+    spans: &[Range<usize>],
+    replacements: &[Cow<'_, str>],
+    capacity: usize,
+) -> String {
     let mut out = String::with_capacity(capacity);
     let mut copied = 0usize;
     for (span, replacement) in spans.iter().zip(replacements) {
@@ -1911,7 +1927,8 @@ mod tests {
     fn a_bom_survives_an_edit_of_the_first_line() {
         let body = "\u{FEFF}fn main() {   \n    run();\n}\n";
         let (after, relaxed) = edited(body, "fn main() {\n    run();", "fn main() {\n    go();");
-        assert_eq!(after, "\u{FEFF}fn main() {\n    go();\n}\n");
+        // The first line is not one the edit changes, so it keeps its spaces.
+        assert_eq!(after, "\u{FEFF}fn main() {   \n    go();\n}\n");
         assert_eq!(relaxed, [crate::matching::Tier::TrailingWhitespace]);
         let (after, relaxed) = edited(
             body,
@@ -1935,6 +1952,86 @@ mod tests {
         let body = "\u{2018}a\u{2019} it\u{2019}s \u{201C}b\u{201D}";
         let (after, _) = edited(body, "it's", "it is");
         assert_eq!(after, "\u{2018}a\u{2019} it is \u{201C}b\u{201D}");
+    }
+
+    #[test]
+    fn an_edit_in_another_spelling_changes_the_file_as_one_in_its_own() {
+        type Spelled<'a> = &'a dyn Fn(&str) -> String;
+        const LF: &str = "def f(x):\n\tif x:\n\t\ty = \"one\"\n\t\tw = 'it'\n\treturn y\n";
+        let curl = |text: &str| {
+            let mut open = false;
+            text.chars()
+                .map(|character| match character {
+                    '"' | '\'' => {
+                        open = !open;
+                        match (character, open) {
+                            ('"', true) => '\u{201C}',
+                            ('"', false) => '\u{201D}',
+                            (_, true) => '\u{2018}',
+                            (_, false) => '\u{2019}',
+                        }
+                    }
+                    other => other,
+                })
+                .collect::<String>()
+        };
+        let same = |text: &str| text.to_owned();
+        let crlf = |text: &str| text.replace('\n', "\r\n");
+        let spaces = |text: &str| text.replace('\t', "    ");
+        let narrow = |text: &str| text.replace('\t', "  ");
+        let all = |text: &str| crlf(&spaces(&curl(text)));
+        // How the file is spelled, and how the edit spells the same text.
+        let spellings: [(Spelled<'_>, Spelled<'_>); 9] = [
+            (&same, &curl),
+            (&same, &crlf),
+            (&same, &spaces),
+            (&same, &narrow),
+            (&same, &all),
+            (&curl, &same),
+            (&crlf, &same),
+            (&spaces, &same),
+            (&all, &same),
+        ];
+        let block = "\tif x:\n\t\ty = \"one\"\n\t\tw = 'it'\n";
+        for (at, (file, edit)) in spellings.iter().enumerate() {
+            for new in [
+                // A word, a line more, one less, a level further in, and out.
+                block.replace("one", "two"),
+                block.replace("\t\tw", "\t\tv = \"new\"\n\t\tw"),
+                block.replace("\t\tw = 'it'\n", ""),
+                block.replace("\t\tw = 'it'\n", "\t\tif y:\n\t\t\tw = 'at'\n\tv = 'z'\n"),
+            ] {
+                let (after, relaxed) = edited(&file(LF), &edit(block), &edit(&new));
+                // A line that takes nobody's place keeps the plain quotes it came with:
+                // it may be code beside a comment with curly ones.
+                let expected: String = file(&LF.replace(block, &new))
+                    .split_inclusive('\n')
+                    .map(|line| {
+                        if ["new", "at\u{2019}", "z\u{2019}"]
+                            .iter()
+                            .any(|word| line.contains(word))
+                        {
+                            line.replace(['\u{201C}', '\u{201D}'], "\"")
+                                .replace(['\u{2018}', '\u{2019}'], "'")
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect();
+                assert_eq!(after, expected, "spelling {at}");
+                assert_eq!(relaxed.len(), 1, "spelling {at}");
+                // Found as it stands, the text is written as it was given.
+                let (after, relaxed) = edited(LF, block, &edit(&new));
+                assert_eq!(after, LF.replace(block, &edit(&new)), "spelling {at}");
+                assert!(relaxed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_of_a_mixed_file_keeps_its_own_terminator_in_a_levelled_edit() {
+        let (after, _) = edited("a\nb\r\nc\nd\r\n", "a\nb\nc\nd", "a\nB\nc\nD");
+        assert_eq!(after, "a\nB\r\nc\nD\r\n");
     }
 
     #[test]

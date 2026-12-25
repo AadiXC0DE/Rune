@@ -76,7 +76,7 @@ fn hosts(
         .iter()
         .map(|address| address.parse().expect("address"))
         .collect();
-    let variables: BTreeMap<String, String> = variables
+    let variables: SortedMap<String, String> = variables
         .iter()
         .map(|(name, value)| ((*name).to_owned(), value.clone()))
         .collect();
@@ -383,7 +383,7 @@ fn an_answer_holds_for_its_command_or_its_session_alone() {
 
 #[test]
 fn a_command_finds_its_gate_in_its_environment_and_no_other_proxy() {
-    let mut environment: BTreeMap<String, String> = [
+    let mut environment: SortedMap<String, String> = [
         ("HTTPS_PROXY", "http://user:secret@corp.test:3128"),
         ("No_Proxy", "*"),
         ("PATH", "x"),

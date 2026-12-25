@@ -479,7 +479,7 @@ fn undo_reports_outside_changes_and_writes_nothing() {
     assert_eq!(
         lines,
         vec![
-            "these files changed outside this session since the last checkpoint:".to_owned(),
+            crate::checkpoint::OUTSIDE_CHANGES.to_owned(),
             "M a.txt +1 -1".to_owned(),
             "run /undo confirm to restore anyway (a snapshot of the current state is kept, so /redo brings it back)".to_owned(),
         ]

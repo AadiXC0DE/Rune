@@ -13,7 +13,6 @@
 //! library exposes no signal API, and this crate keeps unsafe code to the one
 //! child setup call that sets resource limits and the Linux PTY session.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -22,6 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
@@ -474,7 +474,7 @@ pub struct PreparedCommand {
     /// Directory the command runs in.
     pub cwd: Utf8PathBuf,
     /// Environment the command runs with, and nothing else.
-    pub environment: BTreeMap<String, String>,
+    pub environment: SortedMap<String, String>,
     /// Resource ceiling the command runs under.
     pub limits: ResourceLimits,
     /// The exact string that was authorized.
@@ -584,7 +584,7 @@ pub fn prepare(
     command: &str,
     workspace: &Utf8Path,
     shell: Option<&str>,
-    environment: BTreeMap<String, String>,
+    environment: SortedMap<String, String>,
 ) -> Result<PreparedCommand> {
     if command.trim().is_empty() {
         return Err(RuneError::invalid_field(
@@ -601,8 +601,10 @@ pub fn prepare(
         )
         .with_hint("a shell resolved through PATH is not the program that was reviewed"));
     }
+    let mut environment = environment;
+    let argv = route(command, shell, &mut environment);
     Ok(PreparedCommand {
-        argv: route(command, shell),
+        argv,
         cwd: workspace.to_owned(),
         environment,
         limits: resource_limits(),
@@ -620,7 +622,7 @@ pub fn prepare_shell(
     command: &str,
     workspace: &Utf8Path,
     shell: Option<&str>,
-    environment: BTreeMap<String, String>,
+    environment: SortedMap<String, String>,
 ) -> Result<PreparedCommand> {
     if command.trim().is_empty() {
         return Err(RuneError::invalid_field(
@@ -638,19 +640,39 @@ pub fn prepare_shell(
         .with_hint("a shell resolved through PATH is not the program that was reviewed"));
     }
     let mut environment = environment;
-    let carried = match ShellKind::of(shell) {
-        ShellKind::Posix | ShellKind::Bash if command.len() > LONGEST_ARGUMENT => {
-            Some(carry(command, &mut environment))
-        }
-        _ => None,
-    };
+    let argv = handed(shell, command, &mut environment);
     Ok(PreparedCommand {
-        argv: shell_argv(shell, carried.as_deref().unwrap_or(command)),
+        argv,
         cwd: workspace.to_owned(),
         environment,
         limits: resource_limits(),
         reviewed: command.to_owned(),
     })
+}
+
+/// The argv that has a shell run a command, and what its environment needs for that.
+pub(crate) fn handed(
+    shell: &str,
+    command: &str,
+    environment: &mut SortedMap<String, String>,
+) -> Vec<String> {
+    let kind = ShellKind::of(shell);
+    let carries = matches!(kind, ShellKind::Posix | ShellKind::Bash)
+        && (command.len() > LONGEST_ARGUMENT || cfg!(windows) && is_read_otherwise(command));
+    if carries {
+        shell_argv(shell, &carry(command, environment))
+    } else {
+        shell_argv(shell, command)
+    }
+}
+
+/// Whether Git's shell on Windows may take an argument for another one than was given.
+///
+/// It splits its command line by rules of its own: of two backslashes it leaves one, and
+/// an argument without a blank loses its quotes and has its patterns filled in. A line
+/// that was judged as an `echo` could so run another program.
+fn is_read_otherwise(command: &str) -> bool {
+    command.contains(['\\', '"', '\'', '*', '?', '[', '{', '~', '@'])
 }
 
 /// Bytes of a command that are handed over as an argument at most.
@@ -664,7 +686,7 @@ const CARRIED_PART: usize = 16_000;
 
 /// Puts a long command into variables and returns the short one that puts it together
 /// and runs it. The command does not find the variables.
-fn carry(command: &str, environment: &mut BTreeMap<String, String>) -> String {
+fn carry(command: &str, environment: &mut SortedMap<String, String>) -> String {
     let mut names = Vec::new();
     let mut rest = command;
     while !rest.is_empty() {
@@ -879,8 +901,8 @@ pub const ALLOWED_ENVIRONMENT: &[&str] = &[
 /// The variables are resolved once, here, rather than inherited, so a variable
 /// added to the environment later in this process cannot leak into a command.
 #[must_use]
-pub fn minimal_environment() -> BTreeMap<String, String> {
-    let mut environment = BTreeMap::new();
+pub fn minimal_environment() -> SortedMap<String, String> {
+    let mut environment = SortedMap::new();
     for &name in ALLOWED_ENVIRONMENT {
         // A value this process holds that is not valid UTF-8 is left out
         // rather than lossily converted: a mangled path is worse than none.
@@ -929,7 +951,10 @@ const SECRET_WORDS: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", 
 /// `TERM=dumb` and `NO_COLOR=1`: the inherited `TERM` describes Rune's own
 /// terminal, not the pipe the command writes to.
 #[must_use]
-pub fn command_environment(policy: &EnvironmentPolicy, terminal: bool) -> BTreeMap<String, String> {
+pub fn command_environment(
+    policy: &EnvironmentPolicy,
+    terminal: bool,
+) -> SortedMap<String, String> {
     command_environment_from(std::env::vars_os(), policy, terminal)
 }
 
@@ -952,8 +977,8 @@ fn command_environment_from(
     variables: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     policy: &EnvironmentPolicy,
     terminal: bool,
-) -> BTreeMap<String, String> {
-    let mut environment = BTreeMap::new();
+) -> SortedMap<String, String> {
+    let mut environment = SortedMap::new();
     for (name, value) in variables {
         // A name or value that is not valid UTF-8 is left out rather than
         // lossily converted, as in the minimal environment.
@@ -1023,7 +1048,7 @@ fn passes(name: &str, passthrough: &[String]) -> bool {
 /// Windows also needs `PATHEXT`: `cmd.exe` falls back to a built-in list, but
 /// PowerShell without it cannot find `sh.exe` from `sh`, and reports the
 /// program as missing.
-fn fill_search_defaults(environment: &mut BTreeMap<String, String>) {
+fn fill_search_defaults(environment: &mut SortedMap<String, String>) {
     if !environment.contains_key("PATH") {
         environment.insert("PATH".to_owned(), default_path());
     }
@@ -1079,9 +1104,9 @@ pub fn shell_reason(command: &str) -> Option<&'static str> {
 }
 
 /// Returns the argv a command routes to.
-fn route(command: &str, shell: &str) -> Vec<String> {
+fn route(command: &str, shell: &str, environment: &mut SortedMap<String, String>) -> Vec<String> {
     if requires_shell(command) {
-        shell_argv(shell, command)
+        handed(shell, command, environment)
     } else {
         command.split_whitespace().map(str::to_owned).collect()
     }
@@ -1840,8 +1865,8 @@ mod tests {
     }
 
     /// Returns the parent `PATH`, which is the only variable a test passes on.
-    fn environment() -> BTreeMap<String, String> {
-        let mut environment = BTreeMap::new();
+    fn environment() -> SortedMap<String, String> {
+        let mut environment = SortedMap::new();
         let path = std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin"));
         environment.insert(String::from("PATH"), path);
         environment
@@ -1904,11 +1929,20 @@ mod tests {
             "echo a # comment",
         ] {
             let prepared = prepare(command, dir.as_path(), None, environment()).expect("prepare");
+            let mut around = environment();
             assert_eq!(
                 prepared.argv,
-                shell_argv(&default_shell(), command),
+                handed(&default_shell(), command, &mut around),
                 "`{command}` did not route through the shell"
             );
+            // As an argument, or whole in the environment.
+            let carried = prepared.environment.get("RUNE_COMMAND_0");
+            assert!(
+                prepared.argv.last().is_some_and(|last| last == command)
+                    || carried.is_some_and(|carried| carried == command),
+                "{command}"
+            );
+            assert_eq!(prepared.environment, around);
             assert_eq!(prepared.reviewed, command);
         }
     }
@@ -2228,7 +2262,7 @@ mod tests {
         passthrough: &[&str],
         withheld: &[&str],
         terminal: bool,
-    ) -> BTreeMap<String, String> {
+    ) -> SortedMap<String, String> {
         let policy = EnvironmentPolicy {
             passthrough: passthrough
                 .iter()
@@ -2730,7 +2764,7 @@ mod tests {
         );
 
         // A plain command routes to argv, which is what runs.
-        let argv = route(&string_form, "/bin/sh");
+        let argv = route(&string_form, "/bin/sh", &mut SortedMap::new());
         assert_eq!(argv, vec!["ls".to_owned(), listing.display().to_string()]);
         let direct = Command::new(&argv[0])
             .args(&argv[1..])

@@ -1,11 +1,11 @@
 //! What a session used and spent, and the limit on it: `/cost` and `/budget`.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use rune_agent::turn::Host;
 use rune_core::error::Result;
+use rune_core::{SortedMap, SortedSet};
 use rune_net::cost::{Cost, Tally};
 use rune_session::usage::HelperKind;
 use rune_term::footer;
@@ -350,9 +350,9 @@ pub(super) struct Totals {
     /// Reasoning tokens reported across those requests.
     pub(super) reasoning_tokens: u64,
     /// The main requests of this session, by the model that served them.
-    pub(super) by_model: BTreeMap<String, ModelTotals>,
+    pub(super) by_model: SortedMap<String, ModelTotals>,
     /// The helper requests of this session, by model and helper label.
-    pub(super) helper_models: BTreeMap<String, ModelTotals>,
+    pub(super) helper_models: SortedMap<String, ModelTotals>,
     /// Requests made before the session was resumed. The log keeps their tokens
     /// but not their model, so they can never be priced.
     pub(super) earlier: u64,
@@ -415,20 +415,22 @@ impl Totals {
         // A legacy final message has no finish marker. Explicit boundaries
         // and streaming journals prevent partial answers from counting as one.
         let events = state.events.iter();
-        let journalled = rune_core::sort::set(events.filter_map(|frame| match frame.event {
-            SessionEvent::AssistantDelta { turn, .. }
-            | SessionEvent::AssistantReset { turn }
-            | SessionEvent::TurnFinished { turn }
-            | SessionEvent::TurnCancelled { turn }
-            | SessionEvent::TurnFailed { turn, .. }
-            | SessionEvent::TurnInterrupted { turn } => Some(turn),
-            _ => None,
-        }));
+        let journalled: SortedSet<u64> = events
+            .filter_map(|frame| match frame.event {
+                SessionEvent::AssistantDelta { turn, .. }
+                | SessionEvent::AssistantReset { turn }
+                | SessionEvent::TurnFinished { turn }
+                | SessionEvent::TurnCancelled { turn }
+                | SessionEvent::TurnFailed { turn, .. }
+                | SessionEvent::TurnInterrupted { turn } => Some(turn),
+                _ => None,
+            })
+            .collect();
         // For each turn, its responses and the counts written with them. A
         // request may have only one of the two: one that was cut off has no
         // response, and some providers count nothing. A log of an earlier
         // version has one of each for the whole turn.
-        let mut made: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut made: SortedMap<u64, (u64, u64)> = SortedMap::new();
         let mut current_turn = None;
         for frame in &state.events {
             match frame.event {

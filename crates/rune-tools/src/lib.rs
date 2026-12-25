@@ -11,7 +11,6 @@ pub mod contract;
 pub mod create_directory;
 mod edit_check;
 pub mod edit_file;
-mod encoding;
 pub mod git_diff;
 pub mod git_programs;
 pub mod glob_files;

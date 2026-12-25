@@ -595,8 +595,14 @@ impl Host for SessionHost {
         });
     }
 
+    fn before_replacing(&self, raw: &str, path: &Utf8Path, mixed: bool) {
+        self.keep_outside_change(raw, path, mixed);
+    }
+
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
-        self.with_tool_hooks(|hooks| hooks.post_tool(result))
+        let effect = self.with_tool_hooks(|hooks| hooks.post_tool(result));
+        self.note_left(result);
+        effect
     }
 
     fn execute(&self, name: &str, arguments: &serde_json::Value) -> Result<ToolOutput> {
@@ -615,7 +621,7 @@ impl Host for SessionHost {
         {
             return subagent.call(self, self, &self.registry, arguments, &context);
         }
-        self.wait_for_checkpoint(name);
+        self.wait_for_checkpoint(name, arguments);
         if name == "shell" {
             self.note_command_without_repository();
             self.note_unsandboxed();
@@ -693,7 +699,7 @@ impl Host for SessionHost {
             self.note_command_without_repository();
         }
         if context.outside_sandbox || matches!(name, "web_fetch" | "update_plan" | "read_file") {
-            self.wait_for_checkpoint(name);
+            self.wait_for_checkpoint(name, arguments);
             return self.registry.call(name, arguments, context);
         }
         self.execute(name, arguments)
@@ -817,7 +823,7 @@ impl SessionHost {
 impl crate::auto_review::Keeper for SessionHost {
     fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
         let checkpoints = self.undo.checkpoints.as_ref().ok_or(NO_CHECKPOINTS)?;
-        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, None, HOLD_WAIT)?;
         self.show_checkpoint_notices();
         if let crate::checkpoint::Held::Now(commit) = held {
             self.checkpoint_notice(crate::checkpoint::taken_notice(
@@ -888,7 +894,9 @@ impl crate::subagent::Home for SessionHost {
 
     fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         use crate::auto_review::Keeper as _;
-        self.wait_for_checkpoint("subagent");
+        if let Some(checkpoints) = &self.undo.checkpoints {
+            self.before_changing(checkpoints, Some(files.to_vec()));
+        }
         if self.undo.checkpoints.is_some()
             && !existing.is_empty()
             && let Err(why) = self.keep(existing, &format!("the changes of {by}"))

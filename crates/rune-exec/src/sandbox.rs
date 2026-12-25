@@ -925,7 +925,7 @@ pub(crate) fn masked_paths(
 pub(crate) fn protected_paths(writable: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>> {
     let mut paths = Vec::new();
     let mut pending = writable.to_vec();
-    let mut visited = std::collections::BTreeSet::new();
+    let mut visited = rune_core::SortedSet::new();
     while let Some(root) = pending.pop() {
         if !visited.insert(root.clone()) {
             continue;
@@ -1603,7 +1603,7 @@ mod tests {
         assert!(guards_path(std::path::Path::new("/srv/repo"), Some(home)));
         assert!(guards_path(std::path::Path::new("/srv/repo"), None));
     }
-    use std::collections::BTreeMap;
+    use rune_core::SortedMap;
 
     /// A temporary home with the given directories created under it.
     fn home_with(relative: &[&str]) -> (TempDir, Utf8PathBuf) {
@@ -1954,7 +1954,7 @@ mod tests {
                         "echo fixture",
                         Utf8Path::new("."),
                         None,
-                        BTreeMap::new(),
+                        SortedMap::new(),
                     )
                     .expect("prepare"),
                     &SandboxPolicy::new(Utf8PathBuf::from("."), vec![], false),
@@ -1990,8 +1990,8 @@ mod tests {
     }
 
     /// Returns the parent `PATH`, the only variable the tests pass on.
-    fn environment() -> BTreeMap<String, String> {
-        let mut environment = BTreeMap::new();
+    fn environment() -> SortedMap<String, String> {
+        let mut environment = SortedMap::new();
         let path = std::env::var("PATH").unwrap_or_else(|_| String::from("/usr/bin:/bin"));
         environment.insert(String::from("PATH"), path);
         environment
@@ -2021,7 +2021,7 @@ mod tests {
     fn pty_wrapping_preserves_namespaces_without_detaching_the_terminal() {
         let dir = tempfile::tempdir().expect("workspace");
         let cwd = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("UTF-8");
-        let prepared = crate::prepare_shell("echo --new-session", &cwd, None, BTreeMap::new())
+        let prepared = crate::prepare_shell("echo --new-session", &cwd, None, SortedMap::new())
             .expect("prepare");
         let policy = SandboxPolicy::new(cwd, Vec::new(), false);
         let sandbox = LinuxSandbox::with_helper(Utf8PathBuf::from("/fixture/bwrap"));
@@ -3202,7 +3202,7 @@ mod tests {
     /// Returns the test environment with this process's temporary directory,
     /// which is where `mktemp` writes.
     #[cfg(target_os = "macos")]
-    fn environment_with_tmpdir() -> BTreeMap<String, String> {
+    fn environment_with_tmpdir() -> SortedMap<String, String> {
         let mut environment = environment();
         if let Ok(tmpdir) = std::env::var("TMPDIR") {
             environment.insert(String::from("TMPDIR"), tmpdir);

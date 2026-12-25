@@ -1,6 +1,6 @@
 //! Replacement tool descriptions, read from the file `RUNE_TOOL_TEXT` names.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::Deserialize;
@@ -14,11 +14,11 @@ pub struct Entry {
     pub description: Option<String>,
     /// Property descriptions by property name; an empty text removes one.
     #[serde(default)]
-    pub properties: BTreeMap<String, String>,
+    pub properties: SortedMap<String, String>,
 }
 
 /// Replacement text by tool name.
-pub type ToolText = BTreeMap<String, Entry>;
+pub type ToolText = SortedMap<String, Entry>;
 
 /// The environment variable that names the file.
 pub const VARIABLE: &str = "RUNE_TOOL_TEXT";

@@ -42,6 +42,16 @@ class ScreenTests(unittest.TestCase):
         screen.feed("\x1b]0;rune · idle\x07")
         self.assertTrue(screen.title.endswith("idle"))
 
+    def test_a_turn_that_is_over_at_once_is_seen(self):
+        screen = recorder.Screen(60, 3)
+        screen.feed("\x1b]2;rune · working\x1b\\\x1b]2;rune · idle\x1b\\")
+        self.assertTrue(screen.turn_since(0))
+        before = len(screen.titles)
+        screen.feed("nothing spent yet\r\n")
+        self.assertFalse(screen.turn_since(before))
+        screen.feed("  12 in · 3 out · $0.000015 · 21ms\r\n")
+        self.assertTrue(screen.turn_since(before))
+
     def test_colors(self):
         screen = recorder.Screen(4, 1)
         screen.feed("\x1b[1;32ma\x1b[0;38;5;196mb\x1b[48;2;1;2;3mc\x1b[md")

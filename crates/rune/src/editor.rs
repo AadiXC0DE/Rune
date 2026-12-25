@@ -330,7 +330,7 @@ impl Keeper for Kept<'_> {
             .checkpoints
             .as_ref()
             .ok_or("this session has no checkpoints")?;
-        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, None, HOLD_WAIT)?;
         if let crate::checkpoint::Held::Now(commit) = held {
             self.turn.host.emit(Event::Notice {
                 text: crate::checkpoint::taken_notice(&commit, command, self.turn.session),
@@ -361,12 +361,12 @@ impl crate::subagent::Home for ChildHome<'_> {
         tools.call(name, arguments, confined.as_ref().unwrap_or(context))
     }
 
-    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+    fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         let Some(checkpoints) = self.session.checkpoints() else {
             return;
         };
         self.session
-            .wait_for_checkpoint(&checkpoints, self.turn.host);
+            .wait_for_checkpoint(&checkpoints, self.turn.host, Some(files.to_vec()));
         let kept = Kept {
             checkpoints: Some(checkpoints),
             turn: self.turn,
@@ -382,11 +382,18 @@ impl crate::subagent::Home for ChildHome<'_> {
 }
 
 impl EditorSession {
-    /// Waits once in a turn for the snapshot it started with, before a change.
-    fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host) {
-        if self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn() {
-            checkpoints.wait_to_change(|text| host.emit(Event::Notice { text }));
-        }
+    /// Waits once in a turn for the snapshot it started with, before a change of
+    /// `files`, or of any.
+    fn wait_for_checkpoint(
+        &self,
+        checkpoints: &Checkpoints,
+        host: &dyn Host,
+        files: Option<Vec<String>>,
+    ) {
+        let first = self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn();
+        checkpoints.before_change(first, &self.workspace, files, |text| {
+            host.emit(Event::Notice { text });
+        });
     }
 
     /// Says once that commands run without a sandbox on Windows.
@@ -594,6 +601,12 @@ impl Extras for EditorSession {
             }
             *lock(&self.checkpoints) = checkpoints.map(Arc::new);
         }
+        if resumed && let Ok(id) = session.parse() {
+            let mut settings = self.settings.clone();
+            let line = crate::goes_on::settle(&mut settings, &self.paths, &id).line;
+            let unlisted = crate::goes_on::unlisted(&settings, &self.paths, &settings.model);
+            lock(&self.notices).extend(line.into_iter().chain(unlisted));
+        }
         self.detached(session, 0).observe(
             HookEvent::SessionStart,
             &hooks::payload("resumed", resumed),
@@ -729,12 +742,16 @@ impl Extras for EditorSession {
         self.subagent.wait_for_arrival(turn.host)
     }
 
-    fn turn_ended(&self, turn: &TurnScope<'_>, failure: Option<&str>) {
+    fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>) {
         if let Some(checkpoints) = self.checkpoints() {
-            checkpoints.turn_finished(turn.number);
+            let own = outcome.ok().and_then(|outcome| {
+                let hooks = &self.settings.hooks;
+                crate::checkpoint::own_changes(&turn.host.context(), hooks, &outcome.calls)
+            });
+            checkpoints.turn_finished(turn.number, own);
         }
         self.tell_late(turn.host);
-        match failure {
+        match outcome.err().map(RuneError::message) {
             None => self.notify(turn, "turn_finished", "turn finished"),
             Some(failure) => self.notify(turn, "turn_failed", &format!("turn failed: {failure}")),
         }
@@ -792,6 +809,19 @@ impl Extras for EditorSession {
 
     fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome> {
         self.with_tool_hooks(turn, |hooks| hooks.pre_tool(call))
+    }
+
+    fn before_replacing(&self, turn: &TurnScope<'_>, raw: &str, path: &Utf8Path, mixed: bool) {
+        let told = crate::checkpoint::keep_replaced(
+            self.checkpoints().as_deref(),
+            &self.paths.sessions_dir(),
+            turn.session,
+            &self.workspace,
+            &crate::checkpoint::Replaced { raw, path, mixed },
+        );
+        if let Some(text) = told {
+            turn.host.emit(Event::Notice { text });
+        }
     }
 
     fn post_tool(&self, turn: &TurnScope<'_>, result: &CallResult) -> Option<PostToolEffect> {
@@ -886,7 +916,9 @@ impl Extras for EditorSession {
                 .get(name)
                 .is_some_and(|tool| !tool.is_read_only())
         {
-            self.wait_for_checkpoint(&checkpoints, host);
+            let hooks = &self.settings.hooks;
+            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
+            self.wait_for_checkpoint(&checkpoints, host, files);
         }
         if name == "shell" {
             self.note_unsandboxed(host);

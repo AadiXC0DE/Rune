@@ -88,6 +88,7 @@ impl Conversation<'_> {
                 }
             }
         };
+        host.note_choice(true)?;
         // Held until the end, so every way the turn ends puts the
         // session model back.
         let pending = lock_value(&host.pending_model).take();
@@ -396,7 +397,7 @@ impl Conversation<'_> {
             host.notify("turn_failed", &format!("turn failed: {}", err.message()));
         }
         if let Some(checkpoints) = &host.undo.checkpoints {
-            checkpoints.turn_finished(ran.number);
+            checkpoints.turn_finished(ran.number, None);
         }
         let history_start = host
             .transcript_history_len
@@ -499,7 +500,8 @@ impl Conversation<'_> {
             .turn(outcome)?;
         host.notify("turn_finished", "turn finished");
         if let Some(checkpoints) = &host.undo.checkpoints {
-            checkpoints.turn_finished(ran.number);
+            let own = crate::checkpoint::own_changes(&host.context, &host.hooks, &outcome.calls);
+            checkpoints.turn_finished(ran.number, own);
         }
         host.capture_history(self.history);
         host.record_context_usage(self.history, &outcome.last_request)?;

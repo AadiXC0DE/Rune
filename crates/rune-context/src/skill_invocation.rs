@@ -199,12 +199,7 @@ fn read_within(path: &Utf8Path, limits: &Limits) -> Result<String> {
                 .with_invariant("skill file fits skill_file_bytes"),
         );
     }
-    std::fs::read_to_string(path).map_err(|err| {
-        RuneError::new(
-            ErrorCode::InvalidField,
-            format!("{path} could not be read as text: {err}"),
-        )
-    })
+    crate::read_text(path)
 }
 
 /// Returns true when a path escapes a directory, by `..` or by a symlink.

@@ -28,6 +28,7 @@ use rune_net::provider::Provider;
 use rune_net::stream::{FinishReason, Usage};
 use rune_net::transport::{Endpoint, StreamOutcome};
 use rune_policy::{Outcome, RuleSet};
+use rune_session::event::Choice;
 use rune_session::{SessionEvent, SessionStore};
 use rune_tools::{ExecutionContext, Registry, ToolOutput};
 use serde::Serialize;
@@ -116,6 +117,8 @@ pub struct Options {
     pub no_save: bool,
     /// Refuse tools that do not declare themselves read-only, before policy grants.
     pub read_only: bool,
+    /// Whether the session it goes on with is in plan mode, which only reads.
+    pub planning: bool,
     /// Step cap from the command line: `Some(0)` removes any cap.
     pub max_steps: Option<u64>,
     /// Wall-clock limit for the whole run.
@@ -164,6 +167,8 @@ struct Resumed {
     typed: String,
     /// The objective it was given last.
     objective: Option<String>,
+    /// What it was left on.
+    choice: Option<Choice>,
 }
 
 impl Resumed {
@@ -205,8 +210,17 @@ impl Resumed {
             | SessionEvent::ObjectiveBudgetSet { objective, .. } => Some(objective),
             _ => None,
         });
+        let choice = state
+            .events
+            .iter()
+            .rev()
+            .find_map(|frame| match &frame.event {
+                SessionEvent::ModelSet(choice) => Some(choice.clone()),
+                _ => None,
+            });
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
+            choice,
             id: *id,
             turn: store.turns().max(stopped).saturating_add(1),
             store,
@@ -504,7 +518,7 @@ fn in_brief(action: &str) -> String {
 #[derive(Debug, Default)]
 struct HelperSpend {
     /// Usage of each helper, by its name in the JSON result.
-    by_helper: std::collections::BTreeMap<String, Usage>,
+    by_helper: rune_core::SortedMap<String, Usage>,
 }
 
 impl HelperSpend {
@@ -522,9 +536,11 @@ impl HelperSpend {
     }
 
     /// Returns the per-helper object of the JSON result.
-    fn report(&self) -> std::collections::BTreeMap<String, UsageReport> {
+    fn report(&self) -> rune_core::SortedMap<String, UsageReport> {
         let helpers = self.by_helper.iter();
-        rune_core::sort::map(helpers.map(|(name, usage)| (name.clone(), UsageReport::from(usage))))
+        helpers
+            .map(|(name, usage)| (name.clone(), UsageReport::from(usage)))
+            .collect()
     }
 }
 
@@ -822,8 +838,8 @@ pub struct JsonResult {
     /// Token counts. A count the provider did not report is absent.
     pub usage: UsageReport,
     /// The part of `usage` each helper accounts for, by name. Absent when none ran.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub helper_usage: std::collections::BTreeMap<String, UsageReport>,
+    #[serde(skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    pub helper_usage: rune_core::SortedMap<String, UsageReport>,
     /// The part of `usage` the run's subagents account for, by the model they ran
     /// on. Absent when none made a request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -872,8 +888,8 @@ pub struct JsonResult {
     pub tests_modified: Option<bool>,
     /// Notes the harness added during the run, counted by kind, such as
     /// `verification` or `question_nudge`. Absent when there were none.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub notes: std::collections::BTreeMap<&'static str, u32>,
+    #[serde(skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    pub notes: rune_core::SortedMap<&'static str, u32>,
     /// Files changed during the run, by the edit tools or by commands, without
     /// ignored paths and build output. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1092,7 +1108,7 @@ impl JsonResult {
             steps: 0,
             limit_wait_ms: 0,
             usage: UsageReport::default(),
-            helper_usage: std::collections::BTreeMap::new(),
+            helper_usage: rune_core::SortedMap::new(),
             subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
@@ -1106,7 +1122,7 @@ impl JsonResult {
             verification_facts: None,
             proof: None,
             tests_modified: None,
-            notes: std::collections::BTreeMap::new(),
+            notes: rune_core::SortedMap::new(),
             changed_files: None,
             counters: RunCounters::default(),
             stall_notes: 0,
@@ -1200,7 +1216,7 @@ pub fn read_piped_input() -> Result<Option<String>> {
     if std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    let (started, first) = std::sync::mpsc::channel();
+    let (started, first) = rune_core::channel::unbounded();
     let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut input = std::io::stdin().lock();
         let mut buffer = vec![0; 1];
@@ -1284,6 +1300,8 @@ struct AskHost<'a> {
     /// Runs `subagent` calls; none for a review or a run without tools.
     subagent: Option<std::sync::Arc<crate::subagent::Bridge>>,
     read_only: bool,
+    /// Whether the session is in plan mode.
+    planning: bool,
     rules: RuleSet,
     context: ExecutionContext,
     steering: SteeringQueue,
@@ -1313,7 +1331,7 @@ struct AskHost<'a> {
     /// with the run's own.
     beside: std::sync::Mutex<Usage>,
     /// What the run's children used, by the provider and the model.
-    children: std::sync::Mutex<std::collections::BTreeMap<(String, String), ChildSpend>>,
+    children: std::sync::Mutex<rune_core::SortedMap<(String, String), ChildSpend>>,
     /// The run's step limit, when it is bounded.
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
@@ -1321,7 +1339,7 @@ struct AskHost<'a> {
     /// Prices, to estimate what the run spends.
     prices: crate::spend::PriceBook,
     /// Notes the harness added, counted by kind.
-    notes: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>>,
+    notes: std::sync::Mutex<rune_core::SortedMap<&'static str, u32>>,
     /// What the harness did, counted for the JSON result.
     counters: std::sync::Mutex<RunCounters>,
     /// Whether the cached catalog says the model takes images.
@@ -1333,7 +1351,7 @@ struct AskHost<'a> {
     /// Spending limit in millionths of a dollar.
     spend_limit: Option<u64>,
     /// Calls of the current step that have a `tool_call` record.
-    announced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    announced: std::sync::Mutex<rune_core::SortedSet<String>>,
     /// The call started last, for the records of its progress.
     running: std::sync::Mutex<String>,
     /// The session, written as the run goes; absent with `--no-save`.
@@ -1364,8 +1382,7 @@ struct AskHost<'a> {
     answer_returned: std::sync::atomic::AtomicBool,
     /// How long each call ran, by its id. A provider may give an id again in a
     /// later step, so an id has its times in order.
-    durations:
-        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<u64>>>,
+    durations: std::sync::Mutex<rune_core::SortedMap<String, std::collections::VecDeque<u64>>>,
 }
 
 impl crate::auto_review::Keeper for AskHost<'_> {
@@ -1388,7 +1405,7 @@ impl crate::auto_review::Keeper for AskHost<'_> {
             .as_ref()
             .ok_or("no checkpoint can be made here, which takes git and a repository")?;
         let untouched = !self.changed.load(std::sync::atomic::Ordering::SeqCst);
-        let held = checkpoints.hold(log.turn, files, command, untouched, HOLD_WAIT)?;
+        let held = checkpoints.hold(log.turn, files, command, untouched, None, HOLD_WAIT)?;
         if let crate::checkpoint::Held::Now(commit) = held {
             self.emit(Event::Notice {
                 text: crate::checkpoint::taken_notice(&commit, command, log.id.as_str()),
@@ -1436,7 +1453,7 @@ impl crate::subagent::Home for AskHost<'_> {
         tools.call(name, arguments, confined.as_ref().unwrap_or(context))
     }
 
-    fn before_changes(&self, by: &str, existing: &[String], _files: &[String]) {
+    fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         use crate::auto_review::Keeper as _;
         if !existing.is_empty()
             && let Err(why) = self.keep(existing, &format!("the changes of {by}"))
@@ -1445,7 +1462,7 @@ impl crate::subagent::Home for AskHost<'_> {
                 text: format!("undo does not cover what {by} changed: {why}"),
             });
         }
-        self.wait_for_checkpoint();
+        self.wait_for_checkpoint(Some(files.to_vec()));
         self.changed
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1460,14 +1477,14 @@ impl AskHost<'_> {
         }
     }
 
-    /// Waits once for the snapshot the turn started with, before a change.
-    fn wait_for_checkpoint(&self) {
-        if let Some(checkpoints) = self.checkpoints()
-            && !self
+    /// Waits once for the snapshot the turn started with, before a change of `files`,
+    /// or of any.
+    fn wait_for_checkpoint(&self, files: Option<Vec<String>>) {
+        if let Some(checkpoints) = self.checkpoints() {
+            let first = !self
                 .checkpoint_waited
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            checkpoints.wait_to_change(|line| {
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            checkpoints.before_change(first, self.context.workspace(), files, |line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
@@ -1498,16 +1515,21 @@ impl AskHost<'_> {
 
     /// Decides an action by the run's mode and rules alone, without a review.
     fn rules_decision(&self, name: &str, target: Option<&str>) -> (Outcome, String) {
-        if self.read_only
+        if (self.read_only || self.planning && name != "update_plan")
             && !self
                 .registry
                 .get(name)
                 .is_some_and(rune_tools::Tool::is_read_only)
         {
+            let by = if self.planning {
+                "plan mode"
+            } else {
+                "read-only review"
+            };
             let decision = rune_policy::decision::Decision::matched(
                 Outcome::Deny,
                 rune_policy::decision::Layer::Session,
-                "read-only review",
+                by,
             );
             return (decision.outcome, decision.explain());
         }
@@ -2402,6 +2424,26 @@ impl Host for AskHost<'_> {
         });
     }
 
+    fn before_replacing(&self, raw: &str, path: &camino::Utf8Path, mixed: bool) {
+        let Some(log) = &self.log else {
+            return self.emit(Event::Notice {
+                text: format!(
+                    "{raw} changed outside this run while it ran, and a run with --no-save keeps no copy"
+                ),
+            });
+        };
+        let told = crate::checkpoint::keep_replaced(
+            self.checkpoints(),
+            &self.paths.sessions_dir(),
+            log.id.as_str(),
+            self.context.workspace(),
+            &crate::checkpoint::Replaced { raw, path, mixed },
+        );
+        if let Some(text) = told {
+            self.emit(Event::Notice { text });
+        }
+    }
+
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
         self.with_tool_hooks(|hooks| hooks.post_tool(result))
     }
@@ -2434,7 +2476,9 @@ impl Host for AskHost<'_> {
             .get(name)
             .is_some_and(|tool| !tool.is_read_only())
         {
-            self.wait_for_checkpoint();
+            let hooks = &self.settings.hooks;
+            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
+            self.wait_for_checkpoint(files);
         }
         if name == "shell" {
             self.note_unsandboxed();
@@ -2843,6 +2887,9 @@ pub fn run(
             notes.push(turn::context_update(&updates));
         }
     }
+    if options.planning && unfinished.is_none() {
+        notes.push(turn::PLAN_MODE_NOTE.to_owned());
+    }
     if unfinished.is_none() {
         notes.extend(
             settings
@@ -2878,9 +2925,21 @@ pub fn run(
     let log = if options.no_save {
         None
     } else {
+        let choice = Choice {
+            model: settings.model.clone(),
+            effort: if settings.source_of("effort") == Layer::Default {
+                rune_core::config::Effort::Auto
+            } else {
+                settings.effort
+            },
+            provider: Some(rune_core::config::provider_key(&settings.provider)),
+            mode: Some(settings.permission_mode.as_str().to_owned()),
+            planning: options.planning,
+        };
         let log = match resumed {
             Some(resumed) => LiveLog::resume(
                 resumed,
+                choice,
                 new_objective.as_deref(),
                 unfinished
                     .is_none()
@@ -2889,6 +2948,7 @@ pub fn run(
             None => LiveLog::open(
                 paths,
                 session_id,
+                choice,
                 (&sent_text, &typed),
                 settings.session_titles,
                 new_objective.as_deref(),
@@ -2907,7 +2967,7 @@ pub fn run(
             .map(std::sync::Arc::new),
         output_schema: options.output_schema.clone(),
         answer_returned: std::sync::atomic::AtomicBool::new(false),
-        durations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        durations: std::sync::Mutex::new(rune_core::SortedMap::new()),
         objective,
         judged,
         effort,
@@ -2926,6 +2986,7 @@ pub fn run(
         mcp: direct,
         subagent,
         read_only: options.read_only,
+        planning: options.planning,
         rules,
         context,
         steering: SteeringQueue::from_limits(&settings.limits),
@@ -2960,13 +3021,13 @@ pub fn run(
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
         prices,
-        notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        notes: std::sync::Mutex::new(rune_core::SortedMap::new()),
         counters: std::sync::Mutex::new(RunCounters::default()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
         tool_images: crate::attachments::ToolImages::default(),
         spent: std::sync::Mutex::default(),
         spend_limit,
-        announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        announced: std::sync::Mutex::new(rune_core::SortedSet::new()),
         running: std::sync::Mutex::default(),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
             Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, &workspace, log)),
@@ -3218,7 +3279,9 @@ pub fn run(
                     .map_err(failed)?;
             }
             if let Some(checkpoints) = host.checkpoints() {
-                checkpoints.turn_finished(turn_number);
+                let hooks = &host.settings.hooks;
+                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome.calls);
+                checkpoints.turn_finished(turn_number, own);
             }
             log.id.to_string()
         }
@@ -3292,8 +3355,9 @@ pub fn run(
         tests_modified: error.is_none().then_some(outcome.checks.tests_modified),
         changed_files: error.is_none().then(|| {
             let changed = outcome.checks.changed_files.iter();
-            let changed =
-                rune_core::sort::set(changed.map(|path| workspace_relative(&workspace, path)));
+            let changed: rune_core::SortedSet<_> = changed
+                .map(|path| workspace_relative(&workspace, path))
+                .collect();
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
@@ -3352,7 +3416,7 @@ impl rune_net::fetch::Fetch for CancellableFetch {
         if self.cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = rune_core::channel::bounded(1);
         let inner = std::sync::Arc::clone(&self.inner);
         std::thread::Builder::new()
             .name("rune-ask-request".to_owned())
@@ -3363,12 +3427,12 @@ impl rune_net::fetch::Fetch for CancellableFetch {
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(response) => return response,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(rune_core::channel::RecvTimeoutError::Timeout) => {
                     if self.cancellation.is_cancelled() {
                         return Err(cancelled());
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(rune_core::channel::RecvTimeoutError::Disconnected) => {
                     return Err(NetError::new(
                         FailureKind::Network,
                         "the request thread ended without a response",
@@ -3481,15 +3545,19 @@ impl LiveLog {
     fn open(
         paths: &Paths,
         id: SessionId,
+        choice: Choice,
         prompt: (&str, &str),
         titled: bool,
         objective: Option<&str>,
     ) -> Result<Self> {
         let workspace = crate::current_workspace()?;
         let store = SessionStore::create(paths, &id)?;
-        let mut events = vec![SessionEvent::WorkspaceSet {
-            workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
-        }];
+        let mut events = vec![
+            SessionEvent::WorkspaceSet {
+                workspace: rune_policy::trust::canonical_workspace(&workspace).to_string(),
+            },
+            SessionEvent::ModelSet(choice),
+        ];
         if titled {
             events.push(SessionEvent::TitleSet {
                 title: crate::session_log::derive_title(prompt.0),
@@ -3503,11 +3571,21 @@ impl LiveLog {
     /// after its last.
     fn resume(
         resumed: Resumed,
+        choice: Choice,
         objective: Option<&str>,
         prompt: Option<(&str, &str)>,
     ) -> Result<Self> {
         let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
-        Self::begin(store, id, turn, Vec::new(), objective, prompt)
+        let known = resumed.choice.as_ref() == Some(&choice);
+        let events = (!known).then_some(SessionEvent::ModelSet(choice));
+        Self::begin(
+            store,
+            id,
+            turn,
+            events.into_iter().collect(),
+            objective,
+            prompt,
+        )
     }
 
     /// Writes what a turn starts from, after `events`. Of the message in `prompt`
@@ -3782,7 +3860,15 @@ mod tests {
             is_error: false,
         }]);
         let saved = SessionId::generate();
-        let log = LiveLog::open(&paths, saved, ("lookup", "lookup"), true, None).expect("open");
+        let log = LiveLog::open(
+            &paths,
+            saved,
+            Choice::default(),
+            ("lookup", "lookup"),
+            true,
+            None,
+        )
+        .expect("open");
         for turn in history.turns().iter().skip(1) {
             log.message(turn).expect("message");
         }
@@ -4073,7 +4159,7 @@ mod tests {
             steps: 1,
             limit_wait_ms: 0,
             usage: UsageReport::default(),
-            helper_usage: std::collections::BTreeMap::new(),
+            helper_usage: rune_core::SortedMap::new(),
             subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
@@ -4087,7 +4173,7 @@ mod tests {
             verification_facts: None,
             proof: None,
             tests_modified: Some(false),
-            notes: std::collections::BTreeMap::new(),
+            notes: rune_core::SortedMap::new(),
             changed_files: Some(0),
             counters: RunCounters::default(),
             stall_notes: 0,

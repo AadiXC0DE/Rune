@@ -417,6 +417,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `/goal --budget` and `--judge` go in either order. A turn that ends by itself short of
   its goal says so with the reason, in the words of `rune ask`, and `/goal` without
   `--judge` names it once.
+- A setting that is a table, such as a server under `mcp_servers`, is refused when it is
+  written as a list, `db = []`. An empty list used to pass for a table without entries.
 
 ### Fixed
 
@@ -591,6 +593,26 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- A saved session goes on with the model, provider, effort and permission mode it was left
+  on, in the terminal, in `rune ask --continue` and in editors, and one line says so. It
+  took them from the settings: a session left in `ask` or in plan mode could change files,
+  and one on a cheaper model went on at the price of another. Full access has to be given
+  again, and a flag comes before all of it.
+- A whole-file write no longer replaces what you saved while the model worked. It is refused
+  once, with the lines the model has not seen, and so is one over a file of which it read
+  only a part. When a file tool does replace your version, Rune keeps it first and prints
+  how to get it back. After an earlier change in the same turn nothing had it.
+- A session with one damaged line in its log is listed as `damaged`, with the command that
+  helps. It was in no list, and `rune -c` said there was no session. `rune session recover`
+  keeps what follows the bad line too; it dropped all of it.
+- Several `/undo` in a row, `/rewind` and `rune session restore` leave your own files alone.
+  The second `/undo` deleted files you had made between two turns, without asking, and
+  `rune session restore` did so with exit code 0. A file only you touched stays, and one you
+  changed after a turn had is named first and needs `confirm` or `--force`.
+- The first turn in a very large project can be undone although it was over before the
+  project was saved, as long as only file tools changed something.
+- Without a git repository `/undo` goes back to what you saved between two changes of the
+  session, and with another `/undo` to before the session. It went past your version.
 - What you tell Rune while it works stays in the conversation, where the model got it. It
   stood above the prompt until then and was nowhere afterwards, so it looked ignored. The
   transcript under Ctrl-O shows your words without the marks the model gets with them.
@@ -876,6 +898,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   other sessions already did.
 - An MCP server that prints an ordinary line on its standard output no longer loses
   its connection. The line is skipped, and `/mcp` and `rune mcp check` say so.
+- An MCP server that sends ids back as text works. It seemed to have no tools.
+- An MCP server that answers a call with broken JSON fails that call after two seconds, and
+  the call says so. It was waited for a whole minute, and then ended.
 - When the search page refuses Rune, `web_search` says so and what to do about it.
   It reported "no results", for any query. After a refusal the tool is not offered to
   the model in sessions started within a day, unless there is a key.
@@ -893,6 +918,7 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- An editor opened and closed without a word leaves no untitled session in its list any more.
 - After connecting a provider in the terminal an editor opens, the thread goes on. The
   connection the editor kept went on refusing every session until the editor was restarted.
 - What Rune has to say beside the answer, such as project rules that are not approved,
@@ -1063,6 +1089,15 @@ background, and secrets Rune recognizes are masked before a model sees them.
   passed after the last change count as such whatever the command does after them.
 - The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
   tests passed and failed first.
+- On Windows with Git's shell two backslashes in a command arrived as one. Files written by a
+  command lost every second one, and a line that was judged as an `echo` could run another
+  program, unasked in `auto` and past a rule that denies it. What runs is now what was judged,
+  letter by letter.
+- Tests that began in the background before an edit no longer verify it.
+- A model that had only changed tests it had just written was told that it had changed existing
+  ones, and one that had said which tests fail was told that a check failed. In seven real
+  projects these two notes caused a fifth of the requests. A test counts as changed when it
+  lacks a line it had before the turn.
 - A provider that breaks off in the middle of an answer was often given up on, some with an
   empty line and nothing else. It is asked again, whatever a gateway calls the failure. An
   empty answer before any work is asked for again too, and then said.
@@ -1077,6 +1112,26 @@ background, and secrets Rune recognizes are masked before a model sees them.
   there and was reported as done, so a file written that way was cut off.
 - A script of many lines was held up before it ran: 1,600 lines for a minute. It is judged
   at once.
+- `./src/*.ts`, a list such as `*.ts,*.tsx`, a full path and a folder such as `src/` find
+  files in `glob_files` and in the `include` of `grep_files`. They found nothing, as if the
+  project had no such file. A search whose filter lets no file through says so.
+- An edit whose old text matched only after quotes, line endings or indentation were
+  levelled writes its new text the way the file is written. Curly quotes of the model went
+  into code, CRLF lines into an LF file and spaces after tabs. Lines the edit does not
+  change keep every byte. The same holds for `apply_patch`.
+- `AGENTS.md`, `SYSTEM.md`, skills, commands and agent profiles in UTF-16, as Windows
+  PowerShell writes them, or in an older encoding are read. They were left out without a
+  word. A file of these that is no text is named at the start, by `rune ask` and by
+  `rune doctor`, and so is an `AGENTS.md` that is a link out of its folder.
+- An amount in a command file is no argument: `$20` came out as the second argument with a
+  0 behind it, and `$5.50` refused the command. `\$` is a dollar sign.
+- `rune permissions` says when a settings file could not be read. `--explain` answered
+  "allowed" although the file might have refused it.
+- A permission rule for a tool that does not exist, such as `Shel`, is named at the start, by
+  `rune ask` and by `rune doctor`. It looked like a protection and did nothing.
+- On Windows a saved permission rule shows and stores the folder as `C:\work\app`, not as
+  `\\?\C:\work\app`, and a rule you write with `workspace = 'C:\work\app'` applies. It did
+  nothing. `rune sandbox explain` names its folders that way too.
 - Reading a named pipe or a device hung a session until it was killed.
 - A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
 - With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.

@@ -2464,6 +2464,91 @@ fn write_project_hooks(dir: &tempfile::TempDir) {
     .expect("hooks file");
 }
 
+#[test]
+fn instructions_in_another_encoding_are_read_and_a_file_that_is_no_text_is_named() {
+    let utf16 = |text: &str| -> Vec<u8> {
+        let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+        units.flat_map(u16::to_le_bytes).collect()
+    };
+    let write = |dir: &tempfile::TempDir, path: &str, bytes: &[u8]| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, bytes).expect("file");
+    };
+    let (output, dir, requests) = run_responses_fixture_command(
+        vec![completion_response(&json!({"content": "Done."}), "stop")],
+        Some("--json"),
+        false,
+        Some(3),
+        (&["ask"], &[]),
+        |dir, _| {
+            write(dir, "AGENTS.md", &utf16("Always answer in ZEBRA\r\n"));
+            write(dir, "config/rune/AGENTS.md", b"The caf\xe9 is a GIRAFFE\n");
+            let skill = "---\nname: okapi\ndescription: Greets an OKAPI\n---\nHello\n";
+            write(dir, ".rune/skills/okapi/SKILL.md", &utf16(skill));
+            // UTF-16 without its mark, which nothing tells from other bytes.
+            let bare = utf16("Greet\n").split_off(2);
+            write(dir, ".rune/commands/greet.md", &bare);
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    let sent = requests[0].to_string();
+    for text in [
+        "Always answer in ZEBRA",
+        "The caf\u{e9} is a GIRAFFE",
+        "Greets an OKAPI",
+    ] {
+        assert!(sent.contains(text), "{text}: {sent}");
+    }
+    assert!(!sent.contains("instructions-truncated"), "{sent}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let named = format!(
+        ".rune{0}commands{0}greet.md is left out: it is not text; save it as UTF-8",
+        std::path::MAIN_SEPARATOR
+    );
+    assert!(stderr.contains(&named), "{stderr}");
+    assert_eq!(stderr.matches("left out").count(), 1, "{stderr}");
+    let doctor = isolated_command(&dir)
+        .args(["doctor", "--offline"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("doctor");
+    let shown = String::from_utf8_lossy(&doctor.stdout);
+    assert!(shown.contains(&named), "{shown}");
+}
+
+#[test]
+fn a_rule_for_a_tool_that_does_not_exist_is_named() {
+    let (output, dir, _) = run_responses_fixture_command(
+        vec![completion_response(&json!({"content": "Done."}), "stop")],
+        Some("--json"),
+        false,
+        Some(3),
+        (&["ask"], &[]),
+        |dir, _| {
+            std::fs::write(
+                dir.path().join(".rune.toml"),
+                "[[permission.rules]]\ntool = \"shel\"\nmatch = \"rm *\"\ndecision = \"deny\"\n\
+                 [[permission.rules]]\ntool = \"Bash\"\nmatch = \"rm *\"\ndecision = \"deny\"\n",
+            )
+            .expect("project file");
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let doctor = isolated_command(&dir)
+        .args(["doctor", "--offline"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("doctor");
+    let shown = String::from_utf8_lossy(&doctor.stdout);
+    for text in [&stderr, &shown] {
+        assert_eq!(text.matches("does nothing").count(), 1, "{text}");
+        assert!(text.contains("the permission rule for `shel` in"), "{text}");
+        assert!(text.contains("did you mean `shell`?"), "{text}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unapproved_project_hooks_are_skipped_with_a_warning() {

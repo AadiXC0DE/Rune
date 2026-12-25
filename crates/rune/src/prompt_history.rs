@@ -559,7 +559,7 @@ mod tests {
             }
         });
         let kept = History::open(&paths).expect("reopen");
-        let texts: std::collections::BTreeSet<&str> =
+        let texts: rune_core::SortedSet<&str> =
             kept.entries().iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts.len(), 100);
     }

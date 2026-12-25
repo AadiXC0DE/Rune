@@ -1,10 +1,10 @@
 //! Putting files back: `/undo` and `/redo`, from the snapshots of a git work tree
 //! or from what each file held before its first change.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_term::transcript::Entry;
@@ -26,7 +26,13 @@ pub(super) struct Undo {
     /// a file back to where a chain of edits began is what a single undo
     /// command can honestly do. A file the session created is held as absent,
     /// so undoing removes it.
-    pub(super) before: Mutex<BTreeMap<Utf8PathBuf, Option<Vec<u8>>>>,
+    pub(super) before: Mutex<SortedMap<Utf8PathBuf, Option<Vec<u8>>>>,
+    /// What the user made of such a file later, where the session went on to change
+    /// it again. `/undo` goes back to that first, and then to `before`.
+    pub(super) theirs: Mutex<SortedMap<Utf8PathBuf, Option<Vec<u8>>>>,
+    /// What each of those files held after the last change of a tool, by its hash.
+    /// One that holds something else now is asked about before it goes back.
+    pub(super) left: Mutex<Vec<(Utf8PathBuf, Option<u64>)>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// Turn whose start snapshot a changing tool call already waited for.
@@ -51,15 +57,15 @@ impl Undo {
         checkpoints: Option<crate::checkpoint::Checkpoints>,
         notices: Arc<Mutex<Vec<String>>>,
         preimage_dir: Option<Utf8PathBuf>,
-        before: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
-        preimage_count: usize,
+        loaded: LoadedPreimages,
     ) -> Self {
         Self {
-            before: Mutex::new(before),
+            before: Mutex::new(loaded.undo),
+            theirs: Mutex::new(loaded.theirs),
             checkpoints,
             notices,
             preimage_dir: Mutex::new(preimage_dir),
-            preimage_count: std::sync::atomic::AtomicUsize::new(preimage_count),
+            preimage_count: std::sync::atomic::AtomicUsize::new(loaded.count),
             ..Self::default()
         }
     }
@@ -84,20 +90,85 @@ impl SessionHost {
         // a creation removes the file and an unreadable file is not silently
         // reported as restored.
         let before = std::fs::read(path).ok();
+        self.save_preimage(path, before.as_deref(), false);
+        undo.insert(path.to_owned(), before);
+    }
+
+    /// Keeps a file somebody else changed while the turn ran, before a tool
+    /// replaces it.
+    pub(super) fn keep_outside_change(&self, raw: &str, path: &Utf8Path, mixed: bool) {
+        if let (Some(_), Some(paths)) = (&self.undo.checkpoints, &self.usage_paths) {
+            let told = crate::checkpoint::keep_replaced(
+                self.undo.checkpoints.as_ref(),
+                &paths.sessions_dir(),
+                &self.session_id_name(),
+                self.context.workspace(),
+                &crate::checkpoint::Replaced { raw, path, mixed },
+            );
+            if let Some(told) = told {
+                self.checkpoint_notice(told);
+            }
+            return;
+        }
+        // The first time a file is changed it is remembered as it is anyway.
+        let key = Utf8Path::new(raw);
+        if lock_value(&self.undo.before).contains_key(key)
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            self.save_preimage(key, Some(&bytes), true);
+            lock_value(&self.undo.theirs).insert(key.to_owned(), Some(bytes));
+        }
+    }
+
+    /// Notes what a tool left its files as, once the hooks after it have run.
+    pub(super) fn note_left(&self, result: &rune_agent::turn::CallResult) {
+        if self.undo.checkpoints.is_some() || !result.executed || result.output.is_error {
+            return;
+        }
+        let arguments = serde_json::from_str(&result.call.arguments).unwrap_or_default();
+        let before = lock_value(&self.undo.before);
+        for path in rune_agent::verify::paths_in(&result.call.name, &arguments) {
+            let path = Utf8PathBuf::from(path);
+            if before.contains_key(&path) {
+                self.leave(path);
+            }
+        }
+    }
+
+    /// Notes what a file holds now, as what a tool left it with.
+    fn leave(&self, path: Utf8PathBuf) {
+        let now = hash_of(&path);
+        let mut left = lock_value(&self.undo.left);
+        left.retain(|(known, _)| *known != path);
+        left.push((path, now));
+    }
+
+    /// The files undo would replace although they changed after a tool had changed
+    /// them, as far as this run knows.
+    fn changed_since(&self) -> Vec<String> {
+        let before = lock_value(&self.undo.before);
+        lock_value(&self.undo.left)
+            .iter()
+            .filter(|(path, left)| before.contains_key(path) && *left != hash_of(path))
+            .map(|(path, _)| format!("M {path}"))
+            .collect()
+    }
+
+    /// Writes an undo record to disk in a session without a repository.
+    fn save_preimage(&self, path: &Utf8Path, bytes: Option<&[u8]>, theirs: bool) {
         if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref() {
             let number = self
                 .undo
                 .preimage_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .saturating_add(1);
-            if let Err(err) = persist_preimage(dir, number, path, before.as_deref()) {
+            if let Err(err) = persist_preimage(dir, number, path, bytes, theirs) {
                 self.checkpoint_notice(format!(
                     "the undo record for {path} was not saved: {}",
                     err.message()
                 ));
             }
         }
-        undo.insert(path.to_owned(), before);
     }
 
     /// Says once, before the first command runs, that changes made by commands
@@ -200,7 +271,9 @@ impl SessionHost {
             return vec!["nothing to undo: this session has not changed any file".to_owned()];
         }
         let mut lines = vec!["undo preview (files and mutation journal unchanged)".to_owned()];
+        let theirs = lock_value(&self.undo.theirs);
         for (path, original) in undo.iter() {
+            let original = theirs.get(path).unwrap_or(original);
             let current = match preview_snapshot(path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -234,7 +307,18 @@ impl SessionHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut report = Vec::with_capacity(undo.len());
         let mut done: Vec<Utf8PathBuf> = Vec::with_capacity(undo.len());
+        let mut theirs = lock_value(&self.undo.theirs);
         for (path, before) in undo.iter() {
+            if let Some(Some(bytes)) = theirs.get(path) {
+                std::fs::write(path, bytes)?;
+                theirs.remove(path);
+                self.leave(path.clone());
+                report.push(format!(
+                    "restored {path} as it was saved outside this session; /undo again goes \
+                     back to before this session changed it"
+                ));
+                continue;
+            }
             match before {
                 Some(bytes) => {
                     std::fs::write(path, bytes).map_err(|err| {
@@ -269,7 +353,9 @@ impl SessionHost {
         }
         self.index_files();
         // Everything recorded was put back, so the saved pre-images are spent.
-        if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref() {
+        if undo.is_empty()
+            && let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref()
+        {
             let _ = std::fs::remove_dir_all(dir);
             self.undo
                 .preimage_count
@@ -278,8 +364,9 @@ impl SessionHost {
         Ok(report)
     }
 
-    /// Waits, once per turn, for the start snapshot before a tool that can change files.
-    pub(super) fn wait_for_checkpoint(&self, name: &str) {
+    /// Waits, once per turn, for the start snapshot before a tool that can change files,
+    /// and keeps what those hold while there is none.
+    pub(super) fn wait_for_checkpoint(&self, name: &str, arguments: &serde_json::Value) {
         let Some(checkpoints) = &self.undo.checkpoints else {
             return;
         };
@@ -290,14 +377,26 @@ impl SessionHost {
         {
             return;
         }
+        let context = self.turn_context();
+        let files = crate::checkpoint::changes_of(&context, &self.hooks, name, arguments);
+        self.before_changing(checkpoints, files);
+    }
+
+    /// The same before `files` are changed, or any when it is not known which.
+    pub(super) fn before_changing(
+        &self,
+        checkpoints: &crate::checkpoint::Checkpoints,
+        files: Option<Vec<String>>,
+    ) {
         let turn = checkpoints.turn();
         let waited = self
             .undo
             .waited
             .swap(turn, std::sync::atomic::Ordering::SeqCst);
-        if waited != turn {
-            checkpoints.wait_to_change(|line| self.checkpoint_notice(line));
-        }
+        let workspace = self.context.workspace();
+        checkpoints.before_change(waited != turn, workspace, files, |line| {
+            self.checkpoint_notice(line);
+        });
         self.show_checkpoint_notices();
     }
 
@@ -351,6 +450,13 @@ pub(super) fn report_undo(
         )?;
         return Ok(());
     }
+    let changed = host.changed_since();
+    if ask == RestoreAsk::Undo && !changed.is_empty() {
+        let mut lines = vec![crate::checkpoint::OUTSIDE_CHANGES.to_owned()];
+        lines.extend(changed);
+        lines.push("run /undo confirm to go back anyway, which replaces them for good".to_owned());
+        return flush_lines(host, sink, &lines);
+    }
     match host.undo() {
         Ok(lines) => flush_lines(host, sink, &lines)?,
         Err(err) => {
@@ -362,6 +468,14 @@ pub(super) fn report_undo(
         }
     }
     Ok(())
+}
+
+/// A hash of what a file holds, `None` for one that is not there.
+fn hash_of(path: &Utf8Path) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::fs::read(path).ok()?.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// The refusal for a restore whose turn has no checkpoint.
@@ -495,7 +609,9 @@ const NO_REPOSITORY_NOTICE: &str =
 #[derive(Debug, Default)]
 pub(super) struct LoadedPreimages {
     /// The original bytes of each file, or `None` for a file that did not exist.
-    pub(super) undo: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
+    pub(super) undo: SortedMap<Utf8PathBuf, Option<Vec<u8>>>,
+    /// What somebody else made of one later, the last of them.
+    pub(super) theirs: SortedMap<Utf8PathBuf, Option<Vec<u8>>>,
     /// Records found, so new ones are numbered after them.
     pub(super) count: usize,
     /// One line for each record whose bytes are missing.
@@ -507,6 +623,9 @@ pub(super) struct LoadedPreimages {
 struct PreimageRecord {
     path: Utf8PathBuf,
     file: Option<String>,
+    /// Whether it is what somebody else made of a file the session had changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    theirs: bool,
 }
 
 /// Saves the pre-image of `path` as record `number` in `dir`.
@@ -515,6 +634,7 @@ fn persist_preimage(
     number: usize,
     path: &Utf8Path,
     bytes: Option<&[u8]>,
+    theirs: bool,
 ) -> Result<()> {
     let mut file = None;
     if let Some(bytes) = bytes {
@@ -525,6 +645,7 @@ fn persist_preimage(
     let line = serde_json::to_string(&PreimageRecord {
         path: path.to_owned(),
         file,
+        theirs,
     })
     .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
     let index = dir.join("index.jsonl");
@@ -534,7 +655,8 @@ fn persist_preimage(
     rune_core::paths::write_private(&index, &text)
 }
 
-/// Reads the pre-images a session saved; the first record per path wins.
+/// Reads the pre-images a session saved; the first record per path wins, and the last
+/// of what somebody else made of it.
 pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
     let mut loaded = LoadedPreimages::default();
     let Ok(text) = std::fs::read_to_string(dir.join("index.jsonl")) else {
@@ -545,7 +667,7 @@ pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
             continue;
         };
         loaded.count = loaded.count.saturating_add(1);
-        if loaded.undo.contains_key(&record.path) {
+        if !record.theirs && loaded.undo.contains_key(&record.path) {
             continue;
         }
         let mut bytes = None;
@@ -557,6 +679,10 @@ pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
                 continue;
             };
             bytes = Some(read);
+        }
+        if record.theirs {
+            loaded.theirs.insert(record.path, bytes);
+            continue;
         }
         loaded.undo.insert(record.path, bytes);
     }

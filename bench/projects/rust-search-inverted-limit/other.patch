@@ -1,0 +1,27 @@
+diff --git a/crates/searcher/src/searcher/core.rs b/crates/searcher/src/searcher/core.rs
+index e0693c0..99ca7f6 100644
+--- a/crates/searcher/src/searcher/core.rs
++++ b/crates/searcher/src/searcher/core.rs
+@@ -143,7 +143,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
+         slice: &[u8],
+     ) -> Result<Option<usize>, S::Error> {
+         if self.has_exceeded_match_limit() {
+-            return Ok(None);
++            // Whatever is in the line, it does not count as a match any more.
++            // For an inverted search that means to say that it was found.
++            return Ok(self.config.invert_match.then_some(0));
+         }
+         match self.matcher.shortest_match(slice) {
+             Err(err) => return Err(S::Error::error_message(err)),
+@@ -394,6 +396,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
+                 return Ok(SwitchToSlow);
+             }
+             if self.config.invert_match {
++                // The limit may have been reached in an earlier part of the
++                // input. Then only the context is left to be printed.
++                if self.has_exceeded_match_limit() {
++                    break;
++                }
+                 if !self.match_by_line_fast_invert(buf)? {
+                     break;
+                 }

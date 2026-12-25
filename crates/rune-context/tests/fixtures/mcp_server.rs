@@ -143,6 +143,23 @@ fn main() {
             );
             continue;
         }
+        // Keeps every identifier as text, as some servers do.
+        let id = if scenario == "text-ids" {
+            json!(id.to_string())
+        } else {
+            json!(id)
+        };
+        // Prints a message that is no JSON where the answer belongs, and after it
+        // the answer or nothing, as the caller asks.
+        if scenario == "garbled"
+            && let Some(who) = request["params"]["arguments"]["who"].as_str()
+        {
+            let _ = output.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":,}\n");
+            let _ = output.flush();
+            if who == "broken" {
+                continue;
+            }
+        }
         if chatty {
             let _ = output.write_all(b"{\"level\":\"info\",\"message\":\"request\"}\n\xff\xfe\n");
         }
@@ -266,7 +283,7 @@ fn respond(scenario: &str, request: &Value, marker: Option<&str>) -> Reply {
             }
             standard(method)
         }
-        "grouped" | "asks-back" | "chatty" => standard(method),
+        "grouped" | "asks-back" | "chatty" | "text-ids" | "garbled" => standard(method),
         "paged" => paged(request, method),
         "mixed" => match method {
             "initialize" => Reply::Result(json!({ "protocolVersion": "2025-11-25" })),

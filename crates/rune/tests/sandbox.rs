@@ -66,12 +66,10 @@ impl Fixture {
     }
 }
 
+/// Where a path leads, as a person writes it.
 fn resolved(path: &Path) -> String {
-    path.canonicalize()
-        .expect("resolved")
-        .to_str()
-        .expect("utf8")
-        .to_owned()
+    let real = path.canonicalize().expect("resolved");
+    rune_core::paths::display_path(real.to_str().expect("utf8"))
 }
 
 #[test]

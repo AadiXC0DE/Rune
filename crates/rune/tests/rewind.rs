@@ -1,5 +1,6 @@
 //! `/rewind` by number: the conversation, the files or both go back to before
-//! a message, in a session without a full screen terminal.
+//! a message, in a session without a full screen terminal. And what `/undo` and
+//! `/rewind` leave of the user's own changes.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -21,17 +22,26 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().expect("root");
-        let work = root.path().join("work");
-        std::fs::create_dir(&work).expect("workspace");
+        let fixture = Self::without_repository();
         let made = Command::new("git")
             .args(["init", "-q"])
-            .current_dir(&work)
+            .current_dir(fixture.root.path().join("work"))
             .status()
             .expect("git is required for checkpoints");
         assert!(made.success());
+        fixture
+    }
+
+    fn without_repository() -> Self {
+        let root = tempfile::tempdir().expect("root");
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).expect("workspace");
         std::fs::write(work.join("a.txt"), "a\n").expect("file");
         Self { root }
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.file(name)).expect("file")
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -92,6 +102,7 @@ impl Fixture {
         let root = self.root.path();
         Command::new(env!("CARGO_BIN_EXE_rune"))
             .isolated_env()
+            .with_external_programs()
             .env("HOME", root)
             .env("RUNE_HOME", root.join("state"))
             .env("XDG_CONFIG_HOME", root.join("config"))
@@ -296,13 +307,14 @@ fn undo_takes_back_only_what_this_conversation_changed() {
 }
 
 #[test]
-fn files_changed_outside_the_session_go_only_when_confirmed() {
+fn files_changed_outside_the_session_too_go_only_when_confirmed() {
     for confirmed in [false, true] {
         let fixture = Fixture::new();
         // The list waits for what the turn left behind to be recorded.
         let mut lines = vec![
             "make x",
             "/rewind",
+            "!echo z >> x.dat",
             "!echo z > outside.txt",
             "/rewind 1 files",
         ];
@@ -314,9 +326,12 @@ fn files_changed_outside_the_session_go_only_when_confirmed() {
             stdout.contains("these files changed outside this session"),
             "{stdout}"
         );
+        assert!(stdout.contains("x.dat"), "{stdout}");
         assert!(stdout.contains("add confirm to restore anyway"), "{stdout}");
         assert_eq!(exists(&fixture.file("x.dat")), !confirmed, "{stdout}");
-        assert_eq!(exists(&fixture.file("outside.txt")), !confirmed, "{stdout}");
+        // The session never touched this one.
+        assert!(exists(&fixture.file("outside.txt")), "{stdout}");
+        assert!(!stdout.contains("deleted outside.txt"), "{stdout}");
     }
 }
 
@@ -334,4 +349,225 @@ fn a_wrong_number_or_word_changes_nothing() {
     );
     assert!(stdout.contains("usage: /rewind"), "{stdout}");
     assert!(exists(&fixture.file("x.dat")), "{stdout}");
+}
+
+/// What the model does next: a call of a file tool, after the user saved a file
+/// where there is one, or the end of its turn.
+enum Step {
+    Call(&'static str, serde_json::Value),
+    Saved(PathBuf, &'static str, &'static str, serde_json::Value),
+    Done,
+}
+
+fn write(path: &str, content: &str) -> Step {
+    Step::Call("write_file", json!({"path": path, "content": content}))
+}
+
+/// A model that takes these steps, one with each request.
+fn takes(steps: Vec<Step>) -> RouteServer {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    RouteServer::start(move |asked| {
+        if !asked.line().starts_with("POST") {
+            return Reply::missing();
+        }
+        let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (name, arguments) = match steps.get(at) {
+            Some(Step::Call(name, arguments)) => (name, arguments),
+            Some(Step::Saved(file, text, name, arguments)) => {
+                std::fs::write(file, text).expect("the user's save");
+                (name, arguments)
+            }
+            Some(Step::Done) | None => return Reply::chat(&["Done."], &json!({})),
+        };
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":format!("call-{at}"),"type":"function",
+                "function":{"name":name,"arguments":arguments.to_string()}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    })
+}
+
+/// A turn that writes `other.dat`, reads `a.txt` and replaces it, although the user
+/// saved it meanwhile.
+fn replaces_a_save(fixture: &Fixture) -> Vec<Step> {
+    vec![
+        write("other.dat", "x\n"),
+        Step::Call("read_file", json!({"path": "a.txt"})),
+        Step::Saved(
+            fixture.file("a.txt"),
+            "a\nmine\n",
+            "write_file",
+            json!({"path": "a.txt", "content": "b\n"}),
+        ),
+        write("a.txt", "b\n"),
+        Step::Done,
+    ]
+}
+
+#[test]
+fn what_the_user_saved_during_a_turn_can_be_brought_back() {
+    let fixture = Fixture::new();
+    let model = takes(replaces_a_save(&fixture));
+    let stdout = fixture.session(&model.address(), &[], &["go"]);
+    // It was told of the line, and then replaced the file all the same.
+    assert!(
+        model.asked().iter().any(|it| it.body.contains("mine")),
+        "{stdout}"
+    );
+    assert_eq!(fixture.read("a.txt"), "b\n", "{stdout}");
+    let undone = |back: &[&str]| {
+        fixture.session(&model.address(), &["-c"], back);
+        fixture.read("a.txt")
+    };
+    // Undo goes back to what the user had, not past it.
+    assert_eq!(undone(&["/undo"]), "a\nmine\n");
+    assert_eq!(undone(&["/redo"]), "b\n");
+    let (_, id) = stdout.split_once("--checkpoint ").expect(&stdout);
+    let id = id.split_whitespace().next().expect("an id");
+    let restore = ["session", "restore", "last", "--checkpoint", id];
+    let output = fixture.saved(&restore);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.read("a.txt"), "a\nmine\n");
+}
+
+#[test]
+fn without_a_repository_undo_goes_back_to_what_the_user_saved_first() {
+    let fixture = Fixture::without_repository();
+    let edit = json!({"path": "a.txt", "old_string": "mine", "new_string": "model"});
+    let steps = || {
+        vec![
+            Step::Call("read_file", json!({"path": "a.txt"})),
+            write("a.txt", "b\n"),
+            Step::Saved(
+                fixture.file("a.txt"),
+                "b\nmine\n",
+                "edit_file",
+                edit.clone(),
+            ),
+            Step::Done,
+        ]
+    };
+    let model = takes(steps());
+    let stdout = fixture.session(&model.address(), &[], &["go", "/undo"]);
+    assert_eq!(fixture.read("a.txt"), "b\nmine\n", "{stdout}");
+    assert!(
+        stdout.contains("restored a.txt as it was saved outside this session; /undo again"),
+        "{stdout}"
+    );
+
+    std::fs::write(fixture.file("a.txt"), "a\n").expect("file");
+    let model = takes(steps());
+    let stdout = fixture.session(&model.address(), &[], &["go"]);
+    assert_eq!(fixture.read("a.txt"), "b\nmodel\n", "{stdout}");
+    // The record outlasts the program.
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo", "/undo"]);
+    assert_eq!(fixture.read("a.txt"), "a\n", "{stdout}");
+}
+
+/// A turn that adds a line to `a.txt`, whatever it holds.
+fn adds(line: &'static str) -> Vec<Step> {
+    let edit = json!({"path": "a.txt", "old_string": "a\n", "new_string": format!("a\n{line}\n")});
+    vec![Step::Call("edit_file", edit), Step::Done]
+}
+
+#[test]
+fn what_the_user_did_between_two_turns_outlasts_undoing_both() {
+    let fixture = Fixture::new();
+    let mut steps = vec![write("x.txt", "x\n"), Step::Done];
+    steps.extend(adds("model"));
+    let model = takes(steps);
+    let between = ["!echo mine > mine.txt", "!echo mine >> a.txt"];
+    let mut lines = vec!["one", "/rewind"];
+    lines.extend(between);
+    lines.extend(["two", "/undo", "/undo"]);
+    let stdout = fixture.session(&model.address(), &[], &lines);
+    assert!(!exists(&fixture.file("x.txt")), "{stdout}");
+    assert!(exists(&fixture.file("mine.txt")), "{stdout}");
+    let mine = fixture.read("a.txt");
+    assert!(
+        mine.contains("mine") && !mine.contains("model"),
+        "{mine}\n{stdout}"
+    );
+    assert!(!stdout.contains("as well as in it"), "{stdout}");
+
+    // Forward again, and back at once to before the first message.
+    let stdout = fixture.session(&model.address(), &["-c"], &["/redo", "/redo"]);
+    assert!(exists(&fixture.file("x.txt")), "{stdout}");
+    let both = fixture.read("a.txt");
+    assert!(both.contains("mine") && both.contains("model"), "{both}");
+    let output = fixture.saved(&["session", "restore", "last", "--turn", "1"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(!exists(&fixture.file("x.txt")), "{output:?}");
+    assert!(exists(&fixture.file("mine.txt")), "{output:?}");
+    assert_eq!(fixture.read("a.txt"), mine, "{output:?}");
+}
+
+#[test]
+fn a_file_both_changed_in_turns_is_named_before_it_goes_back() {
+    let fixture = Fixture::new();
+    let mut steps = adds("first");
+    steps.extend(adds("second"));
+    let model = takes(steps);
+    let lines = ["one", "/rewind", "!echo mine >> a.txt", "two", "/undo"];
+    let stdout = fixture.session(&model.address(), &[], &lines);
+    let theirs = fixture.read("a.txt");
+    assert!(
+        theirs.contains("mine") && theirs.contains("first") && !theirs.contains("second"),
+        "{theirs}\n{stdout}"
+    );
+    let restore = ["session", "restore", "last", "--turn", "1"];
+    let output = fixture.saved(&restore);
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        said.contains("as well as in it:\nM a.txt") && said.contains("--force"),
+        "{said}"
+    );
+    assert_eq!(fixture.read("a.txt"), theirs);
+    let output = fixture.saved(&[&restore[..], &["--force"]].concat());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fixture.read("a.txt"), "a\n");
+}
+
+#[test]
+fn without_a_repository_undo_asks_about_a_file_changed_since() {
+    for confirmed in [false, true] {
+        let fixture = Fixture::without_repository();
+        let model = takes(adds("model"));
+        let undo = if confirmed { "/undo confirm" } else { "/undo" };
+        let lines = ["go", "!echo mine >> a.txt", undo];
+        let stdout = fixture.session(&model.address(), &[], &lines);
+        let named = stdout.contains("as well as in it:\nNotice: M a.txt");
+        assert_eq!(named, !confirmed, "{stdout}");
+        assert_eq!(fixture.read("a.txt") == "a\n", confirmed, "{stdout}");
+    }
+}
+
+/// The model was told of what the user saved, and left the file alone.
+#[test]
+fn undo_leaves_a_file_only_the_user_saved_while_the_turn_ran() {
+    let fixture = Fixture::new();
+    let mut steps = replaces_a_save(&fixture);
+    // It gives up after the refusal, in one of two turns.
+    steps.truncate(3);
+    steps.push(Step::Done);
+    let refused = json!({"path": "a.txt", "content": "b\n"});
+    steps.push(Step::Call("read_file", json!({"path": "a.txt"})));
+    steps.push(Step::Saved(
+        fixture.file("a.txt"),
+        "a\nmine\nmore\n",
+        "write_file",
+        refused,
+    ));
+    steps.push(Step::Done);
+    steps[0] = write("other.txt", "x\n");
+    let model = takes(steps);
+    let stdout = fixture.session(&model.address(), &[], &["go", "again", "/undo"]);
+    assert_eq!(fixture.read("a.txt"), "a\nmine\nmore\n", "{stdout}");
+    // The second turn changed nothing, so the first is the one taken back.
+    assert!(stdout.contains("before turn 1"), "{stdout}");
+    assert!(stdout.contains("deleted other.txt"), "{stdout}");
+    assert!(!exists(&fixture.file("other.txt")), "{stdout}");
 }

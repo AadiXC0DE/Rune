@@ -13,7 +13,7 @@
 //! it: this is a description of a model, not a source of endpoints or
 //! credentials, and nothing here is trusted for anything but numbers.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 /// Largest catalog document accepted.
 ///
@@ -313,7 +313,7 @@ fn tiers_of(listed: Option<&serde_json::Value>) -> [Option<Tier>; MAX_TIERS] {
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct ProviderLimits {
     /// Model identifier to its capacity.
-    pub models: BTreeMap<String, Limits>,
+    pub models: SortedMap<String, Limits>,
 }
 
 impl ProviderLimits {
