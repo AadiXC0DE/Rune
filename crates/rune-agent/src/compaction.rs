@@ -1557,7 +1557,7 @@ const LEAST_RECENT_TOKENS: u64 = 1_000;
 const CARRIED_MESSAGES_BYTES: usize = 16 * 1024;
 
 /// Least bytes of a message worth carrying when it does not fit whole.
-const CARRIED_PART_BYTES: usize = 600;
+const CARRIED_PART_BYTES: usize = 1_024;
 
 /// Characters of a tool result in the recent context.
 const RECENT_RESULT_CHARS: usize = 2000;
@@ -1666,8 +1666,9 @@ fn carried_entry(message: &str) -> String {
 /// Renders the body of a `<user-messages>` block of at most `budget` bytes.
 ///
 /// What the user asked first and what they asked last decide what the work is, so
-/// those two are kept whole and share the budget when they do not both fit. The
-/// others follow, the newest first, for as long as there is room. One that is
+/// those two are kept whole and share the budget when they do not both fit. Half of it
+/// is for the others first, the newest before the older: a rule stated in two lines
+/// between two pasted files is worth more than another page of the files. One that is
 /// cut keeps its start and its end, and `store` says where the rest can be read.
 fn carry(
     messages: &[String],
@@ -1680,25 +1681,49 @@ fn carry(
             .map_or(0, |text| carried_entry(text).len())
     };
     let last = messages.len().saturating_sub(1);
-    // First, last, then backwards from there.
-    let order = [0, last].into_iter().chain((1..last).rev());
-    let mut kept: Vec<Option<String>> = vec![None; messages.len()];
     // One line may say how many were left out.
     let mut room = budget.saturating_sub(40);
-    for index in order {
+    // What each of the others is sure of: all of a short one, and a part of a long one.
+    let mut sure = vec![0_usize; messages.len()];
+    let mut free = room / 2;
+    for index in (1..last).rev() {
+        let part = size(index).min(CARRIED_PART_BYTES);
+        if part > free {
+            break;
+        }
+        free = free.saturating_sub(part);
+        if let Some(sure) = sure.get_mut(index) {
+            *sure = part;
+        }
+    }
+    let mut kept: Vec<Option<String>> = vec![None; messages.len()];
+    // First, last, then backwards from there.
+    for index in [0, last].into_iter().chain((1..last).rev()) {
         let (Some(text), Some(None)) = (messages.get(index), kept.get(index)) else {
             continue;
         };
+        if let Some(sure) = sure.get_mut(index) {
+            *sure = 0;
+        }
+        let others = sure
+            .iter()
+            .fold(0_usize, |sum, sure| sum.saturating_add(*sure));
+        let left = room.saturating_sub(others);
         // The first leaves the last its half, or as much of it as it needs.
         let share = if index == 0 && last > 0 {
-            room.saturating_sub(size(last).min(room / 2))
+            left.saturating_sub(size(last).min(left / 2))
         } else {
-            room
+            left
         };
         let entry = if size(index) <= share {
             carried_entry(text)
         } else if share >= CARRIED_PART_BYTES {
-            carried_entry(&cut_message(text, share, store))
+            let most = if index == 0 || index == last {
+                share
+            } else {
+                CARRIED_PART_BYTES
+            };
+            carried_entry(&cut_message(text, most, store))
         } else {
             continue;
         };
@@ -3986,6 +4011,41 @@ data: [DONE]
         );
         assert!(some.ends_with(&format!("<message>\n{}\n</message>\n", many[19])));
         assert_eq!(carry(&[], 4_000, &mut |_| None), "");
+    }
+
+    #[test]
+    fn short_messages_are_not_lost_between_long_ones() {
+        let paste = |name: &str| {
+            format!(
+                "This is {name}.
+{}",
+                table(50_000)
+            )
+        };
+        let rules = "Find three kinds of trouble, and do the first only.";
+        let messages = [
+            "What does it do?".to_owned(),
+            paste("north"),
+            rules.to_owned(),
+            paste("mill"),
+            "ok".to_owned(),
+            paste("quarry"),
+        ];
+        let mut stored = 0;
+        let carried = carry(&messages, CARRIED_MESSAGES_BYTES, &mut |_| {
+            stored += 1;
+            Some(format!("result-{stored}"))
+        });
+        assert!(carried.len() <= CARRIED_MESSAGES_BYTES);
+        assert!(!carried.contains("omitted here"), "{carried}");
+        for whole in ["What does it do?", rules, "ok"] {
+            assert!(carried.contains(&carried_entry(whole)), "{whole}");
+        }
+        // Each paste says what it is and where all of it can be read.
+        for name in ["north", "mill", "quarry"] {
+            assert!(carried.contains(&format!("This is {name}.")), "{name}");
+        }
+        assert_eq!(carried.matches("handle result-").count(), 3);
     }
 
     #[test]

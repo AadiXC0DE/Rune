@@ -2344,10 +2344,10 @@ A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
 
 Your own messages are kept beside the summary, word for word, in up to 16 KiB, or less
-with a small window. The first and the newest are kept whole, so a long specification you
-began with stays in force; of the others the newest go first, and a line says how many were
-left out. A message that does not fit keeps its beginning and its end, and the model is told
-where to read the rest.
+with a small window. The first and the newest are kept whole where they fit, so a long
+specification you began with stays in force. Up to half of the space is for the others, the
+newest first: short ones whole, long ones with their beginning, their end and where the
+model can read the rest. A line says how many were left out.
 
 `/btw <question>` asks something about the conversation without adding to it, such as
 what a function above does while the agent works on another. It is one request: the

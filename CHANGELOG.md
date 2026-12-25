@@ -1209,6 +1209,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   Claude, GPT and Gemini models: it stood in the summary as history, and the model went on with
   the work before it. It is a message of its own now, and a model that was in the middle of its
   work is told so.
+- After a summary the model could have forgotten a rule of two lines, because a pasted file
+  before or after it took the space for your own messages. Short ones are kept first, and each
+  long one with its beginning, its end and the place of the rest.
 - What was said before a long message is summarized from the provider's cache. Both together did
   not fit, so the whole conversation was paid for once more, at every step.
 - Reading a data file whole put 20,000 tokens into the conversation, twice what a source file
