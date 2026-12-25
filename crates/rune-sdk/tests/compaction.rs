@@ -475,6 +475,12 @@ struct SummaryFetch {
 
 impl HostFetch for SummaryFetch {
     fn post(&self, request: FetchRequest) -> Result<FetchResponse> {
+        // What no model takes, however much of it is left.
+        if request.body.contains("a line of the log") {
+            let refused = json!({"type": "error", "error": {"type": "invalid_request_error",
+                "message": "prompt is too long: 230000 tokens > 200000 maximum"}});
+            return Ok(FetchResponse::new(400, refused.to_string()));
+        }
         let text = if request
             .body
             .contains("Write a checkpoint of the conversation above")
@@ -504,15 +510,16 @@ fn auto_compact_summarises_before_the_window_is_reached() {
     let fetch = Arc::new(SummaryFetch::default());
     let mut options = options(fetch.clone());
     options.auto_compact = true;
-    // The Anthropic dialect reserves 8,192 output tokens; 900 remain, and
-    // the restored conversation is about 950 tokens, so it no longer fits.
-    options.context_window = Some(8_192 + 900);
+    // A quarter is kept for the answer. The restored conversation takes about 1,000
+    // tokens and each message here as many, so the second does not fit beside it.
+    options.context_window = Some(3_500);
+    let message = "continue ".repeat(450);
     let mut agent =
         Agent::restore_with_limits(options, &fixture(false), tail_limits()).expect("fixture");
     let before = agent.usage();
     for _ in 0..2 {
         agent
-            .prompt("continue", PromptOptions::default())
+            .prompt(&message, PromptOptions::default())
             .expect("turn")
             .result()
             .expect("result");
@@ -591,6 +598,8 @@ fn a_prompt_too_long_for_the_model_does_not_end_the_agent() {
     let mut restored = Agent::restore(build(), &checkpoint).expect("restored");
     ask(&mut restored, "opened again").expect("an answer");
     let requests = fetch.requests.lock().expect("requests");
+    let asked = |body: &&String| !body.contains("Write a checkpoint of the conversation");
+    let requests: Vec<&String> = requests.iter().filter(asked).collect();
     assert_eq!(requests.len(), 3);
     assert!(requests[2].contains("remember seven"), "{}", requests[2]);
     assert!(!requests[2].contains("a line of the log"));

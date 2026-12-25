@@ -1867,6 +1867,7 @@ fn run_steps(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 model: host.model(),
                 input_tokens,
                 measure,
+                rewritten: false,
             });
         }
 

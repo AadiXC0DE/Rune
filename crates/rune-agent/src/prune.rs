@@ -782,7 +782,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(history.anchor(), None);
+        assert!(history.anchor().is_none_or(|anchor| anchor.rewritten));
     }
 
     #[test]

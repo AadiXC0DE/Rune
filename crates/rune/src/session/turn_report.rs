@@ -407,7 +407,8 @@ pub(super) fn report_failed_turn(
         None
     } else {
         let mut recovery = go_on::recovery_here(host, err, provider);
-        if recovery == Recovery::Compact && only_rune_is_too_long(host) {
+        let too_long = recovery == Recovery::Compact || turn::was_left_out(err);
+        if too_long && only_rune_is_too_long(host) {
             recovery = Recovery::Window;
         }
         // The row below says it, and says how here.

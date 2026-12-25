@@ -287,7 +287,7 @@ fn each_server_s_own_answer_bounds_what_ask_sends() {
             "{name} was sent more than it loaded: {sent:?}"
         );
         assert!(
-            sent.iter().any(|tokens| *tokens > 16_000),
+            sent.iter().any(|tokens| *tokens > 12_000),
             "{name}: the conversation never grew: {sent:?}"
         );
     }

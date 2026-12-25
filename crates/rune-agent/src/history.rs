@@ -876,9 +876,12 @@ impl History {
         self.anchor = Some(anchor);
     }
 
-    /// Forgets the anchor, after earlier turns changed.
+    /// Notes that the count of the anchor is of another conversation, after earlier turns
+    /// changed.
     pub fn clear_anchor(&mut self) {
-        self.anchor = None;
+        if let Some(anchor) = &mut self.anchor {
+            anchor.rewritten = true;
+        }
     }
 
     /// Returns true when a retained turn carries replay state the dialect
@@ -1787,6 +1790,7 @@ mod tests {
                 text_tokens: 100,
                 images: 0,
             },
+            rewritten: false,
         };
         let mut history = History::new();
         history.push_user("one");
@@ -1798,11 +1802,11 @@ mod tests {
         history.set_anchor(anchor.clone());
         assert_eq!(history.anchor(), Some(&anchor));
         history.replace_with_summary("summary", 3);
-        assert_eq!(history.anchor(), None);
+        assert!(history.anchor().is_some_and(|anchor| anchor.rewritten));
 
         history.set_anchor(anchor);
         history.keep_from(2);
-        assert_eq!(history.anchor(), None);
+        assert!(history.anchor().is_some_and(|anchor| anchor.rewritten));
     }
 
     #[test]

@@ -397,7 +397,8 @@ fn a_message_too_long_for_the_model_does_not_end_the_conversation() {
                     "message": "Your input exceeds the context window of this model."});
                 Reply::error(400, &json!({ "error": error }))
             } else if asked.path.ends_with("/chat/completions") {
-                Reply::chat(&["fine"], &short())
+                let usage = json!({"prompt_tokens": 3_000, "completion_tokens": 5});
+                Reply::chat(&["fine"], &usage)
             } else {
                 Reply::missing()
             }

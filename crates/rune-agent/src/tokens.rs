@@ -38,6 +38,9 @@ pub struct Anchor {
     pub input_tokens: u64,
     /// The measure of that request.
     pub measure: Measure,
+    /// Whether earlier turns were rewritten since. The count is of another conversation
+    /// then, and only says how the provider's compare with the estimates.
+    pub rewritten: bool,
 }
 
 /// Most bytes of a request one token can be expected to cover.
@@ -51,6 +54,15 @@ const MOST_BYTES_PER_TOKEN: u64 = 12;
 const JUDGED_BYTES: u64 = 16 * 1024;
 
 impl Anchor {
+    /// What `tokens` that were estimated are likely to be counted as: where the provider
+    /// counted more than was estimated it will again.
+    fn as_counted(&self, tokens: u64) -> u64 {
+        let known = self.measure.text_tokens.max(1);
+        let counted = self.input_tokens.clamp(known, known.saturating_mul(2));
+        let scaled = u128::from(tokens).saturating_mul(u128::from(counted));
+        u64::try_from(scaled.div_ceil(u128::from(known))).unwrap_or(u64::MAX)
+    }
+
     /// Returns false when the reported count cannot be the request's size, so
     /// trusting it would let a conversation outgrow its window unseen.
     fn is_plausible(&self) -> bool {
@@ -96,22 +108,16 @@ pub fn estimate_input(
     dialect: &str,
     model: &str,
 ) -> (u64, bool) {
+    let anchor = anchor.filter(|anchor| {
+        anchor.dialect == dialect && anchor.model == model && anchor.is_plausible()
+    });
     if let Some(anchor) = anchor
-        && anchor.dialect == dialect
-        && anchor.model == model
+        && !anchor.rewritten
         && now.text_bytes >= anchor.measure.text_bytes
         && now.images >= anchor.measure.images
-        && anchor.is_plausible()
     {
         let appended = now.text_tokens.saturating_sub(anchor.measure.text_tokens);
-        // Where the provider counted more than was estimated it will again.
-        let known = anchor.measure.text_tokens.max(1);
-        let appended = u128::from(appended)
-            .saturating_mul(u128::from(
-                anchor.input_tokens.clamp(known, known.saturating_mul(2)),
-            ))
-            .div_ceil(u128::from(known));
-        let appended = u64::try_from(appended).unwrap_or(u64::MAX);
+        let appended = anchor.as_counted(appended);
         let images = now
             .images
             .saturating_sub(anchor.measure.images)
@@ -124,9 +130,11 @@ pub fn estimate_input(
             true,
         );
     }
+    // Images were counted among the others, so their part in the ratio is not known.
+    let anchor = anchor.filter(|anchor| anchor.rewritten && anchor.measure.images == 0);
+    let text = anchor.map_or(now.text_tokens, |anchor| anchor.as_counted(now.text_tokens));
     (
-        now.text_tokens
-            .saturating_add(now.images.saturating_mul(IMAGE_TOKENS)),
+        text.saturating_add(now.images.saturating_mul(IMAGE_TOKENS)),
         false,
     )
 }
@@ -612,6 +620,7 @@ mod tests {
                 text_tokens: text_bytes.div_ceil(4),
                 images: 0,
             },
+            rewritten: false,
         }
     }
 
@@ -704,6 +713,7 @@ mod tests {
             model: "model-a".to_owned(),
             input_tokens: 4_321,
             measure: measured,
+            rewritten: false,
         };
         let anchored =
             context_breakdown(&provider, &plan, sample_sizes(), Some(&anchor), None).expect("ok");
@@ -809,7 +819,7 @@ mod tests {
         let table = "2026-03-01T00:00:00Z;NV-07AE2D;005787.937;kWh;OK;2a99d7185dda\n";
         let table = table.repeat(1_825);
         let counted = text_tokens(table.as_bytes());
-        assert!((65_000..82_000).contains(&counted), "{counted}");
+        assert!((70_000..85_000).contains(&counted), "{counted}");
         // Where one proved to be denser still, what is added is taken to be so too.
         let anchor = anchor(1_500, 4_000);
         let now = Measure {
@@ -819,6 +829,23 @@ mod tests {
         };
         let (estimate, _) = estimate_input(now, Some(&anchor), "chat_completions", "model-a");
         assert_eq!(estimate, 3_000);
+    }
+
+    #[test]
+    fn what_a_provider_counted_is_remembered_after_a_summary() {
+        let mut anchor = anchor(1_200, 4_000);
+        anchor.rewritten = true;
+        let now = Measure {
+            text_bytes: 8_000,
+            text_tokens: 2_000,
+            images: 0,
+        };
+        let estimate =
+            |anchor: &Anchor| estimate_input(now, Some(anchor), "chat_completions", "model-a");
+        assert_eq!(estimate(&anchor), (2_400, false));
+        // One that counted less says nothing of what is there now.
+        anchor.input_tokens = 600;
+        assert_eq!(estimate(&anchor), (2_000, false));
     }
 
     #[test]
