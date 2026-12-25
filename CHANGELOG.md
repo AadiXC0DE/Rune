@@ -1020,6 +1020,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- An editor that chose a model of a provider or account which is not connected any more was
+  told yes, and the request went to the provider in use, with its key, for a model that is
+  not there. It is refused now and says which one is not connected.
 - `session/resume` and a fork offer `/undo`, `/redo` and the custom commands, and say what
   `session/load` says: that the session went on at another provider because its own is not
   connected, or that full access has to be given again.

@@ -995,3 +995,35 @@ fn a_project_brings_no_key_no_address_and_no_provider() {
     }
     assert!(trap.asked().is_empty(), "{:?}", trap.lines());
 }
+
+/// An editor sets the model it remembers on each new thread, also when the account it
+/// was served by is signed out.
+#[test]
+fn a_model_of_an_account_that_is_gone_is_refused_in_an_editor() {
+    let home = Home::connected();
+    home.works(&["auth", "logout", "anthropic@work"]);
+    let before = home.mark();
+    let mut editor = Editor::over(home.command(&["acp"]));
+    let session = editor.open(&home.project());
+    let choice = format!("anthropic@work::{SONNET}");
+    let refused = editor.answer_to(
+        7,
+        "session/set_config_option",
+        &json!({"sessionId": session, "configId": "model", "value": choice}),
+    );
+    let said = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("anthropic@work is not connected"),
+        "{refused}"
+    );
+    // The session is where it was.
+    editor.prompt(8, &session);
+    drop(editor);
+    let asked = home.server.asked();
+    assert!(asked.len() > before);
+    assert!(
+        asked[before..]
+            .iter()
+            .all(|asked| !asked.body.contains("::"))
+    );
+}

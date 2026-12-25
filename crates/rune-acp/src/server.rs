@@ -1306,7 +1306,16 @@ impl<W: Write + Send + 'static> Server<W> {
         let setup = self.setup(&id);
         if option == "model" {
             let choices = setup.choices();
-            let (provider, model) = split_model(&value, &choices);
+            let (mut provider, mut model) = split_model(&value, &choices);
+            // Of a provider without a list of models, or one that is not connected. As
+            // the name of a model it would go to the provider in use, with its key.
+            if provider.is_none()
+                && setup.extras.is_some()
+                && let (Some(named), rest) = rune_core::config::split_model(&value)
+                && (setup.provider.as_deref() == Some(named) || is_provider(named))
+            {
+                (provider, model) = (Some(named), rest);
+            }
             // The earlier model can still read all of a conversation that is too
             // long for the next one.
             self.lock_sessions()?
@@ -1948,6 +1957,11 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
 /// holds it: half a second together.
 const LEND_TRIES: u32 = 50;
 const LEND_PAUSE: Duration = Duration::from_millis(10);
+
+/// Whether a name is that of a provider or of an account at one, connected or not.
+fn is_provider(name: &str) -> bool {
+    rune_net::providers::lookup(name).is_some() || rune_core::config::is_account(name)
+}
 
 /// The refusal to change what a running turn stands on.
 fn still_running(id: &str) -> RpcError {
