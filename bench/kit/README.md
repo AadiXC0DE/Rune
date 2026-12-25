@@ -74,6 +74,8 @@ the key when the run ended. Such a run is made again up to `--rerun-invalid` tim
 `report.py` leaves invalid runs out of every number and states how many there were for each
 harness. Three invalid runs of one harness in a row stop the round. A run that reaches the time
 limit or `--max-run-cost` is a fail, since both are the same for every harness.
+On Linux with `prlimit` a run may start 700 processes and threads: a script that started itself
+again and again once took the memory of the whole machine.
 
 `validate` makes three kinds of runs for a task: with the solution, with nothing done, and where
 the task has them with the fake or the other way to solve it. `--repeat N` runs the tests of each

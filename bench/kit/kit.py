@@ -349,10 +349,37 @@ def kill_group(pid, sig):
         pass
 
 
+# Processes and threads a run may start beside those the user has. A script that started itself
+# again and again once took all memory of the machine, and the round with it.
+PROCESSES = 700
+
+
+def _threads_of_user():
+    """How many processes and threads this user has, which is what the limit counts."""
+    count = 0
+    for entry in os.scandir("/proc"):
+        if entry.name.isdigit():
+            try:
+                if entry.stat().st_uid == os.getuid():
+                    count += len(os.listdir(entry.path + "/task"))
+            except OSError:
+                continue
+    return count
+
+
+def bounded(argv):
+    """The command with a limit on what it may start, where the system has a way to set one."""
+    prlimit = shutil.which("prlimit")
+    if prlimit is None or not os.path.isdir("/proc/self/task"):
+        return argv
+    most = _threads_of_user() + PROCESSES
+    return [prlimit, "--nproc=%d:%d" % (most, most), *map(str, argv)]
+
+
 def run_group(argv, cwd, env, stdout, stderr, limit_s):
     """Run argv in its own process group. Returns (exit code or None when killed, timed_out)."""
     proc = subprocess.Popen(
-        argv,
+        bounded(argv),
         cwd=str(cwd),
         env=env,
         stdin=subprocess.DEVNULL,
