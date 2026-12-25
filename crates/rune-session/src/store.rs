@@ -26,7 +26,7 @@ use rune_core::id::{EventSeq, SessionId};
 use rune_core::paths::{self, Paths};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{self, Choice, EventFrame, MAX_LOG_BYTES, SessionEvent};
+use crate::event::{self, EventFrame, MAX_LOG_BYTES, SessionEvent};
 use crate::live::{Activity, Ending, Record, Turn};
 
 /// Name of the authoritative event log.
@@ -129,9 +129,6 @@ pub struct Metadata {
     /// Model selected last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// What the session was left on. Absent as well in a file of an earlier version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub choice: Option<Choice>,
     /// How the first user message begins, absent until there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_prompt: Option<String>,
@@ -156,7 +153,6 @@ impl Metadata {
             workspace: None,
             parent: None,
             model: None,
-            choice: None,
             first_prompt: None,
             ending: Ending::default(),
         }
@@ -179,10 +175,7 @@ impl Metadata {
             }
             SessionEvent::WorkspaceSet { workspace } => self.workspace = Some(workspace.clone()),
             SessionEvent::ChildOf { parent } => self.parent = Some(parent.clone()),
-            SessionEvent::ModelSet(choice) => {
-                self.model = Some(choice.model.clone());
-                self.choice = Some(choice.clone());
-            }
+            SessionEvent::ModelSet(choice) => self.model = Some(choice.model.clone()),
             SessionEvent::UserMessage { text } if self.first_prompt.is_none() => {
                 // Masked whole, as half a secret is not known for one. A log of an
                 // earlier version can hold what is masked today.
@@ -1386,7 +1379,7 @@ mod tests {
             SessionEvent::WorkspaceSet {
                 workspace: "/work/rune".to_owned(),
             },
-            SessionEvent::ModelSet(Choice {
+            SessionEvent::ModelSet(event::Choice {
                 model: "m".to_owned(),
                 effort: rune_core::config::Effort::High,
                 provider: None,

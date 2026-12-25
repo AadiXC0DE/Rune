@@ -274,7 +274,10 @@ pub enum SessionEvent {
         /// the one a tool was about to replace, for a snapshot taken because of
         /// that, or at the turn's end those that no call of it changed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        outside: Vec<OutsideChange>,
+        outside: Vec<String>,
+        /// Whether the turn had changed them before that, so that they hold both.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mixed: bool,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -310,15 +313,6 @@ pub struct Choice {
     /// Whether the session is in plan mode, which only reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub planning: bool,
-}
-
-/// A file that changed outside a session while a turn of it ran.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct OutsideChange {
-    /// The file, relative to the workspace, with `/` between its parts.
-    pub path: String,
-    /// Whether the turn had changed it before that, so that it holds both.
-    pub mixed: bool,
 }
 
 /// What asked for a workspace restore.
@@ -748,6 +742,24 @@ fn is_message(line: &[u8]) -> bool {
         return true;
     };
     kind.starts_with(b"user_message\"") || kind.starts_with(b"assistant_message\"")
+}
+
+/// What a log says its session was left on; nothing for one of an earlier version.
+/// Only the lines that say it are read as events.
+pub fn last_choice(path: &Utf8Path) -> Option<Choice> {
+    let bytes = read_log_bytes(path, MAX_LOG_BYTES).ok()??;
+    let says = |line: &&[u8]| {
+        // A frame names its kind first of all that is in the event.
+        let head = line.get(..200).unwrap_or(line);
+        String::from_utf8_lossy(head).contains(r#""kind":"model_set""#)
+    };
+    bytes
+        .rsplit(|byte| *byte == b'\n')
+        .filter(says)
+        .find_map(|line| match decode_line(line).ok()?.event {
+            SessionEvent::ModelSet(choice) => Some(choice),
+            _ => None,
+        })
 }
 
 /// Tells when the last whole frame of a log was written, in milliseconds since
@@ -1234,6 +1246,7 @@ mod tests {
                 complete: false,
                 before: None,
                 outside: Vec::new(),
+                mixed: false,
             },
         );
         let line = original.encode().expect("encode");

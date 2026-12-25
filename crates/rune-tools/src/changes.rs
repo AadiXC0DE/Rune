@@ -242,7 +242,10 @@ mod native {
             let tree = self.tree.as_ref()?;
             let relative = path.strip_prefix(&tree.root).ok()?;
             let relative = relative.as_str().replace('\\', "/");
-            let theirs = *tree.commands.get(&relative)?;
+            if !tree.commands.contains(&relative) {
+                return None;
+            }
+            let theirs = !tree.others.contains(&relative);
             let (directory, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
             let listed = tree.files.as_ref()?.get(directory)?;
             let stamp = std::fs::symlink_metadata(path)
@@ -320,8 +323,9 @@ mod native {
         /// This program's own directories, when they lie in the workspace, as
         /// they do when that is the user's home.
         own: Vec<String>,
-        /// The files commands changed, and whether nobody else has since.
-        commands: HashMap<String, bool>,
+        /// The files commands changed, and those of them somebody else has since.
+        commands: HashSet<String>,
+        others: HashSet<String>,
         /// Set once a scan was cut short. The next would be too, so none is
         /// made for the rest of the turn, nor for [`RETRY_AFTER`].
         cut: bool,
@@ -412,7 +416,8 @@ mod native {
                 known: HashMap::new(),
                 first: HashMap::new(),
                 own: own_directories(root),
-                commands: HashMap::new(),
+                commands: HashSet::new(),
+                others: HashSet::new(),
                 cut: too_large()
                     .iter()
                     .any(|(known, at)| known == root && at.elapsed() < RETRY_AFTER),
@@ -501,15 +506,14 @@ mod native {
                         continue;
                     }
                     if by_others(stamp) {
-                        if let Some(theirs) = self.commands.get_mut(&path) {
-                            *theirs = false;
-                        }
+                        self.others.insert(path);
                         continue;
                     }
                     if old.is_some_and(|old| !self.differs(&path, old, *stamp)) {
                         continue;
                     }
-                    self.commands.insert(path.clone(), true);
+                    self.others.remove(&path);
+                    self.commands.insert(path.clone());
                     let last = stamp.modified.max(stamp.arrived);
                     times = Some(times.map_or((last, last), |(newest, oldest)| {
                         (newest.max(last), oldest.min(last))

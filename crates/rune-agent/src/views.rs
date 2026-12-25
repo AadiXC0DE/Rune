@@ -1,7 +1,7 @@
 //! What the model knows of the files it changes, and which of them somebody else
 //! changed meanwhile, so that a whole write takes nothing away unseen.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash as _, Hasher as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,14 +112,34 @@ struct View {
     difference: Difference,
 }
 
+/// How often each line is there: as one the model was shown, and as another.
+fn counted(lines: impl Iterator<Item = u64>) -> HashMap<u64, [usize; 2]> {
+    let mut counted: HashMap<u64, [usize; 2]> = HashMap::new();
+    for line in lines {
+        let [shown, not_shown] = counted.entry(line & !SEEN).or_default();
+        let count = if line & SEEN == 0 { not_shown } else { shown };
+        *count = count.saturating_add(1);
+    }
+    counted
+}
+
+/// What is remembered of a file.
+#[derive(Clone, Debug)]
+struct Known {
+    path: Utf8PathBuf,
+    /// The file as the model last saw it.
+    view: Option<View>,
+    /// What it held after a tool changed it, `None` for gone, and whether that was
+    /// in this turn.
+    left: Option<(Option<[u8; 32]>, bool)>,
+}
+
 /// The files of a conversation as the model last saw them, and as this program
 /// last left them. Kept in memory: a resumed session starts with none.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Views {
-    files: BTreeMap<Utf8PathBuf, View>,
-    /// What each file held after a tool changed it, `None` for one that was gone
-    /// then, and whether that was in this turn.
-    left: BTreeMap<Utf8PathBuf, (Option<[u8; 32]>, bool)>,
+    /// The files, the one known longest first.
+    files: Vec<Known>,
     /// Calls refused once, each with the file it would have replaced.
     refused: BTreeSet<[u8; 32]>,
     /// When the turn began.
@@ -129,27 +149,56 @@ pub(crate) struct Views {
 impl Views {
     /// Starts a turn, in which nothing has been changed yet.
     pub(crate) fn begin_turn(&mut self) {
-        for (_, now) in self.left.values_mut() {
+        for (_, now) in self
+            .files
+            .iter_mut()
+            .filter_map(|known| known.left.as_mut())
+        {
             *now = false;
         }
         self.since = Some(SystemTime::now());
     }
 
+    fn known(&self, path: &Utf8Path) -> Option<&Known> {
+        self.files.iter().find(|known| known.path == path)
+    }
+
+    fn view(&self, path: &Utf8Path) -> Option<&View> {
+        self.known(path)?.view.as_ref()
+    }
+
+    /// What is remembered of the file, from now on.
+    fn remember(&mut self, path: &Utf8Path) -> &mut Known {
+        let at = self.files.iter().position(|known| known.path == path);
+        let at = at.unwrap_or_else(|| {
+            if self.files.len() >= MAX_FILES {
+                self.files.remove(0);
+            }
+            self.files.push(Known {
+                path: path.to_owned(),
+                view: None,
+                left: None,
+            });
+            self.files.len().saturating_sub(1)
+        });
+        &mut self.files[at]
+    }
+
     /// The digest of a file as the model last saw it, if it has.
     pub(crate) fn digest(&self, path: &Utf8Path) -> Option<[u8; 32]> {
-        self.files.get(path).map(|view| view.digest)
+        self.view(path).map(|view| view.digest)
     }
 
     /// How the file differs from what the model knows, which is not at all when it
     /// knows every line of it. `None` for a file it has not seen.
     pub(crate) fn difference(&self, path: &Utf8Path) -> Option<Difference> {
-        self.files.get(path).map(|view| view.difference)
+        self.view(path).map(|view| view.difference)
     }
 
     /// Takes a file as it is now. Lines that are new to it count as shown when the
     /// change is `known`, as one the model made itself.
     pub(crate) fn follow(&mut self, path: &Utf8Path, now: &Sight, known: bool) {
-        let earlier = self.files.remove(path);
+        let earlier = self.remember(path).view.take();
         let mut difference = earlier
             .as_ref()
             .map_or_else(Difference::default, |view| view.difference);
@@ -177,14 +226,8 @@ impl Views {
             end = end.saturating_add(1);
         }
         // Between them, a line is as it was before, wherever that was.
-        let mut before: HashMap<u64, [usize; 2]> = HashMap::new();
         let inner = start..old.len().saturating_sub(end);
-        for line in old.get(inner).unwrap_or_default() {
-            let counts = before.entry(line & !SEEN).or_default();
-            let [shown, not_shown] = counts;
-            let count = if line & SEEN == 0 { not_shown } else { shown };
-            *count = count.saturating_add(1);
-        }
+        let mut before = counted(old.get(inner).unwrap_or_default().iter().copied());
         let mut arrived = false;
         let inner = start..lines.len().saturating_sub(end);
         let moved = !inner.is_empty();
@@ -214,26 +257,25 @@ impl Views {
         } else {
             lines.iter().filter(|line| **line & SEEN == 0).count()
         };
-        let mut held: usize = self.files.values().map(|view| view.lines.len()).sum();
-        while self.files.len() >= MAX_FILES || held.saturating_add(lines.len()) > MAX_LINES {
-            let Some((_, dropped)) = self.files.pop_first() else {
-                break;
-            };
-            held = held.saturating_sub(dropped.lines.len());
+        let mut room = MAX_LINES.saturating_sub(lines.len());
+        for known in self.files.iter_mut().rev() {
+            let held = known.view.as_ref().map_or(0, |view| view.lines.len());
+            if held > room {
+                known.view = None;
+            }
+            room = room.saturating_sub(held);
         }
-        self.files.insert(
-            path.to_owned(),
-            View {
-                digest: now.digest,
-                lines,
-                difference,
-            },
-        );
+        self.remember(path).view = Some(View {
+            digest: now.digest,
+            lines,
+            difference,
+        });
     }
 
     /// Notes lines the model was shown, by their numbers, or that it knows the file.
     pub(crate) fn show(&mut self, path: &Utf8Path, numbers: Option<&[usize]>) {
-        let Some(view) = self.files.get_mut(path) else {
+        let known = self.files.iter_mut().find(|known| known.path == path);
+        let Some(view) = known.and_then(|known| known.view.as_mut()) else {
             return;
         };
         for number in numbers.unwrap_or_default() {
@@ -252,7 +294,7 @@ impl Views {
 
     /// The numbers of the lines the model was not shown.
     pub(crate) fn unseen(&self, path: &Utf8Path) -> Vec<usize> {
-        let lines = self.files.get(path).map_or(&[][..], |view| &view.lines);
+        let lines = self.view(path).map_or(&[][..], |view| &view.lines);
         lines
             .iter()
             .zip(1..)
@@ -263,19 +305,19 @@ impl Views {
 
     /// Whether `content` still has each line the model was not shown.
     pub(crate) fn keeps_unseen(&self, path: &Utf8Path, content: &str) -> bool {
-        let kept: BTreeSet<u64> = lines(content.as_bytes()).map(fingerprint).collect();
-        self.files.get(path).is_some_and(|view| {
+        let kept = counted(lines(content.as_bytes()).map(fingerprint));
+        self.view(path).is_some_and(|view| {
             !view.lines.is_empty()
                 && view
                     .lines
                     .iter()
-                    .all(|line| line & SEEN != 0 || kept.contains(line))
+                    .all(|line| line & SEEN != 0 || kept.contains_key(line))
         })
     }
 
     /// Drops what is known of a file.
     pub(crate) fn forget(&mut self, path: &Utf8Path) {
-        self.files.remove(path);
+        self.remember(path).view = None;
     }
 
     /// Notes a file a tool changed, as it is now, and drops what was known of one
@@ -284,37 +326,34 @@ impl Views {
         if now.is_none() {
             self.forget(path);
         }
-        if self.left.len() >= MAX_FILES && !self.left.contains_key(path) {
-            self.left.pop_first();
-        }
-        self.left
-            .insert(path.to_owned(), (now.map(|now| now.digest), true));
+        self.remember(path).left = Some((now.map(|now| now.digest), true));
     }
 
     /// What a tool left a file as, if one changed it.
     pub(crate) fn left(&self, path: &Utf8Path) -> Option<[u8; 32]> {
-        self.left.get(path)?.0
+        self.known(path)?.left?.0
     }
 
     /// Whether a tool of this turn changed the file.
     pub(crate) fn changed_now(&self, path: &Utf8Path) -> bool {
-        self.left.get(path).is_some_and(|(_, now)| *now)
+        self.known(path)
+            .and_then(|known| known.left)
+            .is_some_and(|(_, now)| now)
     }
 
     /// Whether the file may hold what somebody else wrote since a tool changed it or,
     /// where none did, since this turn began.
     pub(crate) fn may_be_others(&self, path: &Utf8Path, now: &Sight) -> bool {
-        match self.left.get(path) {
-            Some((left, _)) => *left != Some(now.digest),
+        match self.known(path).and_then(|known| known.left) {
+            Some((left, _)) => left != Some(now.digest),
             None => self.since.is_some_and(|since| now.arrived > since),
         }
     }
 
     /// Moves what is known of a file along with it.
     pub(crate) fn rename(&mut self, from: &Utf8Path, to: &Utf8Path) {
-        if let Some(view) = self.files.remove(from) {
-            self.files.insert(to.to_owned(), view);
-        }
+        let view = self.remember(from).view.take();
+        self.remember(to).view = view;
     }
 
     /// Notes a refused overwrite; false when the same one was refused before.
@@ -414,7 +453,8 @@ mod tests {
         for name in ["a", "b", "c", "d", "e", "f"] {
             views.follow(Utf8Path::new(name), &long, true);
         }
-        assert_eq!(views.files.len(), 4);
+        let held = views.files.iter().filter(|known| known.view.is_some());
+        assert_eq!(held.count(), 4);
         assert!(views.difference(Utf8Path::new("f")).is_some());
     }
 }

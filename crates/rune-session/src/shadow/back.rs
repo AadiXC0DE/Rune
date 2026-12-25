@@ -3,14 +3,13 @@
 //! A snapshot has the whole project, so putting one back would also take away what
 //! the user did since. What a session changed is told by the snapshots around it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use rune_core::error::Result;
 
 use super::first::{IMPORT, push_blob};
 use super::touched::{Entry, TREES_AT_ONCE, Touched};
 use super::{FileChange, LARGE_FILE_BYTES, Shadow, WRITE_DEADLINE, blob_id, stored};
-use crate::event::OutsideChange;
 
 /// One change of a session to take back, or to bring back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,11 +18,20 @@ pub struct Step {
     pub from: Option<String>,
     /// The one its files go back to.
     pub to: String,
-    /// The files somebody else changed in the midst of it, each with the snapshot
-    /// that has it as they left it.
-    pub outside: Vec<(String, OutsideChange)>,
+    /// The files somebody else changed in the midst of it.
+    pub outside: Vec<Outside>,
     /// Whether what it changed cannot be told from what somebody else did.
     pub unsure: bool,
+}
+
+/// Files that changed outside a session while a turn of it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outside {
+    /// The snapshot that has them as they were left.
+    pub tree: String,
+    pub files: Vec<String>,
+    /// Whether the turn had changed them before that.
+    pub mixed: bool,
 }
 
 /// What taking steps back comes to.
@@ -41,22 +49,20 @@ impl Shadow {
     pub fn with_originals(
         &self,
         tree: &str,
-        files: &BTreeMap<String, Option<Vec<u8>>>,
+        files: &[(String, Option<Vec<u8>>)],
     ) -> Result<String> {
-        let paths: Vec<String> = files.keys().cloned().collect();
+        let paths: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
         let names: Vec<&str> = paths.iter().map(String::as_str).collect();
         if names.is_empty() {
             return Ok(tree.to_owned());
         }
         let listed = self.list(tree, &names)?;
-        let held: HashMap<&str, &str> = stored(&listed)
-            .map(|(path, stored)| (path, stored.mode))
-            .collect();
         let ignored = self.ignored_by(tree, &paths)?;
         let mut blobs = Vec::new();
-        let mut entries = BTreeMap::new();
+        let mut entries: Vec<(&str, Option<Entry>)> = Vec::new();
         for (path, content) in files {
-            let mode = held.get(path.as_str()).copied();
+            let held = stored(&listed).find(|(held, _)| held == path);
+            let mode = held.map(|(_, stored)| stored.mode);
             let entry = match content {
                 None => None,
                 Some(content) => {
@@ -73,7 +79,7 @@ impl Shadow {
                     })
                 }
             };
-            entries.insert(path.as_str(), entry);
+            entries.push((path, entry));
         }
         if !blobs.is_empty() {
             self.snapshot_git_with(
@@ -101,8 +107,8 @@ impl Shadow {
         let mut pairs: Vec<(String, String)> = Vec::new();
         for step in steps {
             pairs.push((at(&step.from), step.to.clone()));
-            for (tree, _) in &step.outside {
-                pairs.push((at(&step.from), tree.clone()));
+            for outside in &step.outside {
+                pairs.push((at(&step.from), outside.tree.clone()));
             }
         }
         let plain = steps
@@ -141,35 +147,32 @@ impl Shadow {
             read.push((as_now(from)?, as_now(to)?));
         }
         let mut changes = self.touched(&read)?.into_iter().zip(&read).map(
-            |(files, (_, to))| -> BTreeMap<String, Touched> {
+            |(mut files, (_, to))| -> Vec<Touched> {
                 // One left out of a snapshot for its size was not made after it.
                 let large = self.large_in(to);
+                files.retain(|file| file.before != file.after && !large.contains(&file.path));
                 files
-                    .into_iter()
-                    .filter(|file| file.before != file.after && !large.contains(&file.path))
-                    .map(|file| (file.path.clone(), file))
-                    .collect()
             },
         );
         let mut planned = Vec::new();
         for step in steps {
             let mut files = changes.next().unwrap_or_default();
             let mut mixed = Vec::new();
-            for (_, change) in &step.outside {
-                let theirs = changes.next().unwrap_or_default().remove(&change.path);
-                if change.mixed {
-                    mixed.push(change.path.as_str());
-                } else if let Some(theirs) = theirs {
-                    files.insert(change.path.clone(), theirs);
+            for outside in &step.outside {
+                let mut theirs = changes.next().unwrap_or_default();
+                if outside.mixed {
+                    mixed.extend(&outside.files);
                 } else {
-                    files.remove(&change.path);
+                    theirs.retain(|file| outside.files.contains(&file.path));
+                    files.retain(|file| !outside.files.contains(&file.path));
+                    files.append(&mut theirs);
                 }
             }
             planned.push((files, mixed, step.unsure));
         }
         let paths: Vec<&str> = planned
             .iter()
-            .flat_map(|(files, ..)| files.keys().map(String::as_str))
+            .flat_map(|(files, ..)| files.iter().map(|file| file.path.as_str()))
             .collect();
         if paths.is_empty() {
             return Ok(Back {
@@ -178,7 +181,7 @@ impl Shadow {
             });
         }
         let listed = self.list(now, &paths)?;
-        let held: HashMap<&str, Entry> = stored(&listed)
+        let held: Vec<(&str, Entry)> = stored(&listed)
             .map(|(path, stored)| {
                 let entry = Entry {
                     mode: stored.mode.to_owned(),
@@ -187,20 +190,26 @@ impl Shadow {
                 (path, entry)
             })
             .collect();
+        let held: HashMap<&str, Option<&Entry>> = held
+            .iter()
+            .map(|(path, entry)| (*path, Some(entry)))
+            .collect();
         // Each file as it becomes, and those of both as the session had left them.
-        let mut becomes: BTreeMap<&str, Option<&Entry>> = BTreeMap::new();
-        let mut both: BTreeMap<&str, Option<&Entry>> = BTreeMap::new();
+        let mut becomes: HashMap<&str, Option<&Entry>> = HashMap::new();
+        let mut both: HashMap<&str, Option<&Entry>> = HashMap::new();
         for (files, mixed, unsure) in &planned {
-            for (path, file) in files {
+            for file in files {
+                let path = file.path.as_str();
                 let is = becomes
-                    .get(path.as_str())
+                    .get(path)
+                    .or_else(|| held.get(path))
                     .copied()
-                    .unwrap_or_else(|| held.get(path.as_str()));
+                    .flatten();
                 if is == file.after.as_ref() {
                     continue;
                 }
                 let as_left = is == file.before.as_ref();
-                if !as_left || *unsure || mixed.contains(&path.as_str()) {
+                if !as_left || *unsure || mixed.contains(&&file.path) {
                     let earlier = if as_left { &file.after } else { &file.before };
                     both.entry(path).or_insert(earlier.as_ref());
                 }

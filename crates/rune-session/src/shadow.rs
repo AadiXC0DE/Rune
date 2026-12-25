@@ -21,7 +21,7 @@ mod first;
 mod modes;
 mod touched;
 
-pub use back::{Back, Step};
+pub use back::{Back, Outside, Step};
 pub use touched::{Entry, HeldFile, Touched};
 
 /// Directory under the state root that holds one shadow per workspace.

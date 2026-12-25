@@ -167,6 +167,8 @@ struct Resumed {
     typed: String,
     /// The objective it was given last.
     objective: Option<String>,
+    /// What it was left on.
+    choice: Option<Choice>,
 }
 
 impl Resumed {
@@ -208,8 +210,17 @@ impl Resumed {
             | SessionEvent::ObjectiveBudgetSet { objective, .. } => Some(objective),
             _ => None,
         });
+        let choice = state
+            .events
+            .iter()
+            .rev()
+            .find_map(|frame| match &frame.event {
+                SessionEvent::ModelSet(choice) => Some(choice.clone()),
+                _ => None,
+            });
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
+            choice,
             id: *id,
             turn: store.turns().max(stopped).saturating_add(1),
             store,
@@ -3563,7 +3574,7 @@ impl LiveLog {
         prompt: Option<(&str, &str)>,
     ) -> Result<Self> {
         let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
-        let known = store.metadata().choice.as_ref() == Some(&choice);
+        let known = resumed.choice.as_ref() == Some(&choice);
         let events = (!known).then_some(SessionEvent::ModelSet(choice));
         Self::begin(
             store,

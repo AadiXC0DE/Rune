@@ -9,7 +9,7 @@
 //! and are read here as a snapshot of today would hold the same files.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -210,7 +210,7 @@ impl Shadow {
     pub(super) fn with_files(
         &self,
         tree: &str,
-        files: &BTreeMap<&str, Option<&Entry>>,
+        files: &HashMap<&str, Option<&Entry>>,
     ) -> Result<String> {
         if files.is_empty() {
             return Ok(tree.to_owned());

@@ -29,10 +29,10 @@ pub(super) struct Undo {
     pub(super) before: Mutex<BTreeMap<Utf8PathBuf, Option<Vec<u8>>>>,
     /// What the user made of such a file later, where the session went on to change
     /// it again. `/undo` goes back to that first, and then to `before`.
-    pub(super) theirs: Mutex<BTreeMap<Utf8PathBuf, Vec<u8>>>,
+    pub(super) theirs: Mutex<BTreeMap<Utf8PathBuf, Option<Vec<u8>>>>,
     /// What each of those files held after the last change of a tool, by its hash.
     /// One that holds something else now is asked about before it goes back.
-    pub(super) left: Mutex<BTreeMap<Utf8PathBuf, Option<u64>>>,
+    pub(super) left: Mutex<Vec<(Utf8PathBuf, Option<u64>)>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// Turn whose start snapshot a changing tool call already waited for.
@@ -116,7 +116,7 @@ impl SessionHost {
             && let Ok(bytes) = std::fs::read(path)
         {
             self.save_preimage(key, Some(&bytes), true);
-            lock_value(&self.undo.theirs).insert(key.to_owned(), bytes);
+            lock_value(&self.undo.theirs).insert(key.to_owned(), Some(bytes));
         }
     }
 
@@ -130,20 +130,27 @@ impl SessionHost {
         for path in rune_agent::verify::paths_in(&result.call.name, &arguments) {
             let path = Utf8PathBuf::from(path);
             if before.contains_key(&path) {
-                let now = hash_of(&path);
-                lock_value(&self.undo.left).insert(path, now);
+                self.leave(path);
             }
         }
+    }
+
+    /// Notes what a file holds now, as what a tool left it with.
+    fn leave(&self, path: Utf8PathBuf) {
+        let now = hash_of(&path);
+        let mut left = lock_value(&self.undo.left);
+        left.retain(|(known, _)| *known != path);
+        left.push((path, now));
     }
 
     /// The files undo would replace although they changed after a tool had changed
     /// them, as far as this run knows.
     fn changed_since(&self) -> Vec<String> {
-        let left = lock_value(&self.undo.left);
-        lock_value(&self.undo.before)
-            .keys()
-            .filter(|path| left.get(*path).is_some_and(|left| *left != hash_of(path)))
-            .map(|path| format!("M {path}"))
+        let before = lock_value(&self.undo.before);
+        lock_value(&self.undo.left)
+            .iter()
+            .filter(|(path, left)| before.contains_key(path) && *left != hash_of(path))
+            .map(|(path, _)| format!("M {path}"))
             .collect()
     }
 
@@ -266,8 +273,7 @@ impl SessionHost {
         let mut lines = vec!["undo preview (files and mutation journal unchanged)".to_owned()];
         let theirs = lock_value(&self.undo.theirs);
         for (path, original) in undo.iter() {
-            let later = theirs.get(path).cloned().map(Some);
-            let original = later.as_ref().unwrap_or(original);
+            let original = theirs.get(path).unwrap_or(original);
             let current = match preview_snapshot(path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -303,10 +309,10 @@ impl SessionHost {
         let mut done: Vec<Utf8PathBuf> = Vec::with_capacity(undo.len());
         let mut theirs = lock_value(&self.undo.theirs);
         for (path, before) in undo.iter() {
-            if let Some(bytes) = theirs.get(path) {
+            if let Some(Some(bytes)) = theirs.get(path) {
                 std::fs::write(path, bytes)?;
                 theirs.remove(path);
-                lock_value(&self.undo.left).insert(path.clone(), hash_of(path));
+                self.leave(path.clone());
                 report.push(format!(
                     "restored {path} as it was saved outside this session; /undo again goes \
                      back to before this session changed it"
@@ -605,7 +611,7 @@ pub(super) struct LoadedPreimages {
     /// The original bytes of each file, or `None` for a file that did not exist.
     pub(super) undo: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
     /// What somebody else made of one later, the last of them.
-    pub(super) theirs: BTreeMap<Utf8PathBuf, Vec<u8>>,
+    pub(super) theirs: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
     /// Records found, so new ones are numbered after them.
     pub(super) count: usize,
     /// One line for each record whose bytes are missing.
@@ -674,8 +680,8 @@ pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
             };
             bytes = Some(read);
         }
-        if let (true, Some(bytes)) = (record.theirs, &bytes) {
-            loaded.theirs.insert(record.path, bytes.clone());
+        if record.theirs {
+            loaded.theirs.insert(record.path, bytes);
             continue;
         }
         loaded.undo.insert(record.path, bytes);

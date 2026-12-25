@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_session::event::{Boundary, OutsideChange, RestoreDirection, SessionEvent};
+use rune_session::event::{Boundary, RestoreDirection, SessionEvent};
 pub use rune_session::shadow::{
-    ChangeKind, Entry, FileChange, HeldFile, NotHeld, Shadow, Snapshot, Step, Touched,
+    ChangeKind, Entry, FileChange, HeldFile, NotHeld, Outside, Shadow, Snapshot, Step, Touched,
     remove_session, store_size,
 };
 
@@ -38,7 +38,9 @@ pub struct CheckpointRecord {
     /// The command it was taken before, for one in the middle of a turn.
     pub before: Option<String>,
     /// The files somebody else changed during the turn, as far as is known.
-    pub outside: Vec<OutsideChange>,
+    pub outside: Vec<String>,
+    /// Whether the turn had changed them before that.
+    pub mixed: bool,
 }
 
 impl CheckpointRecord {
@@ -53,6 +55,7 @@ impl CheckpointRecord {
             complete: self.complete,
             before: self.before.clone(),
             outside: self.outside.clone(),
+            mixed: self.mixed,
         }
     }
 }
@@ -83,9 +86,8 @@ pub struct Timeline {
     changed: Vec<u64>,
     /// The tree each of those turns ended with.
     ends: BTreeMap<u64, String>,
-    /// The files somebody else changed while a turn ran, each with the tree that
-    /// has it as they left it.
-    outside: BTreeMap<u64, Vec<(String, OutsideChange)>>,
+    /// The files somebody else changed while a turn ran, with its number.
+    outside: Vec<(u64, Outside)>,
     /// Turns that began and were cut off, so that nothing says how they left the files.
     open: BTreeSet<u64>,
     undone: BTreeSet<u64>,
@@ -123,6 +125,7 @@ impl Timeline {
                 complete,
                 before: Some(_),
                 outside,
+                mixed,
                 ..
             } => {
                 if !self.starts.contains_key(turn) {
@@ -138,7 +141,7 @@ impl Timeline {
                     };
                     self.starts.insert(*turn, start);
                 }
-                self.note_outside(*turn, tree, outside);
+                self.note_outside(*turn, tree, outside, *mixed);
                 self.trees.push((*turn, tree.clone()));
                 self.current = Some(tree.clone());
             }
@@ -156,9 +159,10 @@ impl Timeline {
                 tree,
                 complete,
                 outside,
+                mixed,
                 ..
             } => {
-                self.note_outside(*turn, tree, outside);
+                self.note_outside(*turn, tree, outside, *mixed);
                 match boundary {
                     Boundary::Start => {
                         self.starts.insert(
@@ -236,10 +240,10 @@ impl Timeline {
                             self.changed.sort_unstable();
                         }
                         self.ends.insert(*turn, target.clone());
-                        if let Some(outside) = self.outside.get_mut(turn)
-                            && let Some(at) = outside.iter().position(|(tree, _)| tree == target)
-                        {
-                            outside.truncate(at.saturating_add(1));
+                        let at =
+                            |(of, outside): &(u64, Outside)| of == turn && outside.tree == *target;
+                        if let Some(at) = self.outside.iter().position(at) {
+                            self.outside.truncate(at.saturating_add(1));
                         }
                     }
                 }
@@ -250,15 +254,23 @@ impl Timeline {
     }
 
     /// Notes files somebody else changed during a turn, as `tree` has them.
-    fn note_outside(&mut self, turn: u64, tree: &str, outside: &[OutsideChange]) {
-        if !outside.is_empty() {
-            let changes = self.outside.entry(turn).or_default();
-            changes.extend(
-                outside
-                    .iter()
-                    .map(|change| (tree.to_owned(), change.clone())),
-            );
+    fn note_outside(&mut self, turn: u64, tree: &str, files: &[String], mixed: bool) {
+        if !files.is_empty() {
+            let outside = Outside {
+                tree: tree.to_owned(),
+                files: files.to_vec(),
+                mixed,
+            };
+            self.outside.push((turn, outside));
         }
+    }
+
+    /// The files somebody else changed while `turn` ran, oldest first.
+    fn outside_of(&self, turn: u64) -> impl Iterator<Item = &Outside> {
+        let of_turn = move |(of, outside)| (of == turn).then_some(outside);
+        self.outside
+            .iter()
+            .filter_map(move |(of, outside)| of_turn((*of, outside)))
     }
 
     /// Notes a step back over `turns`, if there were any.
@@ -327,7 +339,7 @@ impl Timeline {
             };
             let (from, unsure) = left_by(turn);
             steps.push(Step {
-                outside: self.outside.get(&turn).cloned().unwrap_or_default(),
+                outside: self.outside_of(turn).cloned().collect(),
                 ..step(from, &start.tree, unsure)
             });
             let earlier = self.trees.iter().rev().find(|(of, _)| *of < turn);
@@ -343,9 +355,9 @@ impl Timeline {
             } else {
                 left_by(turn)
             };
-            let outside = self.outside.get(&turn).into_iter().flatten();
+            let outside = self.outside_of(turn);
             let later = outside
-                .skip_while(|(tree, _)| *tree != request.target)
+                .skip_while(|outside| outside.tree != request.target)
                 .skip(1);
             steps.push(Step {
                 outside: later.cloned().collect(),
@@ -671,7 +683,7 @@ struct Job {
     turn: u64,
     boundary: Boundary,
     /// At the end of a turn, the files it changed, where its calls tell.
-    own: Option<BTreeSet<String>>,
+    own: Option<Vec<String>>,
 }
 
 /// Most files told apart as somebody else's at the end of a turn. More of them come
@@ -720,7 +732,7 @@ pub fn own_changes(
     context: &rune_tools::contract::ExecutionContext,
     hooks: &[rune_core::config::Hook],
     calls: &[rune_agent::turn::CallResult],
-) -> Option<BTreeSet<String>> {
+) -> Option<Vec<String>> {
     if !hooks.is_empty() || rune_tools::shell::background().0 > 0 {
         return None;
     }
@@ -751,7 +763,7 @@ struct State {
     late: BTreeSet<u64>,
     /// What the files held that a file tool changed while the start snapshot of the
     /// turn was not ready, `None` for one that was not there.
-    originals: BTreeMap<String, Option<Vec<u8>>>,
+    originals: Vec<(String, Option<Vec<u8>>)>,
     latest: Option<CheckpointRecord>,
     /// Whether a snapshot was asked for, rather than only the preparation.
     asked: bool,
@@ -855,13 +867,9 @@ pub fn keep_replaced(
         && let Ok(relative) = path.strip_prefix(workspace)
     {
         let file = relative.as_str().replace('\\', "/");
-        let outside = OutsideChange {
-            path: file.clone(),
-            mixed: *mixed,
-        };
         let turn = checkpoints.turn();
         let before = format!("write {raw}");
-        match checkpoints.hold(turn, &[file], &before, false, Some(outside), KEEP_WAIT) {
+        match checkpoints.hold(turn, &[file], &before, false, Some(*mixed), KEEP_WAIT) {
             Ok(Held::AtStart) => return None,
             Ok(Held::Now(commit)) => {
                 let id = commit.get(..SHORT_ID).unwrap_or(&commit);
@@ -1274,13 +1282,15 @@ impl Checkpoints {
             return;
         }
         let held = |state: &State| -> usize {
-            let kept = state.originals.values().flatten();
+            let kept = state.originals.iter().filter_map(|(_, kept)| kept.as_ref());
             kept.map(Vec::len).sum()
         };
         if let Some(files) = files.filter(|_| held(&state) < MOST) {
             for file in files {
-                let read = |file: &String| std::fs::read(workspace.join(file)).ok();
-                state.originals.entry(file).or_insert_with_key(read);
+                if !state.originals.iter().any(|(kept, _)| *kept == file) {
+                    let before = std::fs::read(workspace.join(&file)).ok();
+                    state.originals.push((file, before));
+                }
             }
             return;
         }
@@ -1327,8 +1337,9 @@ impl Checkpoints {
     /// now, taking one before the command `before` when none does yet.
     ///
     /// `untouched` says that nothing in the turn has changed a file so far. A
-    /// first checkpoint is then also the state the turn started from. `outside`
-    /// is recorded with a checkpoint taken now.
+    /// first checkpoint is then also the state the turn started from. `mixed` is
+    /// given when somebody else had changed the files, and says whether the turn had
+    /// before them; a checkpoint taken now records it.
     /// Waits at most `wait` for snapshots still being written. An error says why
     /// the files are not held, in words that follow a colon.
     pub fn hold(
@@ -1337,7 +1348,7 @@ impl Checkpoints {
         files: &[String],
         before: &str,
         untouched: bool,
-        outside: Option<OutsideChange>,
+        mixed: Option<bool>,
         wait: Duration,
     ) -> std::result::Result<Held, String> {
         /// Longest command kept in the record of a checkpoint.
@@ -1396,7 +1407,8 @@ impl Checkpoints {
             snapshot,
             complete: untouched || start.is_some(),
             before: Some(before.chars().take(COMMAND_CHARS).collect()),
-            outside: outside.into_iter().collect(),
+            outside: mixed.map(|_| files.to_vec()).unwrap_or_default(),
+            mixed: mixed.unwrap_or_default(),
         };
         let event = checkpoint.event();
         (self.record)(event.clone()).map_err(|error| failed(&error))?;
@@ -1408,7 +1420,7 @@ impl Checkpoints {
 
     /// Queues the end snapshot of `turn`. `own` has the files its calls changed, where
     /// they tell: any other that is not as it was is somebody else's.
-    pub fn turn_finished(&self, turn: u64, own: Option<BTreeSet<String>>) {
+    pub fn turn_finished(&self, turn: u64, own: Option<Vec<String>>) {
         self.send(turn, Boundary::End, own);
     }
 
@@ -1418,7 +1430,7 @@ impl Checkpoints {
         self.shared.lock().latest.clone()
     }
 
-    fn send(&self, turn: u64, boundary: Boundary, own: Option<BTreeSet<String>>) {
+    fn send(&self, turn: u64, boundary: Boundary, own: Option<Vec<String>>) {
         self.queue(Some(Job {
             turn,
             boundary,
@@ -1454,7 +1466,7 @@ impl Drop for Checkpoints {
 /// Takes one snapshot and records it, unless it repeats the previous one.
 fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &Job) -> Result<()> {
     let staged = shadow.stage();
-    let mut originals = BTreeMap::new();
+    let mut originals = Vec::new();
     let (mut complete, previous) = {
         let mut state = shared.lock();
         let complete = match job.boundary {
@@ -1506,11 +1518,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
             return Ok(());
         }
         if count <= MOST_OUTSIDE {
-            let theirs = |path: &String| OutsideChange {
-                path: path.clone(),
-                mixed: false,
-            };
-            outside.extend(changed.iter().filter(others).map(theirs));
+            outside.extend(changed.iter().filter(others).cloned());
         }
     }
     let side = match job.boundary {
@@ -1526,6 +1534,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         complete,
         before: None,
         outside,
+        mixed: false,
     };
     let event = checkpoint.event();
     record(event.clone())?;
@@ -1619,6 +1628,7 @@ mod tests {
             complete: true,
             before: None,
             outside: Vec::new(),
+            mixed: false,
         }
     }
 
@@ -1926,6 +1936,7 @@ mod tests {
             complete,
             before: Some("rm a.txt".to_owned()),
             outside: Vec::new(),
+            mixed: false,
         }
     }
 

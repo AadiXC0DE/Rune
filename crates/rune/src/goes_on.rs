@@ -20,9 +20,7 @@ pub struct GoesOn {
 /// What the session was left on; nothing for one of an earlier version.
 #[must_use]
 pub fn left_on(paths: &Paths, id: &SessionId) -> Option<Choice> {
-    rune_session::store::read_metadata(&paths.session_dir(id))
-        .ok()?
-        .choice
+    rune_session::event::last_choice(&paths.session_dir(id).join(rune_session::EVENTS_FILE))
 }
 
 /// The permission mode a session goes on in and whether it plans, and what has to be
