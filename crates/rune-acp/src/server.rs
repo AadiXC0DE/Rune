@@ -826,7 +826,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 // The commands are announced once the client knows the session
                 // they belong to, which for a new session is its response.
                 let opened = match request.method.as_str() {
-                    "session/new" => result.get("sessionId"),
+                    "session/new" | "_rune/session/fork" => result.get("sessionId"),
                     "session/load" | "session/resume" => request.params.get("sessionId"),
                     _ => None,
                 }

@@ -371,3 +371,42 @@ fn an_editor_goes_on_with_the_mode_too() {
     assert!(shown.contains("goes on with m-small, auto"), "{shown}");
     assert_eq!(home.sent().0, "m-small");
 }
+
+/// A client that still shows the conversation takes the session up without having it
+/// replayed, and one that copies a session gets a new one. Both are told the same.
+#[test]
+fn a_session_taken_up_or_copied_says_what_a_loaded_one_does() {
+    let home = Home::new();
+    let folder = home.root.path().join("work");
+    std::fs::create_dir_all(folder.join(".rune/commands")).expect("commands");
+    std::fs::write(folder.join(".rune/commands/look.md"), "Look at it.").expect("command");
+    let mut command = home.command(&["acp"]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut editor = Editor::over(command);
+    let session = editor.open(&folder);
+    let named = json!({"sessionId": session, "cwd": folder, "mcpServers": []});
+    let mode = json!({"sessionId": session, "modeId": "full_access"});
+    editor.call(3, "session/set_mode", &mode);
+    editor.prompt(4, &session);
+    let opened = |editor: &mut Editor, id: u64, method: &str| {
+        editor.updates.clear();
+        editor.call(id, method, &named);
+        // What there is to say comes after the answer, and before the next.
+        editor.call(id + 1, "_rune/session/state", &named);
+        let told = json!(editor.updates).to_string();
+        assert!(
+            told.contains("available_commands_update"),
+            "{method}: {told}"
+        );
+        assert!(told.contains("\"look\""), "{method}: {told}");
+        assert!(
+            told.contains("full access, which has to be given again"),
+            "{method}: {told}"
+        );
+    };
+    opened(&mut editor, 10, "_rune/session/fork");
+    for (id, method) in [(20, "session/load"), (30, "session/resume")] {
+        editor.call(id + 5, "session/close", &named);
+        opened(&mut editor, id, method);
+    }
+}

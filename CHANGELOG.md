@@ -1020,6 +1020,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- `session/resume` and a fork offer `/undo`, `/redo` and the custom commands, and say what
+  `session/load` says: that the session went on at another provider because its own is not
+  connected, or that full access has to be given again.
 - A call that plan mode or a `deny` rule refused reached the editor as the failure of a call
   it had never heard of, which Zed shows as "Tool call not found". The call is told first.
 - A request that Rune could not read was answered without its id, so the client waited for
@@ -1189,6 +1192,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Python, Node and the AI SDK adapter: what Rune itself has to say, such as that it tries a
+  request again, is an event of its own (`notice`, in the adapter a `raw` part) and no
+  longer mixed with the text or the reasoning of the model.
 - Node: a prompt sent after the `rune` process had ended never settled. It is rejected with
   what the process said.
 - Python and Node: a prompt over 8 MiB never returned. It is refused at once. A tool that

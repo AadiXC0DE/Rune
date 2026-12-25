@@ -357,7 +357,7 @@ export type Approval = boolean | "once" | "always" | "reject";
 
 /** One thing that happened during a turn, with the update as Rune sent it. */
 export interface SessionEvent {
-  kind: "text" | "thought" | "tool_call" | "tool_update" | "plan" | "usage" | "mode" | "other";
+  kind: "text" | "thought" | "tool_call" | "tool_update" | "plan" | "usage" | "mode" | "notice" | "other";
   data: Record<string, unknown>;
 }
 

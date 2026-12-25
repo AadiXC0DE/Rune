@@ -57,7 +57,7 @@ session.set_mode("plan")
 ```
 
 `stream` yields `Event` objects (`text`, `thought`, `tool_call`, `tool_update`,
-`plan`, `usage`, `mode`) and ends with the `TurnResult`. Leaving the loop before that, with
+`plan`, `usage`, `mode`, and `notice` for what Rune itself has to say) and ends with the `TurnResult`. Leaving the loop before that, with
 `break` or an exception, stops the turn and waits the moment that takes, so the next
 prompt gets its own answer. An iterator kept in a variable is still open after `break`:
 close it with `.close()`, or send the next prompt from the same thread, which stops it

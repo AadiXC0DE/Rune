@@ -19,6 +19,7 @@ const KINDS = {
   plan: "plan",
   usage_update: "usage",
   current_mode_update: "mode",
+  notice: "notice",
 };
 
 /** An error Rune answered a request with. */
@@ -131,7 +132,7 @@ class RuneProcess {
   async initialize() {
     this.info = await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
+      clientCapabilities: { session: { notices: {} } },
       clientInfo: { name: "rune-node", version: "0.1.18" },
     });
   }

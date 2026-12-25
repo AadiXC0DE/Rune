@@ -43,7 +43,8 @@ class Event:
     """One thing that happened during a turn.
 
     ``kind`` is ``text``, ``thought``, ``tool_call``, ``tool_update``, ``plan``,
-    ``usage``, ``mode`` or ``other``; ``data`` is the update as Rune sent it.
+    ``usage``, ``mode``, ``notice`` or ``other``; ``data`` is the update as Rune sent it.
+    A ``notice`` is what Rune itself has to say, such as that it tries again.
     """
 
     kind: str
@@ -51,7 +52,10 @@ class Event:
 
     @property
     def text(self) -> str:
-        """The text of a ``text`` or ``thought`` event, else an empty string."""
+        """The text of a ``text``, ``thought`` or ``notice`` event, else an empty string."""
+        if self.kind == "notice":
+            said = (self.data.get("title"), self.data.get("description"))
+            return "\n".join(str(part) for part in said if part)
         content = self.data.get("content")
         if isinstance(content, dict) and content.get("type") == "text":
             return str(content.get("text", ""))
@@ -90,6 +94,7 @@ _KINDS = {
     "plan": "plan",
     "usage_update": "usage",
     "current_mode_update": "mode",
+    "notice": "notice",
 }
 
 
@@ -151,7 +156,7 @@ class Rune:
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {},
+                "clientCapabilities": {"session": {"notices": {}}},
                 "clientInfo": {"name": "rune-agent-python", "version": _version()},
             },
         )
