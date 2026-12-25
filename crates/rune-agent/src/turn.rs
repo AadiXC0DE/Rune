@@ -1492,6 +1492,8 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let mut carried = String::new();
     // Cut streams kept and continued in a row.
     let mut cut_continuations: u8 = 0;
+    // Answers with nothing in them, in a row.
+    let mut empty_answers = 0_u32;
     let mut reminders = limits
         .get(LimitName::VerificationReminders)
         .value()
@@ -1739,6 +1741,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         if finish != FinishReason::MaxTokens {
             continuations = 0;
         }
+        if !text.trim().is_empty() {
+            empty_answers = 0;
+        }
         if !outcome.interrupted {
             cut_continuations = 0;
         }
@@ -1803,6 +1808,19 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 && host.late_work().is_some_and(LateWork::wait)
             {
                 continue;
+            }
+            // Nothing at all came. A provider that broke off says it so too, and before
+            // any work the same request sent again is an answer more often than not.
+            let nothing = !recorded && text.trim().is_empty() && finish == FinishReason::Stop;
+            if nothing && calls.is_empty() && !last_step {
+                empty_answers = empty_answers.saturating_add(1);
+                if empty_answers <= MAX_EMPTY_ANSWERS {
+                    continue;
+                }
+                fail!(
+                    RuneError::new(ErrorCode::RequestRejected, "the model answered nothing")
+                        .with_hint("send the message again, or choose another model")
+                );
             }
             if unclear && !last_step && host.objective_tokens_remaining() != Some(0) {
                 showed = Some(text.clone());
@@ -2242,6 +2260,9 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         }
     }
 }
+
+/// Times a request that brought no answer is sent again.
+const MAX_EMPTY_ANSWERS: u32 = 2;
 
 /// Bytes of result text a turn keeps beside its history.
 const HELD_RESULTS_BYTES: usize = 1024 * 1024;
@@ -3552,9 +3573,24 @@ fn resolved_path(host: &dyn Host, raw: &str) -> Utf8PathBuf {
     )
 }
 
-/// SHA-256 of a file's bytes, `None` when it cannot be read.
+/// Largest file that is read to tell whether it is still the same. A larger one is told
+/// by its size and time.
+const MAX_DIGESTED: u64 = 16 * 1024 * 1024;
+
+/// A digest of what a file holds, `None` when it cannot be read or is no file.
+///
+/// Opening a pipe waits for somebody who writes to it, and a device never ends.
 fn digest_of(path: &Utf8Path) -> Option<[u8; 32]> {
     use sha2::{Digest as _, Sha256};
+    let metadata = std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    if metadata.len() > MAX_DIGESTED {
+        let since = std::time::UNIX_EPOCH;
+        let age = metadata.modified().ok()?.duration_since(since).ok()?;
+        let told = format!("{} {}", metadata.len(), age.as_nanos());
+        return Some(Sha256::digest(told).into());
+    }
     let bytes = std::fs::read(path).ok()?;
     Some(Sha256::digest(&bytes).into())
 }

@@ -19,6 +19,11 @@ pub use rune_session::shadow::{
 
 /// Largest a workspace's checkpoint store may grow before old sessions are removed.
 pub const STORE_CAP: u64 = 1_073_741_824;
+/// Longest a tool call that can change files waits for the snapshot of the turn's
+/// start. The first one in a large project takes several seconds.
+const CHANGE_WAIT: Duration = Duration::from_secs(15);
+/// How long that wait goes without a word.
+const QUIET_WAIT: Duration = Duration::from_millis(700);
 /// Longest a restore waits for queued snapshots.
 const RESTORE_WAIT: Duration = Duration::from_secs(60);
 
@@ -315,9 +320,10 @@ pub fn incomplete(turn: u64) -> RuneError {
     RuneError::new(
         ErrorCode::InvalidState,
         format!(
-            "the checkpoint for turn {turn} is incomplete (it was not ready before the turn changed files); restore refused"
+            "what turn {turn} changed cannot be taken back: its checkpoint was not ready before it could change files"
         ),
     )
+    .with_hint("the turns after it can be undone; `git diff` shows what is changed now")
 }
 
 /// Restores the workspace for one request, the procedure every entry point shares.
@@ -404,6 +410,13 @@ pub fn undo_or_redo(
             } else {
                 timeline.undo_target()
             };
+            // What such a turn changed is not known, so neither is that it is nothing.
+            if found.is_none()
+                && !redo
+                && let Some(turn) = timeline.late().last()
+            {
+                return Err(incomplete(*turn));
+            }
             Ok(found.map(|(turn, target)| RestoreRequest {
                 turn,
                 target,
@@ -942,15 +955,43 @@ impl Checkpoints {
         self.shared.lock().requested
     }
 
-    /// Blocks until the start snapshot of the current turn is written, at most `wait`.
-    /// Returns false on timeout.
-    pub fn wait_for_start(&self, wait: Duration) -> bool {
+    /// Waits for the start snapshot of the current turn before something can change
+    /// files, and has `say` tell the user why it takes long, or that it took too long.
+    pub fn wait_to_change(&self, say: impl Fn(String)) {
+        self.wait_saying(QUIET_WAIT, CHANGE_WAIT, say);
+    }
+
+    fn wait_saying(&self, quiet: Duration, most: Duration, say: impl Fn(String)) {
+        if self.start_taken(quiet) {
+            return;
+        }
+        say("saving the project for undo, which takes a moment the first time".to_owned());
+        if !self.wait_for_start(most.saturating_sub(quiet)) {
+            say(format!(
+                "going on without it: what turn {} changes cannot be undone",
+                self.turn()
+            ));
+        }
+    }
+
+    /// Whether the start snapshot of the current turn is written within `wait`.
+    fn start_taken(&self, wait: Duration) -> bool {
         let state = self.shared.lock();
-        let (mut state, _) = self
+        let (state, _) = self
             .shared
             .ready
             .wait_timeout_while(state, wait, |state| state.started < state.requested)
             .unwrap_or_else(PoisonError::into_inner);
+        state.started >= state.requested
+    }
+
+    /// Blocks until the start snapshot of the current turn is written, at most `wait`.
+    /// Returns false on timeout.
+    pub fn wait_for_start(&self, wait: Duration) -> bool {
+        if self.start_taken(wait) {
+            return true;
+        }
+        let mut state = self.shared.lock();
         if state.started >= state.requested {
             return true;
         }
@@ -1564,6 +1605,40 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn a_turn_that_did_not_wait_long_enough_is_not_said_to_have_changed_nothing() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let (checkpoints, _) = worker(&fixture, Duration::from_millis(500));
+        let said = std::cell::RefCell::new(Vec::new());
+        let wait = |most| {
+            checkpoints.wait_saying(Duration::from_millis(50), most, |line| {
+                said.borrow_mut().push(line);
+            });
+        };
+        checkpoints.turn_started(1);
+        wait(Duration::from_millis(100));
+        assert_eq!(said.borrow().len(), 2, "{said:?}");
+        // The snapshot is taken after this, and finds it as if it had always been so.
+        std::fs::write(fixture.workspace.join("a.txt"), "changed\n").expect("edit");
+        checkpoints.turn_finished(1);
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        assert!(lines[0].contains("turn 1 changed cannot"), "{lines:?}");
+        // One that is waited for says so once, and can be undone.
+        said.take();
+        checkpoints.turn_started(2);
+        wait(Duration::from_secs(30));
+        assert_eq!(said.borrow().len(), 1, "{said:?}");
+        std::fs::write(fixture.workspace.join("a.txt"), "again\n").expect("edit");
+        checkpoints.turn_finished(2);
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        assert!(lines[0].contains("before turn 2"), "{lines:?}");
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        assert!(lines[0].contains("turn 1 changed cannot"), "{lines:?}");
     }
 
     #[test]

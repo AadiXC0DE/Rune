@@ -5,8 +5,9 @@
 
 mod support;
 
+use rune_testkit::routes::{Reply, RouteServer};
 use rune_testkit::scripted::Turn;
-use support::terminal::Place;
+use support::terminal::{Place, Terminal};
 
 /// The first row that holds `what`, by its number.
 fn row_of(screen: &str, what: &str) -> usize {
@@ -57,7 +58,7 @@ fn a_home_folder_is_said_to_be_the_whole_project() {
 }
 
 /// Asks about `command` at 100 columns and returns the screen with the question.
-fn asked(command: &str) -> (Place, support::terminal::Terminal, String) {
+fn asked(command: &str) -> (Place, Terminal, String) {
     let arguments = serde_json::json!({ "action": "run", "command": command });
     let place = Place::new(vec![
         Turn::call("c1", "shell", &arguments.to_string()),
@@ -169,4 +170,145 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
             assert!(indent == 0 || indent == 24, "{row:?} at {cols}");
         }
     }
+}
+
+/// A server that answers and will not list its models.
+fn unlisted() -> RouteServer {
+    RouteServer::start(|asked| {
+        if asked.method == "GET" {
+            Reply::error(403, &serde_json::json!({ "error": { "message": "no" } }))
+        } else {
+            Reply::chat(&["Hello to you."], &serde_json::Value::Null)
+        }
+    })
+}
+
+/// Starts a session that names a provider and a key and no model.
+fn without_a_model(place: &Place, provider: &str, server: &RouteServer) -> Terminal {
+    let mut variables = place.environment();
+    variables
+        .retain(|(name, _)| !matches!(*name, "RUNE_MODEL" | "RUNE_PROVIDER" | "RUNE_BASE_URL"));
+    variables.push(("RUNE_PROVIDER", provider.to_owned()));
+    variables.push(("RUNE_BASE_URL", server.address()));
+    Terminal::start(&[], &variables, &place.project(), 100, 40)
+}
+
+#[test]
+fn a_session_without_a_model_starts_on_the_default_and_keeps_the_first_words() {
+    let model = rune_net::providers::lookup("deepseek")
+        .and_then(|entry| entry.default_model)
+        .expect("a default model");
+    let (place, server) = (Place::new(Vec::new()), unlisted());
+    let mut session = without_a_model(&place, "deepseek", &server);
+    let screen = session.see("/model picks another");
+    assert!(
+        screen.contains("could not list models from deepseek: "),
+        "{screen}"
+    );
+    session.submit("hello");
+    session.see("Hello to you.");
+    let asked = server.asked();
+    let sent = asked
+        .iter()
+        .find(|asked| asked.method == "POST")
+        .expect("a request");
+    assert_eq!(sent.json()["model"], model);
+    assert!(sent.body.contains("hello"), "{}", sent.body);
+    // Nobody chose it, so it is not kept as if somebody had.
+    let kept = std::fs::read_to_string(place.root.path().join("config/rune/config.toml"));
+    assert_eq!(kept.expect("settings"), "auto_upgrade = false\n");
+}
+
+#[test]
+fn a_name_nobody_listed_is_asked_about_before_it_is_the_model() {
+    let (place, server) = (Place::new(Vec::new()), unlisted());
+    let mut session = without_a_model(&place, "chat_completions", &server);
+    session.see("type a model id");
+    let ask = "> no model hello is listed; enter uses it anyway, esc goes back";
+    session.press("hello");
+    session.see("> use hello (not listed)");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    session.press("\r");
+    session.see(ask);
+    session.press("\u{1b}");
+    session.see("> use hello (not listed)");
+    // Another name is asked about anew.
+    session.press("2");
+    session.see("> use hello2 (not listed)");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    session.press("\r");
+    session.see("> no model hello2 is listed");
+    session.press("\r");
+    session.see("model set to hello2");
+}
+
+#[test]
+fn a_word_that_leaves_other_programs_leaves_this_one_too() {
+    let place = Place::new(vec![Turn::text("Hello.")]);
+    for word in ["exit", "quit", ":q"] {
+        let mut session = place.start(&[], 100, 30);
+        session.see("/ commands");
+        session.submit(word);
+        assert_eq!(session.ended(), Some(0), "{word}");
+        for arguments in [&["--accessible"][..], &[]] {
+            let output = place.run(arguments, &format!("{word}\nhello\n"));
+            assert!(output.status.success(), "{word}: {output:?}");
+        }
+    }
+    assert_eq!(place.provider.request_count(), 0);
+    // With anything beside it, and outside a session, it is a message.
+    let output = place.run(&["ask", "exit"], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(place.provider.request_count(), 1);
+}
+
+#[test]
+fn a_queued_word_is_a_message_like_any_other() {
+    let place = Place::new(vec![
+        Turn::call(
+            "s1",
+            "shell",
+            r#"{"action":"run","command":"echo SLOW; sleep 5"}"#,
+        ),
+        Turn::text("Ran it."),
+        Turn::text("Exit what?"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("Running echo SLOW");
+    // Not told to the turn that runs either.
+    session.submit("/plan_model");
+    session.see("rune config set plan_model <value>");
+    session.press("exit");
+    session.see("> exit");
+    // Right behind the letters it would be a part of what was pasted.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    session.press("\t");
+    session.see("queued 1: exit");
+    session.see("Exit what?");
+    let sent = place.provider.requests();
+    assert!(
+        sent.iter()
+            .all(|request| !request.body.contains("/plan_model"))
+    );
+    assert!(sent.iter().any(|request| request.body.contains("exit")));
+}
+
+#[test]
+fn a_setting_typed_with_a_slash_is_not_sent() {
+    let place = Place::new(vec![Turn::text("Never.")]);
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("/plan_model");
+    session.see("rune config set plan_model <value>");
+    for arguments in [&["--accessible"][..], &[]] {
+        let output = place.run(arguments, "/plan_model\n/temperature\n");
+        let shown = String::from_utf8_lossy(&output.stdout);
+        for name in ["plan_model", "temperature"] {
+            let how = format!("rune config set {name} <value>");
+            assert!(shown.contains(&how), "{shown}");
+        }
+    }
+    assert_eq!(place.provider.request_count(), 0);
 }

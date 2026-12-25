@@ -225,16 +225,15 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         try:
             wait_for(child, master, transcript, "could not list models")
             if scenario == "unlisted":
-                wait_for(child, master, transcript, "> claude-sonnet-5-6")
-                time.sleep(0.2)
-                os.write(master, b"\r")
-                wait_for(child, master, transcript, "model set to claude-sonnet-5-6")
+                wait_for(child, master, transcript, "starting on claude-sonnet-5-6, its default")
             else:
                 wait_for(child, master, transcript, "type a model id")
                 time.sleep(0.2)
                 os.write(master, b"my-model")
                 wait_for(child, master, transcript, "> use my-model (not listed)")
                 time.sleep(0.2)
+                os.write(master, b"\r")
+                wait_for(child, master, transcript, "> no model my-model is listed")
                 os.write(master, b"\r")
                 wait_for(child, master, transcript, "model set to my-model")
             wait_for(child, master, transcript, "/ commands")

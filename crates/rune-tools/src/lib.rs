@@ -28,6 +28,8 @@ pub mod read_tool_result;
 pub mod registry;
 pub mod rename_file;
 pub mod result_store;
+#[cfg(target_os = "linux")]
+mod scratch;
 pub mod shell;
 pub mod skill;
 pub mod syntax_diagnostics;
@@ -40,7 +42,8 @@ pub mod workspace;
 pub mod write_file;
 
 pub use contract::{
-    Activity, BackgroundTask, Cancellation, CheckRun, ExecutionContext, Tool, ToolImage, ToolOutput,
+    Activity, BackgroundTask, Cancellation, CheckRun, ExecutionContext, Printed, Tool, ToolImage,
+    ToolOutput,
 };
 pub use create_directory::CreateDirectory;
 pub use edit_file::EditFile;

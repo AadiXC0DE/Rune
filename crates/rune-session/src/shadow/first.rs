@@ -7,6 +7,11 @@
 //! store does without it, so nothing done to it afterwards, its garbage
 //! collection included, can take a checkpoint apart.
 //!
+//! Until git packs a repository it holds every object in a file of its own, and
+//! opens one after another. Several gits, each asked for a part, read many times
+//! as fast. The project's files say the same, but opening those for the first time
+//! has each of them scanned on Windows, which takes longer than all the rest.
+//!
 //! What git does not track is read by several threads and stored in one pack.
 //! A file of its own for each object is what takes the time on Windows, where
 //! every new file is scanned as it is closed.
@@ -37,7 +42,16 @@ const READERS: usize = 16;
 const BATCH_BYTES: usize = 1024 * 1024;
 
 /// Bytes of objects asked of git at a time.
-const ASKED_BYTES: usize = 16 * 1024 * 1024;
+const ASKED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most gits that read objects at once, on no more than half the processors.
+const GITS: usize = 8;
+
+/// The same where what they read is held in memory.
+const GITS_HELD: usize = 4;
+
+/// Fewest objects worth starting another git for. Tests have few files.
+const SHARE: usize = if cfg!(test) { 20 } else { 500 };
 
 /// Where a project says how git stores its files.
 pub(super) const ATTRIBUTES: &str = ".gitattributes";
@@ -68,7 +82,12 @@ impl Shadow {
             if !entries.is_empty() {
                 self.copy(&entries, &objects).ok()?;
             }
-            entries.extend(self.with_line_ends(converted, &objects).ok()?);
+            if converted.is_empty() {
+                // Without them the same folders are stored once more, each as a
+                // file of its own.
+                let _ = self.copy_folders(&repository, &objects);
+            }
+            entries.extend(self.with_line_ends(&converted, &objects).ok()?);
             rune_core::sort::by(&mut entries, |one, other| {
                 one.path.as_bytes().cmp(other.path.as_bytes())
             });
@@ -103,7 +122,7 @@ impl Shadow {
         };
         let objects = self.git_dir.join("objects");
         let (mut held, larger) = self.compared(read, &objects)?;
-        held.extend(self.with_line_ends(larger, &objects).ok()?);
+        held.extend(self.with_line_ends(&larger, &objects).ok()?);
         let mut held: HashMap<String, Entry> = held
             .into_iter()
             .map(|entry| (entry.path.clone(), entry))
@@ -216,13 +235,14 @@ impl Shadow {
         entries: Vec<Entry>,
         objects: &Utf8Path,
     ) -> Option<(Vec<Entry>, Vec<Entry>)> {
-        let sizes = self
-            .fed(
+        let sizes = in_parts(&entries, GITS, &|part| {
+            self.fed(
                 &["cat-file", "--batch-check=%(objectsize)"],
                 Some(objects),
-                &|process| Ok(process.write(&ids(&entries), DEFAULT_DEADLINE)?),
+                &|process| Ok(process.write(&ids(part), DEFAULT_DEADLINE)?),
             )
-            .ok()?;
+        });
+        let sizes = sizes.ok()?.concat();
         let sizes = String::from_utf8_lossy(&sizes);
         // One line for each id, in order; an object that is not there has words.
         let sizes = sizes.lines().map(|line| line.parse::<u32>().ok());
@@ -240,11 +260,18 @@ impl Shadow {
     /// Stores the files git gave Windows line endings when it wrote them, without
     /// reading a single one: an unchanged file as large as its object with every
     /// line ending written that way is just that. Returns their entries.
-    fn with_line_ends(&self, entries: Vec<Entry>, objects: &Utf8Path) -> Result<Vec<Entry>> {
-        let mut stored = Vec::new();
+    fn with_line_ends(&self, entries: &[Entry], objects: &Utf8Path) -> Result<Vec<Entry>> {
         if entries.len() < MANY {
-            return Ok(stored);
+            return Ok(Vec::new());
         }
+        let stored = in_parts(entries, GITS_HELD, &|part| {
+            self.convert(part.to_vec(), objects)
+        });
+        Ok(stored?.concat())
+    }
+
+    fn convert(&self, entries: Vec<Entry>, objects: &Utf8Path) -> Result<Vec<Entry>> {
+        let mut stored = Vec::new();
         let mut entries = entries.into_iter();
         while !entries.as_slice().is_empty() {
             let mut asked = 0_usize;
@@ -283,7 +310,9 @@ impl Shadow {
                     stored.push(entry);
                 }
             }
-            self.fed(IMPORT, None, &|process| {
+            // Fewer than a hundred would else each get a file of their own.
+            let import = [&["-c", "fastimport.unpackLimit=1"], IMPORT].concat();
+            self.fed(&import, None, &|process| {
                 Ok(process.write(&blobs, WRITE_DEADLINE)?)
             })?;
         }
@@ -291,12 +320,62 @@ impl Shadow {
     }
 
     /// Copies the objects of these entries into the store.
+    ///
+    /// Those git has packed are asked for together: one can be held as what differs
+    /// from another, and is copied like that only along with it.
     fn copy(&self, entries: &[Entry], objects: &Utf8Path) -> Result<()> {
+        let alone = loose(objects);
+        let (alone, packed): (Vec<Entry>, Vec<Entry>) = entries
+            .iter()
+            .cloned()
+            .partition(|entry| alone.contains(&entry.id));
+        in_parts(&alone, GITS, &|part| self.pack(&ids(part), objects))?;
+        if packed.is_empty() {
+            return Ok(());
+        }
+        self.pack(&ids(&packed), objects)
+    }
+
+    /// Copies the folders of the last commit into the store. Most are as they were,
+    /// and a snapshot then finds them there.
+    fn copy_folders(&self, repository: &Repository, objects: &Utf8Path) -> Result<()> {
+        let args = [
+            format!("--git-dir={}", for_git(repository.directory.clone())),
+            "ls-tree".to_owned(),
+            "-r".to_owned(),
+            "-d".to_owned(),
+            "--full-tree".to_owned(),
+            format!("HEAD:{}", repository.prefix.trim_end_matches('/')),
+        ];
+        // A clone that lacks some would fetch them, into the repository.
+        let mut environment = environment(None);
+        environment.insert("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned());
+        // An older git knows only this, which leaves it no way to reach another.
+        environment.insert("GIT_ALLOW_PROTOCOL".to_owned(), "none".to_owned());
+        let listed = run_git_named(
+            &args,
+            "ls-tree",
+            &self.work_tree,
+            &environment,
+            DEFAULT_DEADLINE,
+            None,
+        )?;
+        // `<mode> tree <id>\t<path>`, or `commit` for another repository.
+        let folders: String = String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|line| line.split_once('\t')?.0.split_once(" tree "))
+            .flat_map(|(_, id)| [id, "\n"])
+            .collect();
+        self.pack(folders.as_bytes(), objects)
+    }
+
+    /// Copies objects, given by their ids, into the store as one pack.
+    fn pack(&self, ids: &[u8], objects: &Utf8Path) -> Result<()> {
         let pack = self.git_dir.join("objects").join("pack").join("pack");
         self.fed(
             &["pack-objects", "--window=0", "-q", pack.as_str()],
             Some(objects),
-            &|process| Ok(process.write(&ids(entries), DEFAULT_DEADLINE)?),
+            &|process| Ok(process.write(ids, DEFAULT_DEADLINE)?),
         )?;
         Ok(())
     }
@@ -383,6 +462,51 @@ impl Shadow {
     ) -> Result<Vec<u8>> {
         Ok(self.snapshot_git_with(args, objects, Some(feed), WRITE_DEADLINE)?)
     }
+}
+
+/// Does something with parts of these entries at the same time, `most` at once, and
+/// returns what came of each in order.
+fn in_parts<T: Send>(
+    entries: &[Entry],
+    most: usize,
+    each: &(dyn Fn(&[Entry]) -> Result<T> + Sync),
+) -> Result<Vec<T>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |count| count.get().div_ceil(2))
+        .min(most);
+    let part = entries.len().div_ceil(threads).max(SHARE);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = entries
+            .chunks(part)
+            .map(|part| scope.spawn(move || each(part)))
+            .collect();
+        parts
+            .into_iter()
+            .map(|part| {
+                part.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// The ids of the objects a repository holds in files of their own.
+fn loose(objects: &Utf8Path) -> HashSet<Vec<u8>> {
+    let mut found = HashSet::new();
+    for first in 0..=u8::MAX {
+        let folder = objects.join(format!("{first:02x}"));
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let digits = name.as_encoded_bytes().as_chunks::<2>().0.iter();
+            let rest = digits.map(|two| {
+                let two = std::str::from_utf8(two).ok()?;
+                u8::from_str_radix(two, 16).ok()
+            });
+            let id: Option<Vec<u8>> = std::iter::once(Some(first)).chain(rest).collect();
+            found.extend(id);
+        }
+    }
+    found
 }
 
 /// When an index was written, in seconds and nanoseconds.

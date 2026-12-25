@@ -1589,7 +1589,10 @@ impl Settings {
                 ErrorCode::InvalidConfiguration,
                 format!("no model is selected for provider `{}`", self.provider),
             )
-            .with_hint("set the provider entry in the `models` table, or pass `--model <id>`"));
+            .with_hint(format!(
+                "`rune connect {}` chooses one, or pass `--model <id>`",
+                self.provider
+            )));
         }
         Ok(())
     }
@@ -4113,7 +4116,8 @@ pub const PROVIDER_ALIASES: &[(&str, &[&str])] = &[
 ];
 
 /// Whether two names are of the same account of the same provider.
-fn is_same(one: &Provider, other: &Provider) -> bool {
+#[must_use]
+pub fn is_same(one: &Provider, other: &Provider) -> bool {
     fn parts(provider: &Provider) -> (&str, Option<&str>) {
         let name = provider.as_str();
         let preset = account_of(name);

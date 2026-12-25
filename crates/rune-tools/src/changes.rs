@@ -21,9 +21,17 @@ pub struct Changes {
     /// The files among them whose text the caller asked to have compared and
     /// that existed before and lost or changed a line.
     pub rewritten: Vec<String>,
+    /// When the last of `files` changed. None when that is not known, as for one that
+    /// is gone.
+    pub newest: Option<std::time::SystemTime>,
     /// Why `files` may be missing some, when it may.
     pub gap: Option<Gap>,
 }
+
+/// How far behind the clock the time of a file can be that is written now: the time
+/// systems give a file moves on in steps.
+pub const FILE_CLOCK_STEP: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(windows) { 16 } else { 4 });
 
 /// Why a comparison cannot promise that it saw every change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +420,11 @@ mod native {
                     changes.files.push(path);
                 }
             }
+            let gone = !changes.files.is_empty();
+            // The newest of the files, and the oldest, which tells of one that was given
+            // an earlier time.
+            let mut times: Option<((u64, u32), (u64, u32))> = None;
+            let started = since.map(since_epoch);
             let since = since
                 .and_then(|started| started.checked_sub(CLOCK_SLACK))
                 .map(since_epoch);
@@ -438,6 +451,10 @@ mod native {
                     {
                         continue;
                     }
+                    let last = stamp.modified.max(stamp.arrived);
+                    times = Some(times.map_or((last, last), |(newest, oldest)| {
+                        (newest.max(last), oldest.min(last))
+                    }));
                     if let Some(old) = old
                         && self.loses_lines(&path, old)
                     {
@@ -446,6 +463,18 @@ mod native {
                     changes.files.push(path);
                 }
             }
+            changes.newest = times
+                .filter(|(_, oldest)| {
+                    // Older than the command by more than a step of the clock.
+                    let step = |time: (u64, u32)| {
+                        UNIX_EPOCH
+                            .checked_add(Duration::new(time.0, time.1))
+                            .and_then(|time| time.checked_add(super::FILE_CLOCK_STEP))
+                            .map(since_epoch)
+                    };
+                    !gone && started.is_some_and(|started| step(*oldest) >= Some(started))
+                })
+                .and_then(|(newest, _)| UNIX_EPOCH.checked_add(Duration::new(newest.0, newest.1)));
             changes.files.sort_unstable();
             changes.rewritten.sort_unstable();
             self.files = Some(after);

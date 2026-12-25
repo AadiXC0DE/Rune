@@ -265,7 +265,7 @@ fn last_is_of_this_directory_and_a_session_open_elsewhere_is_refused() {
     drop(held);
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert!(
-        stderr(&refused).contains(&format!("session `{id}` is locked")),
+        stderr(&refused).contains(&format!("session `{id}` is open elsewhere")),
         "{refused:?}"
     );
     assert_eq!(fixture.provider.request_count(), 2, "nothing was sent");

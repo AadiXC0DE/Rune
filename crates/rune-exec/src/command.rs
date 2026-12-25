@@ -637,13 +637,53 @@ pub fn prepare_shell(
         )
         .with_hint("a shell resolved through PATH is not the program that was reviewed"));
     }
+    let mut environment = environment;
+    let carried = match ShellKind::of(shell) {
+        ShellKind::Posix | ShellKind::Bash if command.len() > LONGEST_ARGUMENT => {
+            Some(carry(command, &mut environment))
+        }
+        _ => None,
+    };
     Ok(PreparedCommand {
-        argv: shell_argv(shell, command),
+        argv: shell_argv(shell, carried.as_deref().unwrap_or(command)),
         cwd: workspace.to_owned(),
         environment,
         limits: resource_limits(),
         reviewed: command.to_owned(),
     })
+}
+
+/// Bytes of a command that are handed over as an argument at most.
+///
+/// Git's shell on Windows reads about 8,000 bytes of its command line and runs what it
+/// got, without a word about the rest. Elsewhere one argument has 128 KiB.
+const LONGEST_ARGUMENT: usize = if cfg!(windows) { 4_000 } else { 100_000 };
+
+/// Bytes of a command in one variable at most: 32,767 characters are allowed.
+const CARRIED_PART: usize = 16_000;
+
+/// Puts a long command into variables and returns the short one that puts it together
+/// and runs it. The command does not find the variables.
+fn carry(command: &str, environment: &mut BTreeMap<String, String>) -> String {
+    let mut names = Vec::new();
+    let mut rest = command;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(CARRIED_PART);
+        while !rest.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        let (part, after) = rest.split_at(end);
+        let name = format!("RUNE_COMMAND_{}", names.len());
+        environment.insert(name.clone(), part.to_owned());
+        names.push(name);
+        rest = after;
+    }
+    let parts = names.join("$");
+    // The text is put in before the variable that held it goes.
+    format!(
+        "RUNE_COMMAND=${parts}; unset {}; eval \"unset RUNE_COMMAND\n$RUNE_COMMAND\"",
+        names.join(" ")
+    )
 }
 
 /// Environment variables a command may receive.
@@ -943,6 +983,13 @@ fn command_environment_from(
         environment
             .entry("PYTHONIOENCODING".to_owned())
             .or_insert_with(|| "utf-8".to_owned());
+    }
+    // `cmd` would start a program of the project in place of the one that was meant:
+    // `git status` the `git.exe` that somebody put there.
+    if cfg!(windows) {
+        environment
+            .entry("NoDefaultCurrentDirectoryInExePath".to_owned())
+            .or_insert_with(|| "1".to_owned());
     }
     if !terminal {
         environment.insert("TERM".to_owned(), "dumb".to_owned());
@@ -2262,6 +2309,11 @@ mod tests {
 
     #[test]
     fn quiet_defaults_fill_only_what_is_unset() {
+        let set = environment_of(&[], &[], &[], false);
+        assert_eq!(
+            set.contains_key("NoDefaultCurrentDirectoryInExePath"),
+            cfg!(windows)
+        );
         let set = environment_of(&[("PAGER", "less")], &["*"], &[], false);
         assert_eq!(set.get("PAGER").map(String::as_str), Some("less"));
         let unset = environment_of(&[], &[], &[], false);

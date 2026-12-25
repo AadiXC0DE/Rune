@@ -10,8 +10,9 @@ use std::fmt::Write as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::paths::Paths;
+use rune_session::event::for_each_session;
 use rune_session::live::{Glance, State, Status};
-use rune_session::store::load_read_only;
+use rune_session::store::read_metadata;
 use rune_term::width::{str_width, truncate_to_width};
 
 use crate::session_log::{Summary, derive_title};
@@ -207,25 +208,24 @@ pub fn json(row: &Summary) -> serde_json::Value {
 
 /// How many sessions wait for the user outside this workspace.
 ///
-/// Only the small records are read, and the log of those that wait.
+/// Only the small records are read, and what is saved of the logs of those that wait.
 #[must_use]
 pub fn waiting_elsewhere(paths: &Paths, workspace: &Utf8Path) -> usize {
     let here = rune_policy::trust::canonical_workspace(workspace);
-    session_dirs(paths)
-        .iter()
-        .filter(|dir| {
-            Glance::at(dir)
-                .live()
-                .is_some_and(|status| status.state == State::Waiting)
-        })
-        .filter_map(|dir| load_read_only(dir).ok())
-        .filter(|state| {
-            state.parent.is_none()
-                && state
-                    .workspace
-                    .as_deref()
-                    .is_some_and(|there| there != here.as_str())
-        })
+    let waits = |dir: &Utf8Path| {
+        Glance::at(dir)
+            .live()
+            .is_some_and(|status| status.state == State::Waiting)
+            && read_metadata(dir).is_ok_and(|log| {
+                log.parent.is_none()
+                    && log
+                        .workspace
+                        .is_some_and(|there| there.as_str() != here.as_str())
+            })
+    };
+    for_each_session(&all_dirs(paths), waits)
+        .into_iter()
+        .filter(|waits| *waits)
         .count()
 }
 
@@ -243,12 +243,18 @@ pub fn elsewhere_line(count: usize) -> Option<String> {
 /// thing in a log is the folder it belongs to.
 #[must_use]
 pub fn session_dirs(paths: &Paths) -> BTreeSet<Utf8PathBuf> {
-    let entries = std::fs::read_dir(paths.sessions_dir()).into_iter();
-    let dirs = entries
-        .flatten()
-        .flatten()
-        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok());
+    let dirs = all_dirs(paths).into_iter();
     rune_core::sort::set(dirs.filter(|dir| log_size(dir) > 0))
+}
+
+/// The directories of every stored session.
+pub fn all_dirs(paths: &Paths) -> Vec<Utf8PathBuf> {
+    let entries = std::fs::read_dir(paths.sessions_dir()).into_iter();
+    entries
+        .flatten()
+        .flatten()
+        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+        .collect()
 }
 
 /// The size of a session's log, zero when it cannot be told.

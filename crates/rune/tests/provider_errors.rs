@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
+use support::terminal::Place;
 
 /// Runs the binary with `config` and `input` in folders of its own.
 fn run(config: &str, args: &[&str], environment: &[(&str, &str)], input: &str) -> Output {
@@ -202,5 +203,91 @@ fn an_unknown_command_names_the_one_that_was_meant() {
         "there is no `/usage` here; /cost shows what this session has spent",
     ] {
         assert!(said.contains(wanted), "{wanted}: {said}");
+    }
+}
+
+/// Before any work it is asked for twice more, and then it is a failure.
+#[test]
+fn an_answer_without_a_word_is_asked_for_again_and_then_said() {
+    let place = Place::new(vec![
+        Turn::text(""),
+        Turn::text(""),
+        Turn::text("Here it is."),
+    ]);
+    let output = place.run(&["ask", "what is this?"], "");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(shown.contains("Here it is."), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
+
+    let place = Place::new((0..9).map(|_| Turn::text("")).collect());
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("what is this?");
+    session.see("error: the model answered nothing");
+    session.see("enter retries");
+    let output = place.run(&["--accessible"], "what is this?\n");
+    let shown = [&output.stdout, &output.stderr]
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .concat();
+    assert!(shown.contains("the model answered nothing"), "{shown}");
+    let output = place.run(&["ask", "what is this?"], "");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        shown.contains("the model answered nothing") && shown.contains("another model"),
+        "{shown}"
+    );
+}
+
+/// After work the work stands, and the missing words are said.
+#[test]
+fn work_that_ends_without_a_word_is_said_to() {
+    let work = || {
+        let arguments = serde_json::json!({"action": "run", "command": "echo hi"});
+        [
+            Turn::call("work", "shell", &arguments.to_string()),
+            Turn::text(""),
+        ]
+    };
+    let place = Place::new(work().into_iter().chain(work()).chain(work()).collect());
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 30);
+    session.see("/ commands");
+    session.submit("say hi");
+    session
+        .see("[the model answered nothing; send the message again, or /model picks another model]");
+    let full = ["--permission-mode", "full-access"];
+    let output = place.run(&[&full[..], &["--accessible"]].concat(), "say hi\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        shown.contains("Notice: the model answered nothing; "),
+        "{shown}"
+    );
+    let output = place.run(&[&full[..], &["ask", "say hi"]].concat(), "");
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        shown.contains("rune: the model answered nothing; run it again"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_server_that_fails_is_not_said_to_have_rejected_the_request() {
+    let broken = r#"{"error":{"message":"internal"}}"#;
+    for (status, words) in [
+        (500, "the provider has a problem of its own"),
+        (400, "rejected the request"),
+    ] {
+        let place = Place::new(vec![Turn::http_error(status, broken)]);
+        let arguments = ["ask", "--limit", "provider_max_attempts=1", "hi"];
+        let output = place.run(&arguments, "");
+        let shown = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(shown.contains(words), "{status}: {shown}");
+        assert_eq!(
+            shown.contains("rejected the request"),
+            status < 500,
+            "{status}: {shown}"
+        );
     }
 }

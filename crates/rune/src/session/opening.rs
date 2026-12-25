@@ -159,7 +159,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     );
     reader.type_ahead(&probe.typed);
     rune_term::modes::push_keyboard(probe.caps.key_protocol());
-    if probe.ran {
+    // A Windows console reports the focus without being asked.
+    if probe.ran && !cfg!(windows) {
         rune_term::modes::enable_focus();
     }
 
@@ -169,7 +170,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let (theme, theme_warning) = resolve_theme(
         &settings,
         &config.paths,
-        rune_term::theme::terminal_is_light(&probe.caps),
+        rune_term::theme::ground(&probe.caps),
     );
     let depth = detect_depth(&settings.color, std::io::stdout().is_terminal(), |key| {
         std::env::var(key).ok()
@@ -359,6 +360,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             told && probe.caps.program_status,
         ),
         caps: probe.caps,
+        late_background: Mutex::new(None),
         depth,
         transcript: Mutex::new(past::entries(&past)),
         results: Mutex::new(Some(history.result_store().clone())),

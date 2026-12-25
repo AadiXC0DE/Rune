@@ -125,6 +125,9 @@ impl SessionHost {
         if let Some(update) = update {
             queue(&self.prefix.updates, PendingUpdate::files(update));
         }
+        if !dry_run {
+            self.index_files();
+        }
         Some(lines)
     }
 
@@ -171,6 +174,7 @@ impl SessionHost {
         if !dry_run && matches!(report, RestoreReport::Done(_)) {
             let line = format!("Files were restored to their state before turn {turn}.");
             queue(&self.prefix.updates, PendingUpdate::files(line));
+            self.index_files();
         }
         Ok(report)
     }
@@ -263,6 +267,7 @@ impl SessionHost {
         for path in done {
             undo.remove(&path);
         }
+        self.index_files();
         // Everything recorded was put back, so the saved pre-images are spent.
         if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref() {
             let _ = std::fs::remove_dir_all(dir);
@@ -290,10 +295,8 @@ impl SessionHost {
             .undo
             .waited
             .swap(turn, std::sync::atomic::Ordering::SeqCst);
-        if waited != turn && !checkpoints.wait_for_start(CHECKPOINT_WAIT) {
-            self.checkpoint_notice(format!(
-                "checkpoint for turn {turn} was not ready; restoring this turn may be incomplete"
-            ));
+        if waited != turn {
+            checkpoints.wait_to_change(|line| self.checkpoint_notice(line));
         }
         self.show_checkpoint_notices();
     }
@@ -450,9 +453,6 @@ fn undo_diff(path: &Utf8Path, current: Option<&[u8]>, original: Option<&[u8]>) -
 /// A ledger write must never end a session, so a failure is reported and the
 /// session continues: losing an accounting record is better than losing the
 /// conversation, which is already on disk.
-/// Longest a changing tool call waits for its turn's start snapshot.
-const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Longest a command waits for snapshots before it, when undo has to be able to
 /// take it back. After that the user is asked instead.
 pub(super) const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);

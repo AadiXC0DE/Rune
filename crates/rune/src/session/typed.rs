@@ -146,6 +146,7 @@ impl Conversation<'_> {
             .push(Entry::user(shown));
         let job = |_: &mut History| {
             host.run_user_shell(command, carry);
+            host.files.note_change();
             Ok(())
         };
         let steered = if let Some(input) = keys.lines.as_deref_mut() {

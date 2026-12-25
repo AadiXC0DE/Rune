@@ -3,8 +3,11 @@
 //! The classification reads only the calls the turn made and what they
 //! returned, so the same calls always give the same verdict.
 
+use std::time::SystemTime;
+
 use rune_policy::checks;
 use rune_tools::changes::Gap;
+use rune_tools::contract::Printed;
 
 use crate::turn::{CallResult, PreparedCall};
 
@@ -236,9 +239,13 @@ fn checks_start(calls: &[CallResult]) -> Option<usize> {
     Some(last.saturating_add(usize::from(!checked)))
 }
 
-/// Whether the command that made the last change went on to a check, reported no
-/// failure and then did nothing that usually changes files. The check most likely
-/// saw the change, which is enough not to ask for another.
+/// Whether the command that made the last change went on to a check and reported no
+/// failure. That is enough not to ask for another, and too little to call the change
+/// verified.
+///
+/// Told by the clock where it can be: a report of passing tests, or everything the
+/// command printed, came after the last file changed. Otherwise by the words of the
+/// command: nothing after the check usually changes files.
 fn checks_among_changes(calls: &[CallResult]) -> bool {
     let Some((index, call)) = calls
         .iter()
@@ -259,13 +266,43 @@ fn checks_among_changes(calls: &[CallResult]) -> bool {
     call.executed
         && passed
         && seen
-        && shell_command(call).is_some_and(|command| checks::check_follows_change(&command))
+        && shell_command(call).is_some_and(|command| {
+            passed_after_change(call)
+                || moments(call).is_some_and(|(changed, printed)| {
+                    printed.first > changed && checks::tries_after_change(&command)
+                })
+                || checks::check_follows_change(&command, &changed_paths(call))
+        })
 }
 
-/// Whether a command that changed files ended by running a check, which then
-/// saw those changes.
+/// Whether a command that changed files ran a check that saw those changes: it ended
+/// with one, or one of its checks reported passing tests after the last file changed.
 pub(crate) fn checks_own_change(call: &CallResult) -> bool {
-    call.executed && shell_command(call).is_some_and(|command| checks::ends_with_check(&command))
+    call.executed
+        && shell_command(call).is_some_and(|command| {
+            checks::ends_with_check(&command)
+                || checks::runs_check(&command) && passed_after_change(call)
+        })
+}
+
+/// When the last file a command changed had changed for certain, and when it printed.
+fn moments(call: &CallResult) -> Option<(SystemTime, Printed)> {
+    let changed = call.output.changes.as_ref()?.newest?;
+    let changed = changed.checked_add(rune_tools::changes::FILE_CLOCK_STEP)?;
+    Some((changed, call.output.check.as_ref()?.printed?))
+}
+
+/// Whether a command that ended well reported passing tests after the last file it
+/// changed.
+fn passed_after_change(call: &CallResult) -> bool {
+    let ended_well = call
+        .output
+        .check
+        .as_ref()
+        .is_some_and(|check| check.exit_code == Some(0));
+    ended_well
+        && moments(call)
+            .is_some_and(|(changed, printed)| printed.passed.is_some_and(|passed| passed > changed))
 }
 
 /// The command a shell call ran, or that the session it read was started with.
@@ -688,6 +725,7 @@ mod tests {
             failed_tests,
             failing: Vec::new(),
             signature: String::new(),
+            printed: None,
         });
         call(
             "shell",
@@ -881,6 +919,7 @@ mod tests {
             files: files.iter().map(|file| (*file).to_owned()).collect(),
             rewritten: Vec::new(),
             gap,
+            newest: None,
         }));
         result
     }
@@ -930,6 +969,15 @@ mod tests {
         let among = |exit| changing(likely, exit, &["src/a.rs"], None);
         assert_eq!(Verification::of(&[among(0)]), Verification::Checked);
         assert_eq!(Verification::of(&[among(1)]), Verification::Unverified);
+        // A script that puts files back is no test, wherever it is.
+        let reset = "sed -i s/1/0/ a.py; bash tests/reset_fixtures.sh";
+        let calls = [changing(reset, 0, &["a.py", "tests/data.json"], None)];
+        assert_eq!(Verification::of(&calls), Verification::Unverified);
+        // The project can be in the folder for temporary files.
+        let late = "sed -i s/a/b/ a.py && pytest | tail -3; rm /tmp/app/b.py";
+        let after = |files: &[&str]| Verification::of(&[changing(late, 0, files, None)]);
+        assert_eq!(after(&["a.py"]), Verification::Checked);
+        assert_eq!(after(&["a.py", "b.py"]), Verification::Unverified);
         let again = [among(0), edit("src/a.rs")];
         assert_eq!(Verification::of(&again), Verification::Unverified);
 

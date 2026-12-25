@@ -4,8 +4,10 @@
 //!
 //! - `events.jsonl` is the authority. Every other file can be deleted and
 //!   rebuilt from it.
-//! - `session.json` is the derived projection, written for tools that want the
-//!   summary without replaying the log. Atomic replacement gives readers a
+//! - `session.json` is the derived projection: what a list shows of the
+//!   session, so that listing does without the log. It says how much of the log
+//!   it describes. A reader adds what was written since, and reads the whole log
+//!   when the two do not fit together. Atomic replacement gives readers a
 //!   complete old or new projection, even if the writer is killed.
 //! - `session.lock` is the advisory writer lock.
 //!
@@ -14,9 +16,9 @@
 //! followed by an fsync, so a reader either sees the line or does not.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -24,8 +26,8 @@ use rune_core::id::{EventSeq, SessionId};
 use rune_core::paths::{self, Paths};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{self, EventFrame, SessionEvent};
-use crate::live::{Activity, Record, Turn};
+use crate::event::{self, EventFrame, MAX_LOG_BYTES, SessionEvent};
+use crate::live::{Activity, Ending, Record, Turn};
 
 /// Name of the authoritative event log.
 pub const EVENTS_FILE: &str = "events.jsonl";
@@ -44,6 +46,17 @@ pub const HOLDER_FILE: &str = "session.holder";
 
 /// Schema version of the metadata projection.
 pub const METADATA_VERSION: u32 = 1;
+
+/// Most characters of the first message kept in the projection, which is
+/// written again after every event. The list of `/resume` finds a session by them.
+const FIRST_PROMPT_CHARS: usize = 2_000;
+
+/// Milliseconds a removal waits for the lock, which a list can hold for a moment.
+const REMOVE_WAIT_MS: u64 = 200;
+
+/// Bytes a log may be ahead of `session.json` before a reader writes that anew. A
+/// run that was killed leaves it far behind.
+const LONG_TAIL: u64 = 64 * 1024;
 
 /// Deadline for acquiring the writer lock, in milliseconds.
 ///
@@ -82,7 +95,8 @@ impl UsageTotal {
 /// The derived projection written to `session.json`.
 ///
 /// Every field is derived from the event log, which is what makes the file
-/// disposable.
+/// disposable. What follows `title` is absent in a file of an earlier version,
+/// whose `log_bytes` then says that it describes nothing.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Metadata {
     /// Schema version of this projection.
@@ -100,6 +114,89 @@ pub struct Metadata {
     /// Session title, absent until one is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Bytes of the log, up to the end of a frame, that all of this describes.
+    #[serde(default)]
+    pub log_bytes: u64,
+    /// When the last event was written, in milliseconds since the epoch.
+    #[serde(default)]
+    pub last_ms: u64,
+    /// Workspace the session ran in, absent when none was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Parent session, when this session is a child of another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Model selected last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How the first user message begins, absent until there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_prompt: Option<String>,
+    /// How the last turn ended.
+    #[serde(default)]
+    pub ending: Ending,
+}
+
+impl Metadata {
+    /// The metadata of an empty log.
+    fn new(id: SessionId) -> Self {
+        Self {
+            schema: METADATA_VERSION,
+            id,
+            events: 0,
+            last_seq: 0,
+            turns: 0,
+            usage: UsageTotal::default(),
+            title: None,
+            log_bytes: 0,
+            last_ms: 0,
+            workspace: None,
+            parent: None,
+            model: None,
+            first_prompt: None,
+            ending: Ending::default(),
+        }
+    }
+
+    /// Takes the next frame of the log into account, all but its size.
+    fn add(&mut self, frame: &EventFrame) {
+        self.events = self.events.saturating_add(1);
+        self.last_seq = frame.seq.0;
+        self.last_ms = frame.timestamp_ms;
+        self.ending.follow(&frame.event);
+        match &frame.event {
+            SessionEvent::TurnStarted { .. } => self.turns = self.turns.saturating_add(1),
+            SessionEvent::UsageRecorded {
+                input_tokens,
+                output_tokens,
+            } => self.usage.record(*input_tokens, *output_tokens),
+            SessionEvent::TitleSet { title } => {
+                self.title = Some(rune_core::secrets::mask_typed(title).into_owned());
+            }
+            SessionEvent::WorkspaceSet { workspace } => self.workspace = Some(workspace.clone()),
+            SessionEvent::ChildOf { parent } => self.parent = Some(parent.clone()),
+            SessionEvent::ModelSet { model, .. } => self.model = Some(model.clone()),
+            SessionEvent::UserMessage { text } if self.first_prompt.is_none() => {
+                // Masked whole, as half a secret is not known for one. A log of an
+                // earlier version can hold what is masked today.
+                let text = rune_core::secrets::mask_typed(text);
+                self.first_prompt = Some(text.chars().take(FIRST_PROMPT_CHARS).collect());
+            }
+            _ => {}
+        }
+    }
+
+    /// Replaces `session.json` in one step, waiting for the disk when `durable`.
+    fn save(&self, dir: &Utf8Path, durable: bool) -> Result<()> {
+        let mut text = serde_json::to_string_pretty(self)?;
+        text.push('\n');
+        let path = dir.join(METADATA_FILE);
+        if durable {
+            paths::write_private_atomic(&path, &text)
+        } else {
+            paths::replace_private(&path, &text)
+        }
+    }
 }
 
 /// A session as a reader sees it: the events plus what they add up to.
@@ -212,20 +309,6 @@ pub struct LockHolder {
     pub since_ms: u64,
 }
 
-/// Running totals derived from the event log.
-#[derive(Clone, Debug)]
-struct Projection {
-    frames: u64,
-    bytes: u64,
-    last_seq: EventSeq,
-    last_ts: u64,
-    turns: u64,
-    usage: UsageTotal,
-    title: Option<String>,
-    workspace: Option<String>,
-    parent: Option<String>,
-}
-
 /// An open session directory with the writer lock held.
 ///
 /// Dropping the store clears the holder record before releasing the lock.
@@ -239,7 +322,9 @@ pub struct SessionStore {
     /// The holder a clean exit would have cleared, when one was left behind.
     took_over: Option<LockHolder>,
     activity: Activity,
-    projection: std::cell::RefCell<Projection>,
+    /// What the whole log adds up to, those events included that `session.json`
+    /// does not tell of yet.
+    projection: std::cell::RefCell<Metadata>,
 }
 
 /// A successfully synced event, with a separate disposable projection outcome.
@@ -264,6 +349,10 @@ impl SessionStore {
         paths::create_dir_private(&paths.sessions_dir())?;
 
         let dir = paths.session_dir(id);
+        Self::create_in(&dir, id).map_err(|error| not_written(&dir, error))
+    }
+
+    fn create_in(dir: &Utf8Path, id: &SessionId) -> Result<Self> {
         let events = dir.join(EVENTS_FILE);
         if events.exists() {
             return Err(RuneError::new(
@@ -273,8 +362,8 @@ impl SessionStore {
             .with_hint("open the session to resume it"));
         }
 
-        paths::create_dir_private(&dir)?;
-        Self::open_with_deadline(&dir, LOCK_DEADLINE_MS)
+        paths::create_dir_private(dir)?;
+        Self::open_with_deadline(dir, LOCK_DEADLINE_MS)
     }
 
     /// Opens an existing session directory and takes the writer lock.
@@ -306,16 +395,12 @@ impl SessionStore {
         if !log_path.exists() {
             paths::write_private(&log_path, "")?;
         }
-        let mut state = load_read_only(dir)?;
-        let bytes = match state.truncated_at.take() {
-            Some(offset) => {
-                let file = OpenOptions::new().write(true).open(&log_path)?;
-                file.set_len(offset)?;
-                file.sync_all()?;
-                offset
-            }
-            None => std::fs::metadata(&log_path)?.len(),
-        };
+        let (mut state, projection) = read_whole(dir)?;
+        if let Some(offset) = state.truncated_at.take() {
+            let file = OpenOptions::new().write(true).open(&log_path)?;
+            file.set_len(offset)?;
+            file.sync_all()?;
+        }
 
         let log = OpenOptions::new().append(true).open(&log_path)?;
         let store = Self {
@@ -325,17 +410,7 @@ impl SessionStore {
             lock,
             took_over,
             activity,
-            projection: std::cell::RefCell::new(Projection {
-                frames: u64::try_from(state.events.len()).unwrap_or(u64::MAX),
-                bytes,
-                last_seq: state.last_seq().unwrap_or(EventSeq(0)),
-                last_ts: state.events.last().map_or(0, |frame| frame.timestamp_ms),
-                turns: state.turns,
-                usage: state.usage,
-                title: state.title.clone(),
-                workspace: state.workspace.clone(),
-                parent: state.parent.clone(),
-            }),
+            projection: std::cell::RefCell::new(projection),
         };
         store.rebuild_metadata()?;
         Ok((store, state))
@@ -384,7 +459,7 @@ impl SessionStore {
     /// Returns the sequence number the next append will use.
     #[must_use]
     pub fn next_seq(&self) -> EventSeq {
-        self.projection.borrow().last_seq.next()
+        EventSeq(self.projection.borrow().last_seq).next()
     }
 
     /// Returns the accumulated usage.
@@ -408,16 +483,7 @@ impl SessionStore {
     /// Returns the derived metadata for this session.
     #[must_use]
     pub fn metadata(&self) -> Metadata {
-        let projection = self.projection.borrow();
-        Metadata {
-            schema: METADATA_VERSION,
-            id: self.id,
-            events: projection.frames,
-            last_seq: projection.last_seq.0,
-            turns: projection.turns,
-            usage: projection.usage,
-            title: projection.title.clone(),
-        }
+        self.projection.borrow().clone()
     }
 
     /// Appends one event and fsyncs it, returning its durable sequence number
@@ -462,7 +528,7 @@ impl SessionStore {
     pub fn sync(&self) -> Result<AppendReport> {
         self.log.sync_data()?;
         let projection = self.projection.borrow();
-        let seq = projection.last_seq;
+        let seq = EventSeq(projection.last_seq);
         Ok(AppendReport {
             seq,
             metadata_warning: self.metadata_warning(&projection, seq),
@@ -470,16 +536,16 @@ impl SessionStore {
     }
 
     /// The warning for a metadata refresh that failed after `seq` was written.
-    fn metadata_warning(&self, projection: &Projection, seq: EventSeq) -> Option<RuneError> {
-        self.write_metadata(projection).err().map(|error| {
+    fn metadata_warning(&self, projection: &Metadata, seq: EventSeq) -> Option<RuneError> {
+        projection.save(&self.dir, true).err().map(|error| {
             RuneError::new(
                 error.code(),
                 format!(
-                    "session `{}` event {seq} is durable, but metadata refresh failed: {error}; repair session.json after fixing the filesystem, or reopen the session; do not retry this event",
-                    self.id
+                    "session `{}` is saved up to event {seq}, and {} takes no more: {error}",
+                    self.id, self.dir
                 ),
             )
-            .with_hint("fix the metadata path, then rebuild metadata or reopen the session")
+            .with_hint("make room on that disk, or allow writing there, before you go on")
         })
     }
 
@@ -495,34 +561,17 @@ impl SessionStore {
         for mut event in events {
             boundary = Turn::of(&event).or(boundary);
             mask_typed(&mut event);
-            let seq = staged.last_seq.next();
-            let timestamp_ms = event::now_millis().max(staged.last_ts);
+            let seq = EventSeq(staged.last_seq).next();
+            let timestamp_ms = event::now_millis().max(staged.last_ms);
             let frame = EventFrame::new(seq, timestamp_ms, event);
             let mut line = frame.encode()?.into_bytes();
             line.push(b'\n');
-            event::check_log_capacity(staged.bytes, line.len())?;
-            staged.bytes = staged.bytes.saturating_add(line.len() as u64);
-            staged.frames = staged.frames.saturating_add(1);
-            staged.last_seq = seq;
-            staged.last_ts = timestamp_ms;
-            match frame.event {
-                SessionEvent::TurnStarted { .. } => {
-                    staged.turns = staged.turns.saturating_add(1);
-                }
-                SessionEvent::UsageRecorded {
-                    input_tokens,
-                    output_tokens,
-                } => staged.usage.record(input_tokens, output_tokens),
-                SessionEvent::TitleSet { title } => staged.title = Some(title),
-                SessionEvent::WorkspaceSet { workspace } => {
-                    staged.workspace = Some(workspace.clone());
-                }
-                SessionEvent::ChildOf { parent } => staged.parent = Some(parent.clone()),
-                _ => {}
-            }
+            event::check_log_capacity(staged.log_bytes, line.len())?;
+            staged.log_bytes = staged.log_bytes.saturating_add(line.len() as u64);
+            staged.add(&frame);
             bytes.extend_from_slice(&line);
         }
-        let seq = staged.last_seq;
+        let seq = EventSeq(staged.last_seq);
         if bytes.is_empty() {
             return Ok(AppendReport {
                 seq,
@@ -536,7 +585,13 @@ impl SessionStore {
             self.activity.follow(Turn::Begins);
         }
         let file = &self.log;
-        (&*file).write_all(&bytes)?;
+        if let Err(error) = (&*file).write_all(&bytes) {
+            // What fitted of it would stand in the middle of the log.
+            if let Ok(log) = OpenOptions::new().write(true).open(self.events_path()) {
+                let _ = log.set_len(projection.log_bytes);
+            }
+            return Err(not_written(&self.dir, error.into()));
+        }
         if boundary == Some(Turn::Ended) {
             self.activity.follow(Turn::Ended);
         }
@@ -547,7 +602,8 @@ impl SessionStore {
                 metadata_warning: None,
             });
         }
-        file.sync_data()?;
+        file.sync_data()
+            .map_err(|error| not_written(&self.dir, error.into()))?;
         *projection = staged;
 
         // Refreshed after every durable append. Until replacement completes,
@@ -564,24 +620,7 @@ impl SessionStore {
     /// Deleting the projection is always recoverable: it holds nothing that is
     /// not in the log.
     pub fn rebuild_metadata(&self) -> Result<()> {
-        let projection = self.projection.borrow();
-        self.write_metadata(&projection)
-    }
-
-    /// Serializes and atomically replaces the projection.
-    fn write_metadata(&self, projection: &Projection) -> Result<()> {
-        let metadata = Metadata {
-            schema: METADATA_VERSION,
-            id: self.id,
-            events: projection.frames,
-            last_seq: projection.last_seq.0,
-            turns: projection.turns,
-            usage: projection.usage,
-            title: projection.title.clone(),
-        };
-        let mut text = serde_json::to_string_pretty(&metadata)?;
-        text.push('\n');
-        paths::write_private_atomic(&self.metadata_path(), &text)
+        self.projection.borrow().save(&self.dir, true)
     }
 
     /// Reads this session without taking the lock.
@@ -630,34 +669,124 @@ fn mask_typed(event: &mut SessionEvent) {
 /// `truncated_at`; any other defect fails, because reading a damaged log as a
 /// shorter conversation would be a silent loss.
 pub fn load_read_only(dir: &Utf8Path) -> Result<SessionState> {
-    let id = id_from_dir(dir)?;
-    let read = event::read_log(&dir.join(EVENTS_FILE))?;
-    let mut state = SessionState {
-        id,
-        events: read.events,
-        turns: 0,
-        usage: UsageTotal::default(),
-        title: None,
-        workspace: None,
-        parent: None,
-        truncated_at: read.truncated_at,
+    Ok(read_whole(dir)?.0)
+}
+
+/// Reads the whole log of a session, and tells what it adds up to.
+fn read_whole(dir: &Utf8Path) -> Result<(SessionState, Metadata)> {
+    let mut events = Vec::new();
+    let (metadata, torn) = follow_whole(dir, &mut |frame| events.push(frame))?;
+    let state = SessionState {
+        id: metadata.id,
+        events,
+        turns: metadata.turns,
+        usage: metadata.usage,
+        title: metadata.title.clone(),
+        workspace: metadata.workspace.clone(),
+        parent: metadata.parent.clone(),
+        truncated_at: torn.then_some(metadata.log_bytes),
     };
-    for frame in &state.events {
-        match &frame.event {
-            SessionEvent::TurnStarted { .. } => state.turns = state.turns.saturating_add(1),
-            SessionEvent::UsageRecorded {
-                input_tokens,
-                output_tokens,
-            } => state.usage.record(*input_tokens, *output_tokens),
-            SessionEvent::TitleSet { title } => state.title = Some(title.clone()),
-            SessionEvent::WorkspaceSet { workspace } => {
-                state.workspace = Some(workspace.clone());
-            }
-            SessionEvent::ChildOf { parent } => state.parent = Some(parent.clone()),
-            _ => {}
-        }
+    Ok((state, metadata))
+}
+
+/// Reads the whole log of a session, hands each frame to `each`, and tells what it
+/// adds up to and whether a torn frame ends it.
+fn follow_whole(dir: &Utf8Path, each: &mut dyn FnMut(EventFrame)) -> Result<(Metadata, bool)> {
+    let mut metadata = Metadata::new(id_from_dir(dir)?);
+    let (end, torn) = event::follow_log(&dir.join(EVENTS_FILE), &mut |frame| {
+        metadata.add(&frame);
+        each(frame);
+    })?;
+    metadata.log_bytes = end;
+    Ok((metadata, torn))
+}
+
+/// Tells what a session's log adds up to, from `session.json` where it can.
+///
+/// Where that cannot be relied on the log is read whole, and the file is written
+/// for the next time, unless a process has the session open and writes it itself.
+/// Fails where [`load_read_only`] does.
+pub fn read_metadata(dir: &Utf8Path) -> Result<Metadata> {
+    saved_metadata(dir).map_or_else(|| make_metadata(dir), Ok)
+}
+
+/// Reads the whole log and writes `session.json` from it if nobody else does.
+fn make_metadata(dir: &Utf8Path) -> Result<Metadata> {
+    let dated = log_date(dir);
+    let metadata = follow_whole(dir, &mut drop)?.0;
+    keep(&metadata, dated, dir);
+    Ok(metadata)
+}
+
+/// When the log of a session was last written, by the clock of that time.
+fn log_date(dir: &Utf8Path) -> Option<SystemTime> {
+    std::fs::metadata(dir.join(EVENTS_FILE))
+        .and_then(|log| log.modified())
+        .ok()
+}
+
+/// Writes what a reader found out for the next one, unless a process has the
+/// session open and writes it itself. Failing costs the next one time. `dated` is
+/// the date of the log before it was read.
+///
+/// Two that replace a file at once can fail on Windows, and a writer must not. It
+/// waits for the lock this holds a moment, which is a shared one: nobody who looks
+/// for a writer then takes a reader for one. If a writer came and went since the log
+/// was read, this describes the beginning of what is there now, which is as good. It
+/// is not worth waiting for the disk: a file that is not whole is not relied on.
+fn keep(metadata: &Metadata, dated: Option<SystemTime>, dir: &Utf8Path) {
+    // A session without a log is new or being removed.
+    let there = || dir.join(EVENTS_FILE).exists();
+    if there()
+        && ensure_lock_file(dir).is_ok()
+        && let Ok(lock) = OpenOptions::new().write(true).open(dir.join(LOCK_FILE))
+        && lock.try_lock_shared().is_ok()
+        && there()
+        && metadata.save(dir, false).is_ok()
+        // With the clock set back the log is dated later than anything written now,
+        // and would be read again each time.
+        && let Some(dated) = dated.filter(|dated| *dated > SystemTime::now())
+        && let Ok(file) = OpenOptions::new().write(true).open(dir.join(METADATA_FILE))
+    {
+        let _ = file.set_modified(dated);
     }
-    Ok(state)
+}
+
+/// What `session.json` says of a log, with what was written to the log since, or
+/// `None` when only the whole log can tell.
+///
+/// A log only grows. So the file still describes the beginning of a longer one,
+/// if a frame ends there and the next in order follows. One as long as described
+/// is unchanged if it was not written to later than the file.
+#[must_use]
+pub fn saved_metadata(dir: &Utf8Path) -> Option<Metadata> {
+    let id = id_from_dir(dir).ok()?;
+    // Read before the log is looked at: what is written meanwhile makes this
+    // look older than it is, which costs time and nothing else.
+    let mut file = File::open(dir.join(METADATA_FILE)).ok()?;
+    let written = file.metadata().ok()?.modified().ok()?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    let mut saved: Metadata = serde_json::from_slice(&text).ok()?;
+    if saved.schema != METADATA_VERSION || saved.id != id {
+        return None;
+    }
+    let path = dir.join(EVENTS_FILE);
+    let log = event::log_file(&path, MAX_LOG_BYTES).ok()??;
+    if log.len() == saved.log_bytes {
+        return (log.modified().ok()? <= written).then_some(saved);
+    }
+    if log.len() < saved.log_bytes || saved.log_bytes == 0 {
+        return None;
+    }
+    let dated = log.modified().ok();
+    let next = EventSeq(saved.last_seq).next();
+    let from = saved.log_bytes;
+    saved.log_bytes = event::follow_on(&path, from, next, &mut |frame| saved.add(&frame))?;
+    if saved.log_bytes.saturating_sub(from) > LONG_TAIL {
+        keep(&saved, dated, dir);
+    }
+    Some(saved)
 }
 
 /// Writes a complete event log atomically, replacing any existing one.
@@ -689,6 +818,9 @@ pub fn write_log_atomic(dir: &Utf8Path, frames: &[EventFrame]) -> Result<()> {
         file.sync_all()?;
     }
     std::fs::rename(&temp, &target)?;
+    // It told of the log before. One of the same size, written in the same step of the
+    // clock, would be taken for that.
+    let _ = std::fs::remove_file(dir.join(METADATA_FILE));
     Ok(())
 }
 
@@ -792,7 +924,7 @@ pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
         return Ok(());
     }
     // Only a session that had a turn has children.
-    let had_turns = load_read_only(&dir).is_ok_and(|state| state.turns > 0);
+    let had_turns = read_metadata(&dir).is_ok_and(|metadata| metadata.turns > 0);
     remove(&dir, id)?;
     if !had_turns {
         return Ok(());
@@ -801,7 +933,7 @@ pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
         let Ok(child) = Utf8PathBuf::from_path_buf(entry.path()) else {
             continue;
         };
-        let parent = load_read_only(&child).ok().and_then(|state| state.parent);
+        let parent = read_metadata(&child).ok().and_then(|child| child.parent);
         if parent.as_deref() == Some(id.as_str())
             && let Ok(id) = id_from_dir(&child)
         {
@@ -813,7 +945,7 @@ pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
 
 /// Removes a session directory nobody writes to.
 fn remove(dir: &Utf8Path, id: &SessionId) -> Result<()> {
-    let (lock, _, activity) = acquire_lock(dir, id, 0)?;
+    let (lock, _, activity) = acquire_lock(dir, id, REMOVE_WAIT_MS)?;
     // The log first, while the lock is held: without it there is no session.
     std::fs::remove_file(dir.join(EVENTS_FILE)).or_else(|err| match err.kind() {
         std::io::ErrorKind::NotFound => Ok(()),
@@ -824,6 +956,19 @@ fn remove(dir: &Utf8Path, id: &SessionId) -> Result<()> {
     drop(lock);
     std::fs::remove_dir_all(dir)?;
     Ok(())
+}
+
+/// Says where something could not be written. An error of the system alone names no
+/// place.
+fn not_written(dir: &Utf8Path, error: RuneError) -> RuneError {
+    if !error.is_from_io() {
+        return error;
+    }
+    RuneError::new(
+        error.code(),
+        format!("{dir} takes no more: {}", error.message()),
+    )
+    .with_hint("make room on that disk, or allow writing there; `rune -c` then goes on")
 }
 
 /// Builds the error reported when the writer lock cannot be taken.
@@ -842,10 +987,10 @@ fn locked_error(dir: &Utf8Path, id: &SessionId) -> RuneError {
 
     RuneError::new(
         ErrorCode::Locked,
-        format!("session `{id}` is locked by {by}, directory {dir}"),
+        format!("session `{id}` is open elsewhere, in {by}, directory {dir}"),
     )
     .with_observed(holder.map_or_else(|| "unknown".to_owned(), |holder| holder.pid.to_string()))
-    .with_hint("wait for the writer to finish, or read the session without the lock")
+    .with_hint("go on there or close it; `rune` alone starts a new conversation")
 }
 
 /// Returns the session identifier encoded in a directory name.
@@ -1102,7 +1247,7 @@ mod tests {
         store.append(user("kept")).expect("append");
         let before = std::fs::read(store.events_path()).expect("log");
         // Room for one more small event, not two.
-        store.projection.borrow_mut().bytes = event::MAX_LOG_BYTES - 150;
+        store.projection.borrow_mut().log_bytes = MAX_LOG_BYTES - 150;
         let err = store
             .append_all([user("one"), user("two")])
             .expect_err("over the limit");
@@ -1155,7 +1300,7 @@ mod tests {
         store.append(user("one")).expect("append");
         {
             let mut projection = store.projection.borrow_mut();
-            projection.last_ts = u64::MAX;
+            projection.last_ms = u64::MAX;
         }
         store.append(user("two")).expect("append");
 
@@ -1190,6 +1335,280 @@ mod tests {
         );
     }
 
+    /// How many logs `read` reads whole, and what it returns.
+    fn counted<T>(read: impl FnOnce() -> T) -> (usize, T) {
+        let before = event::logs_read();
+        let out = read();
+        (event::logs_read().saturating_sub(before), out)
+    }
+
+    /// What the log alone says.
+    fn truth(dir: &Utf8Path) -> Metadata {
+        read_whole(dir).expect("log").1
+    }
+
+    #[test]
+    fn metadata_follows_the_log_without_reading_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        let events = [
+            SessionEvent::WorkspaceSet {
+                workspace: "/work/rune".to_owned(),
+            },
+            SessionEvent::ModelSet {
+                model: "m".to_owned(),
+                effort: rune_core::config::Effort::High,
+                provider: None,
+            },
+            user(&"long ".repeat(1_000)),
+            SessionEvent::TurnStarted { turn: 1 },
+            SessionEvent::AssistantMessage {
+                turn: 1,
+                text: "answer".to_owned(),
+            },
+            SessionEvent::ToolResult {
+                call_id: "c".to_owned(),
+                ok: true,
+                output: "read".to_owned(),
+            },
+            SessionEvent::UsageRecorded {
+                input_tokens: 7,
+                output_tokens: 2,
+            },
+            SessionEvent::TitleSet {
+                title: "t".to_owned(),
+            },
+            SessionEvent::ChildOf {
+                parent: "sessionbbbbb".to_owned(),
+            },
+            SessionEvent::TurnFailed {
+                turn: 1,
+                code: ErrorCode::TransportFailure,
+                message: "no answer".to_owned(),
+            },
+        ];
+        // Written the two ways there are: only the first tells `session.json`.
+        for (at, event) in events.iter().enumerate() {
+            if at % 2 == 0 {
+                store.append(event.clone()).expect("append");
+            } else {
+                store.append_unsynced([event.clone()]).expect("append");
+            }
+            let (read, told) = counted(|| read_metadata(store.dir()).expect("metadata"));
+            assert_eq!(read, 0, "logs read after event {at}");
+            assert_eq!(told, truth(store.dir()), "after event {at}");
+            assert_eq!(told, store.metadata());
+        }
+        let told = truth(store.dir());
+        assert_eq!(told.ending, Ending::Failed("no answer".to_owned()));
+        assert_eq!(told.workspace.as_deref(), Some("/work/rune"));
+        let kept = told.first_prompt.expect("prompt");
+        assert_eq!(kept.chars().count(), FIRST_PROMPT_CHARS);
+
+        // A crash in the middle of a line that metadata does not tell of.
+        store.append_unsynced([user("whole")]).expect("append");
+        let mut log = OpenOptions::new()
+            .append(true)
+            .open(store.events_path())
+            .expect("log");
+        log.write_all(b"{\"schema\":1,\"seq\":12,\"time")
+            .expect("torn");
+        let (read, told) = counted(|| read_metadata(store.dir()).expect("metadata"));
+        assert_eq!((read, told.events), (0, 11));
+        assert_eq!(told, truth(store.dir()));
+    }
+
+    #[test]
+    fn a_long_end_that_a_killed_run_left_is_read_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        let dir = store.dir().to_path_buf();
+        store.append(user("before")).expect("append");
+        let long = user(&"x".repeat(100_000));
+        store.append_unsynced([long]).expect("append");
+        let told = || {
+            let text = std::fs::read(dir.join(METADATA_FILE)).expect("metadata");
+            serde_json::from_slice::<Metadata>(&text).expect("json")
+        };
+        // The writer that has it open tells of it in its own time.
+        assert_eq!(read_metadata(&dir).expect("metadata").events, 2);
+        assert_eq!(told().events, 1);
+        drop(store);
+        assert_eq!(read_metadata(&dir).expect("metadata").events, 2);
+        assert_eq!(told(), truth(&dir));
+    }
+
+    #[test]
+    fn metadata_that_does_not_fit_its_log_is_made_again_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (paths, store) = store_in(&root);
+        for title in ["one", "two"] {
+            let title = title.to_owned();
+            store
+                .append(SessionEvent::TitleSet { title })
+                .expect("append");
+        }
+        let dir = store.dir().to_path_buf();
+        let own = std::fs::read_to_string(store.metadata_path()).expect("metadata");
+        let log = std::fs::read_to_string(store.events_path()).expect("log");
+        drop(store);
+        let other = SessionStore::create(&paths, &SessionId::generate()).expect("create");
+        other.append(user("someone else")).expect("append");
+        let others = std::fs::read_to_string(other.metadata_path()).expect("metadata");
+        // What an earlier version writes ends with the title.
+        let at = own.find(",\n  \"log_bytes\"").expect("a field of today");
+        let earlier = format!("{}\n}}\n", &own[..at]);
+        serde_json::from_str::<serde_json::Value>(&earlier).expect("still json");
+        let longer = own.replace(
+            &format!("\"log_bytes\": {}", log.len()),
+            &format!("\"log_bytes\": {}", log.len() + 1),
+        );
+        // Ends in the middle of a line.
+        let within = own.replace(
+            &format!("\"log_bytes\": {}", log.len()),
+            &format!("\"log_bytes\": {}", log.len() - 1),
+        );
+        let newer = own.replace("\"schema\": 1", "\"schema\": 2");
+        for (name, text) in [
+            ("missing", None),
+            ("empty", Some(String::new())),
+            ("cut off", Some(own[..own.len() / 2].to_owned())),
+            ("of an earlier version", Some(earlier)),
+            ("of another session", Some(others)),
+            ("of a longer log", Some(longer)),
+            ("of a part of a line", Some(within)),
+            ("of a later version", Some(newer)),
+        ] {
+            let path = dir.join(METADATA_FILE);
+            match text {
+                Some(text) => std::fs::write(&path, text).expect("write"),
+                None => std::fs::remove_file(&path).expect("remove"),
+            }
+            assert_eq!(saved_metadata(&dir), None, "{name}");
+            let (read, told) = counted(|| read_metadata(&dir).expect("metadata"));
+            assert_eq!((read, told.title.as_deref()), (1, Some("two")), "{name}");
+            let (read, told) = counted(|| read_metadata(&dir).expect("metadata"));
+            assert_eq!((read, told.title.as_deref()), (0, Some("two")), "{name}");
+        }
+
+        // Another log of the same size, written later than the metadata, and later
+        // than it is by the clock now.
+        let events = dir.join(EVENTS_FILE);
+        std::fs::write(&events, log.replace("two", "six")).expect("rewrite");
+        let later = SystemTime::now() + Duration::from_secs(5);
+        let file = File::options().write(true).open(&events).expect("log");
+        file.set_modified(later).expect("time");
+        assert_eq!(
+            read_metadata(&dir).expect("metadata").title.as_deref(),
+            Some("six")
+        );
+        let (read, told) = counted(|| read_metadata(&dir).expect("metadata"));
+        assert_eq!((read, told.title.as_deref()), (0, Some("six")));
+    }
+
+    #[test]
+    fn a_log_rewritten_at_once_with_the_same_size_is_read_again() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        let dir = store.dir().to_path_buf();
+        drop(store);
+        for title in ["one", "two", "six", "ten"] {
+            let event = SessionEvent::TitleSet {
+                title: title.to_owned(),
+            };
+            write_log_atomic(&dir, &[EventFrame::new(EventSeq(1), 1, event)]).expect("log");
+            let told = read_metadata(&dir).expect("metadata");
+            assert_eq!(told.title.as_deref(), Some(title));
+        }
+    }
+
+    #[test]
+    fn a_key_in_an_old_log_is_not_copied_beside_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        let dir = store.dir().to_path_buf();
+        drop(store);
+        // As a version wrote it that did not mask what is typed. Cut where the text
+        // is, half of the key would be left.
+        let key = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+        let text = format!("{}{key}", "x ".repeat((FIRST_PROMPT_CHARS - 20) / 2));
+        let title = format!("use {key}");
+        let frames: Vec<EventFrame> = [user(&text), SessionEvent::TitleSet { title }]
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| EventFrame::new(EventSeq(seq), 1, event))
+            .collect();
+        write_log_atomic(&dir, &frames).expect("log");
+        let told = read_metadata(&dir).expect("metadata");
+        assert!(told.first_prompt.expect("prompt").starts_with("x x"));
+        let kept = std::fs::read_to_string(dir.join(METADATA_FILE)).expect("metadata");
+        assert!(!kept.contains("ghp_a1B2"), "{kept}");
+        assert!(kept.contains("\"title\": \"use "), "{kept}");
+    }
+
+    #[test]
+    fn a_reader_that_writes_metadata_is_not_taken_for_a_writer() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (_paths, store) = store_in(&root);
+        store.append(user("hello")).expect("append");
+        let dir = store.dir().to_path_buf();
+        drop(store);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    make_metadata(&dir).expect("metadata");
+                }
+            });
+            let open = (0..2_000).filter(|_| crate::live::is_open(&dir)).count();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(open, 0, "times called open");
+        });
+    }
+
+    #[test]
+    fn readers_that_write_metadata_do_not_disturb_a_writer_or_each_other() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (paths, store) = store_in(&root);
+        let dir = paths.session_dir(&store.id());
+        drop(store);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let mut seen = 0;
+                    let mut read: fn(&Utf8Path) -> Result<Metadata> = make_metadata;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let told = read(&dir).expect("metadata").events;
+                        assert!(told >= seen, "{told} events after {seen}");
+                        // After each step of the writer as if an earlier version had
+                        // written the file. Once, as that is when a list writes it.
+                        read = if told > seen {
+                            make_metadata
+                        } else {
+                            read_metadata
+                        };
+                        seen = told;
+                    }
+                });
+            }
+            // Reported once the readers are let go, or they would run on.
+            let written = std::panic::catch_unwind(|| {
+                for turn in 1..=40 {
+                    let store = SessionStore::open(&dir).expect("open");
+                    let report = store
+                        .append(SessionEvent::TurnStarted { turn })
+                        .expect("append");
+                    assert_eq!(report.metadata_warning, None);
+                }
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            written.expect("the writer was not disturbed");
+        });
+        assert_eq!(read_metadata(&dir).expect("metadata"), truth(&dir));
+        assert_eq!(truth(&dir).turns, 40);
+    }
+
     #[test]
     fn metadata_failure_reports_durable_events_and_allows_repair_without_retry() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1215,17 +1634,16 @@ mod tests {
             assert!(
                 warning
                     .message()
-                    .contains(&format!("event {seq} is durable"))
+                    .contains(&format!("saved up to event {seq}"))
             );
-            assert!(warning.message().contains("metadata refresh failed"));
-            assert!(warning.message().contains("do not retry this event"));
+            assert!(warning.message().contains(store.dir().as_str()));
             assert!(
                 warning
                     .detail()
                     .hint
                     .as_deref()
                     .expect("hint")
-                    .contains("rebuild")
+                    .contains("make room")
             );
             let read = load_read_only(store.dir()).expect("replay despite metadata failure");
             assert_eq!(read.len(), index + 1);
@@ -1635,7 +2053,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let (_paths, store) = store_in(&root);
         let payload = "x".repeat(
-            usize::try_from(event::MAX_LOG_BYTES)
+            usize::try_from(MAX_LOG_BYTES)
                 .expect("cap")
                 .saturating_add(1),
         );

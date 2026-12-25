@@ -52,7 +52,7 @@ use composer::{Drafts, await_submission};
 use context_meter::Meter;
 use costs::Costs;
 use hooks::SessionEnd;
-use line::{Conversation, Keys};
+use line::{Conversation, Keys, leaving, typed_line};
 use opening::NewerRelease;
 use pickers::confirm_choice;
 use plan_block::PlanBlock;
@@ -120,6 +120,7 @@ mod undo;
 mod viewer;
 mod warming;
 
+pub(crate) use calls::{call_line, refusal_line};
 pub(crate) use export::call_subject;
 pub use opening::run;
 pub(crate) use past::recorded_change;
@@ -128,6 +129,7 @@ pub(crate) use saved::attach_results;
 pub(crate) use screen::supports_progress;
 pub use setup::{can_open_unconnected, prepare_unconnected};
 pub use theme::check_theme;
+pub(crate) use turn_report::NO_ANSWER;
 
 /// Loads the settings a session continues with on the connection it is given.
 pub type Reload = Box<dyn Fn(&crate::provider_setup::Selection) -> Result<Settings>>;
@@ -274,6 +276,8 @@ struct SessionHost {
     workspace: String,
     /// What the terminal reported at startup.
     caps: rune_term::probe::TerminalCaps,
+    /// The background, when the terminal named it only after the start.
+    late_background: Mutex<Option<(u8, u8, u8)>>,
     calls: Calls,
     screen: Screen,
     /// How many colors the terminal renders.
@@ -672,7 +676,7 @@ fn converse(live: Live) -> Result<Ended> {
                     ])));
                     continue;
                 }
-                Input::parse(&line)
+                typed_line(&line)
             };
             if !host.can_send() && setup::needs_connection(&input) {
                 if let Input::Prompt(text) = &input
@@ -750,7 +754,7 @@ fn converse(live: Live) -> Result<Ended> {
                 stream: Arc::clone(&out),
             };
             match talk.handle(
-                input,
+                leaving(input),
                 &mut sink,
                 &mut Keys {
                     reader: &mut reader,

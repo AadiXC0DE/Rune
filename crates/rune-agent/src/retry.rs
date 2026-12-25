@@ -58,11 +58,15 @@ pub struct RetryPolicy {
     jitter: fn() -> u64,
 }
 
+/// Times an answer that could not be used is asked for again.
+const MAX_SPOILED_RETRIES: u32 = 2;
+
 /// What one step has spent of its retry budgets.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryState {
     attempts: usize,
     timeouts: u32,
+    spoiled: u32,
     unreachable_since: Option<Instant>,
     unreachable_waits: u32,
     now: fn() -> Instant,
@@ -73,6 +77,7 @@ impl Default for RetryState {
         Self {
             attempts: 0,
             timeouts: 0,
+            spoiled: 0,
             unreachable_since: None,
             unreachable_waits: 0,
             now: Instant::now,
@@ -144,6 +149,13 @@ impl RetryPolicy {
             FailureKind::Timeout => {
                 state.timeouts = state.timeouts.saturating_add(1);
                 if state.timeouts > MAX_TIMEOUT_RETRIES {
+                    return Decision::Stop;
+                }
+            }
+            // Each of these was paid for, and the model may well do it again.
+            FailureKind::SpoiledAnswer => {
+                state.spoiled = state.spoiled.saturating_add(1);
+                if state.spoiled > MAX_SPOILED_RETRIES {
                     return Decision::Stop;
                 }
             }
@@ -275,6 +287,20 @@ mod tests {
 
     fn advance(by: Duration) {
         ELAPSED.with(|elapsed| elapsed.set(elapsed.get().saturating_add(by)));
+    }
+
+    #[test]
+    fn an_answer_the_model_spoiled_is_asked_for_twice_more() {
+        let policy = RetryPolicy::interactive(10);
+        let error = NetError::new(FailureKind::SpoiledAnswer, "no JSON");
+        let mut state = RetryState::default();
+        for _ in 0..2 {
+            assert!(matches!(
+                policy.decide(&mut state, &error),
+                Decision::Wait(_)
+            ));
+        }
+        assert_eq!(policy.decide(&mut state, &error), Decision::Stop);
     }
 
     #[test]

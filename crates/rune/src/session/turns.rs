@@ -29,7 +29,7 @@ use super::commands::{
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
-use super::text::styled;
+use super::text::{output_lines, styled};
 use super::viewer::view_transcript;
 use super::{SessionHost, lock_value};
 
@@ -43,7 +43,8 @@ pub(super) struct Lanes {
 }
 
 impl SessionHost {
-    /// Records the corrections the turn has just taken in, oldest first.
+    /// Records and prints the corrections the turn has just taken in, oldest
+    /// first, where they entered the conversation.
     pub(super) fn steering_applied(&self, count: usize) {
         // The drain takes every pending message, oldest first.
         // Each correction is written where it entered the conversation,
@@ -65,6 +66,9 @@ impl SessionHost {
                 }
             }
         }
+        let mut rows = self.narration_rows();
+        rows.extend(applied.iter().flat_map(|text| self.echo_rows(text)));
+        self.commit_lines(&rows);
     }
 
     /// Runs one turn with the children it starts.
@@ -506,6 +510,12 @@ pub(super) fn run_steerable<T: Send>(
                         TurnCommandKind::Steer => {}
                     }
                 }
+                if let Some(words) = rune_term::commands::setting(&text) {
+                    reader.clear();
+                    host.commit_lines(&output_lines(words.as_bytes()));
+                    host.draw_stream_with("", 0);
+                    return;
+                }
                 let message = Queued::of(reader, text.clone());
                 reader.clear();
                 if text.is_empty() {
@@ -519,15 +529,19 @@ pub(super) fn run_steerable<T: Send>(
                     host.draw_notice_with(IMAGE_WAITS, "", 0);
                     return;
                 }
+                // Held over both, so a turn that takes the message in at once
+                // finds the text to print and record.
+                let mut steered = lock_value(&host.lanes.steered);
                 let notice = match host.steering.submit(text.clone()) {
                     Ok(()) => {
-                        lock_value(&host.lanes.steered).push(text.clone());
+                        steered.push(text.clone());
                         lanes.push(Lane::Steer);
                         submitted.push(text);
                         String::from("steering queued for the next boundary")
                     }
                     Err(err) => err.message().to_owned(),
                 };
+                drop(steered);
                 // Drawn with the emptied line, so the submitted text does
                 // not stay on screen as though it were still being typed.
                 host.draw_notice_with(&notice, "", 0);
@@ -838,6 +852,8 @@ pub(super) fn close_turn(
     ended_early: bool,
 ) -> Result<()> {
     host.refresh_branch();
+    // Read again in the background, so `@` finds what the turn made.
+    host.files.refresh_if_changed(&lock_value(&host.touched));
     let mut notice = activity.map(str::to_owned);
     let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
     if ended_early {

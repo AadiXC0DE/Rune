@@ -28,7 +28,7 @@ impl SessionHost {
             effort: self.effective_effort().1,
             session_id: self.session_id_name(),
             workspace: &self.workspace,
-            terminal: self.caps.summary(),
+            terminal: self.terminal().summary(),
             depth: self.depth,
             context_used: self.meter.used.load(std::sync::atomic::Ordering::Relaxed),
             context_source: *self

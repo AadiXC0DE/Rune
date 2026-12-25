@@ -1,8 +1,7 @@
 //! A background index of workspace paths for `@` mentions and Tab completion.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -25,7 +24,7 @@ pub struct FileIndex {
 }
 
 impl FileIndex {
-    fn build(root: &Utf8Path) -> Self {
+    fn build(root: &Utf8Path, named: &BTreeSet<String>) -> Self {
         let built = Instant::now();
         let started = std::time::SystemTime::now();
         let Ok(walker) = Walker::new(root, INDEX_CAP) else {
@@ -53,6 +52,10 @@ impl FileIndex {
             files.push(relative);
         }
         let truncated = walker.stopped();
+        if truncated {
+            let there = named.iter().filter(|path| root.join(path).is_file());
+            files.extend(there.cloned());
+        }
         let mut paths: Vec<String> = directories.into_iter().chain(files).collect();
         paths.sort_unstable();
         paths.dedup();
@@ -74,82 +77,137 @@ fn relative_form(path: &Utf8Path) -> Option<String> {
 /// The index shared between the prompt and the thread that builds it.
 ///
 /// Only one build runs at a time; the previous index stays readable while a
-/// rebuild runs. A default value was never started and never builds.
+/// rebuild runs, and nothing that asks for one waits. A default value was never
+/// started and never builds.
 #[derive(Clone, Debug, Default)]
-pub struct SharedIndex(Arc<Mutex<Option<FileIndex>>>, Arc<AtomicBool>);
+pub struct SharedIndex(Arc<Mutex<State>>);
+
+#[derive(Debug, Default)]
+struct State {
+    /// The folder to walk; none in an index that was never started.
+    root: Option<Utf8PathBuf>,
+    index: Option<FileIndex>,
+    /// A thread is walking the folder.
+    building: bool,
+    /// A rebuild was asked for after that walk began, which may have missed
+    /// what changed: it walks once more.
+    again: bool,
+    /// Something ran that may have changed files.
+    changed: bool,
+    /// Files that were worked on, to keep them where the walk stops early.
+    named: BTreeSet<String>,
+}
 
 impl SharedIndex {
     /// Spawns the first build.
     pub fn start(root: Utf8PathBuf) -> Self {
         let index = Self::default();
-        index.spawn(root);
+        index.state().root = Some(root);
+        index.refresh(&BTreeSet::new());
         index
     }
 
-    /// Spawns a rebuild when the index is older than [`REFRESH_AFTER`].
-    pub fn refresh_if_stale(&self, root: &Utf8Path) {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Rebuilds in the background when the index is older than [`REFRESH_AFTER`].
+    pub fn refresh_if_stale(&self, named: &BTreeSet<String>) {
         let stale = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .state()
+            .index
             .as_ref()
             .is_some_and(|index| index.built.elapsed() >= REFRESH_AFTER);
         if stale {
-            self.spawn(root.to_owned());
+            self.refresh(named);
         }
+    }
+
+    /// Records that files may have changed.
+    pub fn note_change(&self) {
+        self.state().changed = true;
+    }
+
+    /// Rebuilds in the background when files may have changed since the last
+    /// time this was asked.
+    pub fn refresh_if_changed(&self, named: &BTreeSet<String>) {
+        if std::mem::take(&mut self.state().changed) {
+            self.refresh(named);
+        }
+    }
+
+    /// Rebuilds in the background. `named` are files that were worked on.
+    pub fn refresh(&self, named: &BTreeSet<String>) {
+        let mut state = self.state();
+        let Some(root) = state.root.clone() else {
+            return;
+        };
+        state.named.clone_from(named);
+        if state.building {
+            state.again = true;
+            return;
+        }
+        state.building = true;
+        drop(state);
+        let shared = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rune-file-index".to_owned())
+            .spawn(move || shared.build(&root));
+        if spawned.is_err() {
+            self.state().building = false;
+        }
+    }
+
+    /// Walks the folder until nothing asked for another walk meanwhile.
+    fn build(&self, root: &Utf8Path) {
+        loop {
+            let named = self.state().named.clone();
+            let index = FileIndex::build(root, &named);
+            let mut state = self.state();
+            let before = state.index.replace(index);
+            let again = std::mem::take(&mut state.again);
+            state.building = again;
+            drop(state);
+            // Freeing a long list takes a while, so it is done without the lock.
+            drop(before);
+            if !again {
+                return;
+            }
+        }
+    }
+
+    /// Whether a build is running.
+    pub fn building(&self) -> bool {
+        self.state().building
     }
 
     /// The paths of the last finished build and the wall-clock time its walk
     /// started, if any.
     pub fn snapshot_since(&self) -> Option<(Arc<Vec<String>>, std::time::SystemTime)> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.state()
+            .index
             .as_ref()
             .map(|index| (Arc::clone(&index.paths), index.started))
     }
 
     /// The paths of the last finished build, if any.
     pub fn snapshot(&self) -> Option<Arc<Vec<String>>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|index| Arc::clone(&index.paths))
+        self.snapshot_since().map(|(paths, _)| paths)
     }
 
     /// Whether the last finished build stopped at [`INDEX_CAP`].
     pub fn truncated(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.state()
+            .index
             .as_ref()
             .is_some_and(|index| index.truncated)
-    }
-
-    fn spawn(&self, root: Utf8PathBuf) {
-        if self.1.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let slot = Arc::clone(&self.0);
-        let building = Arc::clone(&self.1);
-        let spawned = std::thread::Builder::new()
-            .name("rune-file-index".to_owned())
-            .spawn(move || {
-                let index = FileIndex::build(&root);
-                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(index);
-                building.store(false, Ordering::SeqCst);
-            });
-        if spawned.is_err() {
-            self.1.store(false, Ordering::SeqCst);
-        }
     }
 
     /// An index that already holds these paths.
     #[cfg(test)]
     pub fn from_paths(paths: Vec<String>) -> Self {
         let index = Self::default();
-        *index.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(FileIndex {
+        index.state().index = Some(FileIndex {
             paths: Arc::new(paths),
             built: Instant::now(),
             started: std::time::SystemTime::now(),
@@ -159,8 +217,8 @@ impl SharedIndex {
     }
 
     #[cfg(test)]
-    fn wait(&self) {
-        while self.1.load(Ordering::SeqCst) {
+    pub fn wait(&self) {
+        while self.building() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -368,12 +426,61 @@ mod tests {
         index.wait();
         assert_eq!(index.snapshot().expect("built").len(), INDEX_CAP);
         assert!(index.truncated());
+        // A file that was worked on is found wherever the walk stopped.
+        let all = 0..=INDEX_CAP;
+        let found = index.snapshot().expect("built");
+        let missed = all
+            .map(|at| format!("f{at}"))
+            .find(|name| found.binary_search(name).is_err())
+            .expect("a file the walk missed");
+        index.refresh(&BTreeSet::from([missed.clone(), "gone".to_owned()]));
+        index.wait();
+        let found = index.snapshot().expect("built");
+        assert!(found.binary_search(&missed).is_ok());
+        assert!(found.binary_search(&"gone".to_owned()).is_err());
+    }
+
+    #[test]
+    fn a_new_file_is_found_once_something_may_have_changed() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).expect("UTF-8");
+        let index = SharedIndex::start(root.clone());
+        index.wait();
+        std::fs::write(root.join("later.txt"), "").expect("file");
+        let none = BTreeSet::new();
+        index.refresh_if_changed(&none);
+        index.wait();
+        assert!(index.snapshot().expect("built").is_empty());
+        index.note_change();
+        index.refresh_if_changed(&none);
+        index.wait();
+        assert_eq!(*index.snapshot().expect("built"), ["later.txt"]);
+        assert!(!index.state().changed);
+    }
+
+    #[test]
+    fn a_change_during_a_build_is_walked_after_it_and_nobody_waits() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).expect("UTF-8");
+        let index = SharedIndex::from_paths(owned(&["old.txt"]));
+        // A walk that has begun and has not come back yet.
+        index.state().root = Some(root.clone());
+        index.state().building = true;
+        index.refresh(&BTreeSet::new());
+        assert_eq!(*index.snapshot().expect("still readable"), ["old.txt"]);
+        assert!(index.building() && index.state().again);
+        std::fs::write(root.join("new.txt"), "").expect("file");
+        index.build(&root);
+        assert_eq!(*index.snapshot().expect("built"), ["new.txt"]);
+        assert!(!index.building() && !index.state().again);
     }
 
     #[test]
     fn a_default_index_never_builds() {
         let index = SharedIndex::default();
-        index.refresh_if_stale(Utf8Path::new("."));
+        index.note_change();
+        index.refresh_if_changed(&BTreeSet::new());
+        index.refresh(&BTreeSet::new());
         index.wait();
         assert!(index.snapshot().is_none());
     }

@@ -4,7 +4,8 @@ A small Python project with one failing test, to see what Rune does before you l
 project of your own. It needs Python 3.8 or later and nothing else.
 
 ```sh
-cp -r examples/first-fix /tmp/first-fix && cd /tmp/first-fix
+git clone --depth 1 https://github.com/AadiXC0DE/Rune
+cp -r Rune/examples/first-fix first-fix && cd first-fix
 git init -q && git add -A && git commit -qm start    # so that /undo can take it all back
 python3 -m unittest                                  # test_every_cent_is_paid fails
 rune "fix the failing test"

@@ -312,9 +312,6 @@ pub struct EditorSession {
 /// hundred; the ones used last come first whatever their place in the list.
 const OFFERED_MODELS: usize = 200;
 
-/// Longest a changing tool call waits for the snapshot of the turn's start.
-const CHECKPOINT_WAIT: Duration = Duration::from_secs(5);
-
 /// Longest a command that destroys files waits for the snapshot that keeps them.
 const HOLD_WAIT: Duration = Duration::from_secs(10);
 
@@ -387,13 +384,8 @@ impl crate::subagent::Home for ChildHome<'_> {
 impl EditorSession {
     /// Waits once in a turn for the snapshot it started with, before a change.
     fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host) {
-        if self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn()
-            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
-        {
-            host.emit(Event::Notice {
-                text: "the checkpoint of this turn was not ready; undoing it may be incomplete"
-                    .to_owned(),
-            });
+        if self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn() {
+            checkpoints.wait_to_change(|text| host.emit(Event::Notice { text }));
         }
     }
 

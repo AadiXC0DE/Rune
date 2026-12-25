@@ -240,10 +240,6 @@ pub(crate) fn objective_update(objective: &str) -> String {
 /// Appended to the prompt of a run nobody can answer.
 pub const RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what changed, how it was checked, and what remains.</run_context>";
 
-/// The note under measurement (`blocked_note=on`): a choice is to be made, and an obstacle that
-/// stays one is to be reported.
-pub const BLOCKED_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. A choice is no reason to stop: pick the most reasonable option, say which and why, and continue. An obstacle is something the work needs and you cannot supply, such as access, a credential, a program or a network. Try the usual ways, a second attempt included. If it stays, do what can be done without it and end there. Do not guess secrets, fake results or get around a check. End with what changed, how it was checked, and what remains; if the work is not finished, say so first, with what blocks it and what is needed.</run_context>";
-
 /// The same note for a read-only review, which changes nothing.
 pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what you found, how it was checked, and what remains.</run_context>";
 
@@ -251,11 +247,9 @@ pub const REVIEW_RUN_CONTEXT: &str = "<run_context>This is a non-interactive run
 ///
 /// The note is in the user turn rather than the system prompt so the system
 /// prompt stays the same as an interactive session's, cache prefix included.
-const fn run_note(read_only: bool, blocked: bool) -> &'static str {
+const fn run_note(read_only: bool) -> &'static str {
     if read_only {
         REVIEW_RUN_CONTEXT
-    } else if blocked {
-        BLOCKED_RUN_CONTEXT
     } else {
         RUN_CONTEXT
     }
@@ -1298,6 +1292,8 @@ struct AskHost<'a> {
     out_of_time: std::sync::Arc<std::sync::atomic::AtomicBool>,
     incomplete_tool_call: std::sync::atomic::AtomicBool,
     jsonl: bool,
+    /// Whether somebody at a terminal is told what each call did.
+    tells_calls: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
     /// The model's context window, which decides when the run compacts; zero when unknown.
@@ -1470,12 +1466,10 @@ impl AskHost<'_> {
             && !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
-            && !checkpoints.wait_for_start(CHECKPOINT_WAIT)
         {
-            let _ = writeln!(
-                std::io::stderr(),
-                "warning: checkpoint for turn 1 was not ready; restoring this turn may be incomplete"
-            );
+            checkpoints.wait_to_change(|line| {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            });
         }
     }
 
@@ -1543,12 +1537,8 @@ impl AskHost<'_> {
         }
     }
 
-    /// The record of one call for the JSON result.
-    fn report_call(&self, result: &turn::CallResult) -> ToolCallReport {
-        let call = &result.call;
-        let duration = lock(&self.durations)
-            .get_mut(&call.id)
-            .and_then(std::collections::VecDeque::pop_front);
+    /// What a call acts on, without secrets.
+    fn target_of(&self, call: &turn::PreparedCall) -> Option<String> {
         let arguments: serde_json::Value =
             serde_json::from_str(&call.arguments).unwrap_or_default();
         // A rule is about a fetch's host; a reader wants the address.
@@ -1557,12 +1547,36 @@ impl AskHost<'_> {
             .flatten();
         let target = address
             .map(str::to_owned)
-            .or_else(|| self.tool_permission_target(&call.name, &arguments))
-            .map(|target| {
-                let target = rune_net::redact::redact_credentials(&target, &self.secrets());
-                let target = rune_net::redact::redact(&target);
-                cut_at_boundary(target.trim_end(), MAX_TARGET_BYTES).to_owned()
-            });
+            .or_else(|| self.tool_permission_target(&call.name, &arguments))?;
+        let target = rune_net::redact::redact_credentials(&target, &self.secrets());
+        let target = rune_net::redact::redact(&target);
+        Some(cut_at_boundary(target.trim_end(), MAX_TARGET_BYTES).to_owned())
+    }
+
+    /// Says in one line what a call did, in the words of a session of plain
+    /// lines, so a run at a terminal is not silent until its answer.
+    fn tell_call(&self, event: &Event) {
+        let line = match event {
+            Event::ToolFinished {
+                call,
+                output,
+                elapsed,
+            } => {
+                let target = self.target_of(call).unwrap_or_default();
+                crate::session::call_line(&call.name, &target, output, *elapsed)
+            }
+            Event::ToolDenied { call, reason } => crate::session::refusal_line(&call.name, reason),
+            _ => return,
+        };
+        say_quietly(&line);
+    }
+
+    /// The record of one call for the JSON result.
+    fn report_call(&self, result: &turn::CallResult) -> ToolCallReport {
+        let call = &result.call;
+        let duration = lock(&self.durations)
+            .get_mut(&call.id)
+            .and_then(std::collections::VecDeque::pop_front);
         ToolCallReport {
             name: call.name.clone(),
             status: if result.output.is_error {
@@ -1572,7 +1586,7 @@ impl AskHost<'_> {
             },
             action: call_action(&call.arguments),
             id: call.id.clone(),
-            target,
+            target: self.target_of(call),
             duration_ms: duration.filter(|_| result.executed),
             exit_code: result
                 .output
@@ -2221,6 +2235,9 @@ impl Host for AskHost<'_> {
             );
         }
         self.follow_limit(&event);
+        if self.tells_calls {
+            self.tell_call(&event);
+        }
         if let Event::ToolFinished { call, elapsed, .. } = &event {
             lock(&self.durations)
                 .entry(call.id.clone())
@@ -2831,7 +2848,7 @@ pub fn run(
             settings
                 .experiments
                 .run_note
-                .then(|| run_note(options.read_only, settings.experiments.blocked_note).to_owned()),
+                .then(|| run_note(options.read_only).to_owned()),
         );
         notes.extend(options.output_schema.as_ref().map(schema_note));
     }
@@ -2916,6 +2933,9 @@ pub fn run(
         out_of_time: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         incomplete_tool_call: std::sync::atomic::AtomicBool::new(false),
         jsonl: options.jsonl,
+        tells_calls: !options.jsonl
+            && !options.json
+            && std::io::IsTerminal::is_terminal(&std::io::stderr()),
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
@@ -3421,9 +3441,6 @@ impl Watchdog {
     }
 }
 
-/// Longest a changing tool call waits for the start snapshot.
-const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Longest a command waits for snapshots before it, when undo has to be able to
 /// take it back. Nobody can be asked instead, so it is given time.
 const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -3581,6 +3598,17 @@ impl LiveLog {
     }
 }
 
+/// Writes a line for a person at a terminal to standard error, dimmed.
+fn say_quietly(line: &str) {
+    let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let (dim, reset) = if plain {
+        ("", "")
+    } else {
+        ("\u{1b}[2m", "\u{1b}[0m")
+    };
+    let _ = writeln!(std::io::stderr().lock(), "{dim}{line}{reset}");
+}
+
 /// Writes a result to the two output streams.
 ///
 /// Markdown goes to standard output and diagnostics to standard error, so a
@@ -3604,6 +3632,17 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         }
     }
 
+    if !options.jsonl
+        && !options.json
+        && result.error.is_none()
+        && result.final_output.trim().is_empty()
+    {
+        eprintln!(
+            "rune: {}; run it again, or use another model with --model",
+            crate::session::NO_ANSWER
+        );
+    }
+
     if let Some(error) = &result.error {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "rune: {error}");
@@ -3622,13 +3661,7 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         && std::io::IsTerminal::is_terminal(&std::io::stderr())
         && let Some(line) = &result.proof
     {
-        let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-        let mut stderr = std::io::stderr().lock();
-        let _ = if plain {
-            writeln!(stderr, "{line}")
-        } else {
-            writeln!(stderr, "[2m{line}[0m")
-        };
+        say_quietly(line);
     }
 
     Ok(code)

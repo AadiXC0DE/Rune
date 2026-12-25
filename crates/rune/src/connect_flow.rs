@@ -1047,13 +1047,19 @@ pub fn target_settings(settings: &Settings, name: &str, base_url: &str) -> Setti
 
 /// The error for an endpoint nothing answered at.
 fn no_answer(base_url: &str, err: &RuneError) -> RuneError {
-    let hint = if rune_net::transport::is_loopback_url(base_url) {
-        "nothing was saved; start the server and run this again, or add --offline to save the \
-         connection without checking it"
+    let known = err
+        .hint()
+        .filter(|hint| *hint != rune_net::transport::UNREACHED_HINT);
+    let first = known.unwrap_or(if rune_net::transport::is_loopback_url(base_url) {
+        "start the server"
     } else {
-        "nothing was saved; check the address and the network and run this again, or add \
-         --offline to save the connection without checking it"
-    };
+        "check the address and the network"
+    });
+    let and = if known.is_some() { ". Then" } else { " and" };
+    let hint = format!(
+        "nothing was saved; {first}{and} run this again, or add --offline to save the \
+         connection without checking it"
+    );
     RuneError::new(
         err.code(),
         format!("{base_url} did not answer: {}", err.message()),

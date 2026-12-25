@@ -15,7 +15,7 @@ use crate::network::Gate;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Bytes read from a pipe in one call.
 const CHUNK_BYTES: usize = 8 * 1024;
@@ -49,6 +49,12 @@ pub struct Buffer {
 /// Fraction of a stream's cap kept for its newest bytes, as a divisor.
 const TAIL_SHARE: usize = 4;
 
+/// Moments kept of when a stream's bytes came.
+const MAX_ARRIVALS: usize = 512;
+
+/// Bytes that come this soon after others are taken to have come with them.
+const ARRIVAL_STEP: Duration = Duration::from_millis(2);
+
 /// The retained state of one captured stream.
 #[derive(Debug, Default)]
 struct Captured {
@@ -59,6 +65,31 @@ struct Captured {
     tail: std::collections::VecDeque<u8>,
     /// Bytes the stream produced in total.
     produced: u64,
+    /// How many bytes had come before each of these moments, oldest first.
+    arrivals: Vec<(u64, SystemTime)>,
+}
+
+impl Captured {
+    /// Notes that bytes come now.
+    fn arrive(&mut self) {
+        let now = SystemTime::now();
+        let soon = |(_, last): &(u64, SystemTime)| {
+            now.duration_since(*last)
+                .is_ok_and(|since| since < ARRIVAL_STEP)
+        };
+        if self.arrivals.last().is_some_and(soon) {
+            return;
+        }
+        if self.arrivals.len() >= MAX_ARRIVALS {
+            // Every other one goes, never the first.
+            let mut keep = false;
+            self.arrivals.retain(|_| {
+                keep = !keep;
+                keep
+            });
+        }
+        self.arrivals.push((self.produced, now));
+    }
 }
 
 impl Buffer {
@@ -73,6 +104,7 @@ impl Buffer {
     /// Appends bytes read from the stream, discarding what does not fit.
     fn append(&self, chunk: &[u8]) {
         let mut state = lock(&self.state);
+        state.arrive();
         state.produced = state
             .produced
             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
@@ -94,6 +126,41 @@ impl Buffer {
             let excess = state.tail.len().saturating_sub(tail_cap);
             state.tail.drain(..excess);
         }
+    }
+
+    /// When the first bytes came.
+    #[must_use]
+    pub fn first_arrival(&self) -> Option<SystemTime> {
+        lock(&self.state).arrivals.first().map(|(_, at)| *at)
+    }
+
+    /// The latest moment from which on the bytes, read as text, still hold what
+    /// `wanted` looks for. Looks at the last few moments only.
+    #[must_use]
+    pub fn latest_with(&self, wanted: impl Fn(&str) -> bool) -> Option<SystemTime> {
+        /// Moments looked at.
+        const LOOKS: usize = 24;
+        let state = lock(&self.state);
+        let head = u64::try_from(state.bytes.len()).unwrap_or(u64::MAX);
+        let tail = u64::try_from(state.tail.len()).unwrap_or(u64::MAX);
+        let index = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+        state
+            .arrivals
+            .iter()
+            .rev()
+            .take(LOOKS)
+            .find_map(|(before, at)| {
+                let mut bytes = state
+                    .bytes
+                    .get(index(*before)..)
+                    .unwrap_or_default()
+                    .to_vec();
+                // What is kept past the head are the newest bytes.
+                let first = state.produced.saturating_sub(tail).max(head);
+                let skip = index(before.saturating_sub(first));
+                bytes.extend(state.tail.iter().skip(skip));
+                wanted(&String::from_utf8_lossy(&bytes)).then_some(*at)
+            })
     }
 
     /// Returns the newest bytes kept past the retained head, and how many bytes

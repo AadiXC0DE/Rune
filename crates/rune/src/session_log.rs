@@ -15,9 +15,9 @@ use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::conversation::{history_from_events, usage_event};
-use rune_session::event::{SessionEvent, last_written};
+use rune_session::event::{SessionEvent, for_each_session, last_written, read_messages};
 use rune_session::live::{Glance, Status, look};
-use rune_session::store::{SessionState, SessionStore, load_read_only};
+use rune_session::store::{Metadata, SessionState, SessionStore, load_read_only, saved_metadata};
 use rune_session::tree::{Node, Tree};
 
 /// Most sessions in a list that comes without pages, such as that of `/resume`,
@@ -115,7 +115,7 @@ pub struct Summary {
     /// Turn number of the last event, when the log holds one.
     pub turns: u64,
     /// Events recorded.
-    pub events: usize,
+    pub events: u64,
     /// Last activity, as an ISO 8601 timestamp.
     pub updated_at: Option<String>,
     /// Last activity in milliseconds since the epoch, used for ordering.
@@ -132,7 +132,7 @@ pub struct Summary {
     pub parent: Option<String>,
     /// Model most recently selected in the log, when one was recorded.
     pub model: Option<String>,
-    /// Text of the first user message, when there is one.
+    /// How the first user message begins, when there is one.
     pub first_prompt: Option<String>,
     /// Directory holding the log.
     pub dir: Utf8PathBuf,
@@ -145,8 +145,8 @@ pub struct Summary {
 impl Summary {
     /// Reads a session directory again, keeping nothing of what was known.
     pub fn read(dir: &Utf8Path) -> Option<Self> {
-        let (state, glance, status) = look(dir).ok()?;
-        Some(summarize(&state, dir.to_owned(), glance, status))
+        let (log, glance, status) = look(dir).ok()?;
+        Some(summarize(log, dir.to_owned(), glance, status))
     }
 
     /// Returns the last activity in milliseconds since the epoch.
@@ -186,6 +186,8 @@ pub struct Recorder {
     live: LiveTurn,
     journal_error: Option<RuneError>,
     metadata_warning: std::cell::RefCell<Option<RuneError>>,
+    /// Whether the last write left something undone, so that the next may fail whole.
+    no_room: std::cell::Cell<bool>,
     /// Initial estimate and its source, populated only when resuming.
     resumed_context: (u64, Option<&'static str>),
 }
@@ -247,6 +249,7 @@ impl Recorder {
             live: LiveTurn::default(),
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
+            no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
         })
     }
@@ -254,10 +257,31 @@ impl Recorder {
     /// Records an event while keeping projection warnings out of journal errors.
     fn append(&self, event: SessionEvent) -> Result<()> {
         let report = self.store.append(event)?;
+        self.no_room.set(report.metadata_warning.is_some());
         // Keep one warning while a projection remains unavailable, even if
         // many streamed deltas were synced. A later successful refresh repairs
         // the summary and clears the pending warning.
         *self.metadata_warning.borrow_mut() = report.metadata_warning;
+        Ok(())
+    }
+
+    /// Tells whether the next message can be saved, before it is taken from the prompt.
+    /// Looks only when the last write had trouble.
+    pub fn takes_more(&self) -> Result<()> {
+        if self.no_room.get()
+            && let Err(error) = self.store.rebuild_metadata()
+        {
+            return Err(RuneError::new(
+                error.code(),
+                format!(
+                    "not sent, as this conversation cannot be saved: {} takes no more ({})",
+                    self.store.dir(),
+                    error.message()
+                ),
+            )
+            .with_hint("make room on that disk and press enter again"));
+        }
+        self.no_room.set(false);
         Ok(())
     }
 
@@ -335,6 +359,7 @@ impl Recorder {
             live: LiveTurn::default(),
             journal_error: None,
             metadata_warning: std::cell::RefCell::new(None),
+            no_room: std::cell::Cell::new(false),
             resumed_context: (0, None),
         }
     }
@@ -844,7 +869,8 @@ pub fn search_page(
             .with_hint("pass a title or user-message fragment"));
     }
     let query = query.to_lowercase();
-    let found = list_matching(paths, scope, Some(&query), Wanted::Newest(usize::MAX));
+    let most = cursor.map_or(limit.clamp(1, MAX_PAGE), |_| usize::MAX);
+    let found = list_matching(paths, scope, Some(&query), Wanted::Newest(most));
     paginate(found, limit, cursor)
 }
 
@@ -905,8 +931,9 @@ enum Wanted {
 
 /// Lists sessions, newest first.
 ///
-/// Logs are read in the order they were last written, which the end of each
-/// tells, and only until there are enough. A long history costs little then.
+/// What is saved beside each log tells what a list shows and whether the session
+/// belongs in it. A session without that, from an earlier version, takes its place
+/// by the end of its log, which is read whole only if the list gets that far.
 fn list_matching(
     paths: &Paths,
     scope: Option<&Utf8Path>,
@@ -914,72 +941,93 @@ fn list_matching(
     which: Wanted,
 ) -> Vec<Summary> {
     let wanted = scope.map(rune_policy::trust::canonical_workspace);
-    let Ok(entries) = std::fs::read_dir(paths.sessions_dir()) else {
-        return Vec::new();
+    // A child session belongs to its parent's turn. Listing it would offer
+    // a conversation the user never started, and resuming it directly would
+    // run it without the authority its parent had.
+    let belongs = |log: &Metadata| {
+        log.parent.is_none()
+            && wanted
+                .as_ref()
+                .is_none_or(|wanted| log.workspace.as_deref() == Some(wanted.as_str()))
     };
 
-    let mut dirs: Vec<(Option<u64>, Utf8PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
-        .map(|dir| (None, dir))
+    let dirs = crate::overview::all_dirs(paths);
+    let written = for_each_session(&dirs, |dir| {
+        if which == Wanted::Every {
+            return Some(None);
+        }
+        match saved_metadata(dir) {
+            Some(log) => belongs(&log).then_some(Some(log.last_ms)),
+            None => Some(last_written(&dir.join(rune_session::EVENTS_FILE))),
+        }
+    });
+    let mut dirs: Vec<(Option<u64>, Utf8PathBuf)> = written
+        .into_iter()
+        .zip(dirs)
+        .filter_map(|(written, dir)| Some((written?, dir)))
         .collect();
-    if which != Wanted::Every {
-        for (written, dir) in &mut dirs {
-            *written = last_written(&dir.join(rune_session::EVENTS_FILE));
-        }
-        rune_core::sort::by_key(&mut dirs, |(written, _)| std::cmp::Reverse(*written));
-    }
+    rune_core::sort::by_key(&mut dirs, |(written, _)| std::cmp::Reverse(*written));
+    let dirs: Vec<Utf8PathBuf> = dirs.into_iter().map(|(_, dir)| dir).collect();
 
-    let mut out = Vec::new();
-    let mut at_rest = 0_usize;
-    for (_, dir) in dirs {
-        // One that is under way is listed, however many were used after it. The
-        // small records tell whether a process has it open.
-        let enough = matches!(which, Wanted::Newest(most) if at_rest >= most);
-        if enough && !Glance::at(&dir).open {
-            continue;
-        }
-        let Ok((state, glance, status)) = look(&dir) else {
-            continue;
-        };
-        if let Some(wanted) = &wanted
-            && state.workspace.as_deref() != Some(wanted.as_str())
-        {
-            continue;
-        }
-        // A child session belongs to its parent's turn. Listing it would offer
-        // a conversation the user never started, and resuming it directly would
-        // run it without the authority its parent had.
-        if state.parent.is_some() {
-            continue;
-        }
-        if which != Wanted::Every && !state.has_message() && !status.state.is_live() {
-            continue;
-        }
-        if let Some(query) = query
-            && !state
-                .title
-                .as_deref()
-                .is_some_and(|title| title.to_lowercase().contains(query))
-            && !state.events.iter().any(|frame| {
-                message_text(&frame.event)
-                    .is_some_and(|(_, text)| text.to_lowercase().contains(query))
-            })
-        {
-            continue;
-        }
+    let row = |dir: &Utf8Path| {
+        let (log, glance, status) = look(dir).ok()?;
         let live = status.state.is_live();
-        if enough && !live {
-            continue;
+        let listed = belongs(&log)
+            && (which == Wanted::Every || log.first_prompt.is_some() || live)
+            && query.is_none_or(|query| mentions(&log, dir, query));
+        listed.then(|| summarize(log, dir.to_owned(), glance, status))
+    };
+    let most = match which {
+        Wanted::Newest(most) => most,
+        Wanted::Every => usize::MAX,
+    };
+    let mut out: Vec<Summary> = Vec::new();
+    let mut rest = dirs.as_slice();
+    let mut at_rest = 0_usize;
+    // As many as are wanted, which nearly always are the ones, then as many as are
+    // missing, and twice as many each time there was none among them.
+    let mut part = most;
+    while at_rest < most && !rest.is_empty() {
+        let (now, later) = rest.split_at(part.min(rest.len()));
+        rest = later;
+        let before = out.len();
+        for row in for_each_session(now, row).into_iter().flatten() {
+            let live = row.status.state.is_live();
+            if live || at_rest < most {
+                at_rest = at_rest.saturating_add(usize::from(!live));
+                out.push(row);
+            }
         }
-        at_rest = at_rest.saturating_add(usize::from(!live));
-        out.push(summarize(&state, dir, glance, status));
+        part = if out.len() > before {
+            most.saturating_sub(at_rest)
+        } else {
+            part.saturating_mul(2)
+        };
     }
+    // One that is under way is listed, however many were used after it. The small
+    // records tell whether a process has it open.
+    let under_way = for_each_session(rest, |dir| {
+        row(Glance::at(dir).open.then_some(dir)?).filter(|row| row.status.state.is_live())
+    });
+    out.extend(under_way.into_iter().flatten());
 
     // An unreadable or absent timestamp sorts last rather than first, so a
     // damaged session never displaces a usable one.
     rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
     out
+}
+
+/// Whether the title or a message of a session contains `query`, in lower case.
+fn mentions(log: &Metadata, dir: &Utf8Path, query: &str) -> bool {
+    let contains = |text: &str| text.to_lowercase().contains(query);
+    let mut found = log.title.as_deref().is_some_and(contains);
+    if !found {
+        let _ = read_messages(&dir.join(rune_session::EVENTS_FILE), |frame| {
+            found = message_text(&frame.event).is_some_and(|(_, text)| contains(text));
+            !found
+        });
+    }
+    found
 }
 
 /// Renders one session in detail.
@@ -1320,35 +1368,20 @@ fn repaired_event(repair: &rune_agent::turn::CallRepair) -> SessionEvent {
 }
 
 /// Projects a stored session into a listing row.
-fn summarize(state: &SessionState, dir: Utf8PathBuf, glance: Glance, status: Status) -> Summary {
-    let model = state
-        .events
-        .iter()
-        .rev()
-        .find_map(|frame| match &frame.event {
-            SessionEvent::ModelSet { model, .. } => Some(model.clone()),
-            _ => None,
-        });
-    let first_prompt = state.events.iter().find_map(|frame| match &frame.event {
-        SessionEvent::UserMessage { text } => Some(text.clone()),
-        _ => None,
-    });
+fn summarize(log: Metadata, dir: Utf8PathBuf, glance: Glance, status: Status) -> Summary {
     Summary {
         glance,
         status,
-        id: state.id.to_string(),
-        turns: state.turns,
-        events: state.events.len(),
-        updated_at: state
-            .events
-            .last()
-            .and_then(|frame| timestamp(frame.timestamp_ms)),
-        updated_at_ms: state.events.last().map_or(0, |frame| frame.timestamp_ms),
-        title: state.title.clone(),
-        workspace: state.workspace.clone(),
-        parent: state.parent.clone(),
-        model,
-        first_prompt,
+        id: log.id.to_string(),
+        turns: log.turns,
+        events: log.events,
+        updated_at: (log.events > 0).then(|| timestamp(log.last_ms)).flatten(),
+        updated_at_ms: log.last_ms,
+        title: log.title,
+        workspace: log.workspace,
+        parent: log.parent,
+        model: log.model,
+        first_prompt: log.first_prompt,
         dir,
     }
 }
@@ -1390,26 +1423,24 @@ pub fn search_hits(rows: &[Summary], query: &str) -> (Vec<Hit>, bool) {
     let query = query.to_lowercase();
     let mut hits = Vec::new();
     for row in rows {
-        let Ok(state) = load_read_only(&row.dir) else {
-            continue;
-        };
         let date = rune_core::time::day(row.updated_at_ms).unwrap_or_else(|| "unknown".to_owned());
         let before = hits.len();
-        for frame in &state.events {
-            let Some((role, text)) = message_text(&frame.event) else {
-                continue;
-            };
-            for line in matching_lines(text, &query) {
-                hits.push(Hit {
-                    id: row.id.clone(),
-                    date: date.clone(),
-                    role,
-                    line: cut(line.trim(), HIT_CHARS),
-                });
+        let read = read_messages(&row.dir.join(rune_session::EVENTS_FILE), |frame| {
+            if let Some((role, text)) = message_text(&frame.event) {
+                for line in matching_lines(text, &query) {
+                    hits.push(Hit {
+                        id: row.id.clone(),
+                        date: date.clone(),
+                        role,
+                        line: cut(line.trim(), HIT_CHARS),
+                    });
+                }
             }
-        }
-        if hits.len() == before
-            && let Some(title) = &state.title
+            hits.len() <= HIT_LIMIT
+        });
+        if read.is_ok()
+            && hits.len() == before
+            && let Some(title) = &row.title
             && title.to_lowercase().contains(&query)
         {
             hits.push(Hit {
@@ -1811,16 +1842,17 @@ mod tests {
             .user_message("durable")
             .expect("record despite projection failure");
         assert!(recorder.metadata_warning.borrow().is_some());
+        let refused = recorder.takes_more().expect_err("no room");
+        assert!(refused.message().contains("not sent"), "{refused}");
 
         std::fs::remove_dir(&metadata).expect("unblock projection");
+        recorder.takes_more().expect("room again");
         recorder.set_title("repaired").expect("record and refresh");
         assert!(recorder.take_metadata_warning().is_none());
         assert_eq!(recorder.store.read().expect("replay").len(), 2);
         assert_eq!(
-            serde_json::from_slice::<rune_session::Metadata>(
-                &std::fs::read(metadata).expect("projection")
-            )
-            .expect("parse projection"),
+            serde_json::from_slice::<Metadata>(&std::fs::read(metadata).expect("projection"))
+                .expect("parse projection"),
             recorder.store.metadata()
         );
     }
@@ -2631,8 +2663,13 @@ mod tests {
         let few = list_matching(&paths, Some(root), None, Wanted::Newest(5));
         assert_eq!(names(&few), newest[..5]);
         assert_eq!(logs_read() - before, 5, "logs read to list five");
+        // They said nothing of their logs, which were written since. Now they do.
+        let before = logs_read();
+        let few = list_matching(&paths, Some(root), None, Wanted::Newest(5));
+        assert_eq!(names(&few), newest[..5]);
+        assert_eq!(logs_read() - before, 0, "logs read to list them again");
 
-        // The one a process works in is read as well, and nothing else is.
+        // The one a process works in is listed as well.
         let oldest = id(&ids[0]);
         let before = logs_read();
         let (mut busy, _, _) = load(&paths, &oldest).expect("opened");
@@ -2643,7 +2680,7 @@ mod tests {
         let few = list_matching(&paths, None, None, Wanted::Newest(5));
         assert_eq!(few.len(), 6);
         assert!(few.iter().any(|row| row.id == oldest.as_str()));
-        assert_eq!(logs_read() - before, 6);
+        assert_eq!(logs_read() - before, 0);
         drop(busy);
 
         // What removes sessions sees all of them, not only those a list shows.
@@ -2661,6 +2698,56 @@ mod tests {
         // The one that was busy was written to last.
         assert_eq!(seen[0], ids[0]);
         assert_eq!(seen[1..], newest[..ids.len() - 1]);
+    }
+
+    #[test]
+    fn no_log_is_read_to_list_a_folder_or_to_go_on_there() {
+        use rune_session::event::logs_read;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        let paths = paths(root);
+        let folders = [root.join("here"), root.join("there")];
+        for folder in &folders {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        let [here, _] = &folders;
+        let mut last = String::new();
+        for at in 0..12 {
+            let name = format!("session{at:05}");
+            let mut recorder = Recorder::create(&paths, &id(&name)).expect("created");
+            recorder.set_workspace(&folders[at % 2]).expect("workspace");
+            recorder
+                .user_message(&format!("please {at}"))
+                .expect("wrote");
+            recorder
+                .turn(&outcome(&format!("answer {at}")))
+                .expect("wrote");
+            if at % 2 == 0 {
+                last = name;
+            }
+            // One written in the same moment may stand on either side.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let before = logs_read();
+        let rows = list_scoped(&paths, Some(here));
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].id, last);
+        assert_eq!(rows[0].status.state, rune_session::live::State::Done);
+        assert_eq!(latest_in(&paths, here).expect("one").id, last);
+        assert_eq!(crate::resume_picker::rows(&paths, None).len(), 12);
+        assert_eq!(logs_read() - before, 0, "logs read to list");
+
+        // Words of a message are only in the logs, of which no more are read
+        // than it takes to fill a page.
+        let before = logs_read();
+        let page = search_page(&paths, Some(here), "ANSWER", 2, None).expect("page");
+        assert_eq!(page.rows[0].id, last);
+        assert_eq!(logs_read() - before, 2, "logs read to find two");
+        let before = logs_read();
+        let page = search_page(&paths, None, "answer 3", 20, None).expect("page");
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(logs_read() - before, 12);
     }
 
     #[test]

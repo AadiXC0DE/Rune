@@ -71,7 +71,7 @@ impl Rule {
     /// Returns true when this rule applies to a tool.
     #[must_use]
     pub fn covers_tool(&self, tool: &str) -> bool {
-        self.tool == "*" || self.tool == tool
+        self.tool == "*" || self.tool == tool || same_tool(&self.tool, tool)
     }
 
     /// Returns the specificity of the target pattern.
@@ -140,10 +140,13 @@ impl Rule {
     /// so it does not vouch for a command the classifier knows writes, destroys,
     /// or runs something else: `git diff*` covers a diff, not `git diff
     /// --output=file`.
-    fn matches_command(&self, command: &Spellings, line: &str) -> bool {
+    ///
+    /// `on_line` says that the rule matches the line as a whole, which is the same for
+    /// every command of it.
+    fn matches_command(&self, command: &Spellings, on_line: bool) -> bool {
         match self.outcome {
             Outcome::Deny | Outcome::Ask => {
-                self.matches(line) || command.deny.iter().any(|form| self.matches(form))
+                on_line || command.deny.iter().any(|form| self.matches(form))
             }
             Outcome::Allow => {
                 let shipped = self.layer == Layer::Default;
@@ -175,6 +178,21 @@ impl Rule {
             format!("{} {}", self.tool, self.pattern)
         }
     }
+}
+
+/// Whether two names are of one tool: in other letters, or by a name the shell tool has
+/// elsewhere. A refusal that is written `Bash` would do nothing without a word.
+fn same_tool(one: &str, other: &str) -> bool {
+    const SHELL: [&str; 5] = ["bash", "exec", "execute_command", "run_command", "sh"];
+    fn known(name: &str) -> String {
+        let name = name.to_lowercase();
+        if SHELL.contains(&name.as_str()) {
+            "shell".to_owned()
+        } else {
+            name
+        }
+    }
+    known(one) == known(other)
 }
 
 /// One command of a line, in each form a rule is matched against.
@@ -269,32 +287,35 @@ pub fn glob_match(pattern: &str, target: &str) -> bool {
 
 /// [`glob_match`] without the bare-words form.
 fn match_glob(pattern: &str, target: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let target: Vec<char> = target.chars().collect();
-
+    // The position after the character that begins at `at`.
+    let after = |at: usize| {
+        let length = target[at..].chars().next().map_or(1, char::len_utf8);
+        at.saturating_add(length)
+    };
+    let (wanted, given) = (pattern.as_bytes(), target.as_bytes());
     let mut p = 0_usize;
     let mut t = 0_usize;
     let mut star: Option<usize> = None;
     let mut star_target = 0_usize;
 
-    while t < target.len() {
-        match pattern.get(p) {
+    while t < given.len() {
+        match wanted.get(p) {
             // A literal or single-character wildcard consumes one character.
-            Some('?') => {
+            Some(b'?') => {
                 p = p.saturating_add(1);
-                t = t.saturating_add(1);
+                t = after(t);
             }
             // A star is tested before literal equality, so a target that itself
             // contains `*` is matched by the wildcard rather than having the
             // star consume that character. Targets are glob patterns whenever a
             // rule covers a tool that takes one, so `*` against `*.md` is an
             // ordinary case and not an exotic one.
-            Some('*') => {
+            Some(b'*') => {
                 star = Some(p);
                 star_target = t;
                 p = p.saturating_add(1);
             }
-            Some(character) if *character == target[t] => {
+            Some(byte) if *byte == given[t] => {
                 p = p.saturating_add(1);
                 t = t.saturating_add(1);
             }
@@ -302,7 +323,7 @@ fn match_glob(pattern: &str, target: &str) -> bool {
                 // Mismatch. Let the last star consume one more character.
                 match star {
                     Some(star_start) => {
-                        star_target = star_target.saturating_add(1);
+                        star_target = after(star_target);
                         t = star_target;
                         p = star_start.saturating_add(1);
                     }
@@ -313,11 +334,11 @@ fn match_glob(pattern: &str, target: &str) -> bool {
     }
 
     // Trailing stars may match the empty remainder.
-    while matches!(pattern.get(p), Some('*')) {
+    while matches!(wanted.get(p), Some(b'*')) {
         p = p.saturating_add(1);
     }
 
-    p == pattern.len()
+    p == wanted.len()
 }
 
 /// Tools whose targets name a filesystem path. `glob_files` names a search
@@ -659,9 +680,19 @@ impl RuleSet {
         let directories = self.started_by.zip(workspace).map(|(_, workspace)| {
             git_use::directories(as_paths.as_ref().unwrap_or(&commands), workspace)
         });
+        let on_line: Vec<&Rule> = self
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.outcome != Outcome::Allow && rule.covers_tool(tool) && rule.matches(line)
+            })
+            .collect();
         for (at, command) in commands.iter().enumerate() {
             let spelled = Spellings::of(command);
-            let (best, seen) = self.best(tool, |rule| rule.matches_command(&spelled, line));
+            let (best, seen) = self.best(tool, |rule| {
+                let on_line = on_line.iter().any(|one| std::ptr::eq(*one, rule));
+                rule.matches_command(&spelled, on_line)
+            });
             if considered.is_empty() {
                 considered = seen;
             } else {
@@ -898,6 +929,57 @@ impl RuleSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_takes_whole_characters() {
+        for (pattern, target, matches) in [
+            ("?", "\u{e4}", true),
+            ("??", "\u{e4}", false),
+            ("a?c", "a\u{20ac}c", true),
+            ("*\u{e4}*", "xx\u{e4}", true),
+            ("*b", "\u{20ac}\u{20ac}b", true),
+            ("\u{e4}", "\u{e5}", false),
+            ("*", "", true),
+            ("?", "", false),
+        ] {
+            assert_eq!(match_glob(pattern, target), matches, "{pattern} {target}");
+        }
+    }
+
+    #[test]
+    fn a_rule_holds_for_its_tool_by_the_names_it_has_elsewhere() {
+        for name in ["Shell", "bash", "Bash", "run_command"] {
+            let mut rules = RuleSet::new();
+            rules.push(Rule::deny(name, "curl *", Layer::User));
+            let decision = rules.evaluate("shell", "curl x", Outcome::Allow);
+            assert_eq!(decision.outcome, Outcome::Deny, "{name}");
+            assert!(!Rule::deny(name, "*", Layer::User).covers_tool("read_file"));
+        }
+        assert!(Rule::deny("Read_File", "*", Layer::User).covers_tool("read_file"));
+        assert!(!Rule::deny("shel", "*", Layer::User).covers_tool("shell"));
+    }
+
+    /// Twice the commands took four times as long: 1,600 of them a minute.
+    #[test]
+    fn a_long_script_is_judged_at_once() {
+        let mut rules = RuleSet::new();
+        for number in 0..60 {
+            let pattern = format!("program-{number} *x*");
+            rules.push(Rule::deny("shell", pattern.clone(), Layer::User));
+            rules.push(Rule::allow("shell", pattern, Layer::User));
+        }
+        rules.push(Rule::allow("shell", "echo *", Layer::User));
+        rules.push(Rule::ask("shell", "*echo never here*", Layer::User));
+        let line = (0..2_000)
+            .map(|number| format!("echo line {number} of a script"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let started = std::time::Instant::now();
+        let decision = rules.evaluate("shell", &line, Outcome::Ask);
+        assert_eq!(decision.outcome, Outcome::Allow);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    }
 
     #[test]
     fn a_star_matches_a_target_that_contains_a_star() {

@@ -333,11 +333,13 @@ fn a_moment_is_one_of_the_providers_clock() {
 
 #[test]
 fn a_run_that_was_not_told_to_wait_says_how() {
-    let first = provider(|_| Some(in_hours(3)));
+    // Not on the hour: on a full minute nothing would have to be rounded up.
+    let resets = json!({"resets_in_seconds": 3 * HOUR + 30 * 60});
+    let first = provider(move |_| Some(used_up(&resets)));
     let home = home(&first);
     let (code, _, said) = Running::start(&mut rune(&home, &["ask", "read it"])).end();
     assert_eq!(code, Some(1), "{said}");
-    // Three hours to the full minute after them.
+    // Rounded up to hours.
     assert!(
         said.contains("add `--wait-for-limit 4h` to wait until "),
         "{said}"

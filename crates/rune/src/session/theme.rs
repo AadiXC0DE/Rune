@@ -4,7 +4,8 @@ use rune_core::config::Settings;
 use rune_core::error::{Result, RuneError};
 use rune_core::paths::Paths;
 use rune_term::input::KeyAction;
-use rune_term::theme::{ColorDepth, Slot, Theme};
+use rune_term::probe::TerminalCaps;
+use rune_term::theme::{ColorDepth, Ground, Slot, Theme};
 
 use super::composer::{draw_prompt, next_key, suspend_session};
 use super::pickers::picker_menu;
@@ -28,9 +29,32 @@ impl SessionHost {
         }
     }
 
-    /// Returns true when the terminal's background is light.
-    fn terminal_is_light(&self) -> bool {
-        rune_term::theme::terminal_is_light(&self.caps)
+    /// Returns what is known about the terminal's background.
+    fn ground(&self) -> Ground {
+        rune_term::theme::ground(&self.terminal())
+    }
+
+    /// What the terminal reported, with a background it named late.
+    pub(super) fn terminal(&self) -> TerminalCaps {
+        let mut caps = self.caps.clone();
+        caps.background = caps.background.or(*lock_value(&self.late_background));
+        caps
+    }
+
+    /// Takes the colours for a background the terminal named after the first
+    /// screen was drawn, unless a theme that needs none was chosen.
+    pub(super) fn follow_background(&self) {
+        let Some(background) = rune_term::events::late_background() else {
+            return;
+        };
+        *lock_value(&self.late_background) = Some(background);
+        let paths = self.usage_paths.clone().unwrap_or_else(Paths::from_process);
+        let name = lock_value(&self.theme_name).clone();
+        if self.theme().base() != rune_term::theme::Base::Mono
+            && let Ok(theme) = theme_named(Some(&name), self.ground(), &paths)
+        {
+            self.set_theme(theme);
+        }
     }
 
     /// Returns how many colors the terminal renders.
@@ -47,13 +71,13 @@ impl SessionHost {
 pub(super) fn resolve_theme(
     settings: &Settings,
     paths: &Paths,
-    light: bool,
+    ground: Ground,
 ) -> (Theme, Option<String>) {
     resolve_theme_for(
         settings,
         paths,
         std::env::var_os("NO_COLOR").is_some(),
-        light,
+        ground,
     )
 }
 
@@ -66,22 +90,22 @@ fn resolve_theme_for(
     settings: &Settings,
     paths: &Paths,
     accepts_no_color: bool,
-    light: bool,
+    ground: Ground,
 ) -> (Theme, Option<String>) {
     if accepts_no_color {
         return (Theme::no_color(), None);
     }
     let name = settings.theme.as_deref();
-    match theme_named(name, light, paths) {
+    match theme_named(name, ground, paths) {
         Ok(theme) => (theme, None),
         Err(err) => {
-            let (fallback, polarity) = if light {
-                (Theme::light(), "light")
-            } else {
-                (Theme::dark(), "dark")
+            let (fallback, instead) = match ground {
+                Ground::Light => (Theme::light(), "light"),
+                Ground::Dark => (Theme::dark(), "dark"),
+                Ground::Unknown => (Theme::neutral(), "auto"),
             };
             let warning = format!(
-                "theme {}: {}; using {polarity}",
+                "theme {}: {}; using {instead}",
                 name.unwrap_or_default(),
                 err.message()
             );
@@ -91,10 +115,14 @@ fn resolve_theme_for(
 }
 
 /// Resolves a theme name against the configuration and data theme folders.
-fn theme_named(name: Option<&str>, light: bool, paths: &Paths) -> Result<Theme> {
+fn theme_named(name: Option<&str>, ground: Ground, paths: &Paths) -> Result<Theme> {
+    let auto = name.is_none_or(|name| matches!(name.trim(), "" | "auto"));
+    if auto && ground == Ground::Unknown {
+        return Ok(Theme::neutral());
+    }
     Theme::try_resolve(
         name,
-        light,
+        ground.is_light(),
         &paths.config_root.join("themes"),
         &paths.themes_dir(),
     )
@@ -103,8 +131,8 @@ fn theme_named(name: Option<&str>, light: bool, paths: &Paths) -> Result<Theme> 
 /// Refuses a `--theme` that names no theme, on a dark terminal or a light one:
 /// which of them this is has yet to be asked.
 pub fn check_theme(name: &str, paths: &Paths) -> Result<()> {
-    let found = theme_named(Some(name), false, paths);
-    let found = found.or_else(|err| theme_named(Some(name), true, paths).map_err(|_| err));
+    let found = theme_named(Some(name), Ground::Dark, paths);
+    let found = found.or_else(|err| theme_named(Some(name), Ground::Light, paths).map_err(|_| err));
     found.map(|_| ()).map_err(|err| {
         RuneError::invalid_field("--theme", format!("theme {name}: {}", err.message()))
             .with_hint(THEME_USAGE.replace("use /theme <name>", "the themes are"))
@@ -136,13 +164,13 @@ pub(super) fn choose_theme(
     let marker = rune_term::shell::prompt();
     let draft = reader.line().to_owned();
     reader.clear();
-    let light = host.terminal_is_light();
+    let ground = host.ground();
     let preview = |picker: &rune_term::picker::Picker| {
         if before.base() == rune_term::theme::Base::Mono {
             return;
         }
         if let Some(name) = picker.selected()
-            && let Ok(theme) = theme_named(Some(name), light, paths)
+            && let Ok(theme) = theme_named(Some(name), ground, paths)
         {
             host.set_theme(theme);
         }
@@ -234,7 +262,7 @@ pub(super) fn theme_names(paths: &Paths) -> Vec<String> {
 /// Switches to the named theme and saves it, or reports why it cannot be used
 /// and keeps the current one.
 pub(super) fn set_theme_named(host: &SessionHost, paths: &Paths, name: &str) -> String {
-    match theme_named(Some(name), host.terminal_is_light(), paths) {
+    match theme_named(Some(name), host.ground(), paths) {
         Ok(theme) => {
             // A terminal without colour stays without it, whatever is chosen.
             if host.theme().base() != rune_term::theme::Base::Mono {
@@ -276,20 +304,20 @@ mod tests {
         // terminal states what it accepts, and the terminal wins.
         let settings = Settings::default();
         let paths = test_paths();
-        let (theme, _) = resolve_theme_for(&settings, &paths, true, false);
+        let (theme, _) = resolve_theme_for(&settings, &paths, true, Ground::Dark);
         assert_eq!(theme.base(), Theme::no_color().base());
 
         // The same configuration with a terminal that accepts color does take
         // the configured theme, which is what shows the capability is the input
         // rather than the configuration.
-        let (with_color, _) = resolve_theme_for(&settings, &paths, false, false);
+        let (with_color, _) = resolve_theme_for(&settings, &paths, false, Ground::Dark);
         assert_ne!(with_color.base(), Theme::no_color().base());
     }
 
     #[test]
     fn a_light_terminal_gets_the_light_theme_and_a_broken_one_warns() {
         let mut settings = Settings::default();
-        let (theme, warning) = resolve_theme_for(&settings, &test_paths(), false, true);
+        let (theme, warning) = resolve_theme_for(&settings, &test_paths(), false, Ground::Light);
         assert_eq!(theme, Theme::light());
         assert!(warning.is_none());
         // A theme directory of its own: the shared fixture root is used by
@@ -311,7 +339,7 @@ mod tests {
         )
         .expect("theme");
         settings.theme = Some("mine".to_owned());
-        let (theme, warning) = resolve_theme_for(&settings, &paths, false, false);
+        let (theme, warning) = resolve_theme_for(&settings, &paths, false, Ground::Dark);
         assert_eq!(theme, Theme::dark());
         let warning = warning.expect("a warning");
         assert!(
@@ -319,6 +347,21 @@ mod tests {
             "{warning}"
         );
         assert!(warning.ends_with("; using dark"), "{warning}");
+    }
+
+    #[test]
+    fn auto_reads_on_any_background_when_the_terminal_names_none() {
+        let mut settings = Settings::default();
+        let resolve = |settings: &Settings, ground| {
+            resolve_theme_for(settings, &test_paths(), false, ground).0
+        };
+        assert_eq!(resolve(&settings, Ground::Unknown), Theme::neutral());
+        settings.theme = Some("auto".to_owned());
+        assert_eq!(resolve(&settings, Ground::Unknown), Theme::neutral());
+        assert_eq!(resolve(&settings, Ground::Light), Theme::light());
+        // A theme that was named is what it was.
+        settings.theme = Some("dark".to_owned());
+        assert_eq!(resolve(&settings, Ground::Unknown), Theme::dark());
     }
 
     fn theme_paths() -> (tempfile::TempDir, Paths) {
@@ -368,10 +411,10 @@ mod tests {
         };
         let paths = test_paths();
         assert_eq!(
-            resolve_theme_for(&settings, &paths, false, false).0,
+            resolve_theme_for(&settings, &paths, false, Ground::Dark).0,
             Theme::high_contrast()
         );
-        let (theme, _) = resolve_theme_for(&settings, &paths, true, false);
+        let (theme, _) = resolve_theme_for(&settings, &paths, true, Ground::Dark);
         assert_eq!(theme, Theme::no_color());
         for slot in rune_term::theme::SLOTS {
             for depth in ColorDepth::ALL {
@@ -431,6 +474,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The colour of a palette entry above the sixteen a user can change.
+    // Every value stays within a byte for the entries there are.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn palette(index: u8) -> (u8, u8, u8) {
+        assert!(index >= 16, "entry {index} depends on the terminal");
+        if index >= 232 {
+            let grey = 8 + (index - 232) * 10;
+            return (grey, grey, grey);
+        }
+        let axis = |at: u8| if at == 0 { 0 } else { 55 + 40 * at };
+        let at = index - 16;
+        (axis(at / 36), axis(at / 6 % 6), axis(at % 6))
+    }
+
+    /// The least contrast of a letter drawn with `theme` in a terminal with
+    /// this text and background, with the row it is in.
+    fn least_contrast(
+        theme: &Theme,
+        depth: ColorDepth,
+        text: (u8, u8, u8),
+        ground: (u8, u8, u8),
+    ) -> (f64, String) {
+        use rune_term::{Color, flag};
+        let mut grid = rune_term::Grid::new(100, 60).expect("grid");
+        grid.feed(fixture_transcript(theme, depth).as_bytes())
+            .expect("the screen");
+        let mut least = (f64::MAX, String::new());
+        for row in 0..60 {
+            for column in 0..100 {
+                let cell = grid.cell(row, column).expect("cell");
+                if cell.codepoint == ' ' {
+                    continue;
+                }
+                let shown = |color, default| match color {
+                    Color::Default => default,
+                    Color::Rgb(r, g, b) => (r, g, b),
+                    Color::Indexed(index) => palette(index),
+                };
+                let (mut fg, bg) = (shown(cell.style.fg, text), shown(cell.style.bg, ground));
+                if cell.style.has_flag(flag::DIM) {
+                    // A faint letter is drawn about halfway to its background.
+                    fg = (
+                        fg.0.midpoint(bg.0),
+                        fg.1.midpoint(bg.1),
+                        fg.2.midpoint(bg.2),
+                    );
+                }
+                let ratio = rune_term::theme::contrast(fg, bg);
+                if ratio < least.0 {
+                    least = (ratio, grid.row_text(row));
+                }
+            }
+        }
+        least
+    }
+
+    /// The text and background of three terminals: black, the console of
+    /// Windows, and a white one.
+    const TERMINALS: [[(u8, u8, u8); 2]; 3] = [
+        [(0xcc, 0xcc, 0xcc), (0x00, 0x00, 0x00)],
+        [(0xcc, 0xcc, 0xcc), (0x0c, 0x0c, 0x0c)],
+        [(0x33, 0x33, 0x33), (0xff, 0xff, 0xff)],
+    ];
+
+    #[test]
+    fn everything_reads_where_the_background_is_not_known() {
+        // Diff lines, code, the status row and dimmed text.
+        for depth in [
+            ColorDepth::TrueColor,
+            ColorDepth::Ansi256,
+            ColorDepth::Ansi16,
+        ] {
+            for [text, ground] in TERMINALS {
+                let (ratio, row) = least_contrast(&Theme::neutral(), depth, text, ground);
+                assert!(ratio >= 4.5, "{ratio:.1} at {depth:?} on {ground:?}: {row}");
+            }
+        }
+        // The measure sees what a dark theme does to a light terminal.
+        let [text, ground] = TERMINALS[2];
+        let (ratio, _) = least_contrast(&Theme::dark(), ColorDepth::TrueColor, text, ground);
+        assert!(ratio < 1.5, "{ratio:.1}");
     }
 
     /// Returns the bytes a turn with tool rows, an edit diff, a Markdown answer,

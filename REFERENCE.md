@@ -5,7 +5,7 @@ The complete description of Rune's commands, configuration and behaviour. The
 every command and flag.
 
 The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
-stripped, measured 7.84 MiB. Every published binary is held to an 8 MiB ceiling.
+stripped, measured 7.92 MiB. Every published binary is held to an 8 MiB ceiling.
 The build also enforces startup work budgets based on baseline-subtracted
 minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
@@ -456,7 +456,8 @@ all of them:
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
   not known is called unknown. Type to narrow the list, by provider name too; an id
-  that is not listed is used as typed, on the provider in use.
+  that is not listed is used as typed, on the provider in use, after you press Enter
+  once more.
 - Left and right change the reasoning effort within what the highlighted model takes.
 - The list opens on what each provider listed before and is updated as they answer.
   One that is slow or does not answer is named under the list, and its earlier models
@@ -959,7 +960,9 @@ Changing `RUNE_PROVIDER` leaves the `base_url` and `api_key_env` of the provider
 names behind, and takes those the new one was connected with, or `RUNE_BASE_URL` and
 `RUNE_API_KEY_ENV`. It selects the new provider's entry in `models`, falling
 back to `models.default`, together with that entry's declared window. If neither
-entry exists, no model is selected and the previous model's window is discarded.
+entry exists, the previous model's window is discarded and the provider's default model is
+used, where Rune knows one. With `RUNE_BASE_URL` set, `rune` opens the model list instead
+and starts on that default only when the address does not list its models.
 Setting `RUNE_MODEL` to a different identifier discards the configured model's
 declared window. Until the new model's capacity is resolved, configuration
 reports the default 128000-token window.
@@ -1385,7 +1388,11 @@ follows the terminal's background and `-dark` or `-light` pins one, as in
 `theme = "fjord-light"`. Every text colour in them reads at 4.5:1 or better on
 the palette's own background, secondary text at 3:1, and a test keeps it so.
 `dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
-own 16 colours) are the others, and `auto` picks dark or light. A TOML file in the
+own 16 colours) are the others. `auto` asks the terminal for its background and picks
+dark or light. Windows Terminal answers since version 1.22. Another console on Windows may
+not, and `/status` then says `background unknown`: text keeps the terminal's own colour
+there, which reads on any background, and changed lines get a background of their own.
+`/theme dark` or `/theme light` brings the other colours. A TOML file in the
 `themes` folder of the configuration directory adds one of your own, under the name of
 the file: `base = "dark"`, then a colour for any slot of the table above.
 `/theme` with no name opens a picker that previews each theme as it moves, and
@@ -1421,6 +1428,10 @@ is). A line that starts with `!` runs a command in the workspace under the same
 policy as the model's commands and hands what it printed to the next prompt;
 `!!` runs it the same way and keeps the output on the screen only. Both print the last 40
 lines of what the command printed.
+
+The list under `@` holds up to 50,000 files of the workspace. It is read again in the
+background after a turn that may have changed files, and once more when nothing in it
+matches what you type, so a file made a moment ago is found too.
 
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
 newest first. Type any substring, ignoring case, and use Up/Down to choose a
@@ -1482,7 +1493,7 @@ with the keys.
 | `/cost`, `/budget [dollars\|off]` | what the session has spent, and its limit |
 | `/status`, `/statusline [field]` | show the setup; turn a field of the status row on or off for this session |
 | `/theme [name]`, `/terminal-setup` | colours; make Shift-Enter insert a newline |
-| `/help`, `/quit` | commands and keys; leave |
+| `/help`, `/quit` | commands and keys; leave. `exit`, `quit` or `:q` alone at the prompt leaves too |
 
 ### Keys
 
@@ -1491,7 +1502,7 @@ action each belongs to. Those used most:
 
 | Key | What it does |
 | --- | --- |
-| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image is attached |
+| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image is attached. It waits above the prompt and then stays in the conversation where the model got it; a turn that ends first gives it back to the prompt |
 | Tab, while a turn runs | keep the message for after the turn; Alt-Up takes it back to edit |
 | Escape | stop the turn; twice on an empty prompt, go back to an earlier message |
 | Shift-Tab | go from `ask` to `auto` to plan mode; never to `full-access` |
@@ -1508,7 +1519,7 @@ worth reading: what runs or sets up tools, dependencies, stored data and interfa
 that lost tests or skip more of them, then the code, tests and text. What a program wrote,
 such as a lock file, comes last and closed. `/diff src` keeps to one folder. A file only you
 changed is not in it, and what you undid is not either. A file the session changed is shown
-as it is now, with your own changes in it.
+as it is now, with your own changes in it. The last row names the keys, `q` to leave first.
 
 | Key | What it does |
 | --- | --- |
@@ -1936,6 +1947,13 @@ for a limit ends), `open_in`
 (`terminal`, `ask`, `review` or `editor`, null when nothing has it open), `pid`,
 `folder`, `turns`, `events`, `updated_at` and `title`.
 
+What a list shows is kept in `session.json` in the session's folder, so a long history
+is listed without reading it. The log beside it, `events.jsonl`, is what counts: the file
+says how much of the log it describes, what was written since is added, and a file that is
+missing, damaged or does not fit its log is made again from the log. It keeps the first
+2,000 characters of the first message, which is where typing in `/resume` looks beside the
+title; `rune sessions --search` looks through every message.
+
 The list of `/resume` and `rune -r` shows the same and keeps itself current while
 it is open. Type a state, such as `waiting`, to see only those. A session that is open
 elsewhere is not opened a second time; the list says where it is. With `--accessible`,
@@ -2171,6 +2189,10 @@ was spent along: the limit counts the sessions reached that way together, while
 but a subagent in it stops. An editor session is held to `session_spend_cents` as
 well, checked before each request; the prompt that reaches it ends with that error.
 
+At a terminal, standard error shows one line for each tool call when it ends, in the words
+of `--accessible`: `Tool: done read_file app.py - 12 lines`. There are none in a pipe or with
+`--json` or `--jsonl`, and standard output holds the answer alone.
+
 ### Going on after an interruption
 
 Interactive assistant text is journalled in bounded, durable frames before it is
@@ -2202,7 +2224,8 @@ sent, and commands, hooks, servers and your editor do not get it.
 
 Interactive resume replays the saved exchanges above the composer before you
 type, with the rows they had while they ran: each call with its outcome, the lines an
-edit, a patch or a new file changed, and the short notes of Rune. The status row shows how
+edit, a patch or a new file changed, and the short notes of Rune. A call you denied is
+named with what you said about it. The status row shows how
 full the context window is, as `ctx 12%`, or the tokens used where the window is not
 known. `/context` and `/status` say how that is known: `/status` tells
 `provider-reported` counts from estimates. Fresh sessions and responses without complete token usage use a
@@ -2623,7 +2646,9 @@ rune config edit            # open the file in your editor
 ```
 
 `rune config set` writes settings that hold one value; lists and tables are edited in the
-file. `rune prompt --tools` prints the tools the model is offered.
+file. `rune config set provider NAME` goes to another provider: `base_url` and `api_key_env`
+become those it was connected with, or go, so that no key is sent to the address of the
+provider before. `rune prompt --tools` prints the tools the model is offered.
 
 `rune workspace <list|add <path>|remove <path>|clear>` manages additional workspace
 directories, which the file keeps as `additional_directories`.
@@ -2685,7 +2710,7 @@ others:
 | `RUNE_MODEL`, `RUNE_CONTEXT_WINDOW`, `RUNE_MAX_OUTPUT_TOKENS` | the model, its window and its longest answer |
 | `RUNE_TRACE` | as `--trace` |
 | `RUNE_MCP_LOGIN_NO_BROWSER=1` | `rune mcp login` prints the address instead of opening a browser |
-| `RUNE_NO_PROBE=1` | do not ask the terminal what it can do when a session starts |
+| `RUNE_NO_PROBE=1` | do not ask the terminal what it can do, or its background, when a session starts |
 
 ### MCP server declarations
 

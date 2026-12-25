@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
-use support::conpty::ConPty;
+use support::conpty::{ConPty, passing_console};
 
 /// Long enough for a cold start on a loaded machine.
 const WAIT: Duration = Duration::from_secs(20);
@@ -938,4 +938,213 @@ fn ctrl_x_in_the_session_list_stops_a_run() {
     // At rest it opens like any other session.
     console.write(b"\r").expect("enter");
     expect_screen(&mut console, "session ");
+}
+
+/// What a white terminal answers when it is asked for its background.
+const WHITE: &str = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+/// What a terminal answers when it is asked for its attributes.
+const ATTRIBUTES: &str = "\x1b[?61;4;22c";
+/// The question for the background.
+const BACKGROUND_QUESTION: &str = "\x1b]11;?";
+/// The colour of the model name in the light theme and in the dark one.
+const LIGHT_ACCENT: &str = "38;2;9;105;218";
+const DARK_ACCENT: &str = "38;2;122;162;247";
+
+/// The environment of a terminal with every colour.
+fn in_colour(fixture: &Fixture) -> Vec<(&'static str, String)> {
+    let mut environment = fixture.environment();
+    environment.retain(|(name, _)| *name != "NO_COLOR");
+    environment.push(("COLORTERM", String::from("truecolor")));
+    environment
+}
+
+/// Starts a session in a console that passes questions on, when the run names
+/// one; the test plays the terminal.
+fn in_a_passing_console(fixture: &Fixture) -> Option<ConPty> {
+    let library = passing_console()?;
+    let environment = in_colour(fixture);
+    let env: Vec<(&str, &str)> = environment
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let console = ConPty::spawn_in_library(
+        &library,
+        &[env!("CARGO_BIN_EXE_rune")],
+        &env,
+        fixture.root.path(),
+        (100, 30),
+    );
+    Some(console.expect("the console starts"))
+}
+
+/// Waits until the prompt holds `draft` and checks that no part of an answer is
+/// on the screen.
+fn expect_draft(console: &mut ConPty, draft: &str) {
+    let row = format!("> {draft}");
+    let screen = console
+        .wait_until(&row, WAIT, |screen| prompt_rows(screen) == [row.as_str()])
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert!(
+        !screen.contains("rgb") && !screen.contains("61;4"),
+        "{screen}"
+    );
+}
+
+/// Waits until the console has drawn with the colour `sgr` names.
+fn expect_colour(console: &mut ConPty, sgr: &str) {
+    console
+        .wait_sent(sgr, WAIT)
+        .unwrap_or_else(|message| panic!("{message}"));
+}
+
+/// An answer as the key presses a console makes of it, one for each character
+/// and of no key. The console in Windows takes no answer from a terminal, but
+/// these it hands on; two of the same in a row it would make one, so each is let
+/// go.
+fn as_presses(answer: &str) -> String {
+    let mut presses = String::new();
+    for character in answer.encode_utf16() {
+        for down in [1, 0] {
+            let _ = write!(presses, "[0;0;{character};{down};0;1_");
+        }
+    }
+    presses
+}
+
+/// The console in Windows passes the question to nobody.
+#[test]
+fn without_an_answer_no_colour_for_a_dark_terminal_is_used() {
+    let fixture = Fixture::new(Vec::new());
+    let mut console =
+        fixture.spawn_in(&[env!("CARGO_BIN_EXE_rune")], &in_colour(&fixture), 100, 30);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "/status");
+    expect_screen(&mut console, "background unknown");
+    let sent = console.transcript();
+    assert!(!sent.contains("38;2;"), "{sent:?}");
+}
+
+#[test]
+fn an_answer_that_comes_late_is_not_typed_and_brings_its_colours() {
+    let fixture = Fixture::new(Vec::new());
+    let mut console =
+        fixture.spawn_in(&[env!("CARGO_BIN_EXE_rune")], &in_colour(&fixture), 100, 30);
+    expect_screen(&mut console, "/ commands");
+    // A bracket may begin an answer, and an answer may come in pieces.
+    console.write(b"a[").expect("type");
+    expect_draft(&mut console, "a[");
+    let (head, tail) = WHITE.split_at(12);
+    console.write(as_presses(head).as_bytes()).expect("answer");
+    std::thread::sleep(Duration::from_millis(100));
+    let rest = format!("{}b]", as_presses(tail));
+    console.write(rest.as_bytes()).expect("answer");
+    expect_draft(&mut console, "a[b]");
+    expect_colour(&mut console, LIGHT_ACCENT);
+    console.write(b"\x15").expect("clear");
+    submit(&mut console, "/status");
+    expect_screen(&mut console, "background #ffffff (light)");
+}
+
+#[test]
+fn an_answer_among_typed_keys_is_told_from_them() {
+    let fixture = Fixture::new(Vec::new());
+    let Some(mut console) = in_a_passing_console(&fixture) else {
+        return;
+    };
+    console
+        .wait_sent(BACKGROUND_QUESTION, WAIT)
+        .unwrap_or_else(|message| panic!("{message}"));
+    // A backspace and an arrow are typed too, so what they did is there.
+    let input = format!("helo{WHITE}\x08lo{ATTRIBUTES}!\x1b[Dyou ");
+    console.write(input.as_bytes()).expect("answer");
+    expect_screen(&mut console, "/ commands");
+    expect_draft(&mut console, "helloyou !");
+    expect_colour(&mut console, LIGHT_ACCENT);
+    let sent = console.transcript();
+    assert!(!sent.contains(DARK_ACCENT), "{sent:?}");
+}
+
+#[test]
+fn a_dark_terminal_that_answers_gets_the_dark_colours() {
+    let fixture = Fixture::new(Vec::new());
+    let Some(mut console) = in_a_passing_console(&fixture) else {
+        return;
+    };
+    console
+        .wait_sent(BACKGROUND_QUESTION, WAIT)
+        .unwrap_or_else(|message| panic!("{message}"));
+    let answers = format!("{}{ATTRIBUTES}", WHITE.replace("ffff", "0c0c"));
+    console.write(answers.as_bytes()).expect("answer");
+    expect_colour(&mut console, DARK_ACCENT);
+}
+
+#[test]
+fn a_terminal_that_never_answers_or_does_so_late_starts_all_the_same() {
+    let fixture = Fixture::new(Vec::new());
+    let Some(mut console) = in_a_passing_console(&fixture) else {
+        return;
+    };
+    // Nothing is answered, so the session starts on its own.
+    expect_screen(&mut console, "/ commands");
+    console.write(b"ab").expect("type");
+    expect_draft(&mut console, "ab");
+    console
+        .write(format!("{WHITE}{ATTRIBUTES}cd").as_bytes())
+        .expect("answer");
+    expect_draft(&mut console, "abcd");
+    expect_colour(&mut console, LIGHT_ACCENT);
+}
+
+#[test]
+fn nothing_is_asked_when_the_question_is_off_or_the_session_is_accessible() {
+    for accessible in [false, true] {
+        let fixture = Fixture::new(Vec::new());
+        let Some(library) = passing_console() else {
+            return;
+        };
+        let mut environment = in_colour(&fixture);
+        let mut argv = vec![env!("CARGO_BIN_EXE_rune")];
+        if accessible {
+            argv.push("--accessible");
+        } else {
+            environment.push(("RUNE_NO_PROBE", String::from("1")));
+        }
+        let env: Vec<(&str, &str)> = environment
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let mut console =
+            ConPty::spawn_in_library(&library, &argv, &env, fixture.root.path(), (100, 30))
+                .expect("the console starts");
+        expect_screen(&mut console, "console-fixture");
+        let sent = console.transcript();
+        assert!(!sent.contains(BACKGROUND_QUESTION), "{sent:?}");
+    }
+}
+
+#[test]
+fn a_file_made_a_moment_ago_is_found_by_its_mention() {
+    let write = |path: &str| {
+        Turn::call(
+            "call-1",
+            "write_file",
+            &serde_json::json!({"path": path, "content": "x\n"}).to_string(),
+        )
+    };
+    let fixture = Fixture::new(vec![
+        write("notes/made_by_the_turn.md"),
+        Turn::text("Done."),
+    ]);
+    let mut console = fixture.spawn(&["--permission-mode", "full-access"], 100, 30);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "go");
+    expect_screen(&mut console, "Done.");
+    // Another name matches as well, so the list is not empty without the file.
+    console.write(b"@made_by").expect("type");
+    expect_screen(&mut console, "> notes/made_by_the_turn.md");
+    console.write(b"\x15").expect("clear");
+    // One made in another window is in no list yet.
+    std::fs::write(fixture.path("later.txt"), "x").expect("file");
+    console.write(b"@later").expect("type");
+    expect_screen(&mut console, "> later.txt");
 }

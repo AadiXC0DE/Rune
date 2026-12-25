@@ -210,9 +210,6 @@ background, and secrets Rune recognizes are masked before a model sees them.
   unexpanded before.
 - Each entry of `tool_calls` in `rune ask --json` also has the call's `id`, its `target`
   with secrets masked, `duration_ms`, and the `exit_code` of a command.
-- `RUNE_EXPERIMENT=blocked_note=on` sends `rune ask` another note on running unattended: decide what
-  is a choice, and end with what blocks the work and what is needed when something is missing that
-  the model cannot supply. Off by default, and the note sent today does not change.
 
 #### Subagents
 
@@ -355,9 +352,13 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
-- A long history of sessions costs little: `rune sessions`, `/resume` and `rune -c` read only
-  the sessions they show, where they read every one. A session that goes on is read once
-  instead of three or four times.
+- A long history of sessions costs little: `rune sessions`, `/resume` and `rune -c` read a
+  small file beside each session, where they read every session whole. With 1,000 sessions
+  of 140 KB a list takes under 0.1 s in place of 0.8. The first one after an update still
+  reads the older sessions and takes about a second. An editor that lists sessions gains
+  as much. A session that goes on is read once instead of three or four times.
+- `rune sessions --search` stops when a page is full, reads several sessions at once and
+  skips what tools returned: a search through 1,000 sessions takes 0.2 s in place of 0.7.
 - A streamed answer is saved as it arrives without waiting for the disk after every piece,
   which held up a fast model. It is still there when Rune is killed.
 - On Windows the checkpoint of a turn, and the look at what a command changed, no longer ask
@@ -375,8 +376,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   still waited for. A server that fails after the start is reported when it does, and
   `/mcp` shows which are still starting.
 - The first checkpoint of a large project is much faster: what git tracks is taken over
-  from the project's repository, read only, and the rest is stored in one pack. A
-  session starts it as it opens. A home folder or a whole drive gets none.
+  from the project's repository, read only, and the rest is stored in one pack. With 20,000
+  files on Windows it takes between one and two seconds. Before git has packed its objects
+  it takes longer, 15 seconds with 100,000 files, and took 50. A session starts it as it
+  opens. A home folder or a whole drive gets none.
 - Tool results are shorter, and every later request carries them again. A file that
   was written, edited or renamed is named from the workspace, in full only outside it;
   command output ends its lines with a line feed alone and keeps only the last state
@@ -432,6 +435,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Safety
 
+- `rune config set provider b` left the address of the provider before in the settings, and
+  the next message sent the key of `b` there. The address and the key variable now become
+  those `b` was connected with, or go, and the command says so.
 - `RUNE_PROVIDER=b` no longer sends the key of `b` to the address the settings file gives for
   another provider. Address and key variable are those `b` was connected with.
 - Typing on while a command asked for approval could approve it: after a moment the next
@@ -541,6 +547,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   `uv.lock`, and `node --test` for a package without a test script. It was
   `python -m pytest` for every folder with a `test_*.py`, and 96 of 105 benchmark runs on
   Python projects tried a pytest that was not there.
+- A model that changes files, runs the tests and takes a look of its own in one command is no
+  longer sent back to run the tests again. A script in the temporary folder, code handed to an
+  interpreter or the removal of either after the tests was taken for a change nobody checked.
 - A turn whose last check passed but ran a part of the suite is not sent back to run the
   rest. In 217 benchmark runs that never changed anything and was 5% of the cost. The line
   under the answer says that only a part ran, as before.
@@ -582,6 +591,18 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- What you tell Rune while it works stays in the conversation, where the model got it. It
+  stood above the prompt until then and was nowhere afterwards, so it looked ignored. The
+  transcript under Ctrl-O shows your words without the marks the model gets with them.
+- A session opened again says what you denied: `denied: npm install left-pad (use no
+  packages)`. It said `denied` alone, since the question before it is not shown again.
+  Sessions saved by earlier versions show it too.
+- `/diff` names the key that leaves it first. At 80 columns the row under the changes ended
+  before it, and nothing said how to leave until there was a comment. The viewer of Ctrl-O
+  does the same.
+- `@` finds a file that a turn, an undo or you made a moment ago. The list was up to 30
+  seconds old, and a new file did not match. It is read again in the background after a
+  change and when nothing matches, and typing does not wait for it.
 - A session with a recent Claude model goes on after its instructions or tools changed, by
   `/reload` or a server that connected late. These models take their own reasoning back only
   behind the text it was written for, and every message after such a change ended with
@@ -704,6 +725,14 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Connecting
 
+- An answer without a word showed nothing but the token count. The terminal and `rune ask` say
+  `the model answered nothing` and what to do next.
+- After an HTTP error of 500 and above Rune said that the provider had rejected the request.
+  It says that the provider has a problem of its own.
+- With `RUNE_PROVIDER` and a key but no model, the first word you typed became the model when
+  the provider's list could not be read. Rune starts on the default model of that provider,
+  in `rune ask` and editors too, as it did with `--provider`. In the model list, a name
+  nobody listed is asked about once before it is used.
 - A key the provider refused was saved, and `rune connect` said "connected". For a service
   without a default model it asked for a model next, so the right key, typed then, became
   the name of the model and was written to `config.toml`. Rune now asks for the key again in
@@ -753,6 +782,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Settings and flags that had no effect
 
+- `exit`, `quit` and `:q`, alone at the prompt of a session, went to the model as a message
+  you paid for. They leave the session. So did the name of a setting with a slash, such as
+  `/plan_model`: you are told how to set it, and nothing is sent.
 - Words a command does not take are refused: `rune limits set` and `rune sessions frob` ran
   without them. So are `rune sessions --limit` outside 1 to 100, which was cut, and
   `rune config set theme` with a theme that does not exist.
@@ -784,6 +816,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Scripts and checks
 
+- `rune ask` at a terminal showed nothing until its answer. Each tool call now has one line on
+  standard error when it ends: the tool, what it was about and how it went. Pipes, `--json`,
+  `--jsonl` and standard output are as they were.
 - `rune ask` run by a program that leaves standard input open no longer says that nothing
   arrived on it. It speaks up only when input comes too late to go with the prompt.
 - `rune ask --goal ... --judge` exits 5 when the run ends without reaching the goal, with
@@ -943,6 +978,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Windows
 
+- A light terminal gets the light colours. Rune did not ask for the background on Windows
+  and took every terminal for a dark one, so the changed lines of an edit could not be read
+  on white. Windows Terminal answers since version 1.22. Where a console does not answer,
+  text keeps the terminal's own colour, and `/theme dark` brings the dark colours back.
 - A paste of 200 lines took 22 seconds and more, during which the lines ran over the screen,
   and could end up in several pieces. It takes about two now and is one. The path of an
   image that is pasted or dropped becomes an attachment, as on other systems.
@@ -1016,6 +1055,50 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Everything else
 
+- Nothing is called verified any more that no test looked at: a script in a folder of tests
+  counted as the test suite whatever it did, and so did a test runner asked for its version.
+- A model that had changed a file and tested it in one command was often asked to test again,
+  which cost two requests and never found anything. Whether something ran after the change is
+  now told by when files changed and when the command printed, not by its words. Tests that
+  passed after the last change count as such whatever the command does after them.
+- The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
+  tests passed and failed first.
+- A provider that breaks off in the middle of an answer was often given up on, some with an
+  empty line and nothing else. It is asked again, whatever a gateway calls the failure. An
+  empty answer before any work is asked for again too, and then said.
+- One tool of an MCP server with a parameter like `$filter`, or a schema of an earlier version,
+  made Claude's API refuse every request of a session. Such a tool is found by search and
+  called that way.
+- A tool call whose input was a list or a text ended a session with a Claude model: every
+  later request was refused.
+- Two calls under one number, and a call without a name, as some servers send them, ended the
+  turn. The first are told apart, the second is answered.
+- On Windows with Git's shell, a command of more than about 8,000 characters ran only up to
+  there and was reported as done, so a file written that way was cut off.
+- A script of many lines was held up before it ran: 1,600 lines for a minute. It is judged
+  at once.
+- Reading a named pipe or a device hung a session until it was killed.
+- A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
+- With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.
+- In the Linux sandbox every command had an empty `/tmp` of its own, so what one command put
+  there, such as the output of a test run, was gone for the next. The commands of a
+  conversation share one, which others cannot open and which goes with the conversation. A
+  folder in `/tmp` that `TMPDIR` names is there too, so `mktemp` works.
+- `/cost`, `rune usage` and `--json` tell how many tokens Claude models spent on reasoning.
+- A certificate that is not accepted, as behind a company proxy or with a wrong clock, and a
+  proxy that wants a password were taken for a broken connection and tried ten times. They
+  are explained at once, with what to do.
+- On a full disk a session ended and lost the message. The message stays in the prompt, and
+  the folder is named.
+- `/undo` said that no turn changed files when the first checkpoint of a large project had come
+  too late. It says that this turn cannot be taken back. The first edit now waits up to 15
+  seconds for the checkpoint and says why.
+- `rune connect anthropic --as work` says that new sessions start on that account, and how to go
+  back.
+- A model that cannot use tools is explained, with how to choose another.
+- A session that is open in another window says so, and that `rune` alone starts a new one.
+- On Linux and macOS a settings file written with an editor could not be changed by Rune, which
+  ended a session that had just taken a key.
 - `rune ask --jsonl` no longer fails a run that went well because its answer has more than
   about 340 KB. The last record held it three times.
 - A tool of an MCP server without a description, which the protocol allows, no longer stops

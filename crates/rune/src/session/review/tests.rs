@@ -419,3 +419,26 @@ fn what_is_missing_from_the_list_is_said_above_it() {
     assert!(rows[1].starts_with("  1 more changed"), "{rows:?}");
     assert!(rows[2].starts_with("> - src/a.rs"), "{rows:?}");
 }
+
+#[test]
+fn the_way_out_is_the_first_hint_at_every_width() {
+    for (width, expected) in [
+        (44, "q leave   c comment   enter open/close"),
+        (
+            80,
+            "q leave   c comment   enter open/close   tab next file   n/N change   / search",
+        ),
+        (
+            120,
+            "q leave   c comment   enter open/close   tab next file   n/N change   / search",
+        ),
+    ] {
+        assert_eq!(hint_row(0, width), expected);
+        for comments in [1, 12, 120] {
+            let row = hint_row(comments, width);
+            assert!(row.starts_with("q leave   "), "{row}");
+            assert!(row.contains(&comments.to_string()), "{row}");
+            assert!(str_width(&row) <= width, "{width}: {row}");
+        }
+    }
+}

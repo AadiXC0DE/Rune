@@ -9,6 +9,7 @@ pub mod commands;
 pub mod diff;
 pub mod editor;
 pub mod engine;
+pub mod events;
 mod external_editor;
 pub mod footer;
 pub mod frame;

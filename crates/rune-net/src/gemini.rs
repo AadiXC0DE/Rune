@@ -286,13 +286,11 @@ fn encode_parts(
                 name,
                 arguments,
             } => {
-                let args: Value = serde_json::from_str(arguments)?;
-                if !args.is_object() {
-                    return Err(RuneError::invalid_field(
-                        "tool.arguments",
-                        "Gemini function arguments must be an object",
-                    ));
-                }
+                // The tool refused what was no object; the endpoint would too.
+                let args = serde_json::from_str::<Value>(arguments)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
                 // Without native replay, assign a wire ID that the response
                 // can match even when several calls have the same name.
                 call_ids.insert(id.as_str().to_owned(), Some(id.as_str().to_owned()));
@@ -386,12 +384,8 @@ impl Reducer {
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .ok_or_else(|| protocol_violation("Gemini function call has no name"))?;
+            // What is no object is refused by the tool, which the model hears of.
             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-            if !args.is_object() {
-                return Err(protocol_violation(
-                    "Gemini function arguments are not an object",
-                ));
-            }
             let arguments = serde_json::to_string(&args)?;
             if arguments.len() > self.limits.max_tool_arguments_bytes {
                 return Err(RuneError::too_large(
@@ -500,8 +494,12 @@ impl StreamReducer for Reducer {
                         "MAX_TOKENS" => FinishReason::MaxTokens,
                         "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII"
                         | "IMAGE_SAFETY" => FinishReason::ContentFilter,
-                        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
-                            FinishReason::ProviderError
+                        "MALFORMED_FUNCTION_CALL"
+                        | "MALFORMED_RESPONSE"
+                        | "UNEXPECTED_TOOL_CALL" => {
+                            return Err(crate::stream::spoiled(format!(
+                                "the model's answer could not be read ({reason})"
+                            )));
                         }
                         "FINISH_REASON_UNSPECIFIED" => {
                             return Err(protocol_violation(
@@ -885,7 +883,6 @@ mod tests {
             ("STOP", FinishReason::Stop),
             ("MAX_TOKENS", FinishReason::MaxTokens),
             ("SAFETY", FinishReason::ContentFilter),
-            ("MALFORMED_FUNCTION_CALL", FinishReason::ProviderError),
         ] {
             let mut reducer = Reducer::default();
             let mut out = Vec::new();
@@ -935,7 +932,8 @@ mod tests {
             "{",
             r#"{"error":{"status":"UNAVAILABLE","message":"overloaded"}}"#,
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"args":{}}}]}}]}"#,
-            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":[]}}]}}]}"#,
+            r#"{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}"#,
+            r#"{"candidates":[{"finishReason":"MALFORMED_RESPONSE"}]}"#,
         ] {
             assert!(
                 Reducer::default()

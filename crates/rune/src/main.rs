@@ -290,7 +290,10 @@ fn load_settings(
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
     settings.apply_experiment_limits();
     apply_project_rule_approval(paths, workspace, &mut settings)?;
-    if settings.other_provider && settings.base_url.is_none() {
+    // Without a model of its own a provider starts on its default, as it does when
+    // `--provider` names it.
+    let unnamed = settings.provider.is_configured() && !settings.has_model();
+    if settings.base_url.is_none() && (settings.other_provider || unnamed) {
         connections::reach(&mut settings, paths);
     }
     Ok(settings)
@@ -1695,6 +1698,19 @@ fn run_connect(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         connect_flow::report(&connected);
+        // Said, because an account added beside another reads like one more and not
+        // like the one that pays from now on.
+        if settings.source_of("provider") == Layer::User
+            && !config::is_same(
+                &settings.provider,
+                &config::parse_provider(&connected.provider),
+            )
+        {
+            println!(
+                "New sessions start on {} now; `rune config set provider {}` goes back.",
+                connected.provider, settings.provider
+            );
+        }
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -3664,16 +3680,22 @@ fn run_config_action(
                     config::USER_KEYS.iter().copied(),
                 ));
             }
-            if action == "set" {
+            let place = |provider: &_| connections::place(paths, provider);
+            let beside = if action == "set" {
                 let value = argument(2, "value")?;
                 if key == "theme" {
                     session::check_theme(value, paths)?;
                 }
-                let line = config_edit::set(&user, key, value)?;
+                let (line, beside) = config_edit::set(&user, key, value, place)?;
                 println!("set {line} in {user}");
+                beside
             } else {
-                config_edit::unset(&user, key)?;
+                let beside = config_edit::unset(&user, key, place)?;
                 println!("unset {key} in {user}");
+                beside
+            };
+            for line in beside {
+                println!("{line}");
             }
             Ok(ExitCode::from(EXIT_OK))
         }

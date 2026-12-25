@@ -8,7 +8,6 @@ use rune_term::footer::{self, ProviderRetry};
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
-use super::saved::event_entries;
 use super::screen::RowKind;
 use super::text::{format_elapsed, plural, styled};
 use super::{SessionHost, go_on};
@@ -316,6 +315,9 @@ fn test_counts(text: &str) -> Option<(usize, usize)> {
     Some((passed, failed))
 }
 
+/// Said where an answer without any text would otherwise show nothing.
+pub(crate) const NO_ANSWER: &str = "the model answered nothing";
+
 /// Renders what a turn produced, as the lines to print.
 ///
 /// Returns the lines rather than writing them, because the renderer is the only
@@ -334,7 +336,7 @@ pub(super) fn report_turn(
     // An answer that began to reach scrollback while it streamed ends with
     // only the rows not printed yet.
     let answer = host.take_answer_rows();
-    let mut entries = event_entries(host);
+    let mut entries = Vec::new();
     if !reasoning.trim().is_empty() {
         entries.push(Entry::reasoning(reasoning.to_owned()));
     }
@@ -344,6 +346,17 @@ pub(super) fn report_turn(
     }
 
     let mut notices = Vec::new();
+    if answer.is_none()
+        && outcome.text.trim().is_empty()
+        && matches!(
+            outcome.stop_reason,
+            StopReason::Completed | StopReason::OutputLimit
+        )
+    {
+        notices.push(Entry::notice(format!(
+            "{NO_ANSWER}; send the message again, or /model picks another model"
+        )));
+    }
     match outcome.stop_reason {
         StopReason::ObjectiveBudget => {
             notices.push(Entry::notice("exhausted the objective token budget"));
@@ -381,7 +394,6 @@ pub(super) fn report_failed_turn(
 ) -> Vec<String> {
     host.flush_held();
     let answer = host.take_answer_rows();
-    let entries = event_entries(host);
     let mut after = Vec::new();
     let partial = host.partial_answer();
     if answer.is_none() && !partial.trim().is_empty() {
@@ -411,7 +423,7 @@ pub(super) fn report_failed_turn(
     {
         after.push(Entry::notice(text.clone()));
     }
-    let mut rows = host.entry_rows(&entries);
+    let mut rows = Vec::new();
     if let Some(answer) = answer {
         rows.extend(host.spaced(RowKind::Assistant, &answer));
     }

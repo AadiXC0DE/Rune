@@ -4,6 +4,11 @@
 //! screen exactly as it would in Windows Terminal. What the console renders is
 //! fed into the terminal engine's grid, so a test reads the screen as text
 //! rather than matching escape sequences.
+//!
+//! The console is the one in Windows. `RUNE_TEST_CONPTY` may name the
+//! `conpty.dll` of a newer one, with its `OpenConsole.exe` beside it, such as
+//! Windows Terminal brings: that one passes a program's questions on to the
+//! terminal, which is here the test.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -15,10 +20,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rune_term::engine::Grid;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{FARPROC, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -31,8 +37,72 @@ use windows_sys::Win32::System::Threading::{
 /// Time between looks at the screen while waiting for it to change.
 const POLL: Duration = Duration::from_millis(20);
 
+/// Creates a pseudo console.
+type Create = unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> i32;
+/// Gives a pseudo console a new size.
+type Resize = unsafe extern "system" fn(HPCON, COORD) -> i32;
+/// Closes a pseudo console.
+type Close = unsafe extern "system" fn(HPCON);
+
+/// The functions of one version of the pseudo console.
+#[derive(Clone, Copy)]
+struct Library {
+    create: Create,
+    resize: Resize,
+    close: Close,
+}
+
+impl Library {
+    /// The console in Windows.
+    const WINDOWS: Self = Self {
+        create: CreatePseudoConsole,
+        resize: ResizePseudoConsole,
+        close: ClosePseudoConsole,
+    };
+
+    /// The console whose library is at `path`.
+    fn load(path: &Path) -> io::Result<Self> {
+        let name: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let found = |function: FARPROC| function.ok_or_else(io::Error::last_os_error);
+        #[allow(unsafe_code)]
+        // SAFETY: the names are terminated, the library stays loaded until the
+        // process ends, and it documents these functions with the signatures
+        // of the ones in Windows.
+        unsafe {
+            let library = LoadLibraryW(name.as_ptr());
+            if library.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let create = found(GetProcAddress(
+                library,
+                c"ConptyCreatePseudoConsole".as_ptr().cast(),
+            ))?;
+            let resize = found(GetProcAddress(
+                library,
+                c"ConptyResizePseudoConsole".as_ptr().cast(),
+            ))?;
+            let close = found(GetProcAddress(
+                library,
+                c"ConptyClosePseudoConsole".as_ptr().cast(),
+            ))?;
+            Ok(Self {
+                create: std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(create),
+                resize: std::mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(resize),
+                close: std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(close),
+            })
+        }
+    }
+}
+
+/// The library of a console that passes questions on, when the run names one.
+pub fn passing_console() -> Option<std::path::PathBuf> {
+    std::env::var_os("RUNE_TEST_CONPTY").map(std::path::PathBuf::from)
+}
+
 /// A program running in a pseudo console, with the screen it has drawn.
 pub struct ConPty {
+    /// The functions this console was made with.
+    library: Library,
     /// The pseudo console; closed on drop, which ends the output stream.
     console: HPCON,
     /// Where keys are written for the program to read.
@@ -138,6 +208,28 @@ impl ConPty {
         cols: u16,
         rows: u16,
     ) -> io::Result<Self> {
+        Self::spawn_with(Library::WINDOWS, argv, env, cwd, (cols, rows))
+    }
+
+    /// Starts `argv` as [`Self::spawn`] does, in the console whose library is
+    /// at `library`.
+    pub fn spawn_in_library(
+        library: &Path,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        cwd: &Path,
+        (cols, rows): (u16, u16),
+    ) -> io::Result<Self> {
+        Self::spawn_with(Library::load(library)?, argv, env, cwd, (cols, rows))
+    }
+
+    fn spawn_with(
+        library: Library,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        cwd: &Path,
+        (cols, rows): (u16, u16),
+    ) -> io::Result<Self> {
         let (input_read, input_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
         let mut console: HPCON = 0;
@@ -146,7 +238,7 @@ impl ConPty {
         // `console` is valid for the write. The console duplicates both, so
         // they are closed below without affecting it.
         let created = unsafe {
-            CreatePseudoConsole(
+            (library.create)(
                 size(cols, rows)?,
                 input_read.as_raw_handle(),
                 output_write.as_raw_handle(),
@@ -167,7 +259,7 @@ impl ConPty {
                 #[allow(unsafe_code)]
                 // SAFETY: the console was created above and nothing else holds it.
                 unsafe {
-                    ClosePseudoConsole(console);
+                    (library.close)(console);
                 };
                 return Err(err);
             }
@@ -188,6 +280,7 @@ impl ConPty {
             }
         });
         Ok(Self {
+            library,
             console,
             input: File::from(input_write),
             process,
@@ -337,6 +430,21 @@ impl ConPty {
         String::from_utf8_lossy(&output).into_owned()
     }
 
+    /// Waits until the console has sent `sequence`, at most `timeout`.
+    pub fn wait_sent(&self, sequence: &str, timeout: Duration) -> Result<(), String> {
+        let started = Instant::now();
+        while !self.transcript().contains(sequence) {
+            if started.elapsed() >= timeout {
+                return Err(format!(
+                    "{sequence:?} was not sent: {:?}",
+                    self.transcript()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
     /// Waits until the screen text contains `needle`, at most `timeout`.
     ///
     /// Returns the screen that held it, or a message with the screen as it
@@ -374,7 +482,7 @@ impl ConPty {
         self.catch_up();
         #[allow(unsafe_code)]
         // SAFETY: the console is open until drop.
-        let resized = unsafe { ResizePseudoConsole(self.console, size(cols, rows)?) };
+        let resized = unsafe { (self.library.resize)(self.console, size(cols, rows)?) };
         if resized != 0 {
             return Err(io::Error::from_raw_os_error(resized));
         }
@@ -405,7 +513,7 @@ impl Drop for ConPty {
         // lets the reader thread finish.
         unsafe {
             TerminateProcess(self.process.as_raw_handle(), 1);
-            ClosePseudoConsole(self.console);
+            (self.library.close)(self.console);
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();

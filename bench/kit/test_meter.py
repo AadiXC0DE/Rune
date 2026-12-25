@@ -96,7 +96,7 @@ class MeterTests(MeterCase):
         self.assertEqual([r["cached_tokens"] for r in rows], [40, 80, 60])
         self.assertEqual([r["cache_write_tokens"] for r in rows], [0, 5, 0])
         self.assertEqual([r["output_tokens"] for r in rows], [7, 7, 9])
-        self.assertEqual([r["reasoning_tokens"] for r in rows], [3, 0, 4])
+        self.assertEqual([r["reasoning_tokens"] for r in rows], [3, 2, 4])
         self.assertTrue(all(r["usage_found"] for r in rows))
         self.assertTrue(all(r["cost_usd"] > 0 for r in rows))
         self.assertEqual(self.last()["path"], "/v1/responses")

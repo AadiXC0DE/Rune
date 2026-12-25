@@ -180,6 +180,78 @@ fn a_check_after_a_shell_edit_verifies_it_even_in_the_same_command() {
     assert_eq!(run.result["verification"], "unverified", "{}", run.result);
 }
 
+/// The clock tells what the words of a command do not: whether something ran after the
+/// last file changed.
+#[test]
+fn a_program_tried_after_the_change_in_the_same_command_is_enough() {
+    let edit = "sed -i 's/a - b/a + b/' src/calc.py";
+    let report = "printf 'Ran 3 tests in 0.1s\\n\\nOK\\n'";
+    let tool = "sh -c 'sleep 0.2; echo 5'";
+    for (command, asked) in [
+        // Tests of a kind no list names, then a program of the project.
+        (
+            format!("{edit}; sleep 0.2; {report}; sh -c 'echo > /dev/null'"),
+            false,
+        ),
+        (format!("{edit}; ./add.sh 2 3"), false),
+        (format!("{edit}; {tool}"), false),
+        // Everything the tests said is older than the change.
+        (format!("{report}; sleep 0.2; {edit}; sleep 0.2; ls"), true),
+        (format!("./add.sh 2 3; sleep 0.2; {edit}; echo done"), true),
+        // Looking at the change is not trying it.
+        (
+            format!("{edit}; sleep 0.2; cat src/calc.py; echo done"),
+            true,
+        ),
+    ] {
+        let run = Run::new().play(vec![
+            shell(
+                "add",
+                "printf 'sleep 0.2; echo 5\\n' > add.sh; chmod +x add.sh",
+            ),
+            shell("both", &command),
+            Turn::text("Fixed."),
+            Turn::text("Not checked."),
+        ]);
+        let requests = if asked { 4 } else { 3 };
+        assert_eq!(run.requests.len(), requests, "{command}: {}", run.result);
+        let said = if asked { "unverified" } else { "checked" };
+        assert_eq!(
+            run.result["verification"], said,
+            "{command}: {}",
+            run.result
+        );
+    }
+}
+
+/// Tests that passed after the last file changed verify it, whatever the command does
+/// after them that changes nothing. Before it they do not.
+#[test]
+fn tests_that_report_after_the_change_verify_it_whatever_follows() {
+    let edit = "sed -i 's/a - b/a + b/' src/calc.py";
+    let tests = "PATH=.:$PATH pytest";
+    for (command, said) in [
+        (format!("{edit}; {tests}; ./add.sh 2 3"), "verified"),
+        (format!("{tests}; {edit}; ./add.sh 2 3"), "unverified"),
+        (format!("{tests}; {edit}; echo done"), "unverified"),
+    ] {
+        let run = Run::new().play(vec![
+            shell(
+                "tools",
+                "printf 'sleep 0.2; echo 5\\n' > add.sh; printf 'sleep 0.2; echo \"3 passed in 0.1s\"\\n' > pytest; chmod +x add.sh pytest",
+            ),
+            shell("both", &command),
+            Turn::text("Fixed."),
+            Turn::text("Not checked."),
+        ]);
+        assert_eq!(
+            run.result["verification"], said,
+            "{command}: {}",
+            run.result
+        );
+    }
+}
+
 #[test]
 fn a_command_that_changes_nothing_leaves_nothing_to_verify() {
     let run = Run::new().play(vec![

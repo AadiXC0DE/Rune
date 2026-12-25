@@ -152,7 +152,7 @@ fn a_writer_in_another_process_is_refused_and_readers_are_not() {
         locked.contains(&std::process::id().to_string()),
         "child did not name the holder: `{locked}`"
     );
-    assert!(locked.contains("locked"), "child said `{locked}`");
+    assert!(locked.contains("open elsewhere"), "child said `{locked}`");
 
     // The lock is the writer's alone: the log is unchanged and still readable.
     assert_eq!(load_read_only(&dir).expect("read").len(), 2);

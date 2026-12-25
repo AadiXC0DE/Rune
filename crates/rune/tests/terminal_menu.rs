@@ -31,7 +31,7 @@ fn an_unknown_tagged_model_can_be_picked_and_sent_while_invalid_ids_are_refused(
     }
     let captures: Vec<(String, Vec<u8>)> =
         serde_json::from_value(result["captures"].clone()).expect("terminal captures");
-    assert_eq!(captures.len(), 5);
+    assert_eq!(captures.len(), 6);
     for (stage, bytes) in captures {
         let mut grid = rune_term::Grid::new(80, 24).expect("grid");
         grid.feed(&bytes).expect("frame");
@@ -40,6 +40,7 @@ fn an_unknown_tagged_model_can_be_picked_and_sent_while_invalid_ids_are_refused(
             "empty-catalog" => "type a model id",
             "invalid-tag" => "no match for `qwen3:`",
             "typed-tag" => "> use qwen3:latest (not listed)",
+            "asked-tag" => "> no model qwen3:latest is listed; enter uses it anyway",
             "chosen-tag" => "model set to qwen3:latest",
             _ => "TAGGED-MODEL-REPLY",
         };

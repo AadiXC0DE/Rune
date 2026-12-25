@@ -1,6 +1,7 @@
 #!/bin/sh
-# Compares the note Rune sends with an unattended run and its second version, which tells choices
-# from obstacles. Run from the root of the repository, on Linux, with bubblewrap installed:
+# Runs Rune over the tasks with an obstacle and the ones they were made from. By default it runs
+# the same Rune twice; VARIANTS=NAMES sets the control beside others of bench/kit/variants. Run from
+# the root of the repository, on Linux, with bubblewrap installed:
 #
 #   sh bench/obstacles/round.sh haiku OUT            160 runs, stops at $4
 #   sh bench/obstacles/round.sh sonnet OUT           72 runs, stops at $10
@@ -33,7 +34,13 @@ case $size in
   *) echo "round.sh: haiku or sonnet, not $size" >&2; exit 2 ;;
 esac
 
-exec python3 bench/kit/ab.py --variants control,blocked-note --tasks bench/tasks,bench/obstacles \
+if [ -n "${VARIANTS:-}" ]; then
+  set -- --variants "control,$VARIANTS" "$@"
+else
+  set -- --variants control --control "$@"
+fi
+
+exec python3 bench/kit/ab.py --tasks bench/tasks,bench/obstacles \
   --split all --effort medium --upstream-anthropic https://api.anthropic.com \
   --key-env "${KEY_ENV:-BENCH_PROVIDER_KEY}" --rune-bin "${RUNE_BIN:-target/release/rune}" \
   --jobs 2 --out "$out" "$@"

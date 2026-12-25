@@ -93,7 +93,8 @@ def _anthropic_stream(block, start_usage, output_tokens, model="fake"):
         {"type": "content_block_delta", "index": 0, "delta": delta},
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-         "usage": {"output_tokens": output_tokens}},
+         "usage": {
+            "output_tokens": output_tokens, "output_tokens_details": {"thinking_tokens": 2}}},
         {"type": "message_stop"},
     ]
     return _sse([(event["type"], event) for event in events])

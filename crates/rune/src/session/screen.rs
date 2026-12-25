@@ -225,6 +225,7 @@ impl SessionHost {
     /// otherwise keep a layout measured for the old width. A changed size is
     /// applied once it has held for [`RESIZE_SETTLE`].
     pub(super) fn refresh_size(&self) {
+        self.follow_background();
         self.take_size(false);
     }
 

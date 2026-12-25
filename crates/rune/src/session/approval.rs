@@ -25,7 +25,7 @@ use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::pickers::draw_field;
 use super::screen::{LockedSink, RowKind};
-use super::text::{show_hidden, styled};
+use super::text::{shorten_middle, show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
 use crate::auto_review::{Left, OpenCall};
 
@@ -905,14 +905,33 @@ pub(super) fn is_users_own(reason: &str) -> bool {
             })
 }
 
-/// The row that was shown for a denial the user gave, or `None` when they
-/// stopped the turn, which says so itself.
-pub(super) fn denial_of(reason: &str) -> Option<String> {
+/// The row for a denial the user gave earlier, which names what was asked about
+/// since the question itself is gone. `None` when they stopped the turn, which
+/// says so itself.
+pub(super) fn denial_of(
+    reason: &str,
+    tool: &str,
+    target: Option<&str>,
+    ascii: bool,
+) -> Option<String> {
     let (_, rest) = reason.split_once("; the user denied this ")?;
-    Some(denial_row(
-        rest.split_once(" and said: ").map(|(_, said)| said),
-    ))
+    let target = shorten_middle(
+        &show_hidden(target.unwrap_or_default()),
+        DENIED_WIDTH,
+        ascii,
+    );
+    let asked = match (tool, target.is_empty()) {
+        ("shell", false) => target,
+        (_, true) => tool.to_owned(),
+        _ => format!("{tool} {target}"),
+    };
+    let said = rest.split_once(" and said: ").map(|(_, said)| said);
+    let said = said.map_or_else(String::new, |said| format!(" ({said})"));
+    Some(denial_row(Some(&format!("{asked}{said}"))))
 }
+
+/// The most columns of a command or a path that a denial of an earlier day names.
+const DENIED_WIDTH: usize = 160;
 
 /// Ends the reason of a call that was waiting when the turn was stopped.
 const CANCELLED: &str = "; approval was cancelled";

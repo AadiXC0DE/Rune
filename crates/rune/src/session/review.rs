@@ -777,6 +777,16 @@ impl Review {
     }
 }
 
+/// The row under the changes while nothing is typed: how to leave, then what
+/// leaving does with the comments made, or which other keys there are.
+fn hint_row(comments: usize, width: usize) -> String {
+    match comments {
+        0 => footer::fitted_hints(UiState::Review, width),
+        1 => "q leave   1 comment goes in your message".to_owned(),
+        count => format!("q leave   {count} comments go in your message"),
+    }
+}
+
 /// What the review reads keys for.
 enum Mode {
     Browse,
@@ -874,14 +884,7 @@ fn show(reader: &mut KeyReader, host: &SessionHost, mut review: Review) -> Resul
                 Mode::Browse => {
                     let text = notice
                         .clone()
-                        .unwrap_or_else(|| match review.comments.len() {
-                            0 => footer::fitted_hints(UiState::Review, width),
-                            count => format!(
-                                "{count} comment{}   q puts {} in your message",
-                                if count == 1 { "" } else { "s" },
-                                if count == 1 { "it" } else { "them" }
-                            ),
-                        });
+                        .unwrap_or_else(|| hint_row(review.comments.len(), width));
                     format!("{}{text}{}", paint.dim, paint.reset)
                 }
             };

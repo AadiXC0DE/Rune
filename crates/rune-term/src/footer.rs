@@ -55,6 +55,9 @@ pub enum UiState {
 }
 
 /// Returns the key hints that work in an interface state.
+///
+/// A narrow screen drops them from the right, so a screen that covers the
+/// conversation names the key that leaves it first.
 #[must_use]
 pub const fn hints(ui: UiState) -> &'static str {
     match ui {
@@ -62,9 +65,9 @@ pub const fn hints(ui: UiState) -> &'static str {
         UiState::Running => "ctrl-c interrupt   enter steer",
         UiState::Menu => "up/down select   tab complete   esc close",
         UiState::Approval => "up/down select   enter confirm   esc cancel",
-        UiState::Viewer => "/ search   n/N next   e expand   v pager   G follow   q close",
+        UiState::Viewer => "q close   / search   n/N next   e expand   v pager   G follow",
         UiState::Review => {
-            "c comment   enter close or open   tab next file   n next change   / search   q close"
+            "q leave   c comment   enter open/close   tab next file   n/N change   / search"
         }
     }
 }
@@ -597,7 +600,8 @@ fn paint(theme: &Theme, slot: Slot, depth: ColorDepth, bits: u16) -> String {
     }
     let mut style = theme.style(slot, depth);
     style.set_flag(bits);
-    if theme.base() == Base::HighContrast {
+    // Fainter than the terminal's own text may be too faint to read.
+    if matches!(theme.base(), Base::HighContrast | Base::Neutral) {
         style.clear_flag(flag::DIM);
     }
     style.sgr()
@@ -1017,11 +1021,11 @@ mod tests {
     fn viewer_hints_drop_from_the_right() {
         assert_eq!(
             fitted_hints(UiState::Viewer, 200),
-            "/ search   n/N next   e expand   v pager   G follow   q close"
+            "q close   / search   n/N next   e expand   v pager   G follow"
         );
         assert_eq!(
             fitted_hints(UiState::Viewer, 30),
-            "/ search   n/N next   e expand"
+            "q close   / search   n/N next"
         );
         assert_eq!(fitted_hints(UiState::Viewer, 5), "");
     }

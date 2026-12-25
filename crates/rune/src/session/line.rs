@@ -7,7 +7,7 @@ use rune_agent::history::History;
 use rune_core::error::Result;
 use rune_term::shell::{Input, InputSource};
 
-use super::commands::Step;
+use super::commands::{Step, report};
 use super::screen::LockedSink;
 use super::{SessionHost, Standing, lock_value};
 use crate::session_log::Recorder;
@@ -25,6 +25,23 @@ pub(super) struct Conversation<'a> {
     pub(super) is_first_prompt: &'a mut bool,
     pub(super) provider_name: String,
     pub(super) endpoint_url: String,
+}
+
+/// Reads a line typed at the prompt. A word that leaves other programs, with
+/// nothing else on the line, leaves this one too instead of costing a request.
+pub(super) fn typed_line(line: &str) -> Input {
+    leaving(Input::parse(line))
+}
+
+/// The same for a line that was read already.
+pub(super) fn leaving(input: Input) -> Input {
+    match input {
+        Input::Prompt(text) if matches!(text.as_str(), "exit" | "quit" | ":q") => Input::Command {
+            name: "quit".to_owned(),
+            arguments: String::new(),
+        },
+        input => input,
+    }
 }
 
 /// Where a line came from, which is also where a question it leads to is answered.
@@ -60,7 +77,10 @@ impl Conversation<'_> {
         };
         match input {
             Input::Command { name, arguments } => self.command(&name, &arguments, sink, keys),
-            Input::Prompt(text) => self.message(text, sink, keys),
+            Input::Prompt(text) => match rune_term::commands::setting(&text) {
+                Some(words) => report(self.host, sink, &words),
+                None => self.message(text, sink, keys),
+            },
             Input::Shell(command) => self.shell_line(&command, true, sink, keys),
             Input::LocalShell(command) => self.shell_line(&command, false, sink, keys),
             Input::Memory(note) => self.note_line(&note, sink, keys),

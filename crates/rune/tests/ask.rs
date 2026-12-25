@@ -2753,20 +2753,12 @@ fn message_sent_with(experiment: &'static str) -> String {
 }
 
 #[test]
-fn the_note_on_an_unattended_run_is_the_same_until_the_experiment_is_on() {
-    // Written out, so that no edit of the other version can change what is sent by default.
+fn an_unattended_run_is_told_so_word_for_word() {
     let shipped = "\n\n<run_context>This is a non-interactive run. Nobody can answer questions or approve actions. When a choice is yours to make, choose and continue. When it is truly the user's, pick the most reasonable option, say which and why, and continue. End with what changed, how it was checked, and what remains.</run_context>";
     let plain = message_sent_with("");
     assert!(plain.ends_with(shipped), "{plain}");
-    assert_eq!(message_sent_with("blocked_note=off"), plain);
-
-    let blocked = message_sent_with("blocked_note=on");
     let prompt = plain.strip_suffix(shipped).expect("the prompt");
-    let note = blocked.strip_prefix(prompt).expect("the same prompt");
-    assert!(note.starts_with("\n\n<run_context>"), "{note}");
-    assert!(note.contains("An obstacle is something"), "{note}");
-    assert_eq!(blocked.matches("<run_context>").count(), 1);
-    assert_eq!(message_sent_with("run_note=off,blocked_note=on"), prompt);
+    assert_eq!(message_sent_with("run_note=off"), prompt);
 }
 
 #[test]

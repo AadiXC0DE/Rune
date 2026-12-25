@@ -563,7 +563,6 @@ impl Host for SessionHost {
                 "compacted {removed_turns} earlier turn(s); {remaining_turns} turn(s) remain{}",
                 if *settled { " at a settled point" } else { "" }
             )),
-            // A queued message is reported once the turn ends, from the events.
             Event::SteeringApplied { count, .. } => self.steering_applied(*count),
             // The result ends with a note saying what ran.
             Event::CallRepaired { .. } | Event::ToolRewritten { .. } => {}

@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::LimitName;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{
-    Activity, BackgroundTask, CheckRun, ExecutionContext, Tool, ToolOutput,
+    Activity, BackgroundTask, CheckRun, ExecutionContext, Printed, Tool, ToolOutput,
     validate_closed_arguments,
 };
 use crate::hosts::tell_refused;
@@ -194,6 +194,10 @@ struct State {
     /// Finished commands whose groups still have processes running, oldest
     /// first.
     leftovers: Vec<Leftover>,
+    /// What the commands of each conversation see as `/tmp`, made with its first
+    /// command.
+    #[cfg(target_os = "linux")]
+    scratch: BTreeMap<Option<Arc<str>>, Option<crate::scratch::Scratch>>,
 }
 
 /// A finished command whose group still has processes running.
@@ -452,6 +456,28 @@ impl Shell {
         }
     }
 
+    /// The folder this conversation's commands see as `/tmp`, where the sandbox hides
+    /// the machine's own.
+    #[cfg(target_os = "linux")]
+    fn scratch(&self, context: &ExecutionContext) -> Option<Utf8PathBuf> {
+        if !context.sandboxed || context.outside_sandbox {
+            return None;
+        }
+        let owner = context.owner().map(Arc::from);
+        lock(&self.state)
+            .scratch
+            .entry(owner)
+            .or_insert_with(crate::scratch::Scratch::make)
+            .as_ref()
+            .map(|scratch| scratch.path().to_owned())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(clippy::unused_self)]
+    fn scratch(&self, _context: &ExecutionContext) -> Option<Utf8PathBuf> {
+        None
+    }
+
     /// Starts a command and returns either its finished output or a session.
     fn run(&self, arguments: &serde_json::Value, context: &ExecutionContext) -> Result<ToolOutput> {
         let command = string_arg(arguments, "command")?
@@ -526,7 +552,8 @@ impl Shell {
                 "a command outside the sandbox takes no input",
             ));
         }
-        let (process, held) = start(&command, cwd.as_deref(), cap, context, input)?;
+        let scratch = self.scratch(context);
+        let (process, held) = start(&command, cwd.as_deref(), cap, context, input, scratch)?;
         if let Some(timeout) = timeout {
             process
                 .kill_after(Duration::from_millis(timeout))
@@ -1327,6 +1354,7 @@ fn start(
     cap: usize,
     context: &ExecutionContext,
     input: Input,
+    scratch: Option<Utf8PathBuf>,
 ) -> Result<(Process, Held)> {
     let workspace = cwd.unwrap_or(&context.workspace);
     // The shell tool exists to run shell commands, so its input always goes to a
@@ -1344,6 +1372,7 @@ fn start(
         cap,
         context,
         input,
+        scratch,
         SpawnOptions {
             streams: Streams::Merged,
             leftovers: Leftovers::Keep,
@@ -1373,10 +1402,11 @@ pub(crate) fn spawn(
     cap: usize,
     context: &ExecutionContext,
     input: Input,
+    scratch: Option<Utf8PathBuf>,
     options: SpawnOptions,
 ) -> Result<(Process, Held)> {
     let workspace = &prepared.cwd;
-    let mut policy = sandbox_policy(context);
+    let mut policy = sandbox_policy(context).with_scratch(scratch);
     let mut environment = Cow::Borrowed(&prepared.environment);
     let gate = match &context.hosts {
         Some(hosts)
@@ -1472,7 +1502,10 @@ fn observe(
     push_newest(&mut body, &unseen.newest, unseen.skipped);
     let mut body = crate::plain_output::plain(body);
     if let Some(exit) = exit {
-        check = Some(with_exit(check_run(&body), exit));
+        check = Some(CheckRun {
+            printed: printed(process),
+            ..with_exit(check_run(&body), exit)
+        });
         // A finished test run leads with its verdict, which the cut below
         // always keeps, because the start of the output survives it.
         if let Some(counts) = crate::test_report::parse(&body) {
@@ -1552,7 +1585,19 @@ fn check_run(body: &str) -> CheckRun {
         failed_tests,
         failing: names,
         signature,
+        printed: None,
     }
+}
+
+/// When a finished command printed, and when it reported that all its tests passed.
+fn printed(process: &Process) -> Option<Printed> {
+    Some(Printed {
+        first: process.stdout().first_arrival()?,
+        passed: process.stdout().latest_with(|text| {
+            crate::test_report::parse(&crate::plain_output::plain(text.to_owned()))
+                .is_some_and(|counts| counts.failed == 0 && counts.passed > 0)
+        }),
+    })
 }
 
 /// Sets a check run's exit status: the code of a command that exited, else none.
@@ -1604,7 +1649,15 @@ fn render(
     if cap == 0 {
         return String::new();
     }
-    let head = format!("$ {command}\n");
+    // Whoever sent a command of thousands of lines has it. Repeated whole it would take
+    // the room of what it printed and how it ended.
+    let head = if command.len() > cap / LONG_COMMAND_SHARE {
+        let start = truncate_to_bytes(command, LONG_COMMAND_START);
+        let rest = command.len().saturating_sub(start.len());
+        format!("$ {start}\n[{rest} more bytes of the command]\n")
+    } else {
+        format!("$ {command}\n")
+    };
     let state = format!("[{state}]\n");
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');
@@ -1665,6 +1718,12 @@ fn render(
     out.push_str(&state);
     truncate_to_bytes(&out, cap).to_owned()
 }
+
+/// The part of the cap a command may take to be repeated whole, as a divisor.
+const LONG_COMMAND_SHARE: usize = 4;
+
+/// Bytes repeated of a longer one.
+const LONG_COMMAND_START: usize = 400;
 
 /// Bytes of output below which a supplementary note gives up its room.
 const MIN_NOTE_BODY_BYTES: usize = 256;
@@ -4518,6 +4577,76 @@ mod tests {
                 "external_access={external_access}, offline={offline}"
             );
         }
+    }
+
+    /// Bash on Windows reads about 8,000 bytes of its command line and runs what it got.
+    #[test]
+    fn a_long_command_runs_to_its_end() {
+        if !matches!(
+            rune_exec::command::shell().1,
+            rune_exec::ShellKind::Bash | rune_exec::ShellKind::Posix
+        ) {
+            return;
+        }
+        let (dir, context) = workspace();
+        let tool = Shell::default();
+        for lines in [100, 600, 3_000, 20_000] {
+            // A letter of two bytes, so that parts end inside one.
+            let text = (0..lines)
+                .map(|n| format!("l\u{e4} '$x' {n}\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            let command = format!(
+                "cat > out.txt <<'EOF'\n{text}EOF\necho \"end $# ${{RUNE_COMMAND+left}}\"; \
+                 env | grep -c RUNE_COMMAND; exit 3"
+            );
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            let output = tool.call(&arguments, &context).expect("runs");
+            let written = std::fs::read_to_string(dir.path().join("out.txt")).expect("written");
+            assert_eq!(written, text, "{lines} lines");
+            assert!(output.text.contains("\nend 0 \n0\n"), "{}", output.text);
+            assert!(output.is_error, "{lines} lines: the status of the command");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commands_of_a_conversation_share_a_temporary_folder_of_their_own() {
+        let Some((_dir, context)) = sandboxed_workspace() else {
+            return;
+        };
+        let name = format!("rune-shared-{}", std::process::id());
+        let outside = Utf8PathBuf::from("/tmp").join(&name);
+        std::fs::write(&outside, "of the machine").expect("write");
+        let tool = Shell::default();
+        let run = |context: &ExecutionContext, command: &str| {
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            tool.call(&arguments, context).expect("runs").text
+        };
+        // The machine's own is not shown.
+        let said = run(&context, &format!("ls /tmp/{name} || echo hidden"));
+        assert!(said.contains("hidden"), "{said}");
+        run(&context, "echo kept > /tmp/notes");
+        let said = run(&context, "cat /tmp/notes; mktemp > /dev/null && echo made");
+        assert!(said.contains("kept") && said.contains("made"), "{said}");
+        // Another conversation has another.
+        let other = context.fork().with_owner("other");
+        let said = run(&other, "ls /tmp/notes || echo none");
+        assert!(said.contains("none"), "{said}");
+        let folders: Vec<Utf8PathBuf> = lock(&tool.state)
+            .scratch
+            .values()
+            .flatten()
+            .map(|scratch| scratch.path().to_owned())
+            .collect();
+        assert_eq!(folders.len(), 2);
+        drop(tool);
+        assert!(folders.iter().all(|folder| !folder.exists()));
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("untouched"),
+            "of the machine"
+        );
+        std::fs::remove_file(&outside).expect("remove");
     }
 
     #[cfg(target_os = "linux")]

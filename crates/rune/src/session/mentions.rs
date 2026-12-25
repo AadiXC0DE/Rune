@@ -24,6 +24,11 @@ impl SessionHost {
         }
     }
 
+    /// Reads the names of the files again in the background, after they changed.
+    pub(super) fn index_files(&self) {
+        self.files.refresh(&lock_value(&self.touched));
+    }
+
     /// Records the paths a finished file tool named.
     pub(super) fn touch_tool_paths(&self, call: &turn::PreparedCall) {
         let arguments: serde_json::Value =
@@ -173,7 +178,7 @@ pub(super) fn path_completion_rows(
 /// Paths a menu ranks for one `@` mention.
 const MENTION_LIMIT: usize = 50;
 
-/// How often an open `@` menu looks for the first index build.
+/// How often an open `@` menu looks for an index build it waits for.
 pub(super) const INDEX_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The `@` token ending at the caret: its range and the query typed after `@`.
@@ -200,24 +205,71 @@ fn mention_at(line: &str, caret: usize) -> Option<(std::ops::Range<usize>, &str)
 pub(super) struct Mentions {
     range: std::ops::Range<usize>,
     query: String,
+    /// The paths that were ranked, to rank them once for each query.
+    paths: Option<std::sync::Arc<Vec<String>>>,
     /// `None` until the first index build finishes.
-    pub(super) matches: Option<Vec<String>>,
+    matches: Option<Vec<String>>,
     truncated: bool,
+    /// Nothing matches, and the folder is being read once more.
+    looking: bool,
+    /// It was read once more for this menu.
+    looked: bool,
 }
 
 impl Mentions {
-    pub(super) fn at(host: &SessionHost, line: &str, caret: usize) -> Option<Self> {
+    #[cfg(test)]
+    fn at(host: &SessionHost, line: &str, caret: usize) -> Option<Self> {
+        Self::follow(None, host, line, caret)
+    }
+
+    /// The menu for the `@` token at the caret, `before` being the one drawn
+    /// last. The index is read again, never waited for, when the menu opens on
+    /// an old one, and once for each menu when nothing in it matches: the file
+    /// may have been made a moment ago.
+    pub(super) fn follow(
+        before: Option<Self>,
+        host: &SessionHost,
+        line: &str,
+        caret: usize,
+    ) -> Option<Self> {
         let (range, query) = mention_at(line, caret)?;
-        let matches = host.files.snapshot().map(|paths| {
-            let touched = lock_value(&host.touched);
-            crate::file_index::rank(&paths, query, &touched, MENTION_LIMIT)
-        });
+        if before.is_none() {
+            host.files.refresh_if_stale(&lock_value(&host.touched));
+        }
+        // Asked before the paths are read, so a build that lands in between is
+        // seen by the next look.
+        let building = host.files.building();
+        let paths = host.files.snapshot();
+        let same = |menu: &Self| match (&menu.paths, &paths) {
+            (Some(old), Some(new)) => menu.query == query && std::sync::Arc::ptr_eq(old, new),
+            _ => false,
+        };
+        let looked = before.as_ref().is_some_and(|menu| menu.looked);
+        let matches = match before {
+            Some(menu) if same(&menu) => menu.matches,
+            _ => paths.as_ref().map(|paths| {
+                let touched = lock_value(&host.touched);
+                crate::file_index::rank(paths, query, &touched, MENTION_LIMIT)
+            }),
+        };
+        let empty = matches.as_ref().is_some_and(Vec::is_empty);
+        if empty && !looked {
+            host.index_files();
+        }
         Some(Self {
             range,
             query: query.to_owned(),
+            paths,
+            looking: empty && (building || (!looked && host.files.building())),
+            looked: looked || empty,
             matches,
             truncated: host.files.truncated(),
         })
+    }
+
+    /// Whether what is shown may change without a key.
+    pub(super) const fn waits(&self) -> bool {
+        self.matches.is_none() || self.looking
     }
 }
 
@@ -233,7 +285,19 @@ pub(super) fn mention_rows(
         return vec![styled(&dim, "  indexing files...")];
     };
     if matches.is_empty() {
-        return vec![styled(&dim, &format!("  no file matches @{}", menu.query))];
+        let text = if menu.looking {
+            format!("  looking for new files that match @{}...", menu.query)
+        } else if menu.truncated {
+            // One beyond them may well be there.
+            format!(
+                "  no file matches @{} among the first {}",
+                menu.query,
+                crate::file_index::INDEX_CAP
+            )
+        } else {
+            format!("  no file matches @{}", menu.query)
+        };
+        return vec![styled(&dim, &text)];
     }
     let paths = crate::path_completion::Paths {
         range: menu.range.clone(),
@@ -630,9 +694,46 @@ mod tests {
 
         host.files = crate::file_index::SharedIndex::default();
         let menu = Mentions::at(&host, "@a", 2).expect("menu");
+        assert!(menu.waits());
         assert_eq!(
             mention_rows(&menu, 0, &theme, ColorDepth::Ansi256, 8),
             ["  indexing files..."]
+        );
+    }
+
+    #[test]
+    fn a_file_made_a_moment_ago_is_looked_for_once() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).expect("UTF-8");
+        std::fs::write(root.join("app.py"), "").expect("file");
+        let mut host = test_host();
+        host.files = crate::file_index::SharedIndex::start(root.clone());
+        host.files.wait();
+        std::fs::write(root.join("later.txt"), "").expect("file");
+
+        let rows =
+            |menu: &Mentions| mention_rows(menu, 0, &Theme::no_color(), ColorDepth::Ansi256, 8);
+        let follow = |before, line: &str| Mentions::follow(before, &host, line, line.len());
+        // A name that is there needs no walk.
+        let menu = follow(None, "@app").expect("menu");
+        assert!(!menu.waits() && !menu.looked);
+        let menu = follow(Some(menu), "@lat").expect("menu");
+        assert!(menu.waits() && menu.looked, "{menu:?}");
+        assert_eq!(rows(&menu), ["  looking for new files that match @lat..."]);
+        host.files.wait();
+        let menu = follow(Some(menu), "@lat").expect("menu");
+        assert_eq!(rows(&menu), ["> later.txt"]);
+
+        // Once for a menu: what is typed on does not walk again.
+        let menu = follow(Some(menu), "@lazz").expect("menu");
+        assert!(!menu.waits() && !host.files.building(), "{menu:?}");
+        assert_eq!(rows(&menu), ["  no file matches @lazz"]);
+        let mut menu = follow(None, "@lazz").expect("menu");
+        assert!(menu.waits());
+        (menu.looking, menu.truncated) = (false, true);
+        assert_eq!(
+            rows(&menu),
+            ["  no file matches @lazz among the first 50000"]
         );
     }
 
