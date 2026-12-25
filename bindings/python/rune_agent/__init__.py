@@ -14,9 +14,9 @@ from ._client import (
     TurnResult,
     find_binary,
 )
-from ._tools import Tool, schema_of, tool
+from ._tools import Tool, cancel_event, schema_of, tool
 
-__version__ = "0.1.18"
+__version__ = "0.2.0"
 
 __all__ = [
     "Approval",
@@ -27,6 +27,7 @@ __all__ = [
     "Session",
     "Tool",
     "TurnResult",
+    "cancel_event",
     "find_binary",
     "schema_of",
     "tool",

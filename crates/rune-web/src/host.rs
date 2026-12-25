@@ -132,6 +132,8 @@ pub struct Session {
     mapped: rune_context::prompt::MappedInstructions,
     registry: Registry,
     tools: Vec<ToolSpec>,
+    /// The names of those the page brought.
+    page_tools: Vec<String>,
     rules: RuleSet,
     limits: BudgetSet,
     context: ExecutionContext,
@@ -247,6 +249,7 @@ impl Session {
             mapped: rune_context::prompt::MappedInstructions::default(),
             registry,
             tools,
+            page_tools: config.tools.iter().map(|tool| tool.name.clone()).collect(),
             rules,
             limits,
             context: ExecutionContext::new(workspace),
@@ -406,6 +409,10 @@ impl Host for Session {
 
     fn tool_activity(&self, name: &str) -> Option<rune_tools::Activity> {
         self.registry.activity(name)
+    }
+
+    fn reads_only_the_workspace(&self, name: &str) -> bool {
+        !self.page_tools.iter().any(|tool| tool == name)
     }
 
     fn tool_permission_target(&self, name: &str, arguments: &serde_json::Value) -> Option<String> {
@@ -1062,6 +1069,9 @@ mod tests {
             session.registry.activity("lookup_ticket"),
             Some(rune_tools::Activity::Read)
         );
+        // What it says can change by itself, so the page is asked each time.
+        assert!(!session.reads_only_the_workspace("lookup_ticket"));
+        assert!(session.reads_only_the_workspace("read_file"));
 
         session.prompt("is ticket 7 open?").expect("turn");
 

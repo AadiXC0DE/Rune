@@ -10,7 +10,7 @@ body:
     attributes:
       label: Version
       description: What `rune --version` prints.
-      placeholder: rune 0.1.18 (stable, f8d44ebc1326)
+      placeholder: rune 0.2.0 (stable, f8d44ebc1326)
     validations:
       required: true
   - type: input

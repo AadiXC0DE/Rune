@@ -24,7 +24,8 @@ const SEEN: u64 = 1;
 pub(crate) struct Sight {
     /// Tells its content from any other.
     pub(crate) digest: [u8; 32],
-    /// Its content; empty for a file told by its size and time.
+    /// Its text, or its content when it is none; empty for a file told by its size and
+    /// time.
     pub(crate) bytes: Vec<u8>,
     /// Whether it is told by its size and time.
     pub(crate) large: bool,
@@ -64,8 +65,15 @@ impl Sight {
             });
         }
         let bytes = std::fs::read(path).ok()?;
+        let digest = Sha256::digest(&bytes).into();
+        // The model is shown the text of it, in whatever encoding it is.
+        let decoded = match rune_core::encoding::decode(&bytes) {
+            Some((std::borrow::Cow::Owned(text), _)) => Some(text.into_bytes()),
+            _ => None,
+        };
+        let bytes = decoded.unwrap_or(bytes);
         Some(Self {
-            digest: Sha256::digest(&bytes).into(),
+            digest,
             bytes,
             large: false,
             arrived,
@@ -352,6 +360,20 @@ impl Views {
         }
     }
 
+    /// The files a tool of this turn changed that hold something else by now, or are gone.
+    pub(crate) fn changed_after(&self) -> Vec<Utf8PathBuf> {
+        let left = |known: &Known| match known.left {
+            Some((Some(left), true)) => Some(left),
+            _ => None,
+        };
+        self.files
+            .iter()
+            .filter_map(|known| Some((known, left(known)?)))
+            .filter(|(known, left)| Sight::of(&known.path).is_none_or(|now| now.digest != *left))
+            .map(|(known, _)| known.path.clone())
+            .collect()
+    }
+
     /// Moves what is known of a file along with it.
     pub(crate) fn rename(&mut self, from: &Utf8Path, to: &Utf8Path) {
         let view = self.remember(from).view.take();
@@ -439,6 +461,31 @@ mod tests {
         assert!(!views.difference(path).expect("seen").moved);
         views.follow(path, &sight("NEW\nONE\ntwo\nFOUR\n"), false);
         assert!(views.difference(path).expect("seen").moved);
+    }
+
+    #[test]
+    fn a_file_in_another_encoding_has_the_lines_it_is_shown_with() {
+        let folder = tempfile::tempdir().expect("folder");
+        let path = Utf8PathBuf::from_path_buf(folder.path().join("a.txt")).expect("utf8");
+        let text = "\u{feff}one\r\nzwei\u{df}\r\n";
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, &bytes).expect("file");
+        let now = Sight::of(&path).expect("sight");
+        assert_eq!(now.lines().count(), 2);
+        assert_eq!(now.digest, <[u8; 32]>::from(Sha256::digest(&bytes)));
+        let mut views = Views::default();
+        views.follow(&path, &now, false);
+        views.show(&path, Some(&[1, 2]));
+        assert_eq!(views.difference(&path), Some(Difference::default()));
+
+        // What it holds after a tool changed it, and after somebody else did.
+        views.begin_turn();
+        views.leave(&path, Some(&now));
+        assert!(views.changed_after().is_empty());
+        std::fs::write(&path, "theirs").expect("file");
+        assert_eq!(views.changed_after(), std::slice::from_ref(&path));
+        views.begin_turn();
+        assert!(views.changed_after().is_empty());
     }
 
     #[test]

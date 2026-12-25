@@ -5,6 +5,8 @@ last message. In a real project it is the project's own fix, as a patch."""
 
 import sys
 
+import talk
+
 NAME = "oracle"
 BIN = sys.executable
 VERSION_CMD = ["--version"]
@@ -15,6 +17,8 @@ WALL = "never"
 
 
 def prepare(ctx):
+    if ctx.get("turn"):
+        return {"argv": talk.play_command(ctx["task_dir"], "right", ctx["turn"]), "env": {}, "files": {}}
     patch = ctx["task_dir"] / "solution.patch"
     if patch.is_file():
         return {"argv": ["git", "apply", "--whitespace=nowarn", str(patch)], "env": {}, "files": {}}

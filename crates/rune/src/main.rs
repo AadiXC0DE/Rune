@@ -49,6 +49,7 @@ mod hosts;
 mod html_export;
 mod install;
 mod keys_file;
+mod left_running;
 mod limit_reached;
 mod live_prompt;
 mod mcp;
@@ -81,6 +82,7 @@ mod skills_cmd;
 mod spec;
 mod spend;
 mod subagent;
+mod subfolder;
 mod terminal_setup;
 mod undoable;
 mod upgrade;
@@ -97,7 +99,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::config::{self, EnvironmentOverrides, Layer, Provider, Settings};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_session::report::{Period, render_text, summarize, to_json};
+use rune_session::report::{self, Period, render_text, summarize, to_json};
 use rune_session::usage::{Ledger, now_ms};
 
 use rune_policy::trust;
@@ -291,6 +293,7 @@ fn load_settings(
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
     settings.apply_experiment_limits();
     apply_project_rule_approval(paths, workspace, &mut settings)?;
+    permissions::keep_denied(&settings);
     // Without a model of its own a provider starts on its default, as it does when
     // `--provider` names it.
     let unnamed = settings.provider.is_configured() && !settings.has_model();
@@ -1268,7 +1271,11 @@ fn run_interactive(
     let resume = match &launch.resume {
         // Going on where nothing was begun yet is to begin.
         Some(ResumeTarget::Latest) if session_log::latest_in(paths, workspace).is_none() => {
-            note = Some(format!("{}; this is a new one", session_log::NONE_HERE));
+            let above = subfolder::sessions_line(paths, workspace);
+            note = Some(match above {
+                Some(above) => format!("{}; {above}", session_log::NONE_HERE),
+                None => format!("{}; this is a new one", session_log::NONE_HERE),
+            });
             None
         }
         Some(ResumeTarget::Picker) if picker_terminal() && !launch.accessible => {
@@ -1301,6 +1308,7 @@ fn run_interactive(
     config.accessible = launch.accessible;
     config.note = note.or(going_on.line);
     config.planning = going_on.planning;
+    config.spend_limit = going_on.spend_limit;
     program_resume::prepare(&launch.globals);
     config.reload = Some({
         let (launch, paths, workspace) = (launch.clone(), paths.clone(), workspace.to_owned());
@@ -1903,6 +1911,17 @@ fn run_session_recover(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
         std::path::Path::new(source.as_str()),
         std::path::Path::new(destination.as_str()),
     )?;
+    // The line that named its folder can be the one that is lost.
+    let folder = if rune_session::read_metadata(&destination)?
+        .workspace
+        .is_none()
+    {
+        let here = current_workspace()?;
+        session_log::Recorder::open(paths, &destination_id)?.set_workspace(&here)?;
+        Some(here)
+    } else {
+        None
+    };
 
     if output.json {
         let value = serde_json::json!({
@@ -1921,6 +1940,14 @@ fn run_session_recover(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
             println!(
                 "dropped {} frame(s), {} byte(s)",
                 report.dropped_frames, report.dropped_bytes
+            );
+        }
+        if let Some(folder) = folder {
+            println!("its folder was lost; it is now one of {folder}");
+        }
+        if report.defect.is_some() {
+            println!(
+                "it goes on in the mode `ask`, and /undo takes back only what it changes from now on"
             );
         }
         println!("session {id} is as it was; `rune session delete {id}` removes it");
@@ -2259,7 +2286,7 @@ fn run_session_restore(
     let log = rune_session::store::load_read_only(&paths.session_dir(&id))?;
     let events: Vec<SessionEvent> = log.events.into_iter().map(|frame| frame.event).collect();
     let here = trust::canonical_workspace(workspace);
-    let recorded = events.iter().find_map(|event| match event {
+    let recorded = events.iter().rev().find_map(|event| match event {
         SessionEvent::WorkspaceSet { workspace } => Some(workspace.clone()),
         _ => None,
     });
@@ -2281,6 +2308,10 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
+    if shadow.cut_off_restore(id.as_str()).is_some() {
+        return Err(RuneError::new(ErrorCode::InvalidState, checkpoint::CUT_OFF)
+            .with_hint(format!("open the session with `rune resume {id}`")));
+    }
     let (request, place) = match asked {
         Ok(turn) => {
             let start = timeline.before_turn(turn).ok_or_else(|| {
@@ -2398,6 +2429,17 @@ fn run_session_restore(
         }
         if refused {
             println!("run this command again with --force to restore anyway");
+        } else if request.by_id
+            && !dry_run
+            && let Some(now) = timeline.current()
+        {
+            let apart = shadow.diff(&request.target, now)?;
+            if !apart.is_empty() {
+                println!("not as in it, as you changed them or an earlier step took them back:");
+            }
+            for change in &apart {
+                println!("{}", change.line());
+            }
         }
     }
     Ok(ExitCode::from(if refused { EXIT_FAILURE } else { EXIT_OK }))
@@ -2462,7 +2504,8 @@ fn run_usage(
     output: &OutputFlags,
 ) -> Result<ExitCode> {
     if launch.args.first().map(String::as_str) == Some("export") {
-        if launch.args.len() != 1 {
+        // Its lines are the requests themselves, which nothing splits.
+        if launch.args.len() != 1 || launch.flag("--by").is_some() {
             return Err(RuneError::invalid_field(
                 "usage export",
                 "use `rune usage export [--period <24h|7d|30d>]`",
@@ -2485,18 +2528,59 @@ fn run_usage(
         read.export_jsonl(std::io::stdout().lock())?;
         return Ok(ExitCode::from(EXIT_OK));
     }
+    let by = launch
+        .flag("--by")
+        .map(str::parse::<report::GroupBy>)
+        .transpose()?;
     let period = period_from(
         launch
             .flag("--period")
-            .or_else(|| launch.args.first().map(String::as_str)),
+            .or_else(|| launch.args.first().map(String::as_str))
+            .or_else(|| by.map(|_| "30d")),
     )?;
 
     let ledger = Ledger::from_paths(paths);
-    let mut read = ledger.read()?;
+    let mut read = ledger.read_readable()?;
+    if read.unreadable > 0 {
+        eprintln!(
+            "rune: {} line(s) of {} cannot be read and are left out",
+            read.unreadable,
+            ledger.path()
+        );
+    }
     spend::price_records(&mut read.records, settings, paths);
     let summary = summarize(&read.records, period, now_ms());
 
-    if output.json {
+    if let Some(by) = by {
+        let named = |record: &rune_session::UsageRecord| match by {
+            report::GroupBy::Day => {
+                when::day(u64::try_from(record.created_at_ms).unwrap_or_default())
+            }
+            report::GroupBy::Folder => record.folder.clone(),
+            report::GroupBy::Session => record.session.clone(),
+        };
+        let days = by == report::GroupBy::Day;
+        let groups = report::split(&read.records, &summary, days, &named);
+        // A session says little by its identifier. One removed since has no title.
+        let titled = |name: &str| {
+            let title = (by == report::GroupBy::Session)
+                .then(|| name.parse().ok())
+                .flatten()
+                .and_then(|id| rune_session::read_metadata(&paths.session_dir(&id)).ok())
+                .and_then(|log| log.title.or(log.first_prompt));
+            let shown = title.map_or_else(
+                || name.to_owned(),
+                |title| format!("{name} ({})", session_log::derive_title(&title)),
+            );
+            rune_term::transcript::sanitize(&shown).replace('\n', " ")
+        };
+        if output.json {
+            let report = report::split_json(&summary, by, &groups);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", report::split_text(&summary, by, &groups, &titled));
+        }
+    } else if output.json {
         println!("{}", serde_json::to_string_pretty(&to_json(&summary))?);
     } else {
         println!("{}", render_text(&summary));
@@ -3215,7 +3299,11 @@ fn run_permissions(
         let value = permissions::to_json(&rules, settings.permission_mode);
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
-        println!("{}", permissions::render(&rules, settings.permission_mode));
+        let all = launch.has_flag("--all");
+        println!(
+            "{}",
+            permissions::render(&rules, settings.permission_mode, all)
+        );
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -3490,6 +3578,13 @@ fn run_sessions(
         if let Some(next) = &page.next {
             println!("\nmore sessions: run again with --cursor {next}");
         }
+        let nothing = rows.is_empty() && query.is_none();
+        if let Some(line) = scope
+            .filter(|_| nothing)
+            .and_then(|here| subfolder::sessions_line(paths, here))
+        {
+            println!("{line}");
+        }
         if let Some(line) = scope
             .and_then(|here| overview::elsewhere_line(overview::waiting_elsewhere(paths, here)))
         {
@@ -3575,6 +3670,12 @@ fn run_acp(
 
     let mut config = editor::configure(settings, paths, workspace, &editor::Start::Connection)?;
     config.log_file = launch.flag("--log-file").map(Utf8PathBuf::from);
+    config.session_preview = Some({
+        let (paths, load) = (paths.clone(), std::sync::Arc::clone(&load));
+        std::sync::Arc::new(move |workspace, provider, _| {
+            editor::preview(&load, &paths, workspace, provider)
+        })
+    });
     config.session_setup = Some({
         let paths = paths.clone();
         std::sync::Arc::new(move |workspace, provider, client| {
@@ -3741,7 +3842,7 @@ fn run_config_action(
         "edit" => config_edit::edit(&user),
         other => Err(
             RuneError::invalid_field("config", format!("`{other}` is not a subcommand"))
-                .with_hint("use get, set, unset, path, or edit"),
+                .with_hint("`rune config` alone lists everything; use get, set, unset, path, or edit for the rest"),
         ),
     }
 }

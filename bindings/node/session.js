@@ -3,10 +3,14 @@
 import { spawn } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 
-import { RuneError } from "./errors.js";
+import { RuneError, checkFolder } from "./errors.js";
 import { resolveBinary } from "./index.js";
 
 const PROTOCOL_VERSION = 1;
+/** The largest message Rune reads, in bytes. */
+const MAX_MESSAGE = 8 * 1024 * 1024;
+/** How many notices are kept for the next turn of a session; the oldest go first. */
+const KEPT_NOTICES = 64;
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 
 const KINDS = {
@@ -17,6 +21,7 @@ const KINDS = {
   plan: "plan",
   usage_update: "usage",
   current_mode_update: "mode",
+  notice: "notice",
 };
 
 /** An error Rune answered a request with. */
@@ -80,8 +85,15 @@ class RuneProcess {
     this.nextId = 1;
     this.pending = new Map();
     this.sessions = new Map();
+    // Notices about a session that came before the answer that names it.
+    this.early = new Map();
+    // What Rune asked of this program and waits for, by the id of the request.
+    this.asked = new Map();
     this.stderr = "";
     this.closed = false;
+    // Why the program is gone, once it is: nothing sent to it is answered.
+    this.failure = null;
+    checkFolder(options.cwd);
     const bin = resolveBinary({ bin: options.bin, cwd: options.cwd });
     this.child = spawn(bin, [...(options.args ?? []), "rpc"], {
       cwd: options.cwd,
@@ -107,25 +119,28 @@ class RuneProcess {
       }
     });
     this.exited = new Promise((resolveExit) => {
-      this.child.on("close", (code) => {
-        const error = new RuneRequestError(`rune exited (${code}): ${this.stderr.trim()}`, -32000);
-        for (const waiter of this.pending.values()) waiter.reject(error);
-        this.pending.clear();
-        for (const session of this.sessions.values()) session.ended(error);
+      this.child.on("close", (code, signal) => {
+        const said = this.stderr.trim();
+        this.fail(new RuneRequestError(`rune exited (${signal ?? code})${said && `: ${said}`}`, -32000));
         resolveExit(code);
       });
     });
-    this.child.on("error", (error) => {
-      for (const waiter of this.pending.values()) waiter.reject(error);
-      this.pending.clear();
-    });
+    this.child.on("error", (error) => this.fail(error));
+  }
+
+  /** Lets everyone who waits know that the program is gone. */
+  fail(error) {
+    this.failure ??= error;
+    for (const waiter of this.pending.values()) waiter.reject(error);
+    this.pending.clear();
+    for (const session of this.sessions.values()) session.ended(error);
   }
 
   async initialize() {
     this.info = await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: {},
-      clientInfo: { name: "rune-node", version: "0.1.18" },
+      clientCapabilities: { session: { notices: {} } },
+      clientInfo: { name: "rune-node", version: "0.2.0" },
     });
   }
 
@@ -151,14 +166,24 @@ class RuneProcess {
       };
     }
     const result = await this.request("session/new", params);
-    const session = new Session(this, result.sessionId, tools, options.approve);
+    return this.add(new Session(this, result.sessionId, tools, options.approve));
+  }
+
+  /** Takes in a session that was just opened, with what was said of it before. */
+  add(session) {
+    session.unheard = this.early.get(session.id) ?? [];
+    this.early.delete(session.id);
     this.sessions.set(session.id, session);
     return session;
   }
 
   request(method, params, timeoutMs = this.timeoutMs) {
     if (this.closed) return Promise.reject(new RuneError("CLOSED", "this rune process is closed"));
+    if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
+    const line = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    const excess = tooLarge(line);
+    if (excess) return Promise.reject(new RuneError("TOO_LARGE", excess));
     return new Promise((resolveRequest, rejectRequest) => {
       const timer =
         timeoutMs > 0
@@ -177,17 +202,17 @@ class RuneProcess {
           rejectRequest(error);
         },
       });
-      this.write({ jsonrpc: "2.0", id, method, params });
+      this.write(line);
     });
   }
 
   notify(method, params) {
-    this.write({ jsonrpc: "2.0", method, params });
+    this.write(JSON.stringify({ jsonrpc: "2.0", method, params }));
   }
 
-  write(frame) {
+  write(line) {
     if (this.closed || !this.child.stdin.writable) return;
-    this.child.stdin.write(`${JSON.stringify(frame)}\n`);
+    this.child.stdin.write(`${line}\n`);
   }
 
   dispatch(line) {
@@ -213,21 +238,34 @@ class RuneProcess {
       this.answer(frame.id, frame.method, params);
       return;
     }
+    if (frame.method === "$/cancel_request") {
+      this.asked.get(params.requestId)?.abort();
+      return;
+    }
     if (frame.method === "session/update") {
       const session = this.sessions.get(params.sessionId);
       const update = params.update ?? {};
-      session?.event({ kind: KINDS[update.sessionUpdate] ?? "other", data: update });
+      const event = { kind: KINDS[update.sessionUpdate] ?? "other", data: update };
+      if (session) {
+        session.event(event);
+      } else if (event.kind === "notice") {
+        const early = this.early.get(params.sessionId) ?? [];
+        this.early.set(params.sessionId, early);
+        keep(early, event);
+      }
     }
   }
 
   async answer(id, method, params) {
-    let reply;
+    let line;
+    const controller = new AbortController();
+    this.asked.set(id, controller);
     try {
       const session = this.sessions.get(params.sessionId);
       let result;
       if (method === "_rune/tool/call") {
         if (!session) throw new Error("the call names no session this program opened");
-        result = await session.runTool(params.name, params.arguments ?? {});
+        result = await session.runTool(params.name, params.arguments ?? {}, controller.signal);
       } else if (method === "session/request_permission") {
         result = session
           ? await session.permission(params)
@@ -235,11 +273,19 @@ class RuneProcess {
       } else {
         throw new Error(`this program does not handle ${method}`);
       }
-      reply = { jsonrpc: "2.0", id, result };
+      line = JSON.stringify({ jsonrpc: "2.0", id, result });
+      const excess = tooLarge(line);
+      if (excess) {
+        const failure = failed(`the tool returned too much: ${excess}; ask it for less`);
+        line = JSON.stringify({ jsonrpc: "2.0", id, result: failure });
+      }
     } catch (error) {
-      reply = { jsonrpc: "2.0", id, error: { code: -32603, message: String(error?.message ?? error) } };
+      const said = { code: -32603, message: String(error?.message ?? error) };
+      line = JSON.stringify({ jsonrpc: "2.0", id, error: said });
+    } finally {
+      this.asked.delete(id);
     }
-    this.write(reply);
+    this.write(line);
   }
 
   /** Ends the process and every session it holds. */
@@ -253,6 +299,24 @@ class RuneProcess {
   }
 }
 
+/** Keeps a notice for the next turn. */
+function keep(notices, event) {
+  notices.push(event);
+  if (notices.length > KEPT_NOTICES) notices.shift();
+}
+
+/** Says that a message is one Rune would not read, or nothing. */
+function tooLarge(line) {
+  const size = Buffer.byteLength(line);
+  if (size <= MAX_MESSAGE) return undefined;
+  return `the message holds ${size} bytes, and Rune takes at most ${MAX_MESSAGE}`;
+}
+
+/** What a call that failed is answered with. */
+function failed(text) {
+  return { content: [{ type: "text", text }], isError: true };
+}
+
 class Session {
   constructor(rune, id, tools, approve) {
     this.rune = rune;
@@ -261,10 +325,13 @@ class Session {
     this.approve = approve;
     this.listener = null;
     this.turn = Promise.resolve();
+    // Notices that came while no turn ran.
+    this.unheard = [];
   }
 
   event(event) {
-    this.listener?.(event);
+    if (this.listener) this.listener(event);
+    else if (event.kind === "notice") keep(this.unheard, event);
   }
 
   ended(error) {
@@ -283,8 +350,10 @@ class Session {
 
   /**
    * Sends a prompt and yields each event as it happens, then the result
-   * (`{stopReason, text, events, toolCalls}`). One turn runs at a time. Leaving
-   * the loop before the result stops the turn.
+   * (`{stopReason, text, events, toolCalls, usage, verification,
+   * verificationFacts}`). One turn runs at a time. Leaving the loop before the
+   * result stops the turn. A `notice` that came while no turn ran, such as one
+   * about the opening of the session, is the first thing the next turn yields.
    */
   async *stream(text) {
     const previous = this.turn;
@@ -299,9 +368,12 @@ class Session {
       queue.push(item);
       wake?.();
     };
+    for (const event of this.unheard.splice(0)) push({ event });
     this.listener = (event) => push({ event });
     this.onEnded = (error) => push({ error });
     let answered = false;
+    // Whether the program took all the turn had to say, up to its result.
+    let heard = false;
     const settle = (item) => {
       answered = true;
       push(item);
@@ -326,21 +398,30 @@ class Session {
           continue;
         }
         if (item.error) throw item.error;
+        heard = true;
         const outcome = item.outcome ?? {};
+        const proof = outcome._meta?.rune ?? {};
         const textParts = events.filter((event) => event.kind === "text").map((event) => event.data?.content?.text ?? "");
         yield {
           stopReason: outcome.stopReason ?? "",
           text: textParts.join(""),
           events,
           toolCalls: events.filter((event) => event.kind === "tool_call").map((event) => event.data),
+          usage: outcome.usage,
+          verification: proof.verification,
+          verificationFacts: proof.verification_facts,
         };
         return;
       }
     } finally {
-      this.listener = null;
       this.onEnded = null;
       if (!answered) this.cancel();
       await reply;
+      this.listener = null;
+      // What came behind the result is for the next turn. The rest of a turn that was
+      // left is of no use to it.
+      const behind = heard ? queue.splice(0) : [];
+      for (const { event } of behind) if (event?.kind === "notice") keep(this.unheard, event);
       release();
     }
   }
@@ -363,9 +444,7 @@ class Session {
   /** A new session that starts from a copy of this conversation. */
   async fork() {
     const result = await this.rune.request("_rune/session/fork", { sessionId: this.id });
-    const forked = new Session(this.rune, result.sessionId, [...this.tools.values()], this.approve);
-    this.rune.sessions.set(forked.id, forked);
-    return forked;
+    return this.rune.add(new Session(this.rune, result.sessionId, [...this.tools.values()], this.approve));
   }
 
   /** Switches the permission mode: `ask`, `auto`, `full_access` or `plan`. */
@@ -379,30 +458,35 @@ class Session {
     this.rune.sessions.delete(this.id);
   }
 
-  async runTool(name, args) {
+  async runTool(name, args, signal) {
     const definition = this.tools.get(name);
     if (!definition) {
-      return { content: [{ type: "text", text: `no tool named ${name}` }], isError: true };
+      return failed(`no tool named ${name}`);
     }
     try {
-      const value = await definition.execute(args);
+      const value = await definition.execute(args, { signal });
       const text = typeof value === "string" ? value : JSON.stringify(value) ?? String(value);
       return { content: [{ type: "text", text }], isError: false };
     } catch (error) {
-      return { content: [{ type: "text", text: String(error?.message ?? error) }], isError: true };
+      return failed(String(error?.message ?? error));
     }
   }
 
   async permission(params) {
     const call = params.toolCall ?? {};
-    const answer = this.approve
-      ? await this.approve({
-          sessionId: this.id,
-          tool: String(call.name ?? ""),
-          title: String(call.title ?? ""),
-          arguments: call.rawInput ?? {},
-        })
-      : false;
+    let answer = false;
+    try {
+      answer = await this.approve?.({
+        sessionId: this.id,
+        tool: String(call.name ?? ""),
+        title: String(call.title ?? ""),
+        arguments: call.rawInput ?? {},
+      });
+    } catch (error) {
+      // Thrown where the prompt was sent, and the turn is stopped.
+      this.ended(error);
+      return { outcome: { outcome: "cancelled" } };
+    }
     const option =
       answer === true || answer === "once"
         ? "allow_once"

@@ -134,6 +134,33 @@ fn a_name_the_program_does_not_know_is_listed() {
     assert_eq!(listed.lines().count(), 9, "{listed}");
 }
 
+/// Piped into `iex`, the installer runs in the window somebody goes on working in.
+#[cfg(windows)]
+#[test]
+fn the_windows_installer_leaves_the_window_as_it_was() {
+    let script = repository().join("scripts/install.ps1");
+    let line = format!(
+        "$ErrorActionPreference = 'Continue'; \
+         try {{ Get-Content -Raw -LiteralPath '{}' | Invoke-Expression }} catch {{ \"$_\" }}; \
+         \"preference $ErrorActionPreference\"; \"set $(Test-Path variable:Archive)\"",
+        script.display()
+    );
+    let folder = tempfile::tempdir().expect("folder");
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &line])
+        // Nothing listens there, so nothing is installed.
+        .env("RUNE_INSTALL_BASE_URL", "http://127.0.0.1:9/releases")
+        .env("RUNE_INSTALL_DIR", folder.path().join("bin"))
+        .env("RUNE_VERSION", "0.0.1")
+        .env("RUNE_NO_MODIFY_PATH", "1")
+        .output()
+        .expect("powershell");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("rune: could not download"), "{said}");
+    assert!(said.contains("preference Continue"), "{said}");
+    assert!(said.contains("set False"), "{said}");
+}
+
 /// The installers replace a file of this name only when they find this in it.
 #[test]
 fn the_installers_know_this_program() {

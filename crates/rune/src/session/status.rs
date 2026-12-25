@@ -47,7 +47,7 @@ impl SessionHost {
                 .recorder
                 .as_ref()
                 .map_or(0, |recorder| lock_value(recorder).settled_turns()),
-            spend_limit: self.costs.limit.lock().ok().and_then(|limit| *limit),
+            spend_limit: self.costs.limit(),
             counted,
         }
     }

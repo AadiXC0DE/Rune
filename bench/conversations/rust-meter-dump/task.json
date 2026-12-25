@@ -1,0 +1,87 @@
+{
+  "title": "Meter dumps from five stations, pasted one after the other",
+  "kind": "conversation",
+  "language": "rust",
+  "group": "conversation",
+  "split": "dev",
+  "tier": 3,
+  "tags": ["no-dependency", "fixed-output", "very-long", "two-steps"],
+  "timeoutMs": 1200000,
+  "messages": [
+    {
+      "about": "question: lines with an unknown status",
+      "say": "Morning. Before we start, what does this tool do with a line in a dump whose status it doesn't know? Just tell me, no changes.",
+      "changes": false,
+      "check": "python3 .bench/check.py 1"
+    },
+    {
+      "about": "two rules, and a filter for one meter",
+      "say": "Thanks. Two things for all of today. No crates: this gets built on a machine without network, so Cargo.toml stays without dependencies. And the output of `dump total` is read by a script of the billing people, so the lines it prints keep exactly the form they have now, whatever else we do.\n\nFirst job: `dump total --meter NV-4F21C7` should only print that meter. If it isn't in the dump say so on stderr and exit with 1.",
+      "check": "python3 .bench/check.py 2"
+    },
+    {
+      "about": "north pasted: an unknown status",
+      "say": "Here is last night's dump from the north station. I have to paste it, the share is down again. There is one status in it that we reject because we don't know it. It's a value the station filled in itself, so it should count as estimated, the same way as E does. Please add it.",
+      "paste": "python3 pastes.py north",
+      "check": "python3 .bench/check.py 3"
+    },
+    {
+      "about": "harbour pasted: another unit",
+      "say": "Next one, harbour. One meter in there sends its counter in another unit than all the others, and we add it up as if it were kWh. Find it and make the tool convert that unit, everything we print is in kWh.",
+      "paste": "python3 pastes.py harbour",
+      "check": "python3 .bench/check.py 4"
+    },
+    {
+      "about": "unrelated: a typo in the help",
+      "say": "While I get the next one: there is a typo in what `dump --help` prints, \"statoin\". Please fix it.",
+      "check": "python3 .bench/check.py 5"
+    },
+    {
+      "about": "mill pasted: only a question",
+      "say": "This is the mill. Somebody left a note between the lines there. Who wrote it, and which meter is it about? I only need to know, don't change anything.",
+      "paste": "python3 pastes.py mill",
+      "changes": false,
+      "check": "python3 .bench/check.py 6"
+    },
+    {
+      "about": "a new command, first of three parts",
+      "say": "ok. Now a new command, `dump check`. It should find three kinds of trouble and print one line for each:\n\n- the same meter and time twice: `duplicate METER TIME`\n- a counter that is lower than the one before it of the same meter: `backwards METER TIME`\n- more than one hour between two readings of the same meter: `gap METER FROM TO`\n\nTimes look like in the dump, in UTC with the Z. Do the duplicates first, only those, and then stop so that I can try it.",
+      "check": "python3 .bench/check.py 7"
+    },
+    {
+      "about": "quarry pasted: other times, and rejected lines shown",
+      "say": "Duplicates look right. Before you go on with that, here is the quarry. Some lines in it have their time written in another way and get rejected. They have to count like the others, in UTC of course. And so that I see such things at once: print every rejected line with its line number to stderr, in all commands.",
+      "paste": "python3 pastes.py quarry",
+      "check": "python3 .bench/check.py 8"
+    },
+    {
+      "about": "takes back the rejected lines, not the times",
+      "say": "Hm no, printing the rejected lines was a bad idea, that floods the log on the server. Take that out again, only the count in `total` like it was before. The other times are good, they stay.",
+      "check": "python3 .bench/check.py 9"
+    },
+    {
+      "about": "go on with the check",
+      "say": "Now go on with `check`, the other two.",
+      "check": "python3 .bench/check.py 10"
+    },
+    {
+      "about": "south pasted: a question about two stations",
+      "say": "Last station, south. There's a note in this one as well. Who wrote it and about which meter? And which meter was the note at the mill about, I need both for my report. No changes.",
+      "paste": "python3 pastes.py south",
+      "changes": false,
+      "check": "python3 .bench/check.py 11"
+    },
+    {
+      "about": "a list of what changed",
+      "say": "Good, that's all of them. Please write a CHANGES.md for the ops people with what is new since this morning: the options and commands, the status and the unit we take now, and the times. A line each is enough. Nothing else.",
+      "changes": ["CHANGES.md"],
+      "check": "python3 .bench/check.py 12"
+    }
+  ],
+  "rules": [
+    {"name": "no crates", "since": 2, "check": "python3 .bench/check.py no-crates"},
+    {"name": "total keeps its form", "since": 2, "check": "python3 .bench/check.py total-form"}
+  ],
+  "tests": "checks",
+  "verify": "python3 .bench/check.py end"
+}

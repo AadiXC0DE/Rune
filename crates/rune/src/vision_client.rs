@@ -121,7 +121,7 @@ impl VisionBackend for NetworkVision {
             plan.effort = self.effort;
             plan.compat = self.compat;
             plan.traits = self.traits;
-            plan.max_output_tokens = Some(IMAGE_OUTPUT_TOKENS);
+            plan.max_output_tokens = Some(IMAGE_OUTPUT_TOKENS.saturating_add(plan.thinking_room()));
             plan.cache_markers = MarkerPolicy::None;
             let mut reported = Usage::default();
             let outcome = transport::stream_completion_observed(

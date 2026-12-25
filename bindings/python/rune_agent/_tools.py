@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import inspect
 import re
+import threading
 import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+#: What the thread of a tool call knows of that call.
+_CALL = threading.local()
+
+
+def cancel_event() -> threading.Event:
+    """An event that is set when the turn that called the running tool is stopped.
+
+    A tool that works long asks for it when it starts, looks at ``is_set()`` now and
+    then, or waits with ``wait(seconds)`` in place of a sleep, and returns once it is
+    set. Nobody waits for its result then. Outside a tool the event is never set.
+    """
+    return getattr(_CALL, "event", None) or threading.Event()
+
 
 _SCALARS = {
     str: "string",
@@ -58,9 +73,12 @@ class Tool:
         """Runs the handler and returns the answer to ``_rune/tool/call``."""
         try:
             value = self.handler(**arguments)
-        except Exception as error:  # noqa: BLE001 - every failure is reported to the model
-            text = str(error) or type(error).__name__
-            return {"content": [{"type": "text", "text": text}], "isError": True}
+        except SystemExit as error:
+            # What `argparse` and `click` do on a wrong argument. It ends the thread
+            # the handler runs in and nothing else, so nobody would answer the call.
+            return _failure(f"the tool tried to end the program, with exit status {error.code}")
+        except BaseException as error:  # noqa: BLE001 - every failure is reported to the model
+            return _failure(str(error) or type(error).__name__)
         text = value if isinstance(value, str) else _to_text(value)
         return {"content": [{"type": "text", "text": text}], "isError": False}
 
@@ -142,6 +160,10 @@ def _schema_for(annotation: Any) -> "tuple[Dict[str, Any], bool]":
     if annotation in (dict, Dict) or origin in (dict, Dict):
         return {"type": "object"}, False
     return {}, False
+
+
+def _failure(text: str) -> Dict[str, Any]:
+    return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
 def _first_paragraph(text: str) -> str:

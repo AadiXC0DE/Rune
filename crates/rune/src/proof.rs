@@ -107,8 +107,9 @@ pub fn line(verdict: Verification, facts: &VerificationFacts) -> Option<String> 
             let exit = check
                 .exit_code
                 .map_or_else(String::new, |code| format!(" with exit {code}"));
+            // Files no check looks at, such as notes, may have changed since.
             format!(
-                "not verified: `{}` failed{exit} after the last change",
+                "not verified: the last check, `{}`, failed{exit}",
                 command(check)
             )
         }
@@ -192,7 +193,7 @@ mod tests {
         );
         assert_eq!(
             shown(Verification::Failed, check("npm test", false, 1), &[]),
-            "not verified: `npm test` failed with exit 1 after the last change"
+            "not verified: the last check, `npm test`, failed with exit 1"
         );
         assert_eq!(
             shown(Verification::Checked, None, &["a.py"]),

@@ -1951,3 +1951,97 @@ fn snapshots_record_start_and_end_trees() {
         .expect("git status");
     assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "?? b.dat");
 }
+
+#[test]
+fn a_read_only_tool_is_asked_each_time_it_is_called() {
+    let poll = |id: &str| Script::tool_call(id, "build_state", "{}");
+    let endpoint = MockEndpoint::start(vec![
+        poll("c1"),
+        poll("c2"),
+        poll("c3"),
+        Script::text("built"),
+    ]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let mut agent_options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    agent_options.tools.push(
+        HostTool::new(
+            "build_state",
+            "How far the build is.",
+            json!({"type": "object", "properties": {}}),
+            move |_arguments, _context| {
+                let step = count.fetch_add(1, Ordering::SeqCst);
+                Ok(rune_sdk::agent::HostToolResult::text(format!("{step}0 %")))
+            },
+        )
+        .read_only(),
+    );
+    let mut agent = Agent::new(agent_options).expect("agent");
+    agent
+        .prompt("wait for the build", PromptOptions::default())
+        .expect("turn")
+        .result()
+        .expect("result");
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_turn_is_stopped_from_another_thread_and_the_agent_goes_on() {
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("c1", "work", "{}"),
+        Script::text("gone on"),
+    ]);
+    let (begun, wait) = std::sync::mpsc::channel();
+    let mut agent_options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    // Works until it is told to stop.
+    agent_options.tools.push(HostTool::new(
+        "work",
+        "Works.",
+        json!({"type": "object", "properties": {}}),
+        move |_arguments, context| {
+            begun.send(()).expect("the test waits");
+            while !context.signal.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            context.signal.check()?;
+            Ok(rune_sdk::agent::HostToolResult::text("done"))
+        },
+    ));
+    let mut agent = Agent::new(agent_options).expect("agent");
+    let mut turn = agent
+        .prompt("work", PromptOptions::default())
+        .expect("turn");
+    let canceller = turn.canceller();
+    let button = std::thread::spawn(move || {
+        wait.recv().expect("the tool runs");
+        canceller.cancel();
+        canceller
+    });
+    let stopped = turn.result().expect("result");
+    assert_eq!(stopped.stop_reason, StopReason::Cancelled);
+    let old = button.join().expect("button");
+
+    let mut next = agent
+        .prompt("go on", PromptOptions::default())
+        .expect("turn");
+    // The handle of the turn before says nothing to this one.
+    old.cancel();
+    let result = next.result().expect("result");
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert_eq!(result.text, "gone on");
+}
+
+#[test]
+fn closing_after_a_failed_turn_does_not_fail_with_it() {
+    let endpoint = MockEndpoint::start(vec![Script::Status {
+        code: 401,
+        body: "{}".to_owned(),
+    }]);
+    let fetch = Arc::new(CountingFetch::new());
+    let mut agent = Agent::new(options(&endpoint.base_url(), fetch)).expect("agent");
+    let mut turn = agent.prompt("go", PromptOptions::default()).expect("turn");
+    turn.result().expect_err("the key is refused");
+    drop(turn);
+    agent.close().expect("closed");
+    assert!(agent.is_closed());
+}

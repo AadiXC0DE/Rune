@@ -289,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         terminal.walk("more")
         terminal.enter()
         terminal.expect("\x1b[?25h")
-        terminal.walk("chat_completions")
+        terminal.walk("your own server")
         terminal.enter()
         terminal.expect("address of the service")
         terminal.type(url)
@@ -300,7 +300,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.send(stranger)
             if stranger == "y":
                 return
-        terminal.expect("paste your API key for chat_completions")
+        terminal.expect("paste your API key for your own server")
         terminal.send(key)
         terminal.expect(f"(hidden, {len(key)} characters)")
 
@@ -318,9 +318,9 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             assert alpha.listings == [], alpha.listings
             assert not credentials.exists()
             terminal.enter()
-            terminal.expect("choose a model from chat_completions", "> alpha-1")
+            terminal.expect("choose a model from your own server", "> alpha-1")
             terminal.enter()
-            terminal.expect("connected chat_completions", "ANSWER-ALPHA")
+            terminal.expect("connected your own server", "ANSWER-ALPHA")
             terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
             sent = [request["messages"][-1]["content"] for request in alpha.requests]
             assert sent == [QUESTION], sent
@@ -389,7 +389,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("esc not now")
             connect_with_card(alpha.url, "wrong-key-1")
             terminal.enter()
-            terminal.expect("chat_completions refused the key")
+            terminal.expect("your own server refused the key")
             assert not credentials.exists(), "a refused key was saved"
             assert "chat_completions" not in config_file.read_text()
             terminal.send(GOOD_KEY)
@@ -397,7 +397,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.enter()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected chat_completions")
+            terminal.expect("connected your own server")
             assert "wrong-key-1" not in credentials.read_text()
             terminal.quit()
         elif scenario == "refused-command":
@@ -449,7 +449,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.enter()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected chat_completions")
+            terminal.expect("connected your own server")
             terminal.quit()
             assert set(alpha.listings) == {f"Bearer {GOOD_KEY}"}, alpha.listings
             # A yes is for this host, and is kept.
@@ -462,7 +462,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             connect_with_card(alpha.url, stranger="y")
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected chat_completions")
+            terminal.expect("connected your own server")
             terminal.quit()
             assert json.loads((root / "state" / "connections.json").read_text())["key_hosts"] == [
                 alpha.url.split("/")[2]]
@@ -476,7 +476,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.enter()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected chat_completions")
+            terminal.expect("connected your own server")
             terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
             # Nor does undoing bring it back.
             terminal.send(b"\x1f")
@@ -585,6 +585,10 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             connected("groq", alpha.url, "key-alpha")
             connected("mistral", beta.url, "key-beta")
             assert alpha.listings == ["Bearer key-alpha"], alpha.listings
+            if scenario == "effort":
+                # Of the models there only those with a known name take a level.
+                with config_file.open("a") as config_text:
+                    config_text.write('[providers.mistral.compat]\nthinking_format = "reasoning_effort"\n')
             small = {"cols": 32, "rows": 10} if scenario == "list-narrow" else {}
             loose = {"RUNE_PERMISSION_MODE": "full-access", "RUNE_ALLOW_UNSANDBOXED": "true"}
             start(**small, **(loose if scenario == "keeps" else {}))

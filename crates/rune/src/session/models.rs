@@ -170,13 +170,13 @@ impl SessionHost {
         traits.effort_inside(&compat, effort).is_some()
     }
 
-    /// What going on at `after` instead of `before` costs, said for a Claude model
-    /// that then reads what was already said from the start.
+    /// What going on at `after` instead of `before` costs, said for a model that then
+    /// reads what was already said from the start.
     fn effort_cost(&self, before: Effort, after: Effort) -> &'static str {
         let (compat, traits) = self.compat.resolve(&self.model_name());
         let kept = |effort| traits.effort_inside(&compat, effort).is_some();
         let sent = self.meter.used.load(std::sync::atomic::Ordering::Relaxed) > 0;
-        if traits.family != rune_net::compat::Family::Claude
+        if !traits.effort_heads_prompt(&compat)
             || !sent
             || before == after
             || (kept(before) && kept(after))
@@ -841,8 +841,11 @@ mod tests {
         assert!(!costs(&host, "claude-haiku-5-5", "auto"));
         assert!(costs(&host, "claude-haiku-5-5", "none"));
         assert!(costs(&host, "claude-haiku-5-5", "high"));
-        // Nothing is known of what another vendor's cache does.
-        assert!(!costs(&host, "gpt-6.2-sol", "low"));
+        // So say OpenAI, Google and Moonshot of theirs.
+        assert!(costs(&host, "gpt-6.2-sol", "low"));
+        assert!(costs(&host, "kimi-k3.1-pro", "high"));
+        // Nothing is known of what this vendor's cache does.
+        assert!(!costs(&host, "grok-4.7", "low"));
     }
 
     fn claude_settings() -> Settings {

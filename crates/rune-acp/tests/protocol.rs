@@ -744,7 +744,23 @@ fn a_long_prompt_turn_compacts() {
         Dialect::ChatCompletions,
         Some(WINDOW),
     );
-    let session = harness.open_session();
+    // A client that shows that a summary is written, which can take a while.
+    harness.client().call(
+        1,
+        "initialize",
+        &json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {"session": {"compaction": {}}},
+        }),
+    );
+    let cwd = harness.root.path().join("workspace");
+    let opened = harness
+        .client()
+        .call(2, "session/new", &json!({"cwd": cwd, "mcpServers": []}));
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
     let padding = "first question padding ".repeat(300);
     for (id, prompt_text) in [(3, padding.as_str()), (4, "second question")] {
         let response = harness
@@ -752,7 +768,7 @@ fn a_long_prompt_turn_compacts() {
             .call(id, "session/prompt", &prompt(&session, prompt_text));
         assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     }
-    // About 3,800 tokens per request so far; the third prompt's own text lifts
+    // The first two requests stay under 80% of the window; the third prompt's own text lifts
     // it past 80% of the window, and dropping the first prompt brings it back.
     let third = format!("third question {}", "third padding ".repeat(300));
     let response = harness.client().call(
@@ -762,6 +778,16 @@ fn a_long_prompt_turn_compacts() {
     );
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     assert_eq!(harness.mock.request_count(), 4);
+    let told: Vec<Value> = harness
+        .client()
+        .updates("compaction_update")
+        .iter()
+        .map(|frame| frame["params"]["update"].clone())
+        .collect();
+    assert_eq!(told.len(), 2, "{told:#?}");
+    assert_eq!(told[0]["status"], "in_progress");
+    assert_eq!(told[1]["status"], "completed");
+    assert_eq!(told[0]["compactionId"], told[1]["compactionId"]);
     let body = harness
         .mock
         .last_body()
@@ -778,7 +804,7 @@ fn a_long_prompt_turn_compacts() {
 }
 
 /// Context window of the compaction test's model, in tokens.
-const WINDOW: u64 = 5_500;
+const WINDOW: u64 = 7_000;
 
 #[test]
 fn malformed_image_blocks_reject_the_whole_prompt_before_provider_or_session_changes() {
@@ -1481,7 +1507,11 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
     drop(SessionStore::create(&paths, &legacy).expect("unscoped session"));
     let mock = MockEndpoint::start(vec![Script::text("unused")]);
 
-    for (workspace, id) in workspaces.into_iter().zip(ids) {
+    let expected = [
+        (ids[0].as_str(), workspaces[0].as_str()),
+        (ids[1].as_str(), workspaces[1].as_str()),
+    ];
+    for (workspace, id) in workspaces.clone().into_iter().zip(ids) {
         let config = ServerConfig::new(
             paths.clone(),
             workspace.clone(),
@@ -1501,7 +1531,8 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
             "initialize",
             &json!({"protocolVersion": PROTOCOL_VERSION}),
         );
-        let response = client.call(2, "session/list", &json!({}));
+        let response = client.call(2, "session/list", &json!({"cwd": workspace}));
+        let all = client.call(3, "session/list", &json!({}));
         client
             .to_server
             .shutdown(std::net::Shutdown::Both)
@@ -1512,6 +1543,16 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
         assert_eq!(listed.len(), 1, "{response}");
         assert_eq!(listed[0]["sessionId"], id.as_str());
         assert_eq!(listed[0]["cwd"], workspace.as_str());
+        // Without a folder those of both, each with its own.
+        let mut listed: Vec<(&str, &str)> = all["result"]["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .map(|row| (&row["sessionId"], &row["cwd"]))
+            .filter_map(|(id, cwd)| Some((id.as_str()?, cwd.as_str()?)))
+            .collect();
+        listed.sort_by_key(|(_, cwd)| *cwd);
+        assert_eq!(listed, expected);
     }
     assert_eq!(mock.request_count(), 0);
 }
@@ -1524,10 +1565,12 @@ fn an_omitted_session_cwd_uses_the_launch_workspace() {
     let created = harness.client().call(1, "session/new", &json!({}));
     assert!(created["result"]["sessionId"].is_string(), "{created}");
     let listed = harness.client().call(2, "session/list", &json!({}));
-    assert_eq!(
-        listed["result"]["sessions"][0]["cwd"],
-        expected.to_str().expect("utf8")
-    );
+    // The list has its full name, whatever the launch called it.
+    let named = |path: &Path| path.canonicalize().expect("a folder");
+    let cwd = listed["result"]["sessions"][0]["cwd"]
+        .as_str()
+        .expect("cwd");
+    assert_eq!(named(cwd.as_ref()), named(&expected));
 }
 
 #[test]
@@ -1676,6 +1719,57 @@ fn a_prompt_while_a_turn_is_running_is_queued_rather_than_refused() {
     );
 }
 
+/// A turn that waits for an answer the client does not give, and a prompt behind it.
+fn waiting_prompt() -> (Harness, String) {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call(
+                "call-1",
+                "shell",
+                r#"{"action":"run","command":"echo one"}"#,
+            ),
+            Script::text("two"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.client().approval = Approval::Ignore;
+    let session = harness.open_session();
+    let client = harness.client();
+    client.request(3, "session/prompt", &prompt(&session, "first"));
+    client.await_permission_request();
+    client.request(4, "session/prompt", &prompt(&session, "second"));
+    (harness, session)
+}
+
+#[test]
+fn a_queued_prompt_does_not_run_once_its_session_is_deleted() {
+    let (mut harness, session) = waiting_prompt();
+    let client = harness.client();
+    let deleted = client.call(5, "session/delete", &json!({"sessionId": session}));
+    assert_eq!(deleted["result"], json!({}), "{deleted}");
+    for id in [3, 4] {
+        let answer = client.response(id);
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+    }
+    assert_eq!(harness.mock.request_count(), 1);
+}
+
+#[test]
+fn a_queued_prompt_does_not_run_once_the_client_has_left() {
+    let (mut harness, _) = waiting_prompt();
+    let client = harness.client();
+    client
+        .to_server
+        .shutdown(std::net::Shutdown::Write)
+        .expect("leave");
+    for id in [3, 4] {
+        let answer = client.response(id);
+        assert_eq!(answer["result"]["stopReason"], "cancelled", "{answer}");
+    }
+    harness.join.take().expect("server").join().expect("ended");
+    assert_eq!(harness.mock.request_count(), 1);
+}
+
 #[test]
 fn the_prompt_queue_is_bounded() {
     let mut limits = BudgetSet::new();
@@ -1785,7 +1879,12 @@ fn an_approval_past_its_deadline_is_refused_and_the_turn_goes_on() {
             .expect("unchanged file"),
         ""
     );
-    assert!(harness.client().updates("tool_call").is_empty());
+    let told = harness.client().updates("tool_call");
+    assert!(
+        told.iter()
+            .all(|frame| frame["params"]["update"]["status"] == "pending"),
+        "{told:#?}"
+    );
     assert_eq!(harness.mock.request_count(), 2);
 
     // A late session grant must not authorize this tool in the following turn.
@@ -2467,9 +2566,10 @@ fn a_refused_tool_call_is_reported_as_failed_and_the_turn_continues() {
         .request(3, "session/prompt", &prompt(&session, "read it"));
     let answered = harness.client().response(3);
     assert_eq!(answered["result"]["stopReason"], "end_turn");
+    let told = harness.client().updates("tool_call");
+    assert_eq!(told.len(), 1, "{told:#?}");
     assert_eq!(
-        harness.client().updates("tool_call").len(),
-        0,
+        told[0]["params"]["update"]["status"], "pending",
         "a refused call is never announced as running"
     );
     assert!(
@@ -2721,10 +2821,8 @@ fn a_frame_over_the_cap_is_rejected_and_the_connection_survives() {
     };
     assert_eq!(rejection["error"]["code"], -32600);
     assert_eq!(rejection["error"]["data"]["code"], "too_large");
-    assert!(
-        rejection["id"].is_null(),
-        "the identifier was unrecoverable"
-    );
+    // The request that waits for it is the one that is told.
+    assert_eq!(rejection["id"], 1);
 
     let alive = harness.client().call(
         2,
@@ -2940,4 +3038,666 @@ fn plan_mode_is_offered_and_announced() {
         })
         .collect();
     assert_eq!(modes, ["plan", "auto"]);
+}
+
+/// A folder of the fixture, made here.
+fn folder(harness: &Harness, name: &str) -> std::path::PathBuf {
+    let folder = harness.root.path().join(name);
+    std::fs::create_dir(&folder).expect("folder");
+    folder
+}
+
+#[test]
+fn a_session_that_is_gone_is_refused_and_not_begun_anew() {
+    let mut harness = Harness::start(vec![Script::text("unused")], PermissionMode::Ask);
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    for (id, method) in [(2, "session/load"), (3, "session/resume")] {
+        let params = json!({"sessionId": "aaaaaaaaaaaa", "cwd": cwd, "mcpServers": []});
+        let error = harness.client().call(id, method, &params)["error"].clone();
+        assert_eq!(error["code"], -32002, "{method}: {error}");
+        assert_eq!(error["data"]["sessionId"], "aaaaaaaaaaaa", "{error}");
+        let said = error["message"].as_str().expect("a message");
+        assert!(said.contains("not here any more"), "{said}");
+    }
+    let refused = harness
+        .client()
+        .call(4, "session/prompt", &prompt("aaaaaaaaaaaa", "hello"));
+    assert_eq!(refused["error"]["code"], -32002, "{refused}");
+    let made = harness.root.path().join("state/sessions/aaaaaaaaaaaa");
+    assert!(!made.exists(), "a folder was made for a session nobody has");
+}
+
+#[test]
+fn a_folder_that_does_not_exist_is_refused_and_not_made() {
+    let mut harness = Harness::start(vec![Script::text("unused")], PermissionMode::Ask);
+    let session = harness.open_session();
+    let root = harness.root.path().to_owned();
+    std::fs::write(root.join("file"), "").expect("file");
+    for (id, method, name, why) in [
+        (3, "session/new", "typo", "does not exist"),
+        (4, "session/load", "typo", "does not exist"),
+        (5, "session/resume", "typo", "does not exist"),
+        (6, "session/new", "file", "not a folder"),
+    ] {
+        let params = json!({"sessionId": session, "cwd": root.join(name), "mcpServers": []});
+        let error = harness.client().call(id, method, &params)["error"].clone();
+        assert_eq!(error["code"], -32602, "{method}: {error}");
+        assert_eq!(error["data"]["field"], "cwd", "{error}");
+        let said = error["message"].as_str().expect("a message");
+        assert!(said.contains(name) && said.contains(why), "{said}");
+    }
+    assert!(!root.join("typo").exists());
+}
+
+#[test]
+fn a_session_works_in_the_folder_it_is_opened_with() {
+    let write = |name: &str| {
+        let arguments = json!({"path": name, "content": "made"}).to_string();
+        Script::tool_call("w", "write_file", &arguments)
+    };
+    let mut harness = Harness::start(
+        vec![
+            write("first.txt"),
+            Script::text("one"),
+            write("second.txt"),
+            Script::text("two"),
+            write("third.txt"),
+            Script::text("three"),
+        ],
+        PermissionMode::FullAccess,
+    );
+    harness.initialize(1);
+    let old = folder(&harness, "old");
+    let opened = harness
+        .client()
+        .call(2, "session/new", &json!({"cwd": old, "mcpServers": []}));
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    harness
+        .client()
+        .call(3, "session/prompt", &prompt(&session, "go"));
+    assert!(old.join("first.txt").exists());
+    harness
+        .client()
+        .call(4, "session/close", &json!({"sessionId": session}));
+
+    // The project was renamed, and later another folder is named by mistake.
+    let moved = harness.root.path().join("moved");
+    std::fs::rename(&old, &moved).expect("rename");
+    let other = folder(&harness, "other");
+    for (id, method, cwd, made, said) in [
+        (
+            10,
+            "session/load",
+            &moved,
+            "second.txt",
+            "is not there any more",
+        ),
+        (20, "session/resume", &other, "third.txt", "to go on there"),
+    ] {
+        let params = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+        let client = harness.client();
+        let before = client.notifications.len();
+        let opened = client.call(id, method, &params);
+        assert!(opened["error"].is_null(), "{opened}");
+        let answered = client.call(id + 1, "session/prompt", &prompt(&session, "go"));
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        assert!(cwd.join(made).exists(), "{made} is not in {cwd:?}");
+        let told = client.notifications[before..]
+            .iter()
+            .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+            .any(|text| text.contains(said) && text.contains(&*cwd.to_string_lossy()));
+        assert!(told, "nothing said where the session works now");
+        let state = client.call(
+            id + 2,
+            "_rune/session/state",
+            &json!({"sessionId": session}),
+        );
+        assert_eq!(state["result"]["cwd"], json!(cwd), "{state}");
+        let listed = client.call(id + 3, "session/list", &json!({"cwd": cwd}));
+        let ids: Vec<&Value> = listed["result"]["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .map(|listed| &listed["sessionId"])
+            .collect();
+        assert_eq!(ids, [&json!(session)]);
+        client.call(id + 4, "session/close", &json!({"sessionId": session}));
+    }
+    assert!(!old.exists(), "the old folder was made again");
+}
+
+/// A server for tools that takes every connection and never says a word.
+fn mute_server() -> (TcpListener, Value) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let address = listener.local_addr().expect("address");
+    let url = format!("http://{address}/mcp");
+    let server = json!({"type": "http", "name": "mute", "url": url, "headers": []});
+    (listener, server)
+}
+
+#[test]
+fn a_session_that_opens_slowly_holds_up_no_other() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("c1", "shell", r#"{"command":"echo hi"}"#),
+            Script::text("after"),
+        ],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    harness.client().approval = Approval::Ignore;
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "go"));
+    harness.client().await_permission_request();
+
+    // Another session waits for a server that does not answer.
+    let (mute, server) = mute_server();
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    client.request(
+        4,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [server]}),
+    );
+    // One that is open elsewhere is waited for too.
+    let paths = paths_for(harness.root.path());
+    let held = rune_core::id::SessionId::generate();
+    let store = rune_session::store::SessionStore::create(&paths, &held).expect("a session");
+    let client = harness.client();
+    let elsewhere = json!({"sessionId": held.as_str(), "cwd": cwd, "mcpServers": []});
+    client.request(5, "session/resume", &elsewhere);
+
+    client.notify("session/cancel", &json!({"sessionId": session}));
+    let stopped = client.response(3);
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    let answered = client.call(6, "session/prompt", &prompt(&session, "go on"));
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    assert!(!client.order.contains(&4), "it waited for the slow session");
+    assert!(!client.order.contains(&5), "it waited for the held session");
+
+    let refused = client.response(5);
+    let said = refused["error"]["message"].as_str().expect("a message");
+    assert!(said.contains("open elsewhere"), "{said}");
+    drop(store);
+    // The server goes away, and the request that waited for it is answered.
+    drop(mute);
+    let failed = client.response(4);
+    assert!(failed["error"].is_object(), "{failed}");
+}
+
+#[test]
+fn what_is_sent_for_a_session_that_opens_waits_for_it() {
+    let mut harness = Harness::start(
+        vec![Script::text("one"), Script::text("two")],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    let cwd = harness.root.path().join("workspace");
+    let named = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+    let client = harness.client();
+    client.call(3, "session/prompt", &prompt(&session, "go"));
+    // Without waiting for any answer.
+    client.request(4, "session/close", &named);
+    client.request(5, "session/load", &named);
+    client.request(
+        6,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    client.request(7, "session/prompt", &prompt(&session, "go on"));
+    client.request(8, "_rune/session/state", &named);
+    let answered = client.response(7);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let state = client.response(8);
+    assert_eq!(state["result"]["mode"], "plan", "{state}");
+    assert!(client.errors.is_empty(), "{:?}", client.errors);
+}
+
+/// How often a request is refused as too long before Rune gives up on it.
+const REFUSALS: usize = 2;
+
+#[test]
+fn a_prompt_too_long_for_the_model_does_not_end_the_conversation() {
+    let mut answers = vec![text_without_usage("one")];
+    // Refused as it is, and each time it was cut further.
+    answers.extend((0..REFUSALS).map(|_| {
+        Script::Status {
+            code: 400,
+            body: json!({"error": {"code": "context_length_exceeded",
+            "message": "Your input exceeds the context window of this model."}})
+            .to_string(),
+        }
+    }));
+    answers.extend(["two", "three", "four"].map(text_without_usage));
+    let mut harness = Harness::start_windowed(
+        answers,
+        PermissionMode::Ask,
+        BudgetSet::new(),
+        Vec::new(),
+        Dialect::ChatCompletions,
+        Some(20_000),
+    );
+    let session = harness.open_session();
+    let ask = |harness: &mut Harness, id: i64, session: &str, text: &str| {
+        harness
+            .client()
+            .call(id, "session/prompt", &prompt(session, text))
+    };
+    let goes_on = |harness: &mut Harness, id: i64, session: &str, text: &str| {
+        let answered = ask(harness, id, session, text);
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        let body = harness.mock.last_body().expect("a request").to_string();
+        assert!(body.contains("remember seven"), "{body}");
+        assert!(body.contains(text), "{body}");
+        assert!(!body.contains("a line of the log"), "the paste was sent");
+    };
+    goes_on(&mut harness, 3, &session, "remember seven");
+    let paste = "a line of the log\n".repeat(12_000);
+    let refused = ask(&mut harness, 4, &session, &paste);
+    assert_eq!(refused["error"]["data"]["code"], "too_large", "{refused}");
+    let said = refused["error"]["message"].as_str().expect("a message");
+    assert!(said.contains("left out"), "{said}");
+    assert_eq!(harness.mock.request_count(), 1 + REFUSALS);
+    goes_on(&mut harness, 5, &session, "forget the log");
+
+    // A copy, and the session once it was closed and opened again.
+    let named = json!({"sessionId": session});
+    let forked = harness.client().call(6, "_rune/session/fork", &named);
+    let copy = forked["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    goes_on(&mut harness, 7, &copy, "in the copy");
+    harness.client().call(8, "session/close", &named);
+    let opened = harness.client().call(9, "session/load", &named);
+    assert!(opened["error"].is_null(), "{opened}");
+    goes_on(&mut harness, 10, &session, "opened again");
+    // The user still sees what was typed.
+    let shown = harness.client().updates("user_message_chunk");
+    let pasted = shown
+        .iter()
+        .filter(|frame| frame["params"]["update"]["content"]["text"] == *paste)
+        .count();
+    assert_eq!(pasted, 2, "once as it was sent and once on opening again");
+}
+
+#[test]
+fn every_request_is_answered_under_its_own_id() {
+    let mut harness = Harness::start(vec![Script::text("fine")], PermissionMode::Ask);
+    let session = harness.open_session();
+    let client = harness.client();
+    let huge = "x".repeat(MAX_FRAME_BYTES);
+    let refused = client.call(3, "session/prompt", &prompt(&session, &huge));
+    assert_eq!(refused["error"]["data"]["code"], "too_large", "{refused}");
+    // Without the version, and with text that is none.
+    writeln!(client.to_server, r#"{{"id":4,"method":"session/list"}}"#).expect("write");
+    assert_eq!(client.response(4)["error"]["code"], -32600);
+    client
+        .to_server
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"\xff\"}\n")
+        .expect("write");
+    assert_eq!(client.response(5)["error"]["code"], -32700);
+    // Half an emoji, as a program that cuts a text by its length sends it.
+    let half = prompt(&session, "HALF")
+        .to_string()
+        .replace("HALF", r"cut \ud83d");
+    writeln!(
+        client.to_server,
+        r#"{{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{half}}}"#
+    )
+    .expect("write");
+    let answered = client.response(6);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let body = harness.mock.last_body().expect("a request").to_string();
+    assert!(body.contains("cut \u{fffd}"), "{body}");
+}
+
+#[test]
+fn a_tool_answer_nobody_can_read_ends_the_call() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("c1", "lookup", "{}"),
+            Script::text("understood"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let huge = "x".repeat(MAX_FRAME_BYTES);
+    let client = harness.client();
+    client.tool_answer = Some(json!({"content": [{"type": "text", "text": huge}]}));
+    let opened = client.call(
+        2,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "_meta": {"rune": {"tools": [
+            {"name": "lookup", "description": "Look it up.", "readOnly": true}
+        ]}}}),
+    );
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let answered = client.call(3, "session/prompt", &prompt(&session, "go"));
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    assert!(client.errors.is_empty(), "{:?}", client.errors);
+    let body = harness.mock.last_body().expect("a request").to_string();
+    assert!(body.contains("its answer cannot be read"), "{body}");
+}
+
+#[test]
+fn a_refused_call_is_told_before_its_failure() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("w1", "write_file", r#"{"path":"a.txt","content":"no"}"#),
+            Script::text("planned"),
+        ],
+        PermissionMode::Auto,
+    );
+    let session = harness.open_session();
+    let client = harness.client();
+    client.call(
+        3,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    client.call(4, "session/prompt", &prompt(&session, "write it"));
+    let told: Vec<&Value> = client
+        .notifications
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| !update["toolCallId"].is_null())
+        .collect();
+    assert_eq!(told.len(), 2, "{told:#?}");
+    assert_eq!(told[0]["sessionUpdate"], "tool_call");
+    assert_eq!(told[0]["status"], "pending");
+    assert_eq!(told[0]["title"], "Editing a.txt");
+    assert_eq!(told[0]["rawInput"]["path"], "a.txt");
+    assert_eq!(told[1]["sessionUpdate"], "tool_call_update");
+    assert_eq!(told[1]["status"], "failed");
+    assert_eq!(told[0]["toolCallId"], told[1]["toolCallId"]);
+}
+
+#[test]
+fn a_long_list_of_sessions_comes_in_pages() {
+    let mut limits = BudgetSet::new();
+    limits
+        .set(LimitName::ListEntries, Budget::Bounded(2), Layer::User)
+        .expect("a page of two");
+    let mut harness = Harness::start_with(
+        vec![Script::text("fine")],
+        PermissionMode::Ask,
+        limits,
+        Vec::new(),
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    let mut made = Vec::new();
+    for id in [10, 20, 30] {
+        let opened = client.call(id, "session/new", &json!({"cwd": cwd, "mcpServers": []}));
+        let session = opened["result"]["sessionId"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        client.call(id + 1, "session/prompt", &prompt(&session, "go"));
+        client.call(id + 2, "session/close", &json!({"sessionId": session}));
+        made.push(session);
+    }
+    let first = client.call(40, "session/list", &json!({}))["result"].clone();
+    let rest = client.call(41, "session/list", &json!({"cursor": first["nextCursor"]}));
+    let rest = rest["result"].clone();
+    assert!(rest["nextCursor"].is_null(), "{rest}");
+    let mut seen: Vec<&str> = [&first, &rest]
+        .iter()
+        .flat_map(|page| page["sessions"].as_array().expect("sessions"))
+        .filter_map(|row| row["sessionId"].as_str())
+        .collect();
+    assert_eq!(first["sessions"].as_array().expect("sessions").len(), 2);
+    seen.sort_unstable();
+    made.sort_unstable();
+    assert_eq!(seen, made);
+    for (id, params) in [
+        (50, json!({"cursor": "elsewhere"})),
+        (51, json!({"cwd": "here"})),
+    ] {
+        let refused = client.call(id, "session/list", &params);
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
+}
+
+#[test]
+fn a_read_only_tool_of_the_client_is_asked_each_time() {
+    let poll = |id: &str| Script::tool_call(id, "build_state", "{}");
+    let mut harness = Harness::start(
+        vec![poll("c1"), poll("c2"), poll("c3"), Script::text("built")],
+        PermissionMode::Ask,
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    let opened = client.call(
+        2,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "_meta": {"rune": {"tools": [
+            {"name": "build_state", "description": "How far the build is.", "readOnly": true}
+        ]}}}),
+    );
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    client.call(3, "session/prompt", &prompt(&session, "wait for the build"));
+    assert_eq!(client.tool_calls.len(), 3);
+}
+
+#[test]
+fn a_tool_of_the_client_is_told_that_the_turn_was_stopped() {
+    let mut harness = Harness::start(
+        vec![Script::Frames(vec![
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"deploy","arguments":"{}"}}]}}]}"#.to_owned(),
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned(),
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#.to_owned(),
+            "[DONE]".to_owned(),
+        ])],
+        PermissionMode::Ask,
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    client.tool_answer = None;
+    let opened = client.call(
+        2,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "_meta": {"rune": {"tools": [
+            {"name": "deploy", "description": "Deploy the site."}
+        ]}}}),
+    );
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    client.request(3, "session/prompt", &prompt(&session, "deploy"));
+    let asked = client.update_until(|frame| frame["method"] == "_rune/tool/call");
+    client.notify("session/cancel", &json!({"sessionId": session}));
+    let withdrawn = client.update_until(|frame| frame["method"] == "$/cancel_request");
+    assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
+    let stopped = client.response(3);
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    // The call is over for the client too, and the window was told of once.
+    let last = client.updates("tool_call_update").pop().expect("an update");
+    assert_eq!(last["params"]["update"]["status"], "failed", "{last}");
+    assert_eq!(client.updates("usage_update").len(), 1);
+}
+
+#[test]
+fn an_answer_without_token_counts_does_not_empty_the_meter() {
+    let mut harness = Harness::start(
+        vec![Script::text("counted"), text_without_usage("not counted")],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    let client = harness.client();
+    client.call(3, "session/prompt", &prompt(&session, "one"));
+    let counted = client.updates("usage_update");
+    assert!(!counted.is_empty());
+    client.call(4, "session/prompt", &prompt(&session, "two"));
+    assert_eq!(client.updates("usage_update"), counted);
+}
+
+#[test]
+fn a_reopened_session_shows_its_changes_and_its_plan() {
+    let plan = json!({"plan": [{"step": "write it", "status": "in_progress"}]}).to_string();
+    let edit = json!({"path": "notes.txt", "old_string": "alpha", "new_string": "beta"});
+    let mut harness = Harness::start_with(
+        vec![
+            Script::tool_call("p1", "update_plan", &plan),
+            Script::tool_call("r1", "read_file", r#"{"path":"notes.txt"}"#),
+            Script::tool_call("e1", "edit_file", &edit.to_string()),
+            Script::tool_call("w1", "write_file", r#"{"path":"new.txt","content":"new"}"#),
+            Script::text("done"),
+        ],
+        PermissionMode::FullAccess,
+        BudgetSet::new(),
+        vec![("notes.txt", "alpha\n")],
+    );
+    let session = harness.open_session();
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    client.call(3, "session/prompt", &prompt(&session, "go"));
+    client.call(4, "session/close", &json!({"sessionId": session}));
+    client.notifications.clear();
+    let named = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+    client.call(5, "session/load", &named);
+    let changes: Vec<Value> = client
+        .updates("tool_call_update")
+        .iter()
+        .filter_map(|frame| frame["params"]["update"]["content"].as_array().cloned())
+        .flatten()
+        .filter(|content| content["type"] == "diff")
+        .map(|change| json!([change["oldText"], change["newText"]]))
+        .collect();
+    assert_eq!(changes, [json!(["alpha", "beta"]), json!([null, "new"])]);
+    let plans = client.updates("plan");
+    assert_eq!(plans.len(), 1);
+    let entry = &plans[0]["params"]["update"]["entries"][0];
+    assert_eq!(entry["content"], "write it");
+    assert_eq!(entry["status"], "in_progress");
+}
+
+#[test]
+fn a_client_names_a_session_and_withdraws_a_prompt() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("c1", "shell", r#"{"command":"echo hi"}"#),
+            Script::text("after"),
+        ],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    let client = harness.client();
+    client.approval = Approval::Ignore;
+    client.request(3, "session/prompt", &prompt(&session, "first"));
+    client.await_permission_request();
+    client.request(4, "session/prompt", &prompt(&session, "second"));
+    client.request(5, "session/prompt", &prompt(&session, "third"));
+    client.notify("$/cancel_request", &json!({"requestId": 4}));
+    let withdrawn = client.response(4);
+    assert_eq!(withdrawn["error"]["code"], -32800, "{withdrawn}");
+    client.notify("$/cancel_request", &json!({"requestId": 3}));
+    let stopped = client.response(3);
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    let answered = client.response(5);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+
+    // While it is open, and once it is closed, which it can be twice.
+    let title = |text: &str| json!({"sessionId": session, "title": text});
+    let named = client.call(6, "session/set_title", &title("  Find\nthe  leak "));
+    assert_eq!(named["result"]["title"], "Find the leak", "{named}");
+    let empty = client.call(7, "session/set_title", &title(" \n"));
+    assert_eq!(empty["error"]["code"], -32602, "{empty}");
+    for id in [8, 9] {
+        let closed = client.call(id, "session/close", &json!({"sessionId": session}));
+        assert_eq!(closed["result"], json!({}), "{closed}");
+    }
+    let shown = |client: &mut Client, id: i64| {
+        client.call(id, "session/list", &json!({}))["result"]["sessions"][0]["title"].clone()
+    };
+    assert_eq!(shown(client, 10), "Find the leak");
+    client.call(11, "session/set_title", &title("Fix the leak"));
+    assert_eq!(shown(client, 12), "Fix the leak");
+    let params = json!({"sessionId": "aaaaaaaaaaaa", "title": "none"});
+    for (id, method) in [(13, "session/set_title"), (14, "session/close")] {
+        let refused = client.call(id, method, &params);
+        assert_eq!(refused["error"]["code"], -32002, "{method}: {refused}");
+    }
+}
+
+#[test]
+fn a_session_starts_with_the_options_the_client_chose() {
+    let mut harness = Harness::start(vec![Script::text("fine")], PermissionMode::Ask);
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    let current = |answer: &Value| -> Vec<Value> {
+        let options = answer["result"]["configOptions"].as_array();
+        let options = options.unwrap_or_else(|| panic!("no options: {answer}"));
+        options
+            .iter()
+            .map(|option| option["currentValue"].clone())
+            .collect()
+    };
+    // To show before there is a session, which this makes none of.
+    let before = client.call(2, "session/options", &json!({"cwd": cwd}));
+    assert_eq!(current(&before), ["test/model", "auto", "ask"]);
+    let listed = client.call(3, "session/list", &json!({}));
+    assert_eq!(listed["result"]["sessions"], json!([]));
+
+    // One that is unknown and one that is not allowed are left out.
+    let opened = client.call(
+        4,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "configOptions": [
+            {"configId": "model", "value": "other/model"},
+            {"configId": "effort", "value": "enormous"},
+            {"configId": "mode", "value": "plan"},
+            {"configId": "colour", "value": "red"},
+            {"configId": "fast", "type": "boolean", "value": true},
+        ]}),
+    );
+    assert_eq!(current(&opened), ["other/model", "auto", "plan"]);
+    assert_eq!(opened["result"]["modes"]["currentModeId"], "plan");
+    // The client does not know the session before the answer.
+    assert!(client.updates("current_mode_update").is_empty());
+
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    client.call(5, "session/close", &json!({"sessionId": session}));
+    let named = json!({"cwd": cwd, "sessionId": session});
+    let saved = client.call(6, "session/options", &named);
+    assert_eq!(current(&saved), ["other/model", "auto", "plan"]);
+    let mut resumed = named.clone();
+    resumed["mcpServers"] = json!([]);
+    resumed["configOptions"] = json!([{"configId": "effort", "value": "high"}]);
+    let resumed = client.call(7, "session/resume", &resumed);
+    assert_eq!(current(&resumed), ["other/model", "high", "plan"]);
+
+    let twice =
+        json!([{"configId": "mode", "value": "ask"}, {"configId": "mode", "value": "auto"}]);
+    for (id, options) in [
+        (8, json!("model")),
+        (9, json!([{"value": "x"}])),
+        (10, json!([{"configId": "mode", "value": true}])),
+        (11, twice),
+    ] {
+        let params = json!({"cwd": cwd, "mcpServers": [], "configOptions": options});
+        let refused = client.call(id, "session/new", &params);
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    }
 }

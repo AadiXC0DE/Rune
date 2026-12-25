@@ -76,10 +76,11 @@ SUMMARY = (
 
 
 def asks_for_summary(body):
-    """Whether a request is Rune asking for a summary of the conversation so far."""
+    """Whether a request is Rune asking for a summary of the conversation so far: over a
+    transcript of it, behind the conversation itself, or once more after a wrong answer."""
     messages = body.get("messages") or [{}]
     last = json.dumps(messages[-1]).lower()
-    return "<transcript>" in last or "required headings" in last
+    return any(sign in last for sign in ("<transcript>", "exactly these headings", "required headings"))
 
 
 class ScriptedModel:

@@ -22,7 +22,7 @@ use super::approval::Approvals;
 use super::calls::{Calls, hyperlinks_enabled};
 use super::composer::{Drafts, prompt_marker};
 use super::context_meter::Meter;
-use super::costs::{Costs, Totals};
+use super::costs::Costs;
 use super::doing::Doing;
 use super::models::resolve_context_window;
 use super::past;
@@ -124,6 +124,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     history.freeze_pins();
     let results_notice = attach_results(&mut history, &config.paths, &recorder.id());
     let takeover_notice = recorder.takeover_notice();
+    recorder.clear_half_written(&config.workspace);
 
     // Opened once. A history that failed to load is not fatal: recall is a
     // convenience, and losing it must not cost the session.
@@ -179,15 +180,17 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let session_images = crate::attachments::SessionImages::default();
 
     let (initial_context, context_source) = recorder.resumed_context();
-    let (past, initial_totals, interrupted, unfinished) = if let Some(state) = resumed {
-        (
-            replayed(&history, &state),
-            Totals::from_saved(&state),
-            interrupted_prompt(&state),
-            unfinished_stop(&state, &history),
-        )
-    } else {
-        (Vec::new(), Totals::default(), None, None)
+    let left = resumed
+        .as_ref()
+        .map(|state| crate::left_running::of(&state.events))
+        .unwrap_or_default();
+    let (past, interrupted, unfinished) = match &resumed {
+        Some(state) => (
+            replayed(&history, state, &left),
+            interrupted_prompt(state),
+            unfinished_stop(state, &history),
+        ),
+        None => (Vec::new(), None, None),
     };
     let session_id = recorder.id();
     let recorder = Arc::new(Mutex::new(recorder));
@@ -207,7 +210,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // A resumed session can undo the turns it ran before, so its timeline is
     // rebuilt from the checkpoints and restores its log holds.
     if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
-        checkpoints.follow_log(&config.paths, id, false);
+        let said = checkpoints.follow_log(&config.paths, id, false);
+        lock_value(&checkpoint_notices).extend(said.map(str::to_owned));
     }
     let (preimage_dir, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
@@ -285,6 +289,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         effort_set: std::sync::atomic::AtomicBool::new(
             settings.source_of("effort") != rune_core::config::Layer::Default,
         ),
+        mode_set: std::sync::atomic::AtomicBool::new(crate::goes_on::is_chosen(&settings)),
         effort_noticed: Mutex::new(rune_core::SortedSet::new()),
         fast_mode: settings.fast_mode,
         limits: limits.clone(),
@@ -327,7 +332,6 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .get(rune_core::budget::LimitName::SessionSpendCents)
                 .value()
                 .map(|cents| cents.saturating_mul(10_000)),
-            initial_totals,
         ),
         output_limit: std::sync::atomic::AtomicU64::new(
             model_limits.max_output.unwrap_or_default(),
@@ -405,6 +409,16 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         ),
         questions: config.questions,
     };
+    for left in left {
+        host.queue_update(left.update());
+    }
+    if let Some(limit) = config.spend_limit {
+        host.costs.set_limit(limit);
+    }
+    if let Some(state) = resumed {
+        let totals = host.recall_spending(&state);
+        *lock_value(&host.costs.totals) = totals;
+    }
     if !reuse_prefix {
         host.save_prefix();
     }
@@ -501,9 +515,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 )
             })
             .flatten();
+        let limit_note = host.new_limit_note().filter(|note| !notices.contains(note));
         let notices: Vec<Entry> = theme_warning
             .iter()
             .chain(notices.iter())
+            .chain(limit_note.iter())
             .map(Entry::warning)
             .chain(place.iter().map(Entry::notice))
             .chain(results_notice.iter().map(Entry::notice))

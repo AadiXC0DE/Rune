@@ -78,7 +78,18 @@ pub struct Prices {
     /// They hold for the whole request, not only for what is over it.
     #[serde(default, skip_serializing_if = "no_tier")]
     pub tiers: [Option<Tier>; MAX_TIERS],
+    /// What fast mode costs, in percent of the other prices, where it is not
+    /// [`FAST_PERCENT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_percent: Option<u16>,
+    /// Whether the provider does not say how much a request wrote to the cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes_unsaid: bool,
 }
+
+/// What fast mode costs, in percent of the ordinary price: "2x Standard" by the
+/// vendor's pricing page, for all but a few models, which the catalog prices.
+const FAST_PERCENT: u16 = 200;
 
 /// Most tiers kept for a model. No model the catalog lists has more.
 const MAX_TIERS: usize = 3;
@@ -162,9 +173,22 @@ impl Prices {
     /// Absent when the usage reports no token counts. The input count is the
     /// whole prompt, so its cached parts are taken out and priced on their own.
     /// A long prompt has the prices of its tier. A sum has the ordinary ones: it
-    /// can be over a size none of its requests was.
+    /// can be over a size none of its requests was. Where the provider does not say
+    /// how much was written to the cache, and writing costs more, everything it did
+    /// not read counts as written, so the amount is never less than the bill.
     #[must_use]
     pub fn cost(&self, usage: &crate::stream::Usage) -> Option<u64> {
+        let ordinary = self.ordinary_cost(usage)?;
+        Some(if usage.fast {
+            ordinary
+                .saturating_mul(self.fast_percent.unwrap_or(FAST_PERCENT).into())
+                .div_ceil(100)
+        } else {
+            ordinary
+        })
+    }
+
+    fn ordinary_cost(&self, usage: &crate::stream::Usage) -> Option<u64> {
         if usage.input_tokens.is_none() && usage.output_tokens.is_none() {
             return None;
         }
@@ -179,12 +203,19 @@ impl Prices {
                 // is then the only one it states.
                 cache_read: tier.cache_read.or(self.cache_read),
                 cache_write: tier.cache_write.or(self.cache_write),
+                writes_unsaid: self.writes_unsaid,
                 ..Self::default()
             }
-            .cost(usage);
+            .ordinary_cost(usage);
         }
         let read = usage.cache_read_tokens.unwrap_or_default();
-        let written = usage.cache_write_tokens.unwrap_or_default();
+        let written = usage.cache_write_tokens.unwrap_or_else(|| {
+            if self.writes_unsaid && self.cache_write > Some(self.input) {
+                prompt.saturating_sub(read)
+            } else {
+                0
+            }
+        });
         let uncached = usage
             .input_tokens
             .unwrap_or_default()
@@ -240,6 +271,8 @@ const DEEPSEEK_PRICES: [(&[&str], Prices); 2] = [
             }),
             schedule: Some(PeakSchedule::WeekdaysUtc0104And0610),
             tiers: [None; MAX_TIERS],
+            fast_percent: None,
+            writes_unsaid: false,
         },
     ),
     (
@@ -256,6 +289,8 @@ const DEEPSEEK_PRICES: [(&[&str], Prices); 2] = [
             }),
             schedule: Some(PeakSchedule::WeekdaysUtc0104And0610),
             tiers: [None; MAX_TIERS],
+            fast_percent: None,
+            writes_unsaid: false,
         },
     ),
 ];
@@ -393,6 +428,11 @@ pub fn parse(body: &str, key: &str) -> Option<ProviderLimits> {
                 cache_read: micro_price(cost.and_then(|c| c.get("cache_read"))),
                 cache_write: micro_price(cost.and_then(|c| c.get("cache_write"))),
                 tiers: tiers_of(cost.and_then(|c| c.get("tiers"))),
+                fast_percent: micro_price(entry.pointer("/experimental/modes/fast/cost/input"))
+                    .and_then(|fast| fast.saturating_mul(100).checked_next_multiple_of(input))
+                    .and_then(|fast| u16::try_from(fast.checked_div(input)?).ok()),
+                // No field for it is documented, and Gemini 4 is to charge for it.
+                writes_unsaid: key == "google",
                 ..Prices::default()
             }),
             _ => None,
@@ -499,6 +539,59 @@ mod tests {
         assert_eq!(prices.cost(&usage), Some(1_334));
         assert_eq!(dollars(1_334), "0.001334");
         assert_eq!(prices.cost(&crate::stream::Usage::default()), None);
+    }
+
+    #[test]
+    fn fast_mode_has_its_own_price() {
+        let doc = r#"{"p": {"models": {
+            "twice": { "cost": { "input": 2, "output": 10, "cache_read": 0.1 } },
+            "more": { "cost": { "input": 5, "output": 30, "cache_read": 0.5 },
+                      "experimental": { "modes": { "fast": { "cost": {
+                          "input": 12.5, "output": 75, "cache_read": 1.25 } } } } }
+        }}}"#;
+        let limits = parse(doc, "p").expect("parsed");
+        let cost = |model: &str, fast: bool| {
+            let usage = crate::stream::Usage {
+                input_tokens: Some(1_000),
+                output_tokens: Some(100),
+                fast,
+                ..crate::stream::Usage::default()
+            };
+            limits.get(model)?.prices?.cost(&usage)
+        };
+        assert_eq!(cost("twice", false), Some(3_000));
+        assert_eq!(cost("twice", true), Some(6_000));
+        assert_eq!(cost("more", false), Some(8_000));
+        assert_eq!(cost("more", true), Some(20_000));
+    }
+
+    #[test]
+    fn what_may_have_been_written_to_a_cache_is_charged_where_nobody_says() {
+        let usage = |written| crate::stream::Usage {
+            input_tokens: Some(10_000),
+            cache_read_tokens: Some(8_000),
+            cache_write_tokens: written,
+            ..crate::stream::Usage::default()
+        };
+        let costs = |write| Prices {
+            input: 1_000_000,
+            cache_read: Some(50_000),
+            cache_write: write,
+            writes_unsaid: true,
+            ..Prices::default()
+        };
+        let surcharge = costs(Some(1_250_000));
+        // 2,000 at 1.25 and 8,000 at 0.05, or 2,000 at 1 when none was written.
+        assert_eq!(surcharge.cost(&usage(None)), Some(2_900));
+        assert_eq!(surcharge.cost(&usage(Some(0))), Some(2_400));
+        let said = Prices {
+            writes_unsaid: false,
+            ..surcharge
+        };
+        assert_eq!(said.cost(&usage(None)), Some(2_400));
+        // Writing costs no more here, so there is nothing to be careful about.
+        assert_eq!(costs(None).cost(&usage(None)), Some(2_400));
+        assert_eq!(costs(Some(0)).cost(&usage(None)), Some(2_400));
     }
 
     #[test]

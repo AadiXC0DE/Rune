@@ -169,6 +169,31 @@ struct Resumed {
     objective: Option<String>,
     /// What it was left on.
     choice: Option<Choice>,
+    /// The commands that ended with it.
+    left_running: Vec<crate::left_running::Left>,
+    /// Its name and those of the sessions it was branched from.
+    counted: Vec<String>,
+}
+
+/// The spending limit `/budget` gave the session a run goes on with.
+struct SessionLimit {
+    /// What the session had cost when the run began, in millionths of a dollar.
+    before: Option<u64>,
+    /// In millionths of a dollar too.
+    limit: u64,
+}
+
+impl SessionLimit {
+    /// Refuses another request once the session and this run have reached it.
+    fn check(&self, run: Option<u64>) -> Result<()> {
+        let spent = match (self.before, run) {
+            (Some(before), Some(run)) => Some(before.saturating_add(run)),
+            (before, run) => before.or(run),
+        };
+        rune_agent::spend_limit::check(spent, Some(self.limit), "session").map_err(|err| {
+            err.with_hint("it was set in this session: raise it there with /budget, or give this run another with --limit session_spend_cents=<cents>")
+        })
+    }
 }
 
 impl Resumed {
@@ -220,6 +245,8 @@ impl Resumed {
             });
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
+            left_running: crate::left_running::of(&state.events),
+            counted: state.with_origins(),
             choice,
             id: *id,
             turn: store.turns().max(stopped).saturating_add(1),
@@ -1312,6 +1339,9 @@ struct AskHost<'a> {
     jsonl: bool,
     /// Whether somebody at a terminal is told what each call did.
     tells_calls: bool,
+    /// Whether what was not allowed is named on standard error. The JSON result and the
+    /// records of a stream hold it themselves.
+    names_refusals: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
     /// The model's context window, which decides when the run compacts; zero when unknown.
@@ -1350,6 +1380,8 @@ struct AskHost<'a> {
     spent: std::sync::Mutex<Tally>,
     /// Spending limit in millionths of a dollar.
     spend_limit: Option<u64>,
+    /// That of the session the run goes on with.
+    session_limit: Option<SessionLimit>,
     /// Calls of the current step that have a `tool_call` record.
     announced: std::sync::Mutex<rune_core::SortedSet<String>>,
     /// The call started last, for the records of its progress.
@@ -1584,10 +1616,19 @@ impl AskHost<'_> {
                 output,
                 elapsed,
             } => {
-                let target = self.target_of(call).unwrap_or_default();
+                let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+                let target = crate::session::handed_over(&call.name, &arguments)
+                    .map(str::to_owned)
+                    .or_else(|| self.target_of(call))
+                    .unwrap_or_default();
                 crate::session::call_line(&call.name, &target, output, *elapsed)
             }
-            Event::ToolDenied { call, reason } => crate::session::refusal_line(&call.name, reason),
+            // Said in a pipe too: nobody can be asked, and the answer may not mention it.
+            Event::ToolDenied { call, reason } => {
+                let target = self.target_of(call).unwrap_or_default();
+                let what = format!("{} {target}", call.name);
+                crate::session::refusal_line(what.trim_end(), reason)
+            }
             _ => return,
         };
         say_quietly(&line);
@@ -1760,6 +1801,7 @@ impl AskHost<'_> {
             self.log(|log| log.usage(&usage));
             if let Err(err) = crate::helper_usage::append_to_ledger(
                 self.paths,
+                self.place(),
                 &self.settings.provider,
                 kind,
                 &model,
@@ -1769,6 +1811,14 @@ impl AskHost<'_> {
             ) {
                 let _ = writeln!(std::io::stderr(), "usage was not recorded: {err}");
             }
+        }
+    }
+
+    /// Where the ledger books the run.
+    fn place(&self) -> rune_session::usage::Place<'_> {
+        rune_session::usage::Place {
+            folder: self.context.workspace.as_str(),
+            session: self.log.as_ref().map_or("", |log| log.id.as_str()),
         }
     }
 
@@ -1792,6 +1842,7 @@ impl AskHost<'_> {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
         if let Err(err) = crate::helper_usage::append_to_ledger(
             self.paths,
+            self.place(),
             provider,
             rune_session::usage::HelperKind::Main,
             model,
@@ -1886,7 +1937,9 @@ impl Host for AskHost<'_> {
     }
 
     fn record_judge_usage(&self, usage: &Usage) {
-        self.main_usage.add(*usage);
+        if self.main_usage.add(*usage) {
+            self.record_main_usage();
+        }
         self.add_spend(&self.settings.model, usage);
         self.log(|log| log.usage(usage));
     }
@@ -2044,14 +2097,21 @@ impl Host for AskHost<'_> {
     }
 
     fn request_cut(&self, usage: &Usage) {
-        self.main_usage.add(*usage);
+        if self.main_usage.add(*usage) {
+            self.record_main_usage();
+        }
         self.count_beside(&self.settings.provider, &self.settings.model, usage);
     }
 
     fn check_spending(&self) -> Result<()> {
         self.absorb_helper_usage();
-        rune_agent::spend_limit::check(self.spend().known, self.spend_limit, "run")
-            .map_err(|err| err.with_hint("raise it with --max-cost, or with session_spend_cents"))
+        let spent = self.spend().known;
+        rune_agent::spend_limit::check(spent, self.spend_limit, "run").map_err(|err| {
+            err.with_hint("raise it with --max-cost, or with session_spend_cents")
+        })?;
+        self.session_limit
+            .as_ref()
+            .map_or(Ok(()), |limit| limit.check(spent))
     }
 
     fn tool_attachments(&self, result: &turn::CallResult) -> Vec<ContentPart> {
@@ -2181,7 +2241,9 @@ impl Host for AskHost<'_> {
     }
 
     fn observe_response(&self, outcome: &StreamOutcome) {
-        self.main_usage.add(outcome.usage);
+        if self.main_usage.add(outcome.usage) {
+            self.record_main_usage();
+        }
         self.add_spend(&self.settings.model, &outcome.usage);
         {
             let mut counters = lock(&self.counters);
@@ -2257,7 +2319,12 @@ impl Host for AskHost<'_> {
             );
         }
         self.follow_limit(&event);
-        if self.tells_calls {
+        // A call that a limit cut off was not refused, and the limit is told anyway.
+        let refused = matches!(
+            &event,
+            Event::ToolDenied { reason, .. } if !reason.starts_with("not run: ")
+        );
+        if self.tells_calls || refused && self.names_refusals {
             self.tell_call(&event);
         }
         if let Event::ToolFinished { call, elapsed, .. } = &event {
@@ -2668,6 +2735,11 @@ pub fn run(
     let attachments = crate::attachments::Attachments::read(&options.images)?;
     let dialect = attachments.provider(crate::provider_setup::dialect_for(&settings.provider));
 
+    // Before `--max-cost`, which bounds the run and not the session.
+    let session_limit = resumed
+        .as_ref()
+        .and_then(|resumed| crate::goes_on::own_limit(settings, resumed.choice.as_ref()?))
+        .filter(|limit| *limit > 0);
     let mut bounded = settings.clone();
     let steps = options.max_steps.map(|steps| match steps {
         0 => Budget::Unbounded,
@@ -2744,6 +2816,25 @@ pub fn run(
         Some(resumed) => resumed.id,
         None => options.session_id.unwrap_or_else(SessionId::generate),
     };
+    let session_limit = (resumed.as_ref())
+        .zip(session_limit)
+        .map(|(resumed, limit)| SessionLimit {
+            before: prices.spent_by(&resumed.counted).cost().known,
+            limit,
+        });
+    // Before anything is added to the session: a message without an answer would stay.
+    if let Some(Err(error)) = session_limit.as_ref().map(|limit| limit.check(None)) {
+        return Ok(JsonResult {
+            stop_reason: Some(StopReason::SpendLimit.as_str()),
+            session_id: session_id.to_string(),
+            ..JsonResult::failure(
+                &settings.model,
+                effort.as_str(),
+                &error,
+                i32::from(EXIT_LIMIT),
+            )
+        });
+    }
     let unfinished = resumed.as_ref().and_then(|resumed| resumed.unfinished);
     let event_hooks = crate::hooks::Detached {
         hooks: settings.hooks.clone(),
@@ -2883,6 +2974,8 @@ pub fn run(
         let told = updates.len();
         updates.extend(opening.news());
         save_prefix |= updates.len() > told;
+        let left = resumed.iter().flat_map(|resumed| &resumed.left_running);
+        updates.extend(left.map(crate::left_running::Left::update));
         if !updates.is_empty() {
             notes.push(turn::context_update(&updates));
         }
@@ -2933,8 +3026,13 @@ pub fn run(
                 settings.effort
             },
             provider: Some(rune_core::config::provider_key(&settings.provider)),
-            mode: Some(settings.permission_mode.as_str().to_owned()),
+            mode: crate::goes_on::is_chosen(settings)
+                .then(|| settings.permission_mode.as_str().to_owned()),
             planning: options.planning,
+            // Held to in the terminal, and kept for it.
+            spend_limit: resumed
+                .as_ref()
+                .and_then(|resumed| resumed.choice.as_ref()?.spend_limit),
         };
         let log = match resumed {
             Some(resumed) => LiveLog::resume(
@@ -2997,6 +3095,7 @@ pub fn run(
         tells_calls: !options.jsonl
             && !options.json
             && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        names_refusals: !options.jsonl && !options.json,
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
@@ -3027,6 +3126,7 @@ pub fn run(
         tool_images: crate::attachments::ToolImages::default(),
         spent: std::sync::Mutex::default(),
         spend_limit,
+        session_limit,
         announced: std::sync::Mutex::new(rune_core::SortedSet::new()),
         running: std::sync::Mutex::default(),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
@@ -3280,7 +3380,7 @@ pub fn run(
             }
             if let Some(checkpoints) = host.checkpoints() {
                 let hooks = &host.settings.hooks;
-                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome.calls);
+                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome);
                 checkpoints.turn_finished(turn_number, own);
             }
             log.id.to_string()

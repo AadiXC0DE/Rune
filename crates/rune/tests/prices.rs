@@ -238,6 +238,12 @@ impl Session {
     }
 }
 
+/// An amount as a person is shown it.
+fn shown_as(dollars: &str) -> String {
+    let dollars: f64 = dollars.parse().expect("an amount");
+    rune_net::cost::short_dollars((dollars * 1_000_000.0).round() as u64)
+}
+
 #[test]
 fn earlier_requests_are_priced_once_the_list_arrives() {
     let home = Home::new(UNLISTED, None, vec![Turn::text("First answer.")]);
@@ -253,7 +259,7 @@ fn earlier_requests_are_priced_once_the_list_arrives() {
     let total = usage["total_cost"].as_str().expect("priced");
     assert!(usage.get("unpriced_requests").is_none(), "{usage}");
     assert!(
-        shown.contains(&format!("spent ${total} this session")),
+        shown.contains(&format!("spent {} this session", shown_as(total))),
         "{shown} against {usage}"
     );
     let listed = Prices {

@@ -163,7 +163,8 @@ impl Rule {
                     &command.allow
                 };
                 if !self.is_pattern() {
-                    return self.pattern == command.raw || self.pattern == *allow;
+                    return self.pattern == command.raw
+                        || (!command.needs_exact && self.pattern == *allow);
                 }
                 if command.needs_exact && self.pattern != "*" {
                     return false;
@@ -629,6 +630,45 @@ impl RuleSet {
         }
     }
 
+    /// Whether these rules deny reading `path`, an absolute one, for a search that
+    /// looks at every file of a project: a link is followed only where a pattern may be
+    /// about it.
+    #[must_use]
+    pub fn deny_reading(&self, path: &Utf8Path, workspace: &Utf8Path) -> bool {
+        let relative = path.strip_prefix(workspace).ok();
+        let named = self.rules.iter().any(|rule| {
+            rule.outcome == Outcome::Deny
+                && rule.covers_tool("read_file")
+                && relative.is_none_or(|relative| {
+                    rule.matches_path(relative.as_str()) || rule.matches_path(path.as_str())
+                })
+        });
+        named
+            && self
+                .evaluate_in_workspace("read_file", path.as_str(), Outcome::Ask, workspace)
+                .outcome
+                == Outcome::Deny
+    }
+
+    /// The refusal of a line that names a file which a written rule denies to every
+    /// tool: `cat .env` says it to the shell as `read_file` does to Rune.
+    fn denied_file(&self, commands: &[Command], workspace: Option<&Utf8Path>) -> Option<Decision> {
+        let everywhere = |rule: &&Rule| rule.tool == "*" && rule.layer != Layer::Default;
+        let denies = |rule: &Rule| rule.outcome == Outcome::Deny && rule.pattern != "*";
+        if !self.rules.iter().filter(everywhere).any(denies) {
+            return None;
+        }
+        let rules = Self {
+            rules: self.rules.iter().filter(everywhere).cloned().collect(),
+            ..Self::default()
+        };
+        commands
+            .iter()
+            .flat_map(Command::named_files)
+            .map(|file| rules.evaluate_target("read_file", &file, Outcome::Allow, workspace))
+            .find(|decision| decision.outcome == Outcome::Deny)
+    }
+
     /// Takes back the first rule equal to `rule`, and says whether there was one.
     pub fn remove(&mut self, rule: &Rule) -> bool {
         let position = self.rules.iter().position(|kept| kept == rule);
@@ -646,7 +686,7 @@ impl RuleSet {
         fallback: Outcome,
         workspace: Option<&Utf8Path>,
     ) -> Decision {
-        let exact = line.trim();
+        let exact = line.trim_matches(command_line::BLANKS);
         // A rule someone wrote that names the whole line is about exactly this
         // line, so the line is judged as written. A shipped one says what its
         // program usually does.
@@ -658,13 +698,17 @@ impl RuleSet {
         });
         let commands = command_line::split(line);
         if named || commands.is_empty() {
-            let (best, considered) = self.best(tool, |rule| rule.matches(line));
+            let (best, considered) = self.best(tool, |rule| rule.matches(exact));
             return match best {
                 Some(rule) => Decision::matched(rule.outcome, rule.layer, rule.render())
                     .with_considered(considered),
                 None => Decision::default_for(fallback, Layer::Default, "no rule matched")
                     .with_considered(considered),
             };
+        }
+
+        if let Some(refusal) = self.denied_file(&commands, workspace) {
+            return refusal;
         }
 
         let mut considered: Vec<ConsideredRule> = Vec::new();
@@ -934,6 +978,59 @@ impl RuleSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each of these was read another way than a shell reads it, and got past a rule.
+    #[test]
+    fn a_rule_holds_for_what_a_shell_makes_of_a_line() {
+        let mut open = RuleSet::new();
+        open.push(Rule::allow("shell", "*", Layer::User));
+        open.push(Rule::deny("shell", "rm -r build", Layer::User));
+        open.push(Rule::deny("shell", "drop *", Layer::User));
+        for line in [
+            " rm -r build",
+            "\trm -r build\n",
+            "coproc rm -r build",
+            "coproc WORK { drop x; }",
+            "coproc WORK if drop x; then ls; fi",
+            "make &>out.txt drop x",
+            "make &>>out.txt drop x",
+        ] {
+            let decision = open.evaluate("shell", line, Outcome::Ask);
+            assert_eq!(decision.outcome, Outcome::Deny, "{line:?}");
+        }
+        let mut one = RuleSet::new();
+        one.push(Rule::allow("shell", "cat notes", Layer::User));
+        one.push(Rule::allow("shell", "cat notes *", Layer::User));
+        for line in [
+            "cat notes > ~/.bashrc",
+            "cat notes >> x",
+            "cat notes<>x",
+            "cat notes\\",
+            "cat notes\r",
+            "cat notes\rx",
+            "cat notes\u{a0}",
+            "cat notes\u{c}",
+            "cat notes &>out.txt other",
+        ] {
+            let decision = one.evaluate("shell", line, Outcome::Ask);
+            assert_eq!(decision.outcome, Outcome::Ask, "{line:?}");
+        }
+        for line in [
+            "cat notes",
+            " cat notes\n",
+            "cat notes 2>&1",
+            "cat notes > /dev/null",
+            "cat notes &> /dev/null",
+            "cat notes more",
+        ] {
+            let decision = one.evaluate("shell", line, Outcome::Ask);
+            assert_eq!(decision.outcome, Outcome::Allow, "{line:?}");
+        }
+        // A rule that names the redirection as well is about exactly that.
+        one.push(Rule::allow("shell", "cat notes > copy", Layer::User));
+        let decision = one.evaluate("shell", "cat notes > copy", Outcome::Ask);
+        assert_eq!(decision.outcome, Outcome::Allow);
+    }
 
     #[test]
     fn a_wildcard_takes_whole_characters() {

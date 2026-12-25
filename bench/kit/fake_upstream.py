@@ -111,7 +111,7 @@ FIXED_ANTHROPIC_USAGE = {
 class Anthropic:
     """The rules of Anthropic's Messages API that decide what a run costs.
 
-    Tokens are counted as a quarter of the bytes. The cache follows the published rules: only a
+    A token is `token_bytes` bytes. The cache follows the published rules: only a
     block marked with `cache_control` ends a stored prefix, a prefix under `least` tokens is not
     stored, a request finds the longest stored prefix that ends at most 20 blocks before one of
     its own marks, and a use renews the lifetime.
@@ -119,8 +119,11 @@ class Anthropic:
 
     LIFETIME_S = {"5m": 300, "1h": 3600}
 
-    def __init__(self, key=None, plan=(), least=512, clock=time.monotonic):
+    def __init__(self, key=None, plan=(), least=512, clock=time.monotonic, openings=(),
+                 token_bytes=4):
         self.key, self.plan, self.least, self.clock = key, list(plan), least, clock
+        # The beginnings of the messages of conversations: the plan starts again with each of them.
+        self.openings, self.token_bytes = list(openings), token_bytes
         self.stored = {}
         self.lock = threading.Lock()
         self.bill = {"requests": 0, "input_tokens": 0, "cache_read_input_tokens": 0,
@@ -149,7 +152,9 @@ class Anthropic:
         out += [("system", b) for b in ([system] if isinstance(system, str) else system)]
         for message in request["messages"]:
             content = message["content"]
-            out += [(message["role"], b) for b in ([content] if isinstance(content, str) else content)]
+            # A plain string is the same prompt as one block of text.
+            content = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            out += [(message["role"], b) for b in content]
         found = []
         for place, block in out:
             bare = {k: v for k, v in block.items() if k != "cache_control"} if isinstance(block, dict) else block
@@ -163,7 +168,7 @@ class Anthropic:
         prefixes = []
         for text, lifetime in self.blocks(request):
             running.update(text.encode() + b"\0")
-            total += (len(text.encode()) + 3) // 4
+            total += (len(text.encode()) + self.token_bytes - 1) // self.token_bytes
             prefixes.append((running.hexdigest(), total, lifetime))
         marks = [i for i, p in enumerate(prefixes) if p[2] and p[1] >= self.least]
         with self.lock:
@@ -197,13 +202,30 @@ class Anthropic:
 
     def next_block(self, request, reply):
         """A shell command from the plan while there is one and a tool to run it with."""
-        done = sum(1 for m in request["messages"] if m["role"] == "assistant")
+        def words(message):
+            content = message["content"]
+            return "\n".join(b if isinstance(b, str) else b.get("text") or ""
+                             for b in ([content] if isinstance(content, str) else content))
+
+        messages = request["messages"]
+        asked = [i for i, m in enumerate(messages) if m["role"] == "user"][:1]
+        if self.openings:
+            told = [i for i in range(len(messages)) if messages[i]["role"] == "user" and any(
+                opening in words(messages[i]) for opening in self.openings)]
+            newest = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+            final = newest if isinstance(newest, str) or not newest else newest[-1].get("text") or ""
+            if "summar" in final.lower() and "tool" in final.lower() and not any(
+                    opening in final for opening in self.openings):
+                # The agent shortens the conversation: it asks for a summary and wants no tool called.
+                # It may ask at the end of a new message. Some want their own headings back.
+                heads = [line for line in final.splitlines() if line.startswith("## ")]
+                filled = "\n\n".join("%s\n- %s" % (head, reply) for head in heads)
+                return {"type": "text", "text": filled or "<summary>%s</summary>" % reply}
+            asked = told[-1:] or asked
+        done = sum(1 for m in messages[asked[0] if self.openings and asked else 0:] if m["role"] == "assistant")
         plan = self.plan
         if plan:
-            asked = [m["content"] for m in request["messages"] if m["role"] == "user"][:1]
-            plan = plan + NAMED_COMMAND.findall("\n".join(b if isinstance(b, str) else b.get("text") or ""
-                                                          for content in asked
-                                                          for b in ([content] if isinstance(content, str) else content)))
+            plan = plan + NAMED_COMMAND.findall("\n".join(words(messages[i]) for i in asked))
         names = [tool.get("name") for tool in request.get("tools") or []]
         for name in ("shell", "Bash", "bash"):
             if name in names and done < len(plan):

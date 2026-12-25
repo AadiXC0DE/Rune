@@ -4,12 +4,22 @@
 //! Every host that saves or reopens a session goes through here, so a session
 //! one of them wrote reads the same in another.
 
-use rune_agent::history::{History, JournalQueue};
+use rune_agent::history::{History, JournalQueue, rewrite_call};
 use rune_agent::turn::{JournalEntry, NotePlacement};
-use rune_core::error::Result;
+use rune_core::error::{ErrorCode, Result};
 use rune_net::message::ContentPart;
 
 use crate::event::{EventFrame, SessionEvent};
+
+/// Begins the place of a message that was cut, where the identifier of a call stands
+/// else. No provider's identifier has a colon at its end.
+const MESSAGE_PLACE: &str = "message:";
+
+/// The turn and the part a cut message was written for.
+fn message_place(written: &str) -> Option<(usize, usize)> {
+    let (turn, part) = written.strip_prefix(MESSAGE_PLACE)?.split_once(':')?;
+    Some((turn.parse().ok()?, part.parse().ok()?))
+}
 
 /// Encodes a history change for the journal.
 #[must_use]
@@ -48,14 +58,31 @@ pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
             call_id,
             content,
         },
-        // Written as the replacement of no result, which versions that do not know
-        // of it read and pass over.
+        // These two are written as the replacement of a result there is none of, which
+        // versions that do not know of them read and pass over.
         JournalEntry::ReasoningDropped { at } => SessionEvent::ResultReplaced {
             at,
             call_id: String::new(),
             content: String::new(),
         },
+        JournalEntry::MessageCut {
+            at,
+            turn,
+            part,
+            content,
+        } => SessionEvent::ResultReplaced {
+            at,
+            call_id: format!("{MESSAGE_PLACE}{turn}:{part}"),
+            content,
+        },
         JournalEntry::Effort { at, effort } => SessionEvent::EffortSet { at, effort },
+        JournalEntry::Repaired { repair, arguments } => SessionEvent::ToolCallRepaired {
+            call_id: repair.id,
+            from: repair.from,
+            to: repair.to,
+            repairs: repair.repairs,
+            arguments,
+        },
     }
 }
 
@@ -94,10 +121,18 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
             at,
             call_id,
             content,
-        } => Some(JournalEntry::ResultReplaced {
-            at,
-            call_id,
-            content,
+        } => Some(match message_place(&call_id) {
+            Some((turn, part)) => JournalEntry::MessageCut {
+                at,
+                turn,
+                part,
+                content,
+            },
+            None => JournalEntry::ResultReplaced {
+                at,
+                call_id,
+                content,
+            },
         }),
         SessionEvent::EffortSet { at, effort } => Some(JournalEntry::Effort { at, effort }),
         _ => None,
@@ -197,8 +232,12 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
     let mut assistant: Option<rune_net::message::Message> = None;
     let mut queue = JournalQueue::default();
     queue.apply_ready(&mut history);
+    let mut unanswered = Unanswered::default();
 
     for frame in crate::replay::replay_events(frames) {
+        if let Some(count) = unanswered.left_out(&frame.event) {
+            history.truncate_to(history.len().saturating_sub(count));
+        }
         if let Some(entry) = journal_entry(&frame.event) {
             queue.push(entry);
             queue.apply_ready(&mut history);
@@ -296,6 +335,25 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
                     });
                 }
             }
+            // What was sent from then on, and what a signature of the answers that
+            // follow stands for.
+            SessionEvent::ToolCallRepaired {
+                call_id,
+                to,
+                arguments: Some(arguments),
+                ..
+            } => {
+                rewrite_call(&mut calls, call_id, to, arguments);
+                match &mut assistant {
+                    Some(message) => {
+                        rewrite_call(&mut message.parts, call_id, to, arguments);
+                    }
+                    None if calls.is_empty() => {
+                        history.rewrite_tool_call(call_id, to, arguments);
+                    }
+                    None => {}
+                }
+            }
             SessionEvent::Typed { .. }
             | SessionEvent::AssistantDelta { .. }
             | SessionEvent::AssistantReset { .. }
@@ -337,6 +395,54 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
     history
 }
 
+/// The messages at the end of a conversation that nothing answered yet.
+#[derive(Default)]
+struct Unanswered {
+    count: usize,
+    /// Whether their turn runs: another message is then a correction of it.
+    running: bool,
+}
+
+impl Unanswered {
+    /// Takes an event into account, and returns how many messages it takes out of the
+    /// conversation: those of a turn that failed because no request could carry them,
+    /// as [`rune_agent::turn::run_turn`] leaves them out while it runs.
+    fn left_out(&mut self, event: &SessionEvent) -> Option<usize> {
+        match event {
+            SessionEvent::UserMessage { .. } => {
+                self.count = if self.running {
+                    self.count.saturating_add(1)
+                } else {
+                    1
+                };
+            }
+            SessionEvent::TurnStarted { .. } => {
+                // The one before was cut off.
+                if self.running {
+                    self.count = self.count.min(1);
+                }
+                self.running = true;
+            }
+            SessionEvent::AssistantMessage { text, .. } if text.is_empty() => {}
+            SessionEvent::AssistantMessage { .. }
+            | SessionEvent::AssistantContent { .. }
+            | SessionEvent::ToolCall { .. }
+            | SessionEvent::ToolResult { .. } => self.count = 0,
+            SessionEvent::TurnFailed { code, .. } => {
+                self.running = false;
+                if *code == ErrorCode::TooLarge && self.count > 0 {
+                    return Some(std::mem::take(&mut self.count));
+                }
+            }
+            SessionEvent::TurnFinished { .. } | SessionEvent::TurnCancelled { .. } => {
+                self.running = false;
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 /// Gives the history what the calls in the log did: the files read and changed,
 /// the last checks and the plan. The next compaction tells the model of them, and
 /// they would be lost with the process that ran the calls.
@@ -350,6 +456,16 @@ fn restore_record(history: &mut History, frames: &[EventFrame]) {
                 arguments,
             } => {
                 calls.insert(call_id, (name, arguments));
+            }
+            SessionEvent::ToolCallRepaired {
+                call_id,
+                to,
+                arguments: Some(arguments),
+                ..
+            } => {
+                if let Some(call) = calls.get_mut(call_id.as_str()) {
+                    *call = (to, arguments);
+                }
             }
             SessionEvent::ToolResult {
                 call_id,
@@ -368,12 +484,16 @@ fn restore_record(history: &mut History, frames: &[EventFrame]) {
 /// Builds the conversation as it happened, for a person to read.
 ///
 /// The model's history has a summary where a compaction was, receipts where
-/// results were dropped, and what the harness, a hook or a file added to a
-/// message. Here every message, answer and result stands as it was, and a
-/// message holds only the words of the person who sent it.
+/// results were dropped, what the harness, a hook or a file added to a
+/// message, and no message that was too long to send. Here every message, answer
+/// and result stands as it was, and a message holds only the words of the person
+/// who sent it.
 #[must_use]
 pub fn history_as_written(mut frames: Vec<EventFrame>) -> History {
-    frames.retain(|frame| journal_entry(&frame.event).is_none());
+    frames.retain(|frame| {
+        journal_entry(&frame.event).is_none()
+            && !matches!(frame.event, SessionEvent::TurnFailed { .. })
+    });
     as_typed(&mut frames);
     history_from_events(&frames)
 }
@@ -445,6 +565,12 @@ fn flush(
     queue: &mut JournalQueue,
 ) {
     if !calls.is_empty() {
+        // As it is done with an answer that arrives.
+        rune_net::message::tell_apart(calls.iter_mut().filter_map(called));
+        rune_net::message::tell_apart(results.iter_mut().filter_map(called));
+        if let Some(message) = assistant {
+            rune_net::message::tell_apart(message.parts.iter_mut().filter_map(called));
+        }
         for call in calls.iter() {
             let ContentPart::ToolCall { id, name, .. } = call else {
                 continue;
@@ -487,11 +613,69 @@ fn flush(
     }
 }
 
+/// The identifier of a call or of its result.
+fn called(part: &mut ContentPart) -> Option<&mut rune_core::id::ToolCallId> {
+    match part {
+        ContentPart::ToolCall { id, .. } | ContentPart::ToolResult { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    /// What was said in a conversation, as `build` makes it of these events.
+    fn said(events: &[SessionEvent], build: fn(&[EventFrame]) -> History) -> Vec<String> {
+        let frames: Vec<EventFrame> = (1..)
+            .zip(events)
+            .map(|(seq, event)| EventFrame::new(rune_core::id::EventSeq(seq), seq, event.clone()))
+            .collect();
+        build(&frames)
+            .turns()
+            .iter()
+            .map(rune_agent::history::Turn::text)
+            .collect()
+    }
+
+    #[test]
+    fn a_message_no_request_could_carry_is_no_part_of_the_conversation() {
+        let user = |text: &str| SessionEvent::UserMessage {
+            text: text.to_owned(),
+        };
+        let begins = |turn| SessionEvent::TurnStarted { turn };
+        let fails = |turn, code| SessionEvent::TurnFailed {
+            turn,
+            code,
+            message: String::new(),
+        };
+        let answer = |turn| SessionEvent::AssistantMessage {
+            turn,
+            text: "yes".to_owned(),
+        };
+        let mut events = vec![user("first"), begins(1), answer(1)];
+        events.push(SessionEvent::TurnFinished { turn: 1 });
+        // Not answered for another reason, so it stays.
+        events.extend([user("no key"), begins(2)]);
+        events.push(fails(2, ErrorCode::AuthenticationRequired));
+        events.extend([user("a log"), begins(3), user("a correction")]);
+        events.push(fails(3, ErrorCode::TooLarge));
+        // One that was cut off and one that came after it.
+        events.extend([user("cut off"), begins(4), user("a log"), begins(5)]);
+        events.push(fails(5, ErrorCode::TooLarge));
+        // An answer began, so what was asked is known.
+        events.extend([user("asked"), begins(6), answer(6)]);
+        events.push(fails(6, ErrorCode::TooLarge));
+        assert_eq!(
+            said(&events, history_from_events),
+            ["first", "yes", "no key", "cut off", "asked", "yes"]
+        );
+        // A person still reads everything they wrote.
+        let written = said(&events, |frames| history_as_written(frames.to_vec()));
+        assert_eq!(written.iter().filter(|text| *text == "a log").count(), 2);
+    }
 
     /// What a session did before it was left, as its log has it.
     #[test]

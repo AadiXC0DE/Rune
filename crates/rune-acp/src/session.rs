@@ -29,7 +29,7 @@ use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
 use rune_session::event::{Choice, SessionEvent, for_each_session};
 use rune_session::live::{State, look};
-use rune_session::store::{SessionStore, load_read_only};
+use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
@@ -49,8 +49,14 @@ pub struct SessionConfig {
     pub effort: Effort,
     /// Permission mode in force.
     pub mode: PermissionMode,
+    /// Whether the mode was chosen for the session, by a flag, a variable or the
+    /// client; otherwise it is the one every session starts in.
+    pub mode_chosen: bool,
     /// Whether the session is planning: only reads and plan updates run.
     pub planning: bool,
+    /// The spending limit that was set in the session at a terminal, in millionths of
+    /// a dollar, and zero for none; absent where the settings say it.
+    pub spend_limit: Option<u64>,
     /// The provider that serves the model, when the server knows several.
     pub provider: Option<String>,
 }
@@ -63,7 +69,9 @@ impl SessionConfig {
             model: model.into(),
             effort,
             mode,
+            mode_chosen: false,
             planning: false,
+            spend_limit: None,
             provider: None,
         }
     }
@@ -85,8 +93,9 @@ impl SessionConfig {
             model: self.model.clone(),
             effort: self.effort,
             provider: self.provider.clone(),
-            mode: Some(self.mode.as_str().to_owned()),
+            mode: self.mode_chosen.then(|| self.mode.as_str().to_owned()),
             planning: self.planning,
+            spend_limit: self.spend_limit,
         })
     }
 }
@@ -145,7 +154,10 @@ pub struct Session {
     /// The number of the latest turn begun, zero before the first.
     turn: u64,
     /// What its requests on this connection cost.
-    spent: Arc<Mutex<Tally>>,
+    pub(crate) spent: Arc<Mutex<Tally>>,
+    /// Its own name and those of the sessions it was branched from, whose cost counts
+    /// against its limit.
+    pub(crate) counted: Vec<String>,
     /// Whether it was reopened: its log does not say what came before cost.
     reopened: bool,
     /// Taken from the first request, and kept while the conversation goes on.
@@ -155,6 +167,11 @@ pub struct Session {
     earlier: Arc<Mutex<Option<Earlier>>>,
     /// What plan mode left when it moved the session to its own model.
     left: Option<LeftToPlan>,
+    /// What to tell the user once the session is open.
+    notices: Vec<String>,
+    /// Why the log takes no more. What came after a failed write would be read as all
+    /// that happened, so nothing is written until the session is loaded again.
+    refused: Option<RuneError>,
     store: SessionStore,
 }
 
@@ -171,6 +188,28 @@ pub(crate) struct LeftToPlan {
 }
 
 impl Session {
+    /// Appends one event, unless one before it could not be written.
+    fn write(&mut self, event: SessionEvent) -> Result<rune_session::AppendReport> {
+        if let Some(error) = &self.refused {
+            return Err(error.clone());
+        }
+        self.store.append(event).map_err(|error| {
+            let error = RuneError::new(
+                error.code(),
+                format!(
+                    "stopped, as this conversation cannot be saved: {} takes no more ({})",
+                    self.store.dir(),
+                    error.message()
+                ),
+            )
+            .with_hint(
+                "make room on that disk, or allow writing there, and open the session again",
+            );
+            self.refused = Some(error.clone());
+            error
+        })
+    }
+
     /// The record of `config`. While plan mode has lent the session another model,
     /// the one the user chose is recorded: a reopened session is on that.
     fn model_event(&self, config: &SessionConfig) -> SessionEvent {
@@ -290,20 +329,24 @@ pub(crate) struct Defaults {
     pub(crate) workspace: Utf8PathBuf,
 }
 
-/// The folder a session was stored for, written as `named` when both are the same
-/// one.
+/// What a saved session is opened with.
+#[derive(Debug, Default)]
+pub(crate) struct Opening<'a> {
+    /// Directories the client named besides the configured ones.
+    pub(crate) roots: Vec<Utf8PathBuf>,
+    /// Where it works from now on; without one, in the folder it was recorded in.
+    pub(crate) folder: Option<&'a Utf8Path>,
+    /// Its log, when that was opened already.
+    pub(crate) log: Option<(SessionStore, SessionState)>,
+}
+
+/// Whether two names are those of one folder.
 ///
 /// A folder has several names: a link to it, a mapped drive, the short form of a
-/// long name on Windows. The conversation opens with the one the client gave, so
-/// another one after reopening would change its first bytes, which costs the
-/// provider's cache, and might not work for the client's own tools.
-fn spelled_as(named: &Utf8Path, stored: &str) -> Utf8PathBuf {
+/// long name on Windows.
+pub(crate) fn same_folder(one: &Utf8Path, other: &Utf8Path) -> bool {
     let resolve = rune_policy::trust::canonical_workspace;
-    if named.is_absolute() && resolve(named) == resolve(Utf8Path::new(stored)) {
-        named.to_owned()
-    } else {
-        Utf8PathBuf::from(rune_core::paths::display_path(stored))
-    }
+    resolve(one) == resolve(other)
 }
 
 /// The sessions held by one connection.
@@ -418,10 +461,13 @@ impl Sessions {
                             images: Arc::default(),
                             turn: 0,
                             spent: Arc::default(),
+                            counted: vec![id.to_string()],
                             reopened: false,
                             cache_key: Arc::default(),
                             earlier: Arc::default(),
                             left: None,
+                            notices: Vec::new(),
+                            refused: None,
                             store,
                         },
                     );
@@ -481,7 +527,12 @@ impl Sessions {
         let destination = SessionId::generate();
         rune_session::fork::fork_at_rest(&self.paths, &source, &destination, last)?;
         let name = destination.to_string();
-        self.open(defaults, &name, roots)?;
+        let opening = Opening {
+            roots,
+            folder: Some(&defaults.workspace),
+            log: None,
+        };
+        self.open(defaults, &name, opening)?;
         if let Some(forked) = self.entries.get_mut(&name) {
             forked.host_tools = host_tools;
             forked.mcp = mcp;
@@ -507,7 +558,11 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<Vec<Notification>> {
-        self.load_from(&self.defaults.clone(), id, additional_roots)
+        let opening = Opening {
+            roots: additional_roots,
+            ..Opening::default()
+        };
+        self.load_from(&self.defaults.clone(), id, opening)
     }
 
     /// Loads a saved session over `defaults`.
@@ -515,9 +570,9 @@ impl Sessions {
         &mut self,
         defaults: &Defaults,
         id: &str,
-        additional_roots: Vec<Utf8PathBuf>,
+        opening: Opening<'_>,
     ) -> Result<Vec<Notification>> {
-        self.open(defaults, id, additional_roots)?;
+        self.open(defaults, id, opening)?;
         let session = self.get(id)?;
         // As it was seen: what the loop, a hook or a file told the model beside
         // the user's words is not shown as theirs.
@@ -530,26 +585,36 @@ impl Sessions {
     }
 
     /// Returns the workspace a saved session was recorded in, and the provider
-    /// it was on last.
-    ///
-    /// The workspace is written as `named` when that is the same folder.
-    pub(crate) fn stored(
-        &self,
-        id: &str,
-        named: Option<&Utf8Path>,
-    ) -> (Option<Utf8PathBuf>, Option<String>) {
-        let state = id
-            .parse::<SessionId>()
-            .ok()
-            .and_then(|key| load_read_only(&self.paths.session_dir(&key)).ok());
-        let Some(state) = state else {
-            return (None, None);
+    /// it was on last. A session without a log is gone: opened, it would be a new
+    /// one under the old identifier.
+    pub(crate) fn stored(&self, id: &str) -> Result<(Option<Utf8PathBuf>, Option<String>)> {
+        let dir = self.dir_of(id)?;
+        // Opening it says what is wrong with a damaged one.
+        let Ok(state) = load_read_only(&dir) else {
+            return Ok((None, None));
         };
         let provider = last_choice(&state.events).and_then(|choice| choice.provider.clone());
         let workspace = state
             .workspace
-            .map(|stored| spelled_as(named.unwrap_or(Utf8Path::new("")), &stored));
-        (workspace, provider)
+            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)));
+        Ok((workspace, provider))
+    }
+
+    /// Returns what a saved session would start with over `defaults`, without
+    /// opening it.
+    pub(crate) fn would_start_with(&self, defaults: &Defaults, id: &str) -> Result<SessionConfig> {
+        let state = load_read_only(&self.dir_of(id)?)?;
+        Ok(goes_on_with(defaults, &state))
+    }
+
+    /// The directory of a saved session, when there is one.
+    pub(crate) fn dir_of(&self, id: &str) -> Result<Utf8PathBuf> {
+        let dir = self.paths.session_dir(&id.parse()?);
+        if dir.join(rune_session::store::EVENTS_FILE).exists() {
+            Ok(dir)
+        } else {
+            Err(gone_session(id))
+        }
     }
 
     /// Reconnects to a saved session without replaying its history.
@@ -563,7 +628,11 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<()> {
-        self.open(&self.defaults.clone(), id, additional_roots)
+        let opening = Opening {
+            roots: additional_roots,
+            ..Opening::default()
+        };
+        self.open(&self.defaults.clone(), id, opening)
     }
 
     /// Opens a stored session, replacing any entry already held for it.
@@ -574,25 +643,21 @@ impl Sessions {
         &mut self,
         defaults: &Defaults,
         id: &str,
-        additional_roots: Vec<Utf8PathBuf>,
+        opening: Opening<'_>,
     ) -> Result<()> {
         let key: SessionId = id.parse()?;
-        let additional_roots = effective_roots(defaults, additional_roots);
+        let dir = self.dir_of(id)?;
+        let Opening { roots, folder, log } = opening;
+        let additional_roots = effective_roots(defaults, roots);
         // What it has cost here still counts against the limit.
         let held = self.entries.remove(key.as_str());
         let spent = held.map(|held| held.spent).unwrap_or_default();
-        let store = SessionStore::open(&self.paths.session_dir(&key))?;
-        let state = store.read()?;
-        let mut config = defaults.config.clone();
-        if let Some(choice) = last_choice(&state.events) {
-            config.effort = choice.effort;
-            // Another provider does not serve it.
-            if choice.provider.is_none() || choice.provider == config.provider {
-                config.model.clone_from(&choice.model);
-            }
-            (config.mode, _) = config.mode.go_on(choice.mode.as_deref());
-            config.planning = choice.planning;
-        }
+        let (store, state) = match log {
+            Some(log) => log,
+            None => SessionStore::open_and_read(&dir)?,
+        };
+        let config = goes_on_with(defaults, &state);
+        let counted = state.with_origins();
         let mut history = history_from_events(&state.events);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.validate().map_err(|err| {
@@ -602,16 +667,32 @@ impl Sessions {
             )
             .with_hint("recover the session into a new one")
         })?;
+        let recorded = state
+            .workspace
+            .map(|stored| Utf8PathBuf::from(rune_core::paths::display_path(&stored)));
+        let mut notices = Vec::new();
+        let workspace = match (folder, recorded) {
+            // Under the name the client gave: the conversation opens with it, so
+            // another one would change its first bytes, which costs the provider's
+            // cache, and might not work for the client's own tools.
+            (Some(folder), Some(recorded)) if same_folder(folder, &recorded) => folder.to_owned(),
+            (Some(folder), recorded) => {
+                store.append(SessionEvent::WorkspaceSet {
+                    workspace: rune_policy::trust::canonical_workspace(folder).to_string(),
+                })?;
+                notices.extend(recorded.map(|recorded| moved_words(&recorded, folder)));
+                folder.to_owned()
+            }
+            (None, Some(recorded)) => recorded,
+            (None, None) => self.workspace.clone(),
+        };
         let name = key.to_string();
         self.entries.insert(
             name.clone(),
             Session {
                 id: name,
                 config,
-                workspace: state.workspace.map_or_else(
-                    || self.workspace.clone(),
-                    |stored| spelled_as(&defaults.workspace, &stored),
-                ),
+                workspace,
                 history,
                 grants: Arc::default(),
                 additional_roots,
@@ -620,35 +701,52 @@ impl Sessions {
                 images: Arc::default(),
                 turn: latest_turn(&state.events),
                 spent,
+                counted,
                 reopened: latest_turn(&state.events) > 0,
                 cache_key: Arc::default(),
                 earlier: Arc::default(),
                 left: None,
+                notices,
+                refused: None,
                 store,
             },
         );
         Ok(())
     }
 
+    /// Takes what to tell the user about a session that was just opened.
+    pub(crate) fn take_notices(&mut self, id: &str) -> Vec<String> {
+        self.entries
+            .get_mut(id)
+            .map(|session| std::mem::take(&mut session.notices))
+            .unwrap_or_default()
+    }
+
     /// Lists stored sessions for this workspace, most recently active first.
     #[must_use]
     pub fn list(&self) -> Vec<SessionSummary> {
-        self.list_in(&self.workspace)
+        self.list_in(Some(&self.workspace), 0).0
     }
 
-    /// Lists the sessions stored for `workspace`, whichever host ran them.
+    /// Lists the sessions stored for `workspace`, or without one those of every
+    /// folder, whichever host ran them.
     ///
     /// Sessions without a recorded workspace are omitted because their scope
     /// cannot be determined from storage, and those in which nothing was said,
     /// unless something has them open.
     ///
     /// Looks at all stored sessions to determine recency, then limits the returned
-    /// summaries to the configured listing bound.
+    /// summaries to the configured listing bound. They start after the first `skip`,
+    /// and the number to skip for the rest is returned when there is more.
     #[must_use]
-    pub fn list_in(&self, workspace: &Utf8Path) -> Vec<SessionSummary> {
-        let wanted = rune_policy::trust::canonical_workspace(workspace);
+    pub fn list_in(
+        &self,
+        workspace: Option<&Utf8Path>,
+        skip: usize,
+    ) -> (Vec<SessionSummary>, Option<usize>) {
+        let wanted = workspace.map(rune_policy::trust::canonical_workspace);
         let Ok(entries) = std::fs::read_dir(self.paths.sessions_dir()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let dirs: Vec<Utf8PathBuf> = entries
             .flatten()
@@ -664,11 +762,13 @@ impl Sessions {
             }
             // Older editor sessions hold the folder as the client wrote it. A
             // child belongs to its parent's turn and is no conversation.
-            if log.parent.is_some()
-                || log
-                    .workspace
-                    .is_none_or(|stored| stored != wanted.as_str() && stored != workspace.as_str())
-            {
+            let Some(stored) = log.workspace.filter(|_| log.parent.is_none()) else {
+                continue;
+            };
+            let here = |folder: &Utf8Path| stored == folder.as_str();
+            let elsewhere = wanted.as_deref().is_some_and(|wanted| !here(wanted))
+                && workspace.is_some_and(|named| !here(named));
+            if elsewhere {
                 continue;
             }
             let title = if status.state == State::Damaged {
@@ -681,7 +781,7 @@ impl Sessions {
             };
             out.push(SessionSummary {
                 id: log.id.to_string(),
-                cwd: workspace.to_string(),
+                cwd: workspace.map_or(stored, Utf8Path::to_string),
                 title,
                 updated_at: (log.events > 0)
                     .then(|| format_timestamp(log.last_ms))
@@ -691,8 +791,10 @@ impl Sessions {
         rune_core::sort::by(&mut out, |left, right| {
             right.updated_at.cmp(&left.updated_at)
         });
-        out.truncate(self.cap);
-        out
+        let end = skip.saturating_add(self.cap);
+        let more = (out.len() > end).then_some(end);
+        out.truncate(end);
+        (out.split_off(skip.min(out.len())), more)
     }
 
     /// Closes a session, releasing its writer lock.
@@ -702,6 +804,12 @@ impl Sessions {
             return Err(unknown_session(id));
         }
         Ok(())
+    }
+
+    /// Whether an open session has a name.
+    pub(crate) fn is_named(&self, id: &str) -> bool {
+        self.get(id)
+            .is_ok_and(|session| session.store.title().is_some())
     }
 
     /// Returns one session.
@@ -856,6 +964,7 @@ impl Sessions {
             *grants = RuleSet::new();
         }
         config.mode = mode;
+        config.mode_chosen = true;
         config.planning = false;
         session.store.append(session.model_event(&config))?;
         session.config = config;
@@ -931,9 +1040,14 @@ impl Sessions {
             .get_mut(id)
             .ok_or_else(|| unknown_session(id))?;
         let turn = session.turn.saturating_add(1);
-        session.store.append(SessionEvent::TurnStarted { turn })?;
+        session.write(SessionEvent::TurnStarted { turn })?;
         session.turn = turn;
         Ok(turn)
+    }
+
+    /// Why the log of a session takes no more, when it does not.
+    pub(crate) fn refusal(&self, id: &str) -> Option<RuneError> {
+        self.get(id).ok()?.refused.clone()
     }
 
     /// The handle that says when a session waits for the user.
@@ -947,7 +1061,7 @@ impl Sessions {
             .entries
             .get_mut(id)
             .ok_or_else(|| unknown_session(id))?;
-        session.store.append(event)
+        session.write(event)
     }
 }
 
@@ -961,6 +1075,29 @@ fn effective_roots(defaults: &Defaults, additional_roots: Vec<Utf8PathBuf>) -> V
         }
     }
     roots
+}
+
+/// What a saved session goes on with: what it was left on, over `defaults`.
+fn goes_on_with(defaults: &Defaults, state: &SessionState) -> SessionConfig {
+    let mut config = defaults.config.clone();
+    if let Some(choice) = last_choice(&state.events) {
+        config.effort = choice.effort;
+        // Another provider does not serve it.
+        if choice.provider.is_none() || choice.provider == config.provider {
+            config.model.clone_from(&choice.model);
+        }
+        let (mode, _) = config.mode.go_on(choice.mode.as_deref());
+        // One given for this run is not loosened by what was saved.
+        config.mode = if config.mode_chosen {
+            mode.min(config.mode)
+        } else {
+            mode
+        };
+        config.mode_chosen |= choice.mode.is_some();
+        config.planning = choice.planning;
+        config.spend_limit = choice.spend_limit;
+    }
+    config
 }
 
 /// Returns what a log says the session was left on.
@@ -983,12 +1120,45 @@ fn latest_turn(frames: &[rune_session::event::EventFrame]) -> u64 {
         .unwrap_or(0)
 }
 
+/// What does not hold when a request names a session that is not there.
+pub(crate) const KNOWN_SESSION: &str = "known_session";
+
 /// Builds the error for a session this connection does not hold.
 #[must_use]
 pub fn unknown_session(id: &str) -> RuneError {
     RuneError::new(ErrorCode::NotFound, format!("no session named `{id}`"))
         .with_hint("create one with session/new, or list the stored ones with session/list")
         .with_observed(id.to_owned())
+        .with_invariant(KNOWN_SESSION)
+}
+
+/// Builds the error for a session that is not saved here, for a user to read.
+fn gone_session(id: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::NotFound,
+        format!(
+            "this conversation is not here any more: session `{id}` was deleted, or is saved on \
+             another computer or in another state folder"
+        ),
+    )
+    .with_hint("start a new one, or list the saved ones with session/list")
+    .with_observed(id.to_owned())
+    .with_invariant(KNOWN_SESSION)
+}
+
+/// Says that a session goes on in another folder than before. The client may have
+/// named a wrong one, and nothing else would show it.
+fn moved_words(before: &Utf8Path, now: &Utf8Path) -> String {
+    if before.is_dir() {
+        format!(
+            "this conversation was in {before} and goes on in {now}, the folder it was opened \
+             with; open it with {before} to go on there"
+        )
+    } else {
+        format!(
+            "this conversation was in {before}, which is not there any more; it goes on in {now}"
+        )
+    }
 }
 
 /// Parses a reasoning effort written by a client.
@@ -1210,13 +1380,32 @@ pub fn usage_update(session: &str, used: u64, size: u64, cost: Option<u64>) -> N
     )
 }
 
+/// Builds the update that says how a summary of the conversation stands.
+#[must_use]
+pub fn compaction_update(session: &str, id: &str, status: &str) -> Notification {
+    Notification::new(
+        "session/update",
+        json!({
+            "sessionId": session,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": id,
+                "status": status,
+            },
+        }),
+    )
+}
+
 /// Builds the updates that replay a stored conversation.
 ///
 /// The sequence is the conversation itself: what the user said, what the model
-/// answered, and every tool call followed by the result that answered it.
+/// thought and answered, and every tool call followed by the result that answered
+/// it. An edit shows its change as far as the call holds it, and the plan comes last,
+/// as it was left.
 #[must_use]
 pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) -> Vec<Notification> {
     let mut out = Vec::new();
+    let mut changes: SortedMap<String, Vec<Value>> = SortedMap::new();
     for turn in history.turns() {
         for part in &turn.parts {
             match part {
@@ -1235,6 +1424,7 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
                     ..
                 } => {
                     let raw = serde_json::from_str(arguments).unwrap_or(Value::Null);
+                    let change = past_change(name, &raw, workspace);
                     out.push(tool_call(
                         session,
                         id.as_str(),
@@ -1242,8 +1432,9 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
                         rune_agent::turn::infer_target(name, &raw).as_deref(),
                         &raw,
                         workspace,
-                        &[],
+                        &change,
                     ));
+                    changes.insert(id.to_string(), change);
                 }
                 ContentPart::ToolResult {
                     id,
@@ -1251,20 +1442,60 @@ pub fn replay_updates(session: &str, history: &History, workspace: &Utf8Path) ->
                     is_error,
                     ..
                 } => {
-                    let status = if *is_error { "failed" } else { "completed" };
+                    let change = changes.remove(id.as_str()).unwrap_or_default();
+                    // As when it ran: a call that failed changed nothing.
+                    let (status, change) = if *is_error {
+                        ("failed", Vec::new())
+                    } else {
+                        ("completed", change)
+                    };
                     out.push(tool_call_update(
                         session,
                         id.as_str(),
                         status,
-                        Vec::new(),
+                        change,
                         content,
                     ));
+                }
+                ContentPart::Reasoning { text } if !text.is_empty() => {
+                    out.push(message_chunk(session, "agent_thought_chunk", text));
                 }
                 ContentPart::Reasoning { .. } | ContentPart::Image { .. } => {}
             }
         }
     }
+    let plan = history.plan();
+    if !plan.plan.is_empty() {
+        out.push(plan_update(session, &plan));
+    }
     out
+}
+
+/// The change an edit or a write of the past made, by its arguments: the parts it
+/// replaced, or the text it wrote. What a written file held before is not kept.
+fn past_change(name: &str, arguments: &Value, workspace: &Utf8Path) -> Vec<Value> {
+    let Some(path) = arguments.get("path").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let change = |old_text, new_text| rune_tools::preview::ProposedChange {
+        path: path.to_owned(),
+        old_text,
+        new_text,
+    };
+    let changes: Vec<_> = match name {
+        "edit_file" => rune_tools::preview::edit_pairs(arguments)
+            .into_iter()
+            .map(|(old, new)| change(Some(old), new))
+            .collect(),
+        "write_file" => arguments
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|text| change(None, text.to_owned()))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    diffs(&changes, workspace)
 }
 
 /// Formats milliseconds since the epoch as an ISO 8601 timestamp.
@@ -1932,6 +2163,24 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_written_after_a_write_that_failed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut sessions = sessions(&root);
+        let id = sessions.create(Vec::new()).expect("session");
+        assert!(sessions.refusal(&id).is_none());
+        let why = RuneError::new(ErrorCode::IoFailure, "no space left");
+        sessions.entries.get_mut(&id).expect("held").refused = Some(why);
+        let text = "lost".to_owned();
+        let refused = sessions.record(&id, SessionEvent::UserMessage { text });
+        assert_eq!(refused.expect_err("refused").message(), "no space left");
+        assert!(sessions.begin_turn(&id).is_err());
+        assert!(sessions.refusal(&id).is_some());
+        // Opened again it is read from what was written.
+        assert!(sessions.load(&id).expect("load").is_empty());
+        assert_eq!(sessions.begin_turn(&id).expect("a turn"), 1);
+    }
+
+    #[test]
     fn saved_model_settings_survive_a_new_connection_with_different_defaults() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut original = sessions(&root);
@@ -1944,6 +2193,7 @@ mod tests {
         original
             .set_config_option(&effort_only, "effort", "max")
             .expect("effort");
+        original.set_mode(&effort_only, "auto").expect("mode");
         drop(original);
 
         let mut reconnected = Sessions::new(
@@ -1953,16 +2203,22 @@ mod tests {
             &BudgetSet::new(),
             Vec::new(),
         );
-        for (id, model, effort) in [
-            (untouched, "test/model", Effort::Auto),
-            (model_only, "chosen/model", Effort::Auto),
-            (effort_only, "test/model", Effort::Max),
+        // The mode is the session's only where it was chosen for it.
+        for (id, model, effort, mode) in [
+            (untouched, "test/model", Effort::Auto, PermissionMode::Ask),
+            (
+                model_only,
+                "chosen/model",
+                Effort::Auto,
+                PermissionMode::Ask,
+            ),
+            (effort_only, "test/model", Effort::Max, PermissionMode::Auto),
         ] {
             assert!(reconnected.load(&id).expect("load").is_empty());
             let snapshot = reconnected.snapshot(&id).expect("snapshot");
             assert_eq!(snapshot.config.model, model);
             assert_eq!(snapshot.config.effort, effort);
-            assert_eq!(snapshot.config.mode, PermissionMode::Auto);
+            assert_eq!(snapshot.config.mode, mode);
         }
         // A stricter one holds against a looser default, and full access is not
         // taken over.
@@ -2144,6 +2400,7 @@ mod tests {
                 provider: None,
                 mode: None,
                 planning: false,
+                spend_limit: None,
             }),
             SessionEvent::ToolCall {
                 call_id: "c2".to_owned(),

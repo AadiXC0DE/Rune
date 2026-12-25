@@ -12,7 +12,6 @@ use rune_term::footer::UiState;
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Display, Entry};
 
-use super::costs::Totals;
 use super::line::{Conversation, Keys};
 use super::past::{self, Past};
 use super::screen::{LockedSink, flush_lines};
@@ -20,6 +19,7 @@ use super::text::error_note;
 use super::turn_report::Recovery;
 use super::undo::load_preimages;
 use super::{SessionHost, lock_value};
+use crate::left_running::Left;
 use crate::session_log::{self, Recorder};
 
 impl SessionHost {
@@ -33,7 +33,9 @@ impl SessionHost {
         lock_value(&self.undo.left).clear();
         lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
-            checkpoints.follow_log(paths, id, same_files);
+            if let Some(said) = checkpoints.follow_log(paths, id, same_files) {
+                self.checkpoint_notice(said.to_owned());
+            }
             // Its turns are counted anew, so the next one is waited for again.
             self.undo
                 .waited
@@ -52,6 +54,7 @@ impl SessionHost {
         }
         *lock_value(&self.undo.before) = loaded.undo;
         *lock_value(&self.undo.theirs) = loaded.theirs;
+        *lock_value(&self.undo.left) = loaded.left;
         self.undo
             .preimage_count
             .store(loaded.count, std::sync::atomic::Ordering::SeqCst);
@@ -328,10 +331,20 @@ pub(crate) fn attach_results(
         .map(|err| format!("stored tool results will not survive a restart: {err}"))
 }
 
-/// What a resumed session is shown with: what happened in it, then what can be
-/// done about a last turn that never finished.
-pub(super) fn replayed(history: &History, state: &rune_session::store::SessionState) -> Vec<Past> {
+/// What a resumed session is shown with: what happened in it, the commands that ended
+/// with it, then what can be done about a last turn that never finished.
+pub(super) fn replayed(
+    history: &History,
+    state: &rune_session::store::SessionState,
+    left: &[Left],
+) -> Vec<Past> {
     let mut past = past::read(state);
+    past.extend(left.iter().map(|left| {
+        Past::Said(Entry::notice(format!(
+            "ended when this session was closed: {}",
+            named(&left.command)
+        )))
+    }));
     let offer = if let Some(stop) = unfinished_stop(state, history) {
         crate::continue_turn::offer(stop)
     } else if interrupted_prompt(state).is_some() {
@@ -341,6 +354,14 @@ pub(super) fn replayed(history: &History, state: &rune_session::store::SessionSt
     };
     past.push(Past::Said(Entry::notice(offer)));
     past
+}
+
+/// A command as a line about it names it.
+pub(super) fn named(command: &str) -> String {
+    /// The most columns of it.
+    const COMMAND: usize = 60;
+    let line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    super::text::shorten(&line, COMMAND, true)
 }
 
 /// Where the session's last turn stopped, when it can be continued.
@@ -475,17 +496,24 @@ pub(super) fn adopt_session(
         next,
         same_files,
     );
+    let known = known.unwrap_or_else(|| host.recall_spending(state));
     resumed.freeze_pins();
     let results = attach_results(&mut resumed, paths, key);
     *history = resumed;
-    let past = replayed(history, state);
+    // What this process still runs has not ended.
+    let running = host.background_tasks();
+    let left: Vec<Left> = crate::left_running::of(&state.events)
+        .into_iter()
+        .filter(|left| !running.iter().any(|task| task.id == left.id))
+        .collect();
+    let past = replayed(history, state, &left);
     *lock_value(&host.last_failed) = interrupted_prompt(state).map(|text| (text, Recovery::None));
     *lock_value(&host.continue_offer) = unfinished_stop(state, history);
     *lock_value(&host.results) = Some(history.result_store().clone());
     host.transcript_history_len
         .store(history.len(), std::sync::atomic::Ordering::Relaxed);
     *lock_value(&host.transcript) = past::entries(&past);
-    *lock_value(&host.costs.totals) = known.unwrap_or_else(|| Totals::from_saved(state));
+    *lock_value(&host.costs.totals) = known;
     host.follow_session(paths, key, same_files);
     host.leave_conversation(same_files);
     host.reopen_prefix(paths, key);
@@ -502,6 +530,9 @@ pub(super) fn adopt_session(
         *lock_value(&host.meter.source) = source;
     } else {
         host.estimate_context(history)?;
+    }
+    for left in left {
+        host.queue_update(left.update());
     }
     Ok((past, results))
 }

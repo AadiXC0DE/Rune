@@ -4,7 +4,7 @@ use rune_core::config::Effort;
 use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::cost::Tally;
 use rune_net::stream::Usage;
-use rune_session::usage::HelperKind;
+use rune_session::usage::{HelperKind, Place};
 
 /// How requests to one model are shaped, and what it can take and give.
 #[derive(Clone, Debug, Default)]
@@ -54,7 +54,14 @@ pub trait Models: Send + Sync {
     /// described for a model that sees none, and prices the ones that had no
     /// price before: a price list may arrive after the first requests. Never
     /// reaches the network.
-    fn settle(&self, _spent: &mut Tally) {}
+    fn settle(&self, _place: Place<'_>, _spent: &mut Tally) {}
+
+    /// Returns what a stored session and those it was branched from had cost before it
+    /// was opened, as far as a record of spending has it: a limit counts the
+    /// conversation, not the connection.
+    fn spent_before(&self, _sessions: &[String]) -> Tally {
+        Tally::default()
+    }
 
     /// Returns the window a server of the user's own loaded the model of `host`
     /// with. The one question here that may reach the network, asked when a
@@ -76,6 +83,7 @@ pub trait Models: Send + Sync {
     /// is as in [`Models::charge`].
     fn used(
         &self,
+        _place: Place<'_>,
         _kind: HelperKind,
         _provider: Option<&str>,
         _model: &str,

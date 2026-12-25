@@ -4606,12 +4606,16 @@ mod tests {
             (r"echo \\\;touch pwned", "\\;touch pwned\n"),
             (r#"echo "\\\$(touch pwned)""#, "\\$(touch pwned)\n"),
             ("cat<x.txt';touch>pwned;'", ""),
+            // Without a blank the first line would be all that runs.
+            ("echo>/dev/null\nprintf>&1<x.txt\t%s\tb", "b"),
+            ("pwd>/dev/null\ncat<x.txt", "x"),
             ("echo'a'*?[b]{c,d}~", ""),
             (r#"printf %s "it's" 'say "hi"'"#, "it'ssay \"hi\""),
         ] {
             let arguments = serde_json::json!({"action": "run", "command": command});
             let output = tool.call(&arguments, &context).expect("runs");
-            let shown = output.text.split_once('\n').expect("the command first").1;
+            let first = format!("{command}\n");
+            let shown = output.text.split_once(&first).expect("the command first").1;
             assert!(shown.starts_with(printed), "{command}: {shown}");
             assert!(!dir.path().join("pwned").exists(), "{command}");
         }

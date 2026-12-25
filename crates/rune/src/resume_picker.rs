@@ -554,6 +554,7 @@ mod tests {
             provider: None,
             mode: None,
             planning: false,
+            spend_limit: None,
         }));
         let (_dir, paths, _) = stored(events);
         let mut listed = session_log::list_all(&paths);

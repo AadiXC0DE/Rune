@@ -1,10 +1,8 @@
-This page describes the next version. For the one the installer gives you, read the reference of v0.1.18: https://github.com/AadiXC0DE/Rune/blob/v0.1.18/REFERENCE.md
-
 <!-- https://rune.heyaadi.com/docs/index.html -->
 
 # Documentation
 
-The reference pages are generated from `rune reference --json` of the development version, so they describe what the binary does. The guides are written by hand in `site/pages`.
+The reference pages are generated from `rune reference --json` of rune 0.2.0, so they describe what the binary does. The guides are written by hand in `site/pages`.
 
 - [Commands](commands.html): Every command and flag the binary accepts.
 - [Configuration](configuration.html): Every setting with its type, default and variable, and every limit.
@@ -230,7 +228,7 @@ Show the branch structure of a session
 | `--id <id>` | Show the tree of this exact session identifier, taking precedence over a positional selector. |
 | `--json` | Emit JSON. |
 
-### `rune usage [--period <24h|7d|30d>] [--json] | rune usage export [--period <24h|7d|30d>]`
+### `rune usage [--period <24h|7d|30d>] [--by <day|folder|session>] [--json] | rune usage export [--period <24h|7d|30d>]`
 
 Report or export token usage recorded on this machine
 
@@ -239,6 +237,7 @@ Report or export token usage recorded on this machine
 | Flag | Description |
 |---|---|
 | `--period <span>` | One of 24h, 7d, or 30d. Export defaults to all retained records. |
+| `--by <what>` | Split the report by day, folder or session, 30 days back unless --period says otherwise. |
 | `--json` | Emit JSON. Export always emits ordered JSONL usage records. |
 
 ## Account and configuration
@@ -301,12 +300,13 @@ List skills, add them from a git repository, or remove added ones
 | `--force` | Replace a skill of the same name. |
 | `--json` | Emit JSON. |
 
-### `rune permissions [--explain <target> | --simulate <file>] [--json]`
+### `rune permissions [--all | --explain <target> | --simulate <file>] [--json]`
 
 Show the permission mode and rules
 
 | Flag | Description |
 |---|---|
+| `--all` | List the built-in rules too. JSON always has them. |
 | `--explain <target>` | Explain one tool:target action, such as shell:pwd. JSON includes the outcome, deciding rule and layer. |
 | `--simulate <file>` | Dry-run a JSON array of {tool, target} calls in order, without execution or approval writes. |
 | `--json` | Emit JSON. |
@@ -331,7 +331,7 @@ Inspect or change workspace trust
 
 ### `rune config [--explain] [--json] | rune config get <key> [--json] | rune config set <key> <value> | rune config unset <key> | rune config path [--json] | rune config edit`
 
-Show, read or change the configuration and where each value came from
+List, read or change the configuration and where each value came from
 
 - `settings`: Same as `rune config`; shows resolved configuration and value sources.
 
@@ -1065,6 +1065,20 @@ The keys each action has when the key file does not name it. `rune keys` lists t
 <!-- https://rune.heyaadi.com/docs/troubleshooting.html -->
 
 # Troubleshooting
+
+What people come here with, and what to do about it.
+
+| What you see | What to do |
+|---|---|
+| `rune`: command not found, or not recognized | Open a new terminal: the installer changed `PATH` for new ones. If it is still not found, run the installer again and read its last lines, which name the folder. |
+| 401, or the provider refused the key | `/connect NAME` in a session, or `rune connect NAME` in a shell, takes another key. The line names the variable when the key came from one. |
+| 429, a limit or no credit | `/model` goes on with the same conversation at another provider you have connected. A short limit is waited out. |
+| It forgot my model | A flag or a `RUNE_*` variable comes before what was chosen. `rune config --explain` says where each value is from. |
+| My conversation is gone | `rune -c` looks in this folder only. `rune sessions --all` lists those of every folder. |
+| It asks about a command each time, or never | `rune permissions --explain shell:'git push'` names the rule that decided. `/permissions` shows the mode and your rules. |
+| It does not start, or ends at once | `rune doctor` checks this machine. After a crash `last-crash.txt` in the state folder says what happened. |
+
+## What rune doctor checks
 
 `rune doctor` runs these checks in this order and prints `ok`, `warning`, `problem` or `skipped` for each, with a fix for anything wrong.
 

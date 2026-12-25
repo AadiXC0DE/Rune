@@ -1,0 +1,58 @@
+# Pancakes
+serves: 4
+time: 25
+- 250 g flour
+- 500 ml milk
+- 3 eggs
+- salt
+> Mix everything and let it rest.
+> Fry in butter.
+
+# Lemon cake
+serves: 8
+time: 70
+- 300 g flour
+- 200 g sugar
+- 4 eggs
+- 2 lemons
+- 150 g butter
+> Beat the butter with the sugar and the eggs.
+> Add the flour and the juice, bake for 50 minutes.
+
+# Tomato soup
+serves: 4
+time: 30
+- 1 kg tomatoes
+- 1 onions
+- 5 cl cream
+- 2 tbsp olive oil
+> Fry the onion in the oil.
+> Add the tomatoes, cook for 20 minutes, blend, add the cream.
+
+# Bread
+serves: 6
+- 1 kg flour
+- 650 ml water
+- 4 tsp salt
+> Knead, leave it over night, bake for 45 minutes.
+
+# Lentil salad
+serves: 3
+time: 35
+- 250 g lentils
+- 1 onions
+- 3 tbsp vinegar
+- 4 tbsp olive oil
+> Cook the lentils for 25 minutes.
+> Mix everything while it is warm.
+
+# Salt & pepper tofu
+serves: 2
+time: 20
+- 400 g tofu
+- 3 tbsp starch
+- 2 chillies
+- salt
+- pepper
+> Turn the tofu in the starch and fry it.
+> Add chillies, salt and pepper.

@@ -41,6 +41,8 @@ The handler runs in this process when the model calls the tool. What it returns
 is the result; an exception it raises becomes a failed call with the exception's
 message. `read_only=True` lets the tool run in plan mode and beside other reads;
 `requires_approval=True` sends each call through the approval callback first.
+A handler that works long takes `cancel_event()` when it starts and returns once that is
+set, which happens when the user stops the turn.
 
 ## Streaming, steering, approvals
 
@@ -56,15 +58,16 @@ session.fork()      # a new session from a copy of the conversation
 session.set_mode("plan")
 ```
 
-`stream` yields `Event` objects (`text`, `thought`, `tool_call`, `tool_update`,
-`plan`, `usage`, `mode`) and ends with the `TurnResult`. Leaving the loop before that, with
-`break` or an exception, stops the turn and waits the moment that takes, so the next
-prompt gets its own answer. An iterator kept in a variable is still open after `break`:
-close it with `.close()`, or send the next prompt from the same thread, which stops it
-too. A call that needs
-approval goes to `approve`; without one it is refused. The permission rules
-decide which calls those are, as in a terminal session, so a read inside the
-workspace runs without asking:
+`stream` yields `Event` objects (`text`, `thought`, `tool_call`, `tool_update`, `plan`,
+`usage`, `mode`, and `notice` for what Rune itself has to say) and ends with the
+`TurnResult`, which also has the tokens of the turn (`usage`) and whether what it changed
+was checked (`verification`). A notice that came while no turn ran, such as one about the
+opening of the session, is the first event of the next turn. Leaving the loop before that, with `break` or an exception, stops the turn
+and waits the moment that takes, so the next prompt gets its own answer. An iterator
+kept in a variable is still open after `break`: close it with `.close()`, or send the
+next prompt from the same thread, which stops it too. A call that needs approval goes to
+`approve`; without one it is refused. The permission rules decide which calls those are,
+as in a terminal session, so a read inside the workspace runs without asking:
 
 ```python
 def approve(request):

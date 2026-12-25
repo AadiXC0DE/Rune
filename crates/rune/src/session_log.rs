@@ -174,7 +174,7 @@ struct LiveTurn {
     /// Calls of the written responses.
     calls: Vec<String>,
     /// Calls whose results were written.
-    answered: rune_core::SortedSet<String>,
+    answered: std::collections::BTreeSet<String>,
     /// Corrections written where they entered the conversation.
     corrections: usize,
 }
@@ -268,7 +268,13 @@ impl Recorder {
     }
 
     /// Records an event while keeping projection warnings out of journal errors.
+    ///
+    /// After a write that failed nothing more is written until it is told: a log that
+    /// went on after a gap would be read as all that happened.
     fn append(&self, event: SessionEvent) -> Result<()> {
+        if let Some(error) = &self.journal_error {
+            return Err(error.clone());
+        }
         let report = self.store.append(event)?;
         self.no_room.set(report.metadata_warning.is_some());
         // Keep one warning while a projection remains unavailable, even if
@@ -287,7 +293,8 @@ impl Recorder {
     /// message being sent it is noted when it was changed since, and there is a
     /// conversation to go on with.
     pub fn chose(&mut self, choice: Choice, sending: bool) -> Result<()> {
-        let changed = self.turn > 0 && self.opened_with.as_ref() != Some(&choice);
+        let known = self.choice.as_ref().or(self.opened_with.as_ref());
+        let changed = self.turn > 0 && known != Some(&choice);
         if (sending || changed) && self.choice.as_ref() != Some(&choice) {
             self.append(SessionEvent::ModelSet(choice.clone()))?;
             self.choice = Some(choice);
@@ -668,9 +675,6 @@ impl Recorder {
         if self.live.written {
             // The responses and results were written as they arrived. A
             // result that did not pass through `step_results` follows them.
-            for repair in &outcome.repairs {
-                self.append(repaired_event(repair))?;
-            }
             for call in &outcome.calls {
                 if self.live.calls.contains(&call.call.id)
                     && !self.live.answered.contains(&call.call.id)
@@ -794,6 +798,31 @@ impl Recorder {
                 holder.pid
             )
         })
+    }
+
+    /// Removes what the process that left the session open had half written into the
+    /// project `workspace`: beside the files of a call that has no result.
+    pub fn clear_half_written(&self, workspace: &Utf8Path) {
+        let Some(holder) = self.store.took_over() else {
+            return;
+        };
+        let events = self.store.read().map(|state| state.events);
+        for frame in events.unwrap_or_default().iter().rev() {
+            match &frame.event {
+                SessionEvent::ToolResult { .. } | SessionEvent::UserMessage { .. } => return,
+                SessionEvent::ToolCall {
+                    name, arguments, ..
+                } => {
+                    let arguments = serde_json::from_str(arguments).unwrap_or_default();
+                    for file in rune_agent::verify::paths_in(name, &arguments) {
+                        if let Some(folder) = workspace.join(file).parent() {
+                            rune_tools::mutation::clear_staged(folder, holder.pid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Writes the session's event log as JSON lines, as `rune session export`
@@ -991,7 +1020,7 @@ fn list_matching(
             return Some(None);
         }
         match saved_metadata(dir) {
-            Some(log) => belongs(&log).then_some(Some(log.last_ms)),
+            Some(log) => belongs(&log).then_some(Some(used_at(dir, log.last_ms))),
             None => Some(last_written(&dir.join(rune_session::EVENTS_FILE))),
         }
     });
@@ -1006,7 +1035,10 @@ fn list_matching(
     let row = |dir: &Utf8Path| {
         let (log, glance, status) = look(dir).ok()?;
         let live = status.state.is_live();
-        let listed = belongs(&log)
+        // One that lost the line with its folder may be of any, so also of this one.
+        let of_any =
+            || status.state == State::Damaged && log.workspace.is_none() && log.parent.is_none();
+        let listed = (belongs(&log) || of_any())
             && (which == Wanted::Every || log.first_prompt.is_some() || live)
             && query.is_none_or(|query| mentions(&log, dir, query));
         listed.then(|| summarize(log, dir.to_owned(), glance, status))
@@ -1051,6 +1083,19 @@ fn list_matching(
         (std::cmp::Reverse(row.updated_at_ms), row.is_damaged())
     });
     out
+}
+
+/// When a session was last used. Its log can say a time to come, when the clock was
+/// ahead; then it is when the log was written, and if that is to come as well, long ago.
+fn used_at(dir: &Utf8Path, last_ms: u64) -> u64 {
+    let now = crate::when::millis(crate::when::now()).saturating_add(60_000);
+    if last_ms <= now {
+        return last_ms;
+    }
+    let written = std::fs::metadata(dir.join(rune_session::EVENTS_FILE))
+        .and_then(|log| log.modified())
+        .map_or(0, crate::when::millis);
+    if written <= now { written } else { 0 }
 }
 
 /// Whether the title or a message of a session contains `query`, in lower case.
@@ -1298,10 +1343,16 @@ fn existing_dir(paths: &Paths, id: &SessionId) -> Result<Utf8PathBuf> {
     if dir.exists() {
         return Ok(dir);
     }
-    Err(
-        RuneError::new(ErrorCode::NotFound, format!("no session `{id}` was found"))
-            .with_hint("run `rune sessions` to see what is stored"),
+    Err(not_found(id.as_str()))
+}
+
+/// Said of a session that is not stored.
+fn not_found(name: &str) -> RuneError {
+    RuneError::new(
+        ErrorCode::NotFound,
+        format!("no session `{name}` was found"),
     )
+    .with_hint("run `rune sessions` to see what is stored")
 }
 
 /// Returns the most recent session in a workspace that the user said something
@@ -1314,8 +1365,12 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
         .next()
         .filter(|row| row.first_prompt.is_some() && !row.is_damaged())
         .or_else(|| {
-            let rows = list_scoped(paths, Some(workspace));
-            rows.into_iter().find(|row| row.first_prompt.is_some())
+            let mut rows = list_scoped(paths, Some(workspace));
+            rows.retain(|row| row.first_prompt.is_some());
+            // One whose folder is not known counts where there is no other.
+            let known = rows.iter().position(|row| row.workspace.is_some());
+            let at = known.unwrap_or_default();
+            (at < rows.len()).then(|| rows.swap_remove(at))
         })
 }
 
@@ -1355,9 +1410,17 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History, Session
     let mut recorder = Recorder::on(store, &state);
     // Usage is per request, and per turn in the logs of earlier versions. It is
     // an estimate, not an exact current request count. Never sum repeated conversation input.
+    // A request made before the conversation was summarized was longer than the next.
+    let since = state.events.iter().rposition(|frame| {
+        matches!(
+            frame.event,
+            SessionEvent::Checkpoint { .. } | SessionEvent::Compaction { .. }
+        )
+    });
     let saved = state
         .events
         .iter()
+        .skip(since.unwrap_or_default())
         .filter_map(|frame| match frame.event {
             SessionEvent::UsageRecorded {
                 input_tokens,
@@ -1400,6 +1463,7 @@ fn repaired_event(repair: &rune_agent::turn::CallRepair) -> SessionEvent {
         from: repair.from.clone(),
         to: repair.to.clone(),
         repairs: repair.repairs.clone(),
+        arguments: None,
     }
 }
 
@@ -1412,7 +1476,7 @@ fn summarize(log: Metadata, dir: Utf8PathBuf, glance: Glance, status: Status) ->
         turns: log.turns,
         events: log.events,
         updated_at: (log.events > 0).then(|| timestamp(log.last_ms)).flatten(),
-        updated_at_ms: log.last_ms,
+        updated_at_ms: used_at(&dir, log.last_ms),
         title: log.title,
         workspace: log.workspace,
         parent: log.parent,
@@ -1552,7 +1616,8 @@ pub fn resolve_target(
     workspace: &Utf8Path,
 ) -> Result<SessionId> {
     match target {
-        crate::cli::ResumeTarget::Exact(raw) => raw.parse(),
+        // What is no identifier names no session either, which is all there is to say.
+        crate::cli::ResumeTarget::Exact(raw) => raw.parse().map_err(|_| not_found(raw)),
         crate::cli::ResumeTarget::Latest | crate::cli::ResumeTarget::Picker => {
             latest_in(paths, workspace)
                 .ok_or_else(|| {
@@ -2014,6 +2079,33 @@ mod tests {
             };
             assert_eq!(recorder.resumed_context(), expected);
         }
+    }
+
+    #[test]
+    fn the_size_of_a_summarized_conversation_is_that_of_its_requests_since() {
+        let dir = tempfile::tempdir().expect("temp");
+        let paths = paths(Utf8Path::from_path(dir.path()).expect("utf8"));
+        let key = id("sessionctx03");
+        let recorder = Recorder::create(&paths, &key).expect("created");
+        let used = |input_tokens| SessionEvent::UsageRecorded {
+            input_tokens,
+            output_tokens: 10,
+        };
+        recorder.user_message("hello").expect("user");
+        for event in [
+            used(44_000),
+            SessionEvent::Checkpoint {
+                at: 1,
+                through: 1,
+                message: "Earlier: hello.".to_owned(),
+            },
+            used(9_000),
+        ] {
+            recorder.store.append(event).expect("event");
+        }
+        drop(recorder);
+        let (recorder, _, _) = load(&paths, &key).expect("resumed");
+        assert_eq!(recorder.resumed_context(), (9_010, Some("saved usage")));
     }
 
     #[test]
@@ -3188,6 +3280,7 @@ mod tests {
                     provider: None,
                     mode: None,
                     planning: false,
+                    spend_limit: None,
                 }))
                 .expect("model");
         }

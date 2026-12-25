@@ -9,7 +9,7 @@
 use rune_core::config::Effort;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
-use crate::compat::{DataPolicy, DataSwitch};
+use crate::compat::{DataPolicy, DataSwitch, Family};
 use crate::message::{ContentPart, Message, ToolSpec};
 use crate::stream::{Limit, StreamReducer};
 
@@ -172,6 +172,90 @@ impl RequestPlan {
     #[must_use]
     pub fn has_tools(&self) -> bool {
         !self.tools.is_empty()
+    }
+}
+
+/// Tokens a model may think before an answer that is meant to be short. Most
+/// vendors count them against the ceiling of the answer, and Moonshot asks for
+/// at least 16,000 together. What is not used costs nothing.
+pub const THINKING_ROOM: u64 = 16_384;
+
+impl RequestPlan {
+    /// Returns what to add to the ceiling of a short answer so that thinking
+    /// cannot use it up: nothing where the model does not think, or where no more
+    /// is known of it than its name.
+    #[must_use]
+    pub const fn thinking_room(&self) -> u64 {
+        let known = self.traits.efforts.len() < ALL_EFFORTS.len();
+        let may = match self.effort {
+            Effort::None => false,
+            // Most models that take no level do not think at all.
+            Effort::Auto if self.traits.efforts.len() <= 1 => {
+                matches!(self.traits.family, Family::Kimi | Family::MiniMax)
+            }
+            Effort::Auto | Effort::Minimal | Effort::Low => known,
+            _ => true,
+        };
+        if may { THINKING_ROOM } else { 0 }
+    }
+
+    /// Has the last message ask for `least`, where a message can.
+    fn think_less(&mut self, least: Effort) {
+        let level = |effort| self.traits.effort_inside(&self.compat, effort);
+        if level(self.effort).is_none() {
+            return;
+        }
+        // None at all holds for a whole request only.
+        let least = level(if least == Effort::None {
+            Effort::Low
+        } else {
+            least
+        });
+        let now = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| message.effort);
+        if level(now.unwrap_or(self.effort)) == least {
+            return;
+        }
+        // The first mark says what the conversation began with.
+        if let Some(first) = self.messages.first_mut().filter(|_| now.is_none()) {
+            first.effort = Some(self.effort);
+        }
+        if let Some(last) = self.messages.last_mut() {
+            last.effort = least;
+        }
+    }
+
+    /// Turns the next request of a conversation, with a message of its own at the
+    /// end, into one beside it: read from the cache and answered in text of at most
+    /// `answer` tokens, at the effort `least` where another one costs no cache or
+    /// can begin with that message.
+    ///
+    /// `most` is the longest answer the model is known to give.
+    pub fn set_beside(&mut self, dialect: &str, least: Effort, answer: u64, most: Option<u64>) {
+        self.cache_markers = MarkerPolicy::SharedPrefix;
+        let anthropic = dialect == crate::anthropic::NAME;
+        if !anthropic && !self.traits.tool_choice_heads_prompt() {
+            self.tool_choice = ToolChoice::None;
+        }
+        if !anthropic && !self.traits.effort_heads_prompt(&self.compat) {
+            self.effort = least;
+        }
+        // Where another effort can begin with the message, both are saved.
+        if dialect == crate::responses::NAME {
+            self.think_less(least);
+        }
+        self.max_output_tokens = Some(if anthropic {
+            // A manual budget is held below the ceiling, and another budget than
+            // before would discard the cached messages, so it comes on top.
+            answer.saturating_add(crate::anthropic::thinking_budget(self.effort).unwrap_or(0))
+        } else {
+            answer
+                .saturating_add(self.thinking_room())
+                .min(most.unwrap_or(u64::MAX).max(answer))
+        });
     }
 }
 

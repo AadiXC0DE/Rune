@@ -10,7 +10,7 @@ use rune_term::transcript::{self, Entry};
 
 use super::screen::RowKind;
 use super::text::{format_elapsed, plural, styled};
-use super::{SessionHost, go_on};
+use super::{SessionHost, go_on, lock_value};
 use crate::when;
 
 impl SessionHost {
@@ -217,7 +217,7 @@ pub(super) fn summary_segments(
         return None;
     }
     if let Some(cost) = cost {
-        push!(6, format!("${}", rune_net::models_dev::dollars(cost)), None);
+        push!(6, rune_net::cost::short_dollars(cost), None);
     }
     if let Some(elapsed) = elapsed {
         push!(5, format_elapsed(elapsed), None);
@@ -406,11 +406,17 @@ pub(super) fn report_failed_turn(
         after.push(Entry::notice("interrupted"));
         None
     } else {
+        let mut recovery = go_on::recovery_here(host, err, provider);
+        let too_long = recovery == Recovery::Compact || turn::was_left_out(err);
+        if too_long && only_rune_is_too_long(host) {
+            recovery = Recovery::Window;
+        }
+        // The row below says it, and says how here.
+        let hint = err.hint().filter(|hint| *hint != turn::OVERFLOW_HINT);
         after.push(Entry::error(
             err.message().to_owned(),
-            err.hint().and_then(rune_net::error::hint_in_session),
+            hint.and_then(rune_net::error::hint_in_session),
         ));
-        let recovery = go_on::recovery_here(host, err, provider);
         // A line-mode session has no empty prompt for Enter to retry from.
         if host.accessible && recovery == Recovery::Retry {
             Some("/retry sends the message again".to_owned())
@@ -431,9 +437,28 @@ pub(super) fn report_failed_turn(
     if !host.accessible
         && let Some(text) = recovery_text
     {
-        rows.push(styled(&host.theme().sgr(Slot::Dim, host.depth), &text));
+        let width = usize::from(host.width()).max(1);
+        let row = styled(&host.theme().sgr(Slot::Dim, host.depth), &text);
+        rows.extend(rune_term::width::wrap(&row, width));
     }
     rows
+}
+
+/// Whether what did not fit the model is Rune's own instructions and tools: nothing was
+/// answered yet, and what was asked is short.
+fn only_rune_is_too_long(host: &SessionHost) -> bool {
+    /// Bytes of a message that would fit any window Rune fits as well.
+    const SHORT: usize = 4_000;
+    let transcript = lock_value(&host.transcript);
+    let answered = transcript
+        .iter()
+        .any(|entry| entry.speaker == transcript::Speaker::Assistant);
+    let asked: usize = transcript
+        .iter()
+        .filter(|entry| entry.speaker == transcript::Speaker::User)
+        .map(|entry| entry.text.len())
+        .sum();
+    !answered && asked < SHORT
 }
 
 /// The message Enter on `draft` sends again: only an empty draft, and only
@@ -458,6 +483,8 @@ pub(super) enum Recovery {
     Model,
     /// The conversation is too long for the model.
     Compact,
+    /// The model has no room for Rune, whatever is asked.
+    Window,
     /// The provider declined; another model may not.
     Refused,
     /// A limit of the account is reached; another provider may go on.
@@ -484,6 +511,8 @@ pub(super) fn recovery(err: &RuneError, provider: &str) -> Recovery {
         ErrorCode::NotFound if err.message().starts_with("the endpoint returned HTTP ") => {
             Recovery::Model
         }
+        // What was left is short enough: it is the message that has to be another.
+        ErrorCode::TooLarge if turn::was_left_out(err) => Recovery::None,
         ErrorCode::TooLarge => Recovery::Compact,
         ErrorCode::RateLimited
         | ErrorCode::LimitExceeded
@@ -524,6 +553,9 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
             "the conversation is too long for this model; /compact summarises it, /new starts fresh"
                 .to_owned(),
         ),
+        Recovery::Window => Some(format!(
+            "the window of {model} is too small for Rune's own instructions and tools; give the server a larger one, or choose another with /model"
+        )),
         Recovery::Refused => {
             Some("/model picks another model; enter sends it the same message".to_owned())
         }

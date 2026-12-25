@@ -5,7 +5,7 @@
 //! of the user, and what only the model was told is not shown at all.
 
 use rune_agent::turn::{self, PreparedCall};
-use rune_session::event::{NotePlacement, SessionEvent};
+use rune_session::event::{NotePlacement, RestoreDirection, SessionEvent};
 use rune_session::store::SessionState;
 use rune_term::transcript::Entry;
 use rune_tools::contract::{CheckRun, ToolOutput};
@@ -14,6 +14,7 @@ use super::SessionHost;
 use super::approval::{denial_of, is_users_own};
 use super::calls::{HeldRow, held_lines};
 use super::screen::RowKind;
+use super::text::shorten;
 use super::typed::{typed_commands, typed_output};
 
 /// One thing that happened in a saved session.
@@ -40,6 +41,8 @@ pub(super) fn read(state: &SessionState) -> Vec<Past> {
     // Whether a response was saved whole, so the text and the calls recorded
     // beside it are not told again.
     let mut whole = false;
+    // What each turn was asked, to say which one was undone.
+    let mut turns: rune_core::SortedMap<u64, String> = rune_core::SortedMap::new();
     let call = |id: &str, name: &str, arguments: &str| Past::Did {
         call: PreparedCall {
             id: id.to_owned(),
@@ -158,6 +161,18 @@ pub(super) fn read(state: &SessionState) -> Vec<Past> {
             SessionEvent::TurnFailed { message, .. } => {
                 past.push(Past::Said(Entry::error(message.clone(), None)));
             }
+            SessionEvent::TurnStarted { turn } => {
+                if let Some(Past::Said(entry)) = asked.and_then(|at| past.get(at)) {
+                    turns.insert(*turn, entry.text.clone());
+                }
+            }
+            SessionEvent::Restored {
+                turn, direction, ..
+            } => past.push(Past::Said(Entry::notice(stepped(
+                *direction,
+                *turn,
+                turns.get(turn).map(String::as_str),
+            )))),
             SessionEvent::Checkpoint { .. } | SessionEvent::Compaction { .. } => {
                 past.push(Past::Said(Entry::notice(COMPACTED)));
             }
@@ -165,6 +180,26 @@ pub(super) fn read(state: &SessionState) -> Vec<Past> {
         }
     }
     past
+}
+
+/// Says where the files went back, or forward again, so that a change above does not
+/// look as if it stood. `asked` is what the turn was asked.
+fn stepped(direction: RestoreDirection, turn: u64, asked: Option<&str>) -> String {
+    /// The most columns of the message.
+    const ASKED: usize = 40;
+    let asked = asked.map_or_else(
+        || format!("turn {turn}"),
+        |asked| {
+            let line = asked.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("\"{}\"", shorten(&line, ASKED, true))
+        },
+    );
+    match direction {
+        RestoreDirection::Redo => format!("redone: the files went forward to after {asked}"),
+        RestoreDirection::Undo | RestoreDirection::Turn => {
+            format!("undone: the files went back to before {asked}")
+        }
+    }
 }
 
 /// Said where the conversation was shortened for the model.

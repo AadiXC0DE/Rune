@@ -126,8 +126,8 @@ fn preview_fixture(exchanges: u64, previous_summary: bool, keep_tokens: u64, exp
 fn preview_counts_respect_tool_pairs_and_configured_retention() {
     // An exchange is a 3-token question, 68 tokens of calls and 39 of
     // results (each counted with its envelope) and a 2-token answer, 112 in
-    // all. A zero budget keeps the newest exchange; 120 tokens are reached at
-    // the results of the one before it.
+    // all and some more for the signs in them. A zero budget keeps the newest
+    // exchange; 150 tokens are reached in the one before it.
     preview_fixture(
         6,
         false,
@@ -137,7 +137,7 @@ fn preview_counts_respect_tool_pairs_and_configured_retention() {
     preview_fixture(
         6,
         false,
-        120,
+        150,
         "16 record(s) would be summarized; 8 record(s) retained verbatim",
     );
 }

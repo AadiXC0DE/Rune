@@ -167,17 +167,43 @@ pub fn escape(text: &str) -> String {
 pub fn inline(text: &str) -> String {
     let parts: Vec<&str> = text.split('`').collect();
     if parts.len().is_multiple_of(2) {
-        return escape(text);
+        return linked(text);
     }
     let mut out = String::new();
     for (index, part) in parts.iter().enumerate() {
         if index % 2 == 1 {
             let _ = write!(out, "<code>{}</code>", escape(part));
         } else {
-            out.push_str(&escape(part));
+            out.push_str(&linked(part));
         }
     }
     out
+}
+
+/// Renders text without code, each `[title](file)` in it as a link.
+fn linked(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, title, target, after)) = next_link(rest) {
+        out.push_str(&escape(before));
+        let _ = write!(out, "<a href=\"{}\">{}</a>", escape(target), escape(title));
+        rest = after;
+    }
+    out.push_str(&escape(rest));
+    out
+}
+
+/// The first link of a text, with what stands before and after it. Only a page of this
+/// site or a whole address is one, so that no other brackets are taken for a link.
+fn next_link(text: &str) -> Option<(&str, &str, &str, &str)> {
+    let (left, right) = text.split_once("](")?;
+    let (before, title) = left.rsplit_once('[')?;
+    let (target, after) = right.split_once(')')?;
+    let page = target.split('#').next().unwrap_or(target);
+    let is_page = Path::new(page)
+        .extension()
+        .is_some_and(|kind| kind == "html");
+    (is_page || target.starts_with("https://")).then_some((before, title, target, after))
 }
 
 /// Returns a string field, or an error naming what was missing.
@@ -448,6 +474,44 @@ fn keys_page(reference: &Value) -> Result<Page, String> {
     })
 }
 
+/// What somebody types into a search field when something does not work, and the answer.
+const COMPLAINTS: [(&str, &str); 7] = [
+    (
+        "`rune`: command not found, or not recognized",
+        "Open a new terminal: the installer changed `PATH` for new ones. If it is still not \
+         found, run the installer again and read its last lines, which name the folder.",
+    ),
+    (
+        "401, or the provider refused the key",
+        "`/connect NAME` in a session, or `rune connect NAME` in a shell, takes another key. \
+         The line names the variable when the key came from one.",
+    ),
+    (
+        "429, a limit or no credit",
+        "`/model` goes on with the same conversation at another provider you have connected. \
+         A short limit is waited out.",
+    ),
+    (
+        "It forgot my model",
+        "A flag or a `RUNE_*` variable comes before what was chosen. `rune config --explain` \
+         says where each value is from.",
+    ),
+    (
+        "My conversation is gone",
+        "`rune -c` looks in this folder only. `rune sessions --all` lists those of every folder.",
+    ),
+    (
+        "It asks about a command each time, or never",
+        "`rune permissions --explain shell:'git push'` names the rule that decided. \
+         `/permissions` shows the mode and your rules.",
+    ),
+    (
+        "It does not start, or ends at once",
+        "`rune doctor` checks this machine. After a crash `last-crash.txt` in the state folder \
+         says what happened.",
+    ),
+];
+
 /// Every doctor check.
 fn troubleshooting_page(reference: &Value) -> Result<Page, String> {
     let mut rows = Vec::new();
@@ -464,6 +528,15 @@ fn troubleshooting_page(reference: &Value) -> Result<Page, String> {
         summary: "What `rune doctor` checks and how to fix each problem.",
         blocks: vec![
             Block::Heading(1, "Troubleshooting".to_owned()),
+            Block::Para("What people come here with, and what to do about it.".to_owned()),
+            Block::Table(
+                heads(&["What you see", "What to do"]),
+                COMPLAINTS
+                    .iter()
+                    .map(|(seen, does)| vec![(*seen).to_owned(), (*does).to_owned()])
+                    .collect(),
+            ),
+            Block::Heading(2, "What rune doctor checks".to_owned()),
             Block::Para(
                 "`rune doctor` runs these checks in this order and prints `ok`, `warning`, \
                  `problem` or `skipped` for each, with a fix for anything wrong."
@@ -900,7 +973,10 @@ fn sitemap(pages: &[Page]) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
-    let _ = writeln!(out, "  <url>\n    <loc>{SITE_URL}/</loc>\n  </url>");
+    // Written by hand, beside the generated ones.
+    for page in ["", "benchmarks.html"] {
+        let _ = writeln!(out, "  <url>\n    <loc>{SITE_URL}/{page}</loc>\n  </url>");
+    }
     for page in pages {
         let _ = writeln!(
             out,
@@ -1207,6 +1283,17 @@ In an app.
             "{commands}"
         );
         assert!(!commands.contains("<path>"), "{commands}");
+    }
+
+    #[test]
+    fn a_link_in_a_sentence_is_one() {
+        assert_eq!(
+            inline("see [Apps](apps.html#zed), `a[0](x.html)` and [b](https://b.example)"),
+            "see <a href=\"apps.html#zed\">Apps</a>, <code>a[0](x.html)</code> and \
+             <a href=\"https://b.example\">b</a>"
+        );
+        // Other brackets are text.
+        assert_eq!(inline("f[0](1) and [x](y)"), "f[0](1) and [x](y)");
     }
 
     #[test]

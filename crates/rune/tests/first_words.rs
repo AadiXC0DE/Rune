@@ -312,3 +312,145 @@ fn a_setting_typed_with_a_slash_is_not_sent() {
     }
     assert_eq!(place.provider.request_count(), 0);
 }
+
+/// Starts it where no provider is connected and nothing can be reached.
+fn unconnected(place: &Place, cols: u16, rows: u16) -> Terminal {
+    let config = place.root.path().join("config/rune/config.toml");
+    std::fs::write(config, "auto_upgrade = false\noffline = true\n").expect("config");
+    let environment: Vec<_> = place
+        .environment()
+        .into_iter()
+        .filter(|(name, _)| {
+            ![
+                "RUNE_PROVIDER",
+                "RUNE_BASE_URL",
+                "RUNE_MODEL",
+                "RUNE_API_KEY_ENV",
+            ]
+            .contains(name)
+        })
+        .collect();
+    Terminal::start(&[], &environment, &place.project(), cols, rows)
+}
+
+#[test]
+fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
+    let place = Place::new(Vec::new());
+    let mut session = unconnected(&place, 50, 30);
+    let screen = session.see("up/down choose, enter connect, esc not now");
+    assert!(!screen.contains("up/down select"), "{screen}");
+    let plan = screen
+        .lines()
+        .find(|row| row.contains("ChatGPT"))
+        .unwrap_or_else(|| panic!("no plan in:\n{screen}"));
+    assert!(plan.trim_end().ends_with('\u{2026}'), "{plan:?}");
+
+    // A list of names that Tab completes says so still.
+    let mut session = place.start(&[], 100, 30);
+    session.see("session ");
+    session.press("/mod");
+    session.see("up/down select   tab complete   esc close");
+}
+
+#[test]
+fn what_ask_mode_asks_about_is_what_the_help_says() {
+    let place = Place::new(vec![
+        Turn::call(
+            "e1",
+            "edit_file",
+            r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#,
+        ),
+        Turn::text("Edited."),
+        Turn::text("Nothing to run."),
+    ]);
+    let file = place.project().join("a.txt");
+    std::fs::write(&file, "one\n").expect("file");
+    let arguments = ["--accessible", "--permission-mode", "ask"];
+    let output = place.run(&arguments, "/help\nchange it\n/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        shown.contains("ask you before each command, work alone, or only plan"),
+        "{shown}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("file"), "two\n");
+
+    // The rules the reference gives to somebody who wants to be asked.
+    let tools = ["edit_file", "write_file", "apply_patch", "rename_file"];
+    let rules = tools.map(|tool| {
+        format!(
+            "[[permission.rules]]
+tool = \"{tool}\"
+match = \"*\"
+decision = \"ask\"
+"
+        )
+    });
+    let config = place.root.path().join("config/rune/config.toml");
+    std::fs::write(config, ["auto_upgrade = false\n", &rules.concat()].concat()).expect("config");
+    for tool in tools {
+        let action = format!("{tool}:src/a.py");
+        let output = place.run(&["permissions", "--explain", &action, "--json"], "");
+        let told: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        assert_eq!(told["outcome"], "ask", "{told}");
+    }
+}
+
+#[test]
+fn every_key_can_be_reached_on_a_small_screen() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 80, 24);
+    session.see("/ commands");
+    session.press("?");
+    let screen = session.see("first of all");
+    let stop = screen
+        .lines()
+        .find(|row| row.contains("stop the running turn; with text, press twice"))
+        .unwrap_or_else(|| panic!("no way to stop in:\n{screen}"));
+    assert!(stop.trim_start().starts_with("esc "), "{stop:?}");
+    assert!(!screen.contains('\u{2026}'), "{screen}");
+    // End.
+    session.press("\u{1b}[F");
+    session.see("open the whole transcript in a pager");
+    session.press("q");
+    session.until("the prompt", |screen| {
+        screen.contains("/ commands") && !screen.contains("in a pager")
+    });
+}
+
+#[test]
+fn a_model_with_no_room_for_rune_is_said_to_have_none() {
+    let refusal = r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 9120 tokens.","code":"context_length_exceeded"}}"#;
+    let refused = || Turn::http_error(400, refusal);
+    let place = Place::new((0..8).map(|_| refused()).collect());
+    let mut session = place.start(&[], 60, 30);
+    session.see("/ commands");
+    session.submit("hello");
+    let screen = session.see("choose another with");
+    let said = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    let advice = "the window of scripted is too small for Rune's own instructions and tools; \
+                  give the server a larger one, or choose another with /model";
+    // No word is broken at the edge.
+    assert!(said.contains(advice), "{screen}");
+    for never in ["/compact", "start a new session"] {
+        assert!(!said.contains(never), "{never} in:\n{screen}");
+    }
+}
+
+#[test]
+fn a_long_message_is_shown_by_its_ends() {
+    let place = Place::new(vec![Turn::text("It is a log.")]);
+    let log: Vec<String> = (0..60)
+        .map(|line| format!("line {line} of a log"))
+        .collect();
+    let asked = format!("{}\nwhat is this?", log.join("\n"));
+    let output = place.run(&["ask", &asked], "");
+    assert!(output.status.success(), "{output:?}");
+    let mut session = place.start(&["-c"], 100, 50);
+    let screen = session.see("It is a log.");
+    assert!(
+        screen.contains(" more lines; ctrl-o shows them]"),
+        "{screen}"
+    );
+    assert!(!screen.contains("line 30 of a log"), "{screen}");
+    assert!(screen.contains("what is this?"), "{screen}");
+}

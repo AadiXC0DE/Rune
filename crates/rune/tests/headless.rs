@@ -971,6 +971,34 @@ fn a_call_that_was_refused_has_no_duration() {
 }
 
 #[test]
+fn what_was_not_allowed_is_named_on_standard_error() {
+    let pushes = || {
+        Fixture::new(vec![
+            Turn::call(
+                "call_1",
+                "shell",
+                r#"{"action":"run","command":"git push origin main"}"#,
+            ),
+            // It does not say that nothing was pushed.
+            Turn::text("All done."),
+        ])
+    };
+    let fixture = pushes();
+    let output = fixture.run(&["--permission-mode", "ask", "ask", "push it"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "All done.");
+    let said = stderr(&output);
+    assert!(
+        said.contains("Notice: refused shell git push origin main: "),
+        "{said}"
+    );
+    // The records of a stream hold it themselves.
+    let fixture = pushes();
+    let output = fixture.run(&["--permission-mode", "ask", "ask", "--jsonl", "push it"]);
+    assert!(!stderr(&output).contains("refused shell"), "{output:?}");
+}
+
+#[test]
 fn what_a_resumed_run_cannot_do_is_a_usage_error() {
     let fixture = Fixture::new(Vec::new());
     for (arguments, says) in [

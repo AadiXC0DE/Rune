@@ -85,6 +85,16 @@ impl Reply {
         }
     }
 
+    /// A page of the web, as a network that wants a sign-in answers with.
+    #[must_use]
+    pub fn page(html: &str) -> Self {
+        Self {
+            content_type: "text/html; charset=utf-8",
+            body: html.into(),
+            ..Self::json(&serde_json::Value::Null)
+        }
+    }
+
     /// The answer of a server that has nothing at this address.
     #[must_use]
     pub fn missing() -> Self {

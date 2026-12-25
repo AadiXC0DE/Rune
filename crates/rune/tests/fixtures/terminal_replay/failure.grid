@@ -8,8 +8,8 @@ failure-reported: 80x24, caret 2,13
 06|error: the endpoint returned HTTP 402: Insufficient Balance|
 07|  the account behind this key is out of credit or quota; add credit on the|
 08|  provider's billing page|
-09|/connect adds a provider to go on with this conversation; enter tries chat_compl|
-10|etions again|
+09|/connect adds a provider to go on with this conversation; enter tries|
+10|chat_completions again|
 11|/ commands   @ files   shift-tab mode   ctrl-j newline|
 12|replay-fixture | auto | ctx ###k|
 13|>|

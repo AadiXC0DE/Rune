@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{cargo_with_env, executable_name, target_directory, targets, workspace_root};
+use crate::{
+    cargo_home, cargo_with_env, executable_name, target_directory, targets, workspace_root,
+};
 
 /// The targets a release publishes. Only these are held to the size ceiling: a
 /// build nobody downloads says nothing about the one people do.
@@ -35,18 +37,56 @@ const STATED_SIZE_TOLERANCE: u64 = 50 * 1024;
 /// addresses to adjust when it is loaded take 24 bytes each, or a little over
 /// one bit in the packed form, which musl reads. The unwinding tables, a
 /// megabyte of them, are read by nothing: see `no_unwind_tables.ld`.
+///
+/// The linker is the one that comes with the compiler. It keeps one copy of
+/// functions with the same code, as the linker on Windows does, and its version
+/// is pinned with the compiler's.
 fn link_arguments(target: &str) -> Result<Vec<String>, String> {
     if !target.ends_with("-linux-musl") {
         return Ok(Vec::new());
     }
     let script = workspace_root()?.join("xtask/src/no_unwind_tables.ld");
     Ok(vec![
-        "-Clink-arg=-Wl,-z,pack-relative-relocs".to_owned(),
+        "-Clink-arg=-fuse-ld=lld".to_owned(),
+        format!("-Clink-arg=-B{}", compiler_linker()?.to_string_lossy()),
+        "-Clink-arg=-Wl,--icf=all,-z,pack-relative-relocs".to_owned(),
         format!(
             "-Clink-arg=-Wl,--no-eh-frame-hdr,-T,{}",
             script.to_string_lossy()
         ),
     ])
+}
+
+/// The folder in which the compiler keeps its linker, under the name by which a C
+/// compiler looks for one.
+fn compiler_linker() -> Result<PathBuf, String> {
+    let sysroot = crate::rustc_stdout(&["--print", "sysroot"])
+        .ok_or("could not ask rustc for the folder it is in")?;
+    let folder = Path::new(sysroot.trim_end())
+        .join("lib/rustlib")
+        .join(env!("TARGET"))
+        .join("bin/gcc-ld");
+    if folder.is_dir() {
+        Ok(folder)
+    } else {
+        Err(format!("rustc has no linker in {}", folder.display()))
+    }
+}
+
+/// Leaves the folder dependencies are unpacked in out of the binary, which names
+/// a source file for every place that could panic. Nobody else has that folder,
+/// and its name stands there some 300 times.
+fn path_arguments(cargo_home: Option<&Path>) -> Vec<String> {
+    let sources = cargo_home.map(|home| home.join("registry").join("src"));
+    let registries = sources.and_then(|sources| std::fs::read_dir(sources).ok());
+    let mut arguments: Vec<String> = registries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|registry| format!("--remap-path-prefix={}=", registry.path().display()))
+        .collect();
+    arguments.sort();
+    arguments
 }
 
 /// Whether the output goes under the target's name. A host build's does not,
@@ -61,7 +101,8 @@ pub fn build(target: &str, channel: &str) -> Result<PathBuf, String> {
     if under_target_name(target) {
         args.extend(["--target", target]);
     }
-    let arguments = link_arguments(target)?;
+    let mut arguments = path_arguments(cargo_home().as_deref());
+    arguments.extend(link_arguments(target)?);
     // A JSON list of strings is also a TOML one.
     let config = format!("target.{target}.rustflags={}", serde_json::json!(arguments));
     if !arguments.is_empty() {
@@ -219,6 +260,22 @@ mod tests {
             let arguments = link_arguments(target).expect("arguments");
             assert_eq!(arguments.is_empty(), !target.ends_with("musl"), "{target}");
         }
+    }
+
+    #[test]
+    fn the_folder_of_the_dependencies_is_left_out() {
+        let home = tempfile::tempdir().expect("tempdir");
+        assert!(path_arguments(Some(home.path())).is_empty());
+        let registry = home.path().join("registry/src/index-1");
+        std::fs::create_dir_all(&registry).expect("directory");
+        let arguments = path_arguments(Some(home.path()));
+        assert_eq!(arguments.len(), 1, "{arguments:?}");
+        let folder = arguments[0]
+            .strip_prefix("--remap-path-prefix=")
+            .and_then(|mapped| mapped.strip_suffix('='))
+            .expect("mapped to nothing");
+        assert_eq!(Path::new(folder), registry);
+        assert!(path_arguments(None).is_empty());
     }
 
     #[test]

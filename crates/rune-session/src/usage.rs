@@ -35,7 +35,11 @@ pub const MAX_RECORDS: u64 = 200_000;
 /// Ledger size that triggers compaction.
 pub const COMPACTION_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Age past which a record does not belong in the ledger.
+/// Bytes from which on records are dropped for their age. A small ledger keeps them: a
+/// clock that is wrong once must not cost what was spent.
+pub const AGED_BYTES: u64 = 1024 * 1024;
+
+/// Age past which a record does not belong in a ledger that has grown.
 pub const RETENTION_MS: i64 = 35 * 24 * 60 * 60 * 1_000;
 
 /// Bytes read from the ledger per system call while scanning.
@@ -150,6 +154,20 @@ pub struct UsageRecord {
     pub request_count: u64,
     /// Which request produced this record.
     pub helper: HelperKind,
+    /// The folder the work was in, absent in records written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The session it belongs to, absent for a run that saves none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// The folder and the session a request was made in; a name that is empty is not
+/// known.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place<'a> {
+    pub folder: &'a str,
+    pub session: &'a str,
 }
 
 /// One line of the ledger.
@@ -177,6 +195,8 @@ impl UsageRecord {
             total_cost: None,
             request_count: 1,
             helper,
+            folder: None,
+            session: None,
         }
     }
 
@@ -265,6 +285,8 @@ pub struct LedgerCaps {
     pub compaction_bytes: u64,
     /// Age past which a record is dropped when compaction runs.
     pub retention_ms: i64,
+    /// Size from which on age counts.
+    pub aged_bytes: u64,
 }
 
 impl Default for LedgerCaps {
@@ -274,6 +296,7 @@ impl Default for LedgerCaps {
             max_records: MAX_RECORDS,
             compaction_bytes: COMPACTION_BYTES,
             retention_ms: RETENTION_MS,
+            aged_bytes: AGED_BYTES,
         }
     }
 }
@@ -294,9 +317,10 @@ impl LedgerCaps {
         let bytes = scan.bytes.saturating_add(pending_bytes);
         records > self.max_records
             || bytes > self.compaction_bytes
-            || scan
-                .first_record_at_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) > self.retention_ms)
+            || bytes > self.aged_bytes
+                && scan
+                    .first_record_at_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) > self.retention_ms)
     }
 }
 
@@ -340,6 +364,8 @@ pub struct LedgerRead {
     /// True is expected when a writer was appending while the read ran, and
     /// means nothing was lost: the line was not complete when it was read.
     pub tail_incomplete: bool,
+    /// Lines left out because they could not be read.
+    pub unreadable: u64,
 }
 
 impl LedgerRead {
@@ -347,13 +373,19 @@ impl LedgerRead {
     ///
     /// Uses the ledger's stable timestamp, model, and helper dimensions. Missing
     /// measurements stay absent, reported zeroes stay present, and cost strings
-    /// retain their original precision. No records are added for missing data.
+    /// retain their original precision. No records are added for missing data. The
+    /// folder and the session stay on this machine: an export is made to be handed on.
     /// An incomplete tail is excluded by the reader; callers can warn using
     /// [`Self::tail_incomplete`]. Output write and flush failures are returned.
     pub fn export_jsonl(&self, writer: impl Write) -> Result<()> {
         // Standard output would make a system call of every line.
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, writer);
         for record in &self.records {
+            let record = UsageRecord {
+                folder: None,
+                session: None,
+                ..record.clone()
+            };
             writer.write_all(record.encode()?.as_bytes())?;
             writer.write_all(b"\n")?;
         }
@@ -458,6 +490,25 @@ impl Ledger {
         Self::parse(&text)
     }
 
+    /// Reads every record there is to read, for a report, which says how many lines it
+    /// could not.
+    pub fn read_readable(&self) -> Result<LedgerRead> {
+        let text = paths::read_private(&self.path, EMERGENCY_CEILING_BYTES)?.unwrap_or_default();
+        Ok(Self::parse_readable(&text))
+    }
+
+    fn parse_readable(text: &str) -> LedgerRead {
+        let mut read = LedgerRead::default();
+        for line in text.split_inclusive('\n') {
+            match UsageRecord::decode(line.trim_end_matches(['\n', '\r'])) {
+                Ok(record) => read.records.push(record),
+                Err(_) if !line.ends_with('\n') => read.tail_incomplete = true,
+                Err(_) => read.unreadable = read.unreadable.saturating_add(1),
+            }
+        }
+        read
+    }
+
     /// Parses a ledger body.
     fn parse(text: &str) -> Result<LedgerRead> {
         // An absent ledger and a ledger created but not yet written are both
@@ -474,6 +525,7 @@ impl Ledger {
         let mut read = LedgerRead {
             records: Vec::with_capacity(total),
             tail_incomplete: false,
+            unreadable: 0,
         };
 
         for (index, line) in lines.iter().enumerate() {
@@ -575,12 +627,15 @@ impl Ledger {
     /// ledger rather than a half-rewritten one.
     fn compact(&self, pending: &str, now_ms: i64) -> Result<AppendOutcome> {
         let text = paths::read_private(&self.path, EMERGENCY_CEILING_BYTES)?.unwrap_or_default();
-        let read = Self::parse(&text)?;
+        // A line that cannot be read says nothing to anybody, and refusing it here would
+        // end the recording for good.
+        let read = Self::parse_readable(&text);
         let parsed = u64::try_from(read.records.len()).unwrap_or(u64::MAX);
+        let aged = text.len() as u64 > self.caps.aged_bytes;
 
         let mut kept: Vec<String> = Vec::with_capacity(read.records.len());
         for record in &read.records {
-            if now_ms.saturating_sub(record.created_at_ms) > self.caps.retention_ms {
+            if aged && now_ms.saturating_sub(record.created_at_ms) > self.caps.retention_ms {
                 continue;
             }
             // A record that cannot be re-encoded is dropped rather than left in
@@ -877,6 +932,7 @@ mod tests {
         let read = LedgerRead {
             records: vec![at(0)],
             tail_incomplete: false,
+            unreadable: 0,
         };
         let mut short = [0_u8; 1];
         let err = read
@@ -1079,6 +1135,7 @@ mod tests {
         let base = base();
         let caps = LedgerCaps {
             retention_ms: 60_000,
+            aged_bytes: 0,
             ..LedgerCaps::default()
         };
         let ledger = Ledger::with_caps(path_in(&dir), caps);
@@ -1098,6 +1155,42 @@ mod tests {
             timestamps(&ledger.read().expect("read")),
             vec![base.saturating_add(2)]
         );
+    }
+
+    /// One request with a clock a year ahead made every other one a year old.
+    #[test]
+    fn a_small_ledger_keeps_what_is_old_by_the_clock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = ledger(&dir);
+        let year = 365 * 24 * 60 * 60 * 1_000;
+        for offset in 0..3 {
+            let mut record = at(offset);
+            record.created_at_ms = record.created_at_ms.saturating_sub(year);
+            ledger.append(&record).expect("append");
+        }
+        let outcome = ledger.append(&at(9)).expect("append");
+        assert_eq!((outcome.dropped_records, outcome.records), (0, 4));
+    }
+
+    #[test]
+    fn a_line_nobody_can_read_is_left_out_and_ends_no_recording() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let caps = LedgerCaps {
+            max_records: 4,
+            ..LedgerCaps::default()
+        };
+        let ledger = Ledger::with_caps(path_in(&dir), caps);
+        ledger.append(&at(1)).expect("append");
+        let mut text = std::fs::read(ledger.path()).expect("read");
+        text.extend_from_slice(b"\0\0\0\n\n");
+        std::fs::write(ledger.path(), text).expect("write");
+        ledger.append(&at(2)).expect("append");
+        let read = ledger.read_readable().expect("read");
+        assert_eq!((read.records.len(), read.unreadable), (2, 2));
+        assert!(ledger.read().is_err());
+        // Compaction goes over it.
+        ledger.append(&at(3)).expect("append");
+        assert_eq!(ledger.read().expect("whole again").records.len(), 3);
     }
 
     #[test]

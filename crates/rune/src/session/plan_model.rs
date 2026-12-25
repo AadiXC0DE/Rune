@@ -77,8 +77,12 @@ impl SessionHost {
                 || provider_key(&self.permission_settings.provider),
                 |back| back.provider.clone(),
             )),
-            mode: Some(self.mode().as_str().to_owned()),
+            mode: self
+                .mode_set
+                .load(Ordering::Relaxed)
+                .then(|| self.mode().as_str().to_owned()),
             planning: self.planning.load(Ordering::Relaxed),
+            spend_limit: self.costs.chosen_limit(),
         }
     }
 
@@ -101,20 +105,32 @@ impl SessionHost {
         lock_value(recorder).chose(self.choice(), sending)
     }
 
+    /// Notes a changed mode at once, so that a session that is killed goes on in it.
+    /// A log that takes nothing says so with the next message.
+    pub(super) fn keep_choice(&self) {
+        let _ = self.note_choice(false);
+    }
+
     /// Goes on with what the session gone over to was left on, but for its provider,
     /// and returns what to say of it.
     pub(super) fn take_up(&self, left: &Choice, settings: &Settings) -> String {
-        let (mode, planning, said) = crate::goes_on::mode(settings, self.mode(), left);
+        let (mode, planning, said) = crate::goes_on::mode(settings, left);
         if mode != self.mode() {
             super::permissions::set_permissions(self, Some(mode.as_str()));
         }
+        let chosen = left.mode.is_some() || crate::goes_on::is_chosen(settings);
+        self.mode_set.store(chosen, Ordering::Relaxed);
         self.planning.store(planning, Ordering::Relaxed);
         if left.effort != Effort::Auto {
             *lock_value(&self.effort) = left.effort;
             self.effort_set.store(true, Ordering::Relaxed);
         }
+        if let Some(limit) = left.spend_limit {
+            self.costs.set_limit(limit);
+        }
         let on = crate::goes_on::with(&left.model, left.effort, mode, planning);
-        format!("it goes on with {on}{said}")
+        let limit = crate::goes_on::limit_words(left.spend_limit);
+        format!("it goes on with {on}{limit}{said}")
     }
 
     /// Notes that the user chose the model in use, whichever it is: plan mode

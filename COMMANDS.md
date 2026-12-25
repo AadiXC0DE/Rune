@@ -207,7 +207,7 @@ Show the branch structure of a session
 |---|---|
 | `--id <id>` | Show the tree of this exact session identifier, taking precedence over a positional selector. |
 | `--json` | Emit JSON. |
-### `rune usage [--period <24h|7d|30d>] [--json] | rune usage export [--period <24h|7d|30d>]`
+### `rune usage [--period <24h|7d|30d>] [--by <day|folder|session>] [--json] | rune usage export [--period <24h|7d|30d>]`
 
 Report or export token usage recorded on this machine
 
@@ -218,6 +218,7 @@ Aliases:
 | Flag | Description |
 |---|---|
 | `--period <span>` | One of 24h, 7d, or 30d. Export defaults to all retained records. |
+| `--by <what>` | Split the report by day, folder or session, 30 days back unless --period says otherwise. |
 | `--json` | Emit JSON. Export always emits ordered JSONL usage records. |
 
 ## Account and configuration
@@ -277,12 +278,13 @@ List skills, add them from a git repository, or remove added ones
 | `--project` | Use the workspace's skills folder, shared through the repository, instead of yours. |
 | `--force` | Replace a skill of the same name. |
 | `--json` | Emit JSON. |
-### `rune permissions [--explain <target> | --simulate <file>] [--json]`
+### `rune permissions [--all | --explain <target> | --simulate <file>] [--json]`
 
 Show the permission mode and rules
 
 | Flag | Description |
 |---|---|
+| `--all` | List the built-in rules too. JSON always has them. |
 | `--explain <target>` | Explain one tool:target action, such as shell:pwd. JSON includes the outcome, deciding rule and layer. |
 | `--simulate <file>` | Dry-run a JSON array of {tool, target} calls in order, without execution or approval writes. |
 | `--json` | Emit JSON. |
@@ -304,7 +306,7 @@ Inspect or change workspace trust
 | `--yes` | Approve project hooks and rules without asking. |
 ### `rune config [--explain] [--json] | rune config get <key> [--json] | rune config set <key> <value> | rune config unset <key> | rune config path [--json] | rune config edit`
 
-Show, read or change the configuration and where each value came from
+List, read or change the configuration and where each value came from
 
 Aliases:
 

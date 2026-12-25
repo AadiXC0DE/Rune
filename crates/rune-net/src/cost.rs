@@ -154,7 +154,7 @@ impl Cost {
         if self.unpriced == 0 { self.known } else { None }
     }
 
-    /// Says the cost in words: `$0.0123`, `at least $0.0123` when a part is
+    /// Says the cost in words: `$0.12`, `at least $0.12` when a part is
     /// unknown, or `cost unknown`. Absent when nothing was requested. A known part
     /// under a hundredth of a cent says nothing of the whole, so it is left out.
     /// What a plan covers is said to be, and is never an amount.
@@ -176,17 +176,19 @@ impl Cost {
 /// How a cost nobody can state is written.
 pub const UNKNOWN: &str = "cost unknown";
 
-/// Writes an amount for a line with little room: `$0.0123`.
+/// Writes an amount for a person to read: `$0.17`, and `$0.0012` below a cent.
 ///
 /// One too small for four decimals is said to be small, because `$0.0000`
 /// reads as free.
 #[must_use]
 pub fn short_dollars(micro: u64) -> String {
     let hundreds = micro.saturating_add(50) / 100;
+    let cents = micro.saturating_add(5_000) / 10_000;
     match (micro, hundreds) {
         (0, _) => "$0".to_owned(),
         (_, 0) => "<$0.0001".to_owned(),
-        _ => format!("${}.{:04}", hundreds / 10_000, hundreds % 10_000),
+        (_, ..100) => format!("$0.{hundreds:04}"),
+        _ => format!("${}.{:02}", cents / 100, cents % 100),
     }
 }
 
@@ -214,7 +216,7 @@ mod tests {
         tally.add("openai", "gpt-6.1-sol", &usage(3), Some(20_000));
         assert_eq!(
             words(&tally),
-            "$0.0200, the rest covered by your ChatGPT plan"
+            "$0.02, the rest covered by your ChatGPT plan"
         );
     }
 
@@ -232,7 +234,7 @@ mod tests {
         assert_eq!(tally.cost().whole(), None);
         assert_eq!(
             tally.cost().words(short_dollars).as_deref(),
-            Some("at least $0.0200")
+            Some("at least $0.02")
         );
         let price = |provider: &str, model: &str, usage: &Usage, _: Timestamp| {
             let each = if provider == "here" { 1_000 } else { 5_000 };
@@ -308,7 +310,10 @@ mod tests {
         assert_eq!(short_dollars(49), "<$0.0001");
         assert_eq!(short_dollars(50), "$0.0001");
         assert_eq!(short_dollars(1_234), "$0.0012");
-        assert_eq!(short_dollars(1_250_049), "$1.2500");
-        assert_eq!(short_dollars(9_999_950), "$10.0000");
+        assert_eq!(short_dollars(9_949), "$0.0099");
+        assert_eq!(short_dollars(9_999), "$0.01");
+        assert_eq!(short_dollars(165_000), "$0.17");
+        assert_eq!(short_dollars(1_250_049), "$1.25");
+        assert_eq!(short_dollars(9_999_950), "$10.00");
     }
 }

@@ -195,7 +195,7 @@ impl Editor {
         if update.is_object() {
             self.updates.push(update.clone());
         }
-        if update["sessionUpdate"] == "tool_call" {
+        if update["sessionUpdate"] == "tool_call" && update["status"] == "in_progress" {
             self.ran_ids.push(update["toolCallId"].clone());
         }
         if frame["method"] == "session/request_permission" {

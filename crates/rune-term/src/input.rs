@@ -63,6 +63,11 @@ struct Burst {
     active_until: Option<Instant>,
     /// Where the text of the paste before began and ended, and when.
     ended: Option<(usize, usize, Instant)>,
+    /// Whether the last key was an Enter that came too soon after a paste to be told
+    /// from it, and too late to be surely of it.
+    doubtful: bool,
+    /// Whether the last key was an Enter, which a line feed right behind it completes.
+    returned: bool,
 }
 
 impl Burst {
@@ -574,10 +579,13 @@ impl KeyReader {
             focus: Tri::Unknown,
             keymap: Keymap::defaults(),
             context: Context::Menu,
-            // Bracketed paste covers other terminals, and keys written
-            // quickly by a test harness would otherwise look like a paste.
-            burst_enabled: cfg!(windows)
-                || std::env::var_os("RUNE_PASTE_BURST").is_some_and(|value| value == "1"),
+            // Bracketed paste covers other terminals. A program that types does it
+            // quickly too, and says with the variable that this is no paste.
+            burst_enabled: match std::env::var_os("RUNE_PASTE_BURST") {
+                Some(value) if value == "0" => false,
+                Some(value) if value == "1" => true,
+                _ => cfg!(windows),
+            },
             images_allowed: true,
             image_refused: false,
             side_keys: false,
@@ -667,6 +675,13 @@ impl KeyReader {
     #[must_use]
     pub fn line(&self) -> &str {
         self.composer.text()
+    }
+
+    /// Whether the last key was an Enter that a person may have pressed, and that was
+    /// taken for the end of a line of the paste before it.
+    #[must_use]
+    pub const fn took_enter_for_paste(&self) -> bool {
+        self.burst.doubtful
     }
 
     /// Returns the line with every paste chip replaced by its text, which
@@ -1243,6 +1258,23 @@ impl KeyReader {
         if !self.burst_enabled {
             return self.apply(key);
         }
+        let close = queued
+            || self
+                .burst
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) <= BURST_GAP);
+        let enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
+        let returned = std::mem::replace(&mut self.burst.returned, enter);
+        let key = if self.is_line_feed(&key, close) {
+            if returned && close {
+                // The two are one line break.
+                self.burst.last = Some(now);
+                return KeyAction::Ignored;
+            }
+            KeyEvent::from(KeyCode::Char('\n'))
+        } else {
+            key
+        };
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1256,11 +1288,6 @@ impl KeyReader {
             self.burst.last = None;
             return self.apply(key);
         }
-        let close = queued
-            || self
-                .burst
-                .last
-                .is_some_and(|last| now.saturating_duration_since(last) <= BURST_GAP);
         if close && self.burst.run > 0 {
             self.burst.run = self.burst.run.saturating_add(1);
         } else {
@@ -1277,6 +1304,7 @@ impl KeyReader {
             };
         }
         self.burst.last = Some(now);
+        self.burst.doubtful = false;
         if self.burst.active() {
             self.burst.active_until = now.checked_add(BURST_ENTER_GRACE);
         }
@@ -1285,6 +1313,7 @@ impl KeyReader {
         let pasting = went_on || self.burst.active_until.is_some_and(|until| now <= until);
         match key.code {
             KeyCode::Enter if pasting => {
+                self.burst.doubtful = !close;
                 self.composer.insert("\n");
                 KeyAction::Ignored
             }
@@ -1294,6 +1323,18 @@ impl KeyReader {
             }
             _ => self.apply(key),
         }
+    }
+
+    /// Whether a key is a line feed. A Windows console hands one over as Ctrl with
+    /// Enter, so it is not told from those two keys: a line break either way, but in a
+    /// menu, unless it is `close` behind another key or the user gave the two a meaning.
+    fn is_line_feed(&self, key: &KeyEvent, close: bool) -> bool {
+        cfg!(windows)
+            && key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::CONTROL
+            && (close
+                || !matches!(self.context, Context::Menu | Context::Approval)
+                    && !self.keymap.names(self.context, key))
     }
 
     /// Ends a burst of pasted keys, which is then what a bracketed paste of the
@@ -3251,6 +3292,66 @@ mod tests {
             reader.apply_at(key(KeyCode::Enter), at(400)),
             KeyAction::Submit
         );
+    }
+
+    /// A Windows console hands a line feed over as Ctrl with Enter.
+    #[cfg(windows)]
+    #[test]
+    fn a_line_feed_is_a_line_break() {
+        let feed = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for ending in [&[feed][..], &[key(KeyCode::Enter), feed]] {
+            let mut reader = reader();
+            reader.burst_enabled = true;
+            reader.set_context(Context::Editor);
+            let mut ms = 0;
+            for letter in "one two three".chars() {
+                if letter == ' ' {
+                    for key in ending {
+                        assert_eq!(reader.apply_at(*key, at(ms)), KeyAction::Ignored);
+                        ms += 1;
+                    }
+                } else {
+                    reader.apply_at(key(KeyCode::Char(letter)), at(ms));
+                    ms += 1;
+                }
+            }
+            assert_eq!(reader.line(), "one\ntwo\nthree");
+            // Alone it is what Ctrl-J is, and does nothing to the Enter after it.
+            assert_eq!(reader.apply_at(feed, at(1_000)), KeyAction::Ignored);
+            assert_eq!(reader.line(), "one\ntwo\nthree\n");
+            let enter = reader.apply_at(key(KeyCode::Enter), at(2_000));
+            assert_eq!(enter, KeyAction::Submit);
+        }
+        // Somebody can give the two keys a meaning of their own.
+        let mut keys = rune_core::SortedMap::new();
+        keys.insert("queue".to_owned(), vec!["ctrl+enter".to_owned()]);
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        reader.set_context(Context::Turn);
+        reader.set_keymap(Keymap::with_overrides(&keys).expect("keys"));
+        assert_eq!(reader.apply_at(feed, at(0)), KeyAction::Queue);
+    }
+
+    #[test]
+    fn an_enter_soon_after_a_paste_is_told_from_one_of_it() {
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, letter) in ['a', 'b', 'c', 'd'].into_iter().enumerate() {
+            let ms = u64::try_from(ms).expect("few");
+            reader.apply_at(key(KeyCode::Char(letter)), at(ms));
+        }
+        // Right behind the others it is a line of the paste.
+        reader.apply_at(key(KeyCode::Enter), at(5));
+        assert!(!reader.took_enter_for_paste());
+        reader.apply_at(key(KeyCode::Char('e')), at(6));
+        reader.apply_at(key(KeyCode::Enter), at(80));
+        assert!(reader.took_enter_for_paste());
+        reader.apply_at(key(KeyCode::Char('f')), at(500));
+        assert!(!reader.took_enter_for_paste());
     }
 
     #[test]

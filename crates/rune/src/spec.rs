@@ -580,12 +580,17 @@ pub const SESSIONS: &[CommandSpec] = &[
             "Same as `rune usage`; reports token usage recorded on this machine.",
         )],
         summary: "Report or export token usage recorded on this machine",
-        usage: "rune usage [--period <24h|7d|30d>] [--json] | rune usage export [--period <24h|7d|30d>]",
+        usage: "rune usage [--period <24h|7d|30d>] [--by <day|folder|session>] [--json] | rune usage export [--period <24h|7d|30d>]",
         flags: &[
             option(
                 "--period",
                 "span",
                 "One of 24h, 7d, or 30d. Export defaults to all retained records.",
+            ),
+            option(
+                "--by",
+                "what",
+                "Split the report by day, folder or session, 30 days back unless --period says otherwise.",
             ),
             flag(
                 "--json",
@@ -695,8 +700,12 @@ pub const ACCOUNT: &[CommandSpec] = &[
         name: "permissions",
         aliases: &[],
         summary: "Show the permission mode and rules",
-        usage: "rune permissions [--explain <target> | --simulate <file>] [--json]",
+        usage: "rune permissions [--all | --explain <target> | --simulate <file>] [--json]",
         flags: &[
+            flag(
+                "--all",
+                "List the built-in rules too. JSON always has them.",
+            ),
             option(
                 "--explain",
                 "target",
@@ -745,7 +754,7 @@ pub const ACCOUNT: &[CommandSpec] = &[
             "settings",
             "Same as `rune config`; shows resolved configuration and value sources.",
         )],
-        summary: "Show, read or change the configuration and where each value came from",
+        summary: "List, read or change the configuration and where each value came from",
         usage: "rune config [--explain] [--json] | rune config get <key> [--json] | rune config set <key> <value> | rune config unset <key> | rune config path [--json] | rune config edit",
         flags: &[
             flag("--explain", "Show the source layer of every key."),

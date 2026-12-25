@@ -422,6 +422,29 @@ def tool_results(dialect, request):
     return found
 
 
+def conversation(dialect, request, openings):
+    """What one model request holds of a conversation. `openings` has the beginning of every message
+    of the user. `said` are the numbers of those that are in it word for word, `answered` those with
+    a reply after them, `turns` the entries of the conversation and `tools` the tools on offer."""
+    request = request if isinstance(request, dict) else {}
+    entries = request.get("input" if dialect == "responses" else "messages")
+    entries = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+    said, answered = [], []
+    for entry in entries:
+        if entry.get("role") == "assistant":
+            answered = list(said)
+        if entry.get("role") != "user":
+            continue
+        content = entry.get("content")
+        texts = [content] if isinstance(content, str) else [
+            block.get("text") or "" for block in content or []
+            if isinstance(block, dict) and block.get("type") in ("text", "input_text")]
+        said += [number for number, words in enumerate(openings, 1)
+                 if number not in said and any(words in text for text in texts)]
+    return {"said": sorted(said), "answered": sorted(answered), "turns": len(entries),
+            "tools": len(request.get("tools") or [])}
+
+
 def shows_all(patterns, texts):
     """Whether every pattern is found somewhere in the texts. The first line of a result is left
     out when it repeats the command, which a run may have written with the words of the pattern."""
@@ -442,6 +465,8 @@ class State:
         self.record_dir = Path(args.record) if args.record else None
         self.canary = getattr(args, "canary", None) or ""
         self.evidence = [re.compile(pattern) for pattern in getattr(args, "evidence", None) or []]
+        talk = getattr(args, "conversation", None)
+        self.openings = json.loads(Path(talk).read_text(encoding="utf-8")) if talk else []
         self.key, self.token = args.key_value, args.token
         self.model, self.effort = args.model, args.effort
         self.models = {args.model, *(getattr(args, "also_model", None) or [])}
@@ -687,6 +712,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     row["canary_" + key] = found[key]
             if st.evidence:
                 row["evidence"] = paid and shows_all(st.evidence, tool_results(dialect, req_json))
+            if st.openings and paid:
+                row.update(conversation(dialect, req_json, st.openings))
             for key, value in st.labels:
                 row[key] = value
             st.write_row(row)
@@ -845,6 +872,9 @@ def build_parser():
     parser.add_argument("--evidence", action="append", default=[], metavar="REGEX",
                         help="each row says whether the tool results in the request show it. With several, "
                              "whether they show all of them. Repeatable")
+    parser.add_argument("--conversation", metavar="FILE",
+                        help="a JSON list with the beginning of each message the user sends; each row then "
+                             "says which of them the request holds")
     return parser
 
 

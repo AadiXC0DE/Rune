@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
 
       # A release tag. A commit SHA holds even if somebody moves the tag.
-      - uses: AadiXC0DE/Rune/packaging/github-action@v0.1.18
+      - uses: AadiXC0DE/Rune/packaging/github-action@v0.2.0
         with:
           mode: issue
           number: ${{ github.event.issue.number || inputs.number }}

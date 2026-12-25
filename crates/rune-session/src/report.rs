@@ -255,6 +255,127 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
     summary
 }
 
+/// What a report can be split by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupBy {
+    /// The day where the user is.
+    Day,
+    /// The folder the work was in.
+    Folder,
+    /// The session, named by its identifier.
+    Session,
+}
+
+impl GroupBy {
+    /// Returns the written name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Folder => "folder",
+            Self::Session => "session",
+        }
+    }
+}
+
+impl FromStr for GroupBy {
+    type Err = RuneError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        [Self::Day, Self::Folder, Self::Session]
+            .into_iter()
+            .find(|by| by.as_str() == raw.trim())
+            .ok_or_else(|| {
+                RuneError::new(
+                    ErrorCode::InvalidField,
+                    format!("usage cannot be split by `{raw}`"),
+                )
+                .with_hint("use day, folder or session")
+            })
+    }
+}
+
+/// Groups of a report, each under its name; `None` for the records that have none.
+pub type Groups = Vec<(Option<String>, Breakdown)>;
+
+/// Splits the records a summary covers by the name `named` gives each. The group
+/// with the highest name comes first when `by_name`, else the one that cost most.
+#[must_use]
+pub fn split(
+    records: &[UsageRecord],
+    summary: &Summary,
+    by_name: bool,
+    named: &dyn Fn(&UsageRecord) -> Option<String>,
+) -> Groups {
+    let mut groups: SortedMap<Option<String>, Breakdown> = SortedMap::new();
+    for record in records {
+        if (summary.since_ms..=summary.now_ms).contains(&record.created_at_ms) {
+            fold(groups.entry(named(record)).or_default(), record);
+        }
+    }
+    let mut groups: Groups = groups.into_iter().rev().collect();
+    if !by_name {
+        let cost = |group: &Breakdown| -> f64 {
+            let cost = group.total_cost.as_deref();
+            cost.and_then(|cost| cost.parse().ok()).unwrap_or_default()
+        };
+        rune_core::sort::by(&mut groups, |(_, left), (_, right)| {
+            let by_cost = cost(right).total_cmp(&cost(left));
+            by_cost.then(right.requests.cmp(&left.requests))
+        });
+    }
+    groups
+}
+
+/// Rows of a split report in text; the rest is counted.
+const SPLIT_ROWS: usize = 30;
+
+/// Renders a split summary as JSON: the sum of all, and the groups.
+#[must_use]
+pub fn split_json(summary: &Summary, by: GroupBy, groups: &Groups) -> Value {
+    let mut whole = to_json(summary);
+    if let Some(object) = whole.as_object_mut() {
+        object.retain(|name, _| !name.starts_with("by_"));
+        object.insert("by".to_owned(), json!(by.as_str()));
+        let groups = groups.iter().map(|(name, group)| {
+            let mut row = breakdown_json(group);
+            row["name"] = json!(name);
+            row
+        });
+        object.insert("groups".to_owned(), groups.collect());
+    }
+    whole
+}
+
+/// Renders a split summary as text. `titled` adds what a name alone does not tell.
+#[must_use]
+pub fn split_text(
+    summary: &Summary,
+    by: GroupBy,
+    groups: &Groups,
+    titled: &dyn Fn(&str) -> String,
+) -> String {
+    let mut out = render_totals(summary);
+    let _ = writeln!(out, "\nBy {}:", by.as_str());
+    if groups.is_empty() {
+        out.push_str("  none\n");
+    }
+    for (name, group) in groups.iter().take(SPLIT_ROWS) {
+        let name = name
+            .as_deref()
+            .map_or_else(|| "not recorded".to_owned(), titled);
+        render_group(&mut out, &name, group);
+    }
+    if let Some(more) = groups
+        .len()
+        .checked_sub(SPLIT_ROWS)
+        .filter(|more| *more > 0)
+    {
+        let _ = writeln!(out, "  and {more} more, all of them with --json");
+    }
+    out
+}
+
 /// Renders a summary as JSON.
 ///
 /// Absent counts and an absent cost are omitted rather than written as `null` or
@@ -311,9 +432,8 @@ pub fn to_json(summary: &Summary) -> Value {
     Value::Object(object)
 }
 
-/// Renders a summary as aligned text.
-#[must_use]
-pub fn render_text(summary: &Summary) -> String {
+/// Renders what every report begins with: the sum of the period.
+fn render_totals(summary: &Summary) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Usage for the last {}", summary.period);
     let _ = writeln!(out, "Requests: {}", summary.requests);
@@ -337,7 +457,13 @@ pub fn render_text(summary: &Summary) -> String {
     } else {
         let _ = writeln!(out, "Coverage: full");
     }
+    out
+}
 
+/// Renders a summary as aligned text.
+#[must_use]
+pub fn render_text(summary: &Summary) -> String {
+    let mut out = render_totals(summary);
     let _ = writeln!(out, "\nBy model:");
     if summary.by_model.is_empty() {
         let _ = writeln!(out, "  none");
@@ -517,9 +643,16 @@ fn render_tokens(tokens: &TokenTotals) -> String {
 
 /// Renders a cost, saying how much of it is unknown and what a plan covers.
 fn render_cost(cost: Option<&str>, unpriced: u64, covered: u64) -> String {
+    let cost = cost.map(|cost| {
+        let dollars: Option<f64> = cost.parse().ok();
+        dollars.map_or_else(
+            || format!("${cost}"),
+            |dollars| rune_net::cost::short_dollars((dollars * 1_000_000.0).round() as u64),
+        )
+    });
     let priced = match (cost, unpriced) {
         (None, 0) if covered > 0 => return rune_net::chatgpt::COVERED.to_owned(),
-        (Some(cost), 0) => cost.to_owned(),
+        (Some(cost), 0) => cost,
         (Some(cost), _) => format!("at least {cost} ({unpriced} requests unknown)"),
         (None, 0) => "not reported".to_owned(),
         (None, _) => "unknown".to_owned(),
@@ -726,7 +859,7 @@ mod tests {
         let both = summarize(&[covered, priced], Period::Last24Hours, now);
         assert!(
             render_text(&both)
-                .contains("Cost:     0.25 (1 more requests covered by your ChatGPT plan)")
+                .contains("Cost:     $0.25 (1 more requests covered by your ChatGPT plan)")
         );
     }
 
@@ -820,7 +953,7 @@ mod tests {
 
         let text = render_text(&summary);
         assert!(text.contains("Cost:     unknown"), "{text}");
-        assert!(!text.contains("Cost:     0"), "{text}");
+        assert!(!text.contains("Cost:     $0"), "{text}");
     }
 
     #[test]
@@ -834,7 +967,7 @@ mod tests {
         let json = to_json(&summary);
         assert_eq!(json.get("total_cost"), Some(&json!("0")));
         assert!(
-            render_text(&summary).contains("Cost:     0"),
+            render_text(&summary).contains("Cost:     $0\n"),
             "{}",
             render_text(&summary)
         );
@@ -1045,7 +1178,7 @@ mod tests {
         assert!(json["by_model"]["a"].get("unpriced_requests").is_none());
         let text = render_text(&summary);
         assert!(
-            text.contains("Cost:     at least 0.25 (1 requests unknown)"),
+            text.contains("Cost:     at least $0.25 (1 requests unknown)"),
             "{text}"
         );
         assert!(
@@ -1115,7 +1248,7 @@ mod tests {
         assert!(text.contains("alpha: 1 requests"), "{text}");
         assert!(text.contains("input 0"), "{text}");
         assert!(text.contains("output 7"), "{text}");
-        assert!(text.contains("Cost:     0.25"), "{text}");
+        assert!(text.contains("Cost:     $0.25"), "{text}");
         assert!(text.contains("permission_review"), "{text}");
     }
 

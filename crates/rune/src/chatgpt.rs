@@ -78,12 +78,10 @@ pub fn in_use_lines(paths: &Paths, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// Says that a spending limit does nothing here, when there is one.
+/// Says that a spending limit does nothing here, where a plan is used.
 #[must_use]
 pub fn spend_limit_note(settings: &Settings) -> Option<String> {
-    let limit = rune_core::budget::LimitName::SessionSpendCents;
-    let limited = settings.limits.get(limit).value().is_some();
-    (limited && rune_net::chatgpt::is_plan(settings.provider.as_str())).then(|| {
+    rune_net::chatgpt::is_plan(settings.provider.as_str()).then(|| {
         format!(
             "session_spend_cents does not apply to {}: your plan covers these requests and they have no price",
             settings.provider

@@ -142,6 +142,8 @@ named_enum! {
         ReasoningDetails => "reasoning_details",
         /// In the field it arrived in.
         AsObserved => "as_observed",
+        /// As a thinking part at the head of the content.
+        ContentParts => "content_parts",
     }
 }
 
@@ -152,6 +154,8 @@ named_enum! {
         None => "none",
         /// Anthropic `cache_control` markers.
         Anthropic => "anthropic",
+        /// The same, and the one field that keeps to the end of the conversation.
+        Automatic => "automatic",
     }
 }
 
@@ -564,6 +568,28 @@ impl ModelTraits {
         }
     }
 
+    /// Whether the effort is part of what the model reads first, so that another
+    /// one than before empties the cache for the whole prompt.
+    ///
+    /// The vendors of these families say so, and OpenRouter of every model behind
+    /// it. DeepSeek, Z.ai, xAI and MiniMax do not say, and are not listed.
+    #[must_use]
+    pub const fn effort_heads_prompt(&self, compat: &EndpointCompat) -> bool {
+        matches!(compat.thinking_format, ThinkingFormat::OpenRouter)
+            || matches!(
+                self.family,
+                Family::Claude | Family::Gpt | Family::Gemini | Family::Kimi
+            )
+    }
+
+    /// Whether another tool choice than before takes the conversation out of the
+    /// cache as well: Claude forgets the messages, and Gemini reads a request that
+    /// may call no tool as one without any.
+    #[must_use]
+    pub const fn tool_choice_heads_prompt(&self) -> bool {
+        matches!(self.family, Family::Claude | Family::Gemini)
+    }
+
     /// Returns each trait's name and value, in declaration order.
     #[must_use]
     pub fn fields(&self) -> Vec<(&'static str, String)> {
@@ -601,6 +627,8 @@ enum Key {
     Host(&'static str),
     /// The model family.
     Family(Family),
+    /// The preset at the endpoint host it was made for.
+    PresetAtHost(&'static str, &'static str),
     /// The endpoint host and a model id prefix.
     HostAndModelPrefix(&'static str, &'static str),
     /// The endpoint host and any of these model ids.
@@ -627,6 +655,7 @@ impl Key {
             Self::Preset(name) => target.preset == *name,
             Self::Host(host) => target.host == *host,
             Self::Family(family) => target.family == *family,
+            Self::PresetAtHost(name, host) => target.preset == *name && target.host == *host,
             Self::HostAndModelPrefix(host, prefix) => {
                 target.host == *host && target.model.starts_with(prefix)
             }
@@ -641,6 +670,7 @@ impl Key {
             Self::Preset(name) => format!("preset {name}"),
             Self::Host(host) => format!("host {host}"),
             Self::Family(family) => format!("model family {}", family.as_str()),
+            Self::PresetAtHost(name, host) => format!("preset {name} at {host}"),
             Self::HostAndModelPrefix(host, prefix) => format!("host {host} with model {prefix}"),
             Self::HostAndModels(host, _) => format!("host {host} with this model"),
         }
@@ -659,7 +689,7 @@ fn openai(compat: &mut EndpointCompat) {
     compat.output_schema = true;
 }
 
-fn anthropic(compat: &mut EndpointCompat) {
+fn effort_inside(compat: &mut EndpointCompat) {
     compat.effort_in_messages = true;
 }
 
@@ -690,6 +720,12 @@ fn vercel(compat: &mut EndpointCompat) {
     compat.data_switch = DataSwitch::Vercel;
 }
 
+/// Claude behind this gateway: one field marks the end of the conversation
+/// wherever it is.
+fn automatic_markers(compat: &mut EndpointCompat) {
+    compat.cache_control = CacheMarkers::Automatic;
+}
+
 fn anthropic_markers(compat: &mut EndpointCompat) {
     compat.cache_control = CacheMarkers::Anthropic;
 }
@@ -703,6 +739,7 @@ fn moonshot(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::ReasoningContent;
     compat.reasoning_always = true;
     compat.schema_rules = SchemaRules::Moonshot;
+    compat.prompt_cache_key = true;
 }
 
 fn gemini_schemas(compat: &mut EndpointCompat) {
@@ -716,6 +753,7 @@ fn minimax(compat: &mut EndpointCompat) {
 
 fn xai(compat: &mut EndpointCompat) {
     compat.prompt_cache_key = true;
+    compat.billed_cost = true;
     compat.output_schema = true;
 }
 
@@ -731,6 +769,17 @@ fn mistral(compat: &mut EndpointCompat) {
     compat.tool_call_id = CallIdShape::Alnum9;
     compat.assistant_after_tool_result = true;
     compat.thinking_format = ThinkingFormat::None;
+}
+
+/// What Mistral's own address takes, whichever model it serves.
+fn mistral_api(compat: &mut EndpointCompat) {
+    mistral(compat);
+    compat.reasoning_replay = ReasoningReplay::ContentParts;
+    compat.prompt_cache_key = true;
+}
+
+fn reasoning_effort(compat: &mut EndpointCompat) {
+    compat.thinking_format = ThinkingFormat::ReasoningEffort;
 }
 
 fn claude(compat: &mut EndpointCompat) {
@@ -750,8 +799,8 @@ fn replay_reasoning_content(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::ReasoningContent;
 }
 
-/// What a MiniMax model needs back on every route: its reasoning in the field
-/// it arrived in.
+/// What a MiniMax or a Qwen model needs back on every route: its reasoning in
+/// the field it arrived in.
 fn replay_as_observed(compat: &mut EndpointCompat) {
     compat.reasoning_replay = ReasoningReplay::AsObserved;
 }
@@ -772,6 +821,20 @@ const OPENROUTER_MARKED: &[&str] = &[
     "qwen/qwen3-coder-flash",
 ];
 
+/// The models at Mistral's own address that take a level, by the names its page on
+/// reasoning and its model cards give them. Any other refuses the field.
+const MISTRAL_LEVELS: &[&str] = &[
+    "mistral-large-latest",
+    "mistral-large-4",
+    "mistral-large-4-0",
+    "mistral-medium-latest",
+    "mistral-medium-3-5",
+    "mistral-small-latest",
+    "mistral-small-2603",
+    "zai-glm-5-3",
+    "zai-glm-5-3-flash",
+];
+
 /// The endpoint rules, applied in order; a later rule overwrites an earlier one.
 ///
 /// The model family rules come first. A model needs its reasoning sent back
@@ -779,21 +842,38 @@ const OPENROUTER_MARKED: &[&str] = &[
 /// preset or host that is known to translate, such as a router with its own
 /// reasoning field, overrides it below. They set only the replay, never the
 /// vendor's thinking controls, which another route may not accept.
+///
+/// Before them stand the local servers, which hand to the template whatever field
+/// they sent reasoning in themselves; a family with a rule of its own keeps it there.
 const ENDPOINT_RULES: &[EndpointRule] = &[
+    on(Key::Preset("ollama"), replay_as_observed),
+    on(Key::Preset("lmstudio"), replay_as_observed),
+    on(Key::Preset("llamacpp"), replay_as_observed),
+    on(Key::Preset("vllm"), replay_as_observed),
+    on(Key::Preset("sglang"), replay_as_observed),
+    on(Key::Preset("jan"), replay_as_observed),
+    on(Key::Family(Family::Qwen), replay_as_observed),
     on(Key::Family(Family::DeepSeek), replay_reasoning_always),
     on(Key::Family(Family::Kimi), replay_reasoning_always),
     on(Key::Family(Family::Glm), replay_reasoning_content),
     on(Key::Family(Family::MiniMax), replay_as_observed),
     on(Key::Host(OPENAI_HOST), openai),
     on(Key::Preset(crate::chatgpt::NAME), openai),
-    on(Key::Host("api.anthropic.com"), anthropic),
+    // In the Responses dialect alone, which the preset speaks.
+    on(Key::PresetAtHost("openai", OPENAI_HOST), effort_inside),
+    on(Key::Host("api.anthropic.com"), effort_inside),
     on(Key::Preset("deepseek"), deepseek),
     on(Key::Host("api.deepseek.com"), deepseek),
     on(Key::Preset("openrouter"), openrouter),
     on(Key::Host("openrouter.ai"), openrouter),
     on(
         Key::HostAndModelPrefix("openrouter.ai", "anthropic/"),
-        anthropic_markers,
+        automatic_markers,
+    ),
+    // As it names the newest model of a kind.
+    on(
+        Key::HostAndModelPrefix("openrouter.ai", "~anthropic/"),
+        automatic_markers,
     ),
     on(
         Key::HostAndModels("openrouter.ai", OPENROUTER_MARKED),
@@ -822,7 +902,12 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Host("dashscope-intl.aliyuncs.com"), qwen),
     on(Key::Preset("llamacpp"), chat_template),
     on(Key::Family(Family::Mistral), mistral),
-    on(Key::Host("api.mistral.ai"), mistral),
+    on(Key::Preset("mistral"), mistral_api),
+    on(Key::Host("api.mistral.ai"), mistral_api),
+    on(
+        Key::HostAndModels("api.mistral.ai", MISTRAL_LEVELS),
+        reasoning_effort,
+    ),
     on(Key::Family(Family::Claude), claude),
 ];
 
@@ -915,6 +1000,8 @@ pub struct Resolution {
     pub applied: Vec<Applied>,
     /// The efforts of the model alone, before what the endpoint can carry.
     model_efforts: &'static [Effort],
+    /// Those Alibaba's own address takes for it.
+    alibaba_efforts: &'static [Effort],
 }
 
 impl Resolution {
@@ -924,7 +1011,12 @@ impl Resolution {
         let format = self.endpoint.thinking_format;
         self.model.efforts = match format {
             ThinkingFormat::None => FIXED,
-            ThinkingFormat::QwenEnable | ThinkingFormat::ChatTemplate => SWITCH,
+            ThinkingFormat::QwenEnable => self.alibaba_efforts,
+            // A template knows a level or passes it over, and these are the ones
+            // most of them know.
+            ThinkingFormat::ChatTemplate if self.model_efforts.len() == ALL_EFFORTS.len() => {
+                OFF_OR_LOW_TO_HIGH
+            }
             _ => self.model_efforts,
         };
         record(
@@ -991,6 +1083,7 @@ fn traits_for(model: &str) -> (ModelTraits, Vec<Applied>) {
             {
                 traits.edit_tool = EditTool::Patch;
             }
+            traits.implied_effort = gpt_implied_effort(&id);
         }
         Family::Gemini => {
             traits.sampling = Sampling {
@@ -1338,6 +1431,24 @@ const OFF_OR_LOW_HIGH_MAX: &[Effort] = &[
     Effort::Max,
 ];
 
+/// `none`, `low`, `high` and `xhigh`.
+const OFF_OR_LOW_HIGH_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::High,
+    Effort::Xhigh,
+];
+
+/// `none`, `low`, `medium` and `xhigh`.
+const OFF_OR_LOW_MEDIUM_XHIGH: &[Effort] = &[
+    Effort::Auto,
+    Effort::None,
+    Effort::Low,
+    Effort::Medium,
+    Effort::Xhigh,
+];
+
 /// `none`, `high` and `max`.
 const OFF_OR_HIGH_MAX: &[Effort] = &[Effort::Auto, Effort::None, Effort::High, Effort::Max];
 
@@ -1393,11 +1504,15 @@ pub(crate) fn efforts_of(family: Family, id: &str) -> &'static [Effort] {
         // Read from the thinking controls, with the rest of a Claude model.
         Family::Claude => LOW_TO_MAX,
         Family::DeepSeek => OFF_OR_LOW_HIGH_MAX,
+        // The small one took levels the others do not have.
+        Family::Kimi if has(&["k3.2-flash"]) => LOW_TO_MAX,
         Family::Kimi => match version_after(id, "kimi-k") {
             Some((2, 6)) => SWITCH,
             Some((2, _)) => FIXED,
             _ => LOW_HIGH_MAX,
         },
+        // As Mistral writes the name of the one it serves.
+        Family::Glm if has(&["glm-5-3"]) => LOW_HIGH_MAX,
         Family::Glm => match version_after(id, "glm-") {
             Some(version) if version < (5, 2) => SWITCH,
             Some((5, 2)) => OFF_OR_HIGH_MAX,
@@ -1417,7 +1532,20 @@ pub(crate) fn efforts_of(family: Family, id: &str) -> &'static [Effort] {
             Some(version) if version < (4, 3) => FIXED,
             _ => LOW_TO_XHIGH,
         },
+        Family::Mistral if has(&["large"]) => LOW_TO_HIGH,
+        Family::Mistral if has(&["medium", "small"]) => SWITCH,
         Family::Qwen | Family::Mistral | Family::Llama | Family::Other => ALL_EFFORTS,
+    }
+}
+
+/// The efforts of a model at Alibaba's own address, which has a level for some
+/// Qwen models and only a switch for the rest.
+fn alibaba_efforts(id: &str) -> &'static [Effort] {
+    match version_after(id, "qwen") {
+        Some((4, _)) => OFF_OR_LOW_HIGH_XHIGH,
+        Some((3, 8)) => OFF_OR_LOW_MEDIUM_XHIGH,
+        _ if id.contains("qwen3.6-flash") => OFF_OR_LOW_MEDIUM_XHIGH,
+        _ => SWITCH,
     }
 }
 
@@ -1562,6 +1690,24 @@ const fn implied_effort(tier: Tier, version: (u32, u32)) -> Effort {
     }
 }
 
+/// [`ModelTraits::implied_effort`] of a GPT model. From GPT-6 on they take a new
+/// effort inside the conversation, and of these the vendor names the level a
+/// request without one gets.
+fn gpt_implied_effort(id: &str) -> Effort {
+    let has = |names: &[&str]| names.iter().any(|name| id.contains(name));
+    let named = match version_after(id, "gpt-") {
+        Some((6, 0)) => has(&["sol", "luna"]),
+        Some((6, 1)) => has(&["sol", "terra"]),
+        Some((6, 3)) => has(&["astra"]),
+        _ => false,
+    };
+    if named && !has(&["-pro", "healthcare"]) {
+        Effort::Medium
+    } else {
+        Effort::Auto
+    }
+}
+
 /// Returns the host of a base URL, lower-cased.
 ///
 /// OpenAI serves a project whose data stays in a region at the same API with the
@@ -1603,6 +1749,7 @@ pub fn explain(provider: &str, base_url: Option<&str>, model: &str) -> Resolutio
         model: model_traits,
         applied,
         model_efforts: model_traits.efforts,
+        alibaba_efforts: alibaba_efforts(&target.model),
     };
     // A name that tells nothing about the model still goes through a dialect
     // that spells only some levels.
@@ -1897,6 +2044,17 @@ mod tests {
         ("anthropic@work", CLAUDE, "claude-opus-5-6", "effort_in_messages", "true"),
         ("anthropic", GENERIC, "claude-opus-5-6", "effort_in_messages", "false"),
         ("openrouter", ROUTER, "anthropic/claude-opus-5.6", "effort_in_messages", "false"),
+        ("openai", OPENAI, "gpt-6.1-sol", "effort_in_messages", "true"),
+        ("openai@work", OPENAI, "gpt-6.1-sol", "effort_in_messages", "true"),
+        ("openai", GENERIC, "gpt-6.1-sol", "effort_in_messages", "false"),
+        ("chat_completions", OPENAI, "gpt-6.1-sol", "effort_in_messages", "false"),
+        ("chatgpt", None, "gpt-6.1-sol", "effort_in_messages", "false"),
+        ("openai", OPENAI, "gpt-6.1-sol", "implied_effort", "medium"),
+        ("openai", OPENAI, "gpt-6-luna", "implied_effort", "medium"),
+        ("openai", OPENAI, "gpt-6.3-astra", "implied_effort", "medium"),
+        // Its page does not say what a request without a level gets.
+        ("openai", OPENAI, "gpt-6.2-sol", "implied_effort", "auto"),
+        ("openai", OPENAI, "gpt-5.6-sol", "implied_effort", "auto"),
         // Named by the vendor, with the level each has when none is sent.
         ("anthropic", CLAUDE, "claude-fable-5-2", "implied_effort", "high"),
         ("anthropic", CLAUDE, "claude-mythos-5-1", "implied_effort", "high"),
@@ -1918,7 +2076,8 @@ mod tests {
         ("openrouter", None, "qwen/qwen3-coder", "thinking_format", "openrouter"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "reasoning_replay", "reasoning_details"),
         ("chat_completions", ROUTER, "deepseek/deepseek-flash", "prompt_cache_key", "true"),
-        ("chat_completions", ROUTER, "anthropic/claude-sonnet-5-5", "cache_control", "anthropic"),
+        ("chat_completions", ROUTER, "anthropic/claude-sonnet-5-5", "cache_control", "automatic"),
+        ("openrouter", ROUTER, "~anthropic/claude-sonnet-latest", "cache_control", "automatic"),
         ("openrouter", ROUTER, "qwen/qwen3-max", "cache_control", "anthropic"),
         // A dated snapshot takes no markers.
         ("openrouter", ROUTER, "qwen/qwen3.5-plus-02-15", "cache_control", "none"),
@@ -1951,14 +2110,33 @@ mod tests {
         ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen3-coder", "thinking_format", "qwen_enable"),
         ("llamacpp", None, "qwen3-coder", "thinking_format", "chat_template"),
         ("mistral", None, "devstral-medium", "tool_call_id", "alnum9"),
+        // Its own address keeps thinking in the content, also of another vendor's model.
+        ("mistral", None, "zai-glm-5-3", "reasoning_replay", "content_parts"),
+        ("chat_completions", GENERIC, "mistral-large-latest", "reasoning_replay", "none"),
         ("chat_completions", Some("https://api.mistral.ai/v1"), "my-model", "assistant_after_tool_result", "true"),
         ("chat_completions", Some("https://api.mistral.ai/v1"), "my-model", "thinking_format", "none"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "devstral-medium-latest", "efforts", "auto"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "mistral-large-latest", "efforts", "auto,low,medium,high"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "mistral-small-2603", "efforts", "auto,none,high"),
+        ("mistral", Some("https://api.mistral.ai/v1"), "zai-glm-5-3", "efforts", "auto,low,high,max"),
+        ("chat_completions", GENERIC, "mistral-large-latest", "efforts", "auto"),
+        ("moonshot", None, "kimi-k3.2-flash", "efforts", "auto,low,medium,high,xhigh,max"),
+        ("moonshot", None, "kimi-k3.1-pro", "efforts", "auto,low,high,max"),
+        ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen4-max", "efforts", "auto,none,low,high,xhigh"),
+        ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen3.8-flash", "efforts", "auto,none,low,medium,xhigh"),
+        ("chat_completions", Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen3.7-max", "efforts", "auto,none,high"),
+        ("llamacpp", None, "my-model", "efforts", "auto,none,low,medium,high"),
+        ("llamacpp", None, "gpt-oss-20b", "efforts", "auto,low,medium,high"),
         ("chat_completions", GENERIC, "mistral-large-latest", "tool_call_id", "alnum9"),
         ("chat_completions", GENERIC, "claude-sonnet-5-5", "tool_call_id", "claude_safe"),
         ("groq", Some("https://api.groq.com/openai/v1"), "llama-4", "thinking_format", "reasoning_effort"),
         ("vercel", Some("https://ai-gateway.vercel.sh/v1"), "my-model", "prompt_cache_key", "false"),
         ("lmstudio", Some("http://127.0.0.1:1234/v1"), "my-model", "thinking_format", "reasoning_effort"),
-        ("ollama", Some("http://localhost:11434/v1"), "my-model", "reasoning_replay", "none"),
+        ("ollama", Some("http://localhost:11434/v1"), "my-model", "reasoning_replay", "as_observed"),
+        ("vllm", Some("http://localhost:8000/v1"), "glm-5.3", "reasoning_replay", "reasoning_content"),
+        ("chat_completions", GENERIC, "qwen4-max", "reasoning_replay", "as_observed"),
+        ("openrouter", ROUTER, "qwen/qwen4-max", "reasoning_replay", "reasoning_details"),
+        ("chat_completions", GENERIC, "my-model", "reasoning_replay", "none"),
         // A family's replay holds on routes with no rule of their own.
         ("opencode-go", None, "deepseek-v4.1-flash", "reasoning_replay", "reasoning_content"),
         ("opencode-go", None, "deepseek-v4.1-flash", "reasoning_always", "true"),
@@ -2128,7 +2306,7 @@ mod tests {
             ("xai", "grok-4.3", "none,low,medium,high,xhigh"),
             ("xai", "grok-4.7", "low,medium,high,xhigh"),
             ("mistral", "mistral-large-latest", ""),
-            ("llamacpp", "my-model", "none,high"),
+            ("llamacpp", "my-model", "none,low,medium,high"),
             (
                 "chat_completions",
                 "my-model",
@@ -2151,7 +2329,7 @@ mod tests {
         let format =
             SortedMap::from([("thinking_format".to_owned(), "reasoning_effort".to_owned())]);
         apply_overrides(&mut resolution, "mistral", &format).expect("override");
-        assert_eq!(resolution.model.efforts, ALL_EFFORTS);
+        assert_eq!(resolution.model.efforts, LOW_TO_HIGH);
     }
 
     #[test]

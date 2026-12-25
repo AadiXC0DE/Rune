@@ -279,6 +279,7 @@ impl Conversation<'_> {
             )),
             Handled::Permissions(requested) => {
                 note(set_permissions(host, requested.as_deref()));
+                host.keep_choice();
             }
             Handled::Budget(requested) => note(set_budget(host, requested.as_deref())),
             Handled::Network(requested) => note(set_network(host, requested.as_deref())),
@@ -550,7 +551,11 @@ pub(super) fn turn_command(
                     },
                 )
             }
-            Handled::Permissions(requested) => Some(set_permissions(host, requested.as_deref())),
+            Handled::Permissions(requested) => {
+                let reply = set_permissions(host, requested.as_deref());
+                host.keep_choice();
+                Some(reply)
+            }
             Handled::Network(requested) => Some(set_network(host, requested.as_deref())),
             Handled::StatusLine(requested) => Some(set_statusline(host, requested.as_deref())),
             Handled::Theme(Some(theme)) => Some(set_theme_named(host, context.paths, &theme)),

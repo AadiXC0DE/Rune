@@ -157,6 +157,8 @@ pub struct CheckSummary {
     pub unchecked_files: Vec<String>,
     /// Notes the harness added because a check kept failing, 0 or 1.
     pub stall_notes: u32,
+    /// Files a tool changed that were not as it left them when the turn ended.
+    pub changed_after: Vec<camino::Utf8PathBuf>,
 }
 
 /// Work that has stopped making progress, read from the turn's calls.
@@ -706,6 +708,7 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
         last_check,
         unchecked_files,
         stall_notes: u32::from(stall_noted),
+        changed_after: Vec::new(),
     }
 }
 

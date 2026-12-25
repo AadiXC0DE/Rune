@@ -20,13 +20,17 @@ export type RuneEffort =
  *
  * - `BINARY_NOT_FOUND`: no executable through the option, `RUNE_BIN`, or `PATH`,
  *   and no release to download when `download` was set.
- * - `OPTIONS`: options that cannot be combined, such as `checkpoints` with `noSave`.
+ * - `OPTIONS`: options that cannot be combined, such as `checkpoints` with `noSave`, or a
+ *   `cwd` that is no folder.
  * - `EXIT`: the binary exited non-zero.
  * - `OUTPUT`: invalid result output or a malformed JSONL stream.
  * - `OUTPUT_LIMIT`: combined output exceeded `maxOutputBytes` or a record exceeded `maxEventBytes`.
  * - `TIMEOUT`: the process was killed after `timeoutMs`.
  * - `ABORTED`: the caller aborted through `signal`.
  * - `SIGNALED`: the process was terminated by another signal.
+ * - `REQUEST`: a session request Rune refused, as a `RuneRequestError`.
+ * - `CLOSED`: a request after `close()`.
+ * - `TOO_LARGE`: a prompt over the 8 MiB Rune takes in one message.
  */
 export type RuneErrorCode =
   | "BINARY_NOT_FOUND"
@@ -36,7 +40,10 @@ export type RuneErrorCode =
   | "OUTPUT_LIMIT"
   | "TIMEOUT"
   | "ABORTED"
-  | "SIGNALED";
+  | "SIGNALED"
+  | "REQUEST"
+  | "CLOSED"
+  | "TOO_LARGE";
 
 /** One executable location considered during lookup. */
 export interface BinaryCandidate {
@@ -331,8 +338,11 @@ export interface ToolDefinition {
   readOnly?: boolean;
   /** Sends each call through `approve` first. */
   requiresApproval?: boolean;
-  /** Returns the result; a non-string is sent as JSON, and a throw is a failed call. */
-  execute(args: Record<string, unknown>): unknown | Promise<unknown>;
+  /**
+   * Returns the result; a non-string is sent as JSON, and a throw is a failed call.
+   * `signal` aborts when the user stops the turn: nobody waits for the result then.
+   */
+  execute(args: Record<string, unknown>, call: { signal: AbortSignal }): unknown | Promise<unknown>;
 }
 
 /** Checks a tool definition and returns it. @throws {TypeError} When it is malformed. */
@@ -351,7 +361,7 @@ export type Approval = boolean | "once" | "always" | "reject";
 
 /** One thing that happened during a turn, with the update as Rune sent it. */
 export interface SessionEvent {
-  kind: "text" | "thought" | "tool_call" | "tool_update" | "plan" | "usage" | "mode" | "other";
+  kind: "text" | "thought" | "tool_call" | "tool_update" | "plan" | "usage" | "mode" | "notice" | "other";
   data: Record<string, unknown>;
 }
 
@@ -361,6 +371,19 @@ export interface TurnResult {
   text: string;
   events: SessionEvent[];
   toolCalls: Record<string, unknown>[];
+  /** The tokens of the turn, children and helpers included; absent when the provider counts none. */
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    cachedReadTokens?: number;
+    cachedWriteTokens?: number;
+    thoughtTokens?: number;
+  };
+  /** For a turn that changed files, whether a check passed after the last change. */
+  verification?: string;
+  /** What is known of that check. */
+  verificationFacts?: Record<string, unknown>;
 }
 
 export interface SessionState {

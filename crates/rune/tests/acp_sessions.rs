@@ -399,7 +399,7 @@ fn an_editor_session_stops_at_the_spending_limit() {
     let answer = editor.answer_to(3, "session/prompt", &params);
     let error = answer["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        error.contains("this session has spent about $0.010500"),
+        error.contains("this session has spent about $0.01"),
         "{answer}"
     );
     assert_eq!(sent(), 10);

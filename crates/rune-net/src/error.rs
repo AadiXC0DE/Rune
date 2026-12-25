@@ -581,6 +581,7 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     r"too large for the model'?s configured input limit",
     r"exceeded this model context window limit",
     r"exceeds the context window",
+    r"input length and `?max_tokens`? exceed context limit",
     r"exceeds (?:the )?(?:model'?s )?maximum context length",
     r"input token count.*exceeds the maximum",
     r"number of input tokens exceeds maximum length",
@@ -598,6 +599,7 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     r"context window exceeds limit",
     r"context window exceeded",
     r"exceeded model token limit",
+    r"input token length too long",
     r"context[_ ]length[_ ]exceeded",
     r"context length is only \d+ tokens",
     r"input length.*exceeds.*context length",
@@ -643,6 +645,7 @@ const QUOTA: &[&str] = &[
     "budget exceeded",
     "usage limit",
     "usage_limit",
+    "limit exhausted",
     "spending limit",
     "spend limit",
     "spend_limit",
@@ -906,6 +909,7 @@ const POLICY: &[&str] = &[
     "safety system",
     "content_filter",
     "flagged by",
+    "unsafe or sensitive content",
 ];
 
 fn case_insensitive_set(patterns: &[&str]) -> regex::RegexSet {
@@ -1415,7 +1419,7 @@ mod tests {
             ContentFiltered, ContextTooLong, InvalidRequest, ModelNotFound, ProviderError,
             QuotaExceeded, RateLimited, Timeout, Unauthorized, Unavailable,
         };
-        let cases: [(u16, &str, FailureKind); 45] = [
+        let cases: [(u16, &str, FailureKind); 48] = [
             (
                 400,
                 r#"{"error":{"message":"This model's maximum context length is 128000 tokens"}}"#,
@@ -1547,6 +1551,21 @@ mod tests {
                 429,
                 r#"{"error":{"message":"usage limit reached for this plan"}}"#,
                 QuotaExceeded,
+            ),
+            (
+                429,
+                r#"{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-28 10:00:00"}}"#,
+                QuotaExceeded,
+            ),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","message":"Input token length too long"}}"#,
+                ContextTooLong,
+            ),
+            (
+                400,
+                r#"{"error":{"code":"1301","message":"System detected potentially unsafe or sensitive content in input or generation."}}"#,
+                ContentFiltered,
             ),
             (
                 400,

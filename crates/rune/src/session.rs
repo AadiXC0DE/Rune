@@ -120,7 +120,7 @@ mod undo;
 mod viewer;
 mod warming;
 
-pub(crate) use calls::{call_line, refusal_line};
+pub(crate) use calls::{call_line, handed_over, refusal_line};
 pub(crate) use export::call_subject;
 pub use opening::run;
 pub(crate) use past::recorded_change;
@@ -151,6 +151,8 @@ pub struct SessionConfig {
     pub note: Option<String>,
     /// Whether the session opens in plan mode, as it was left.
     pub planning: bool,
+    /// The spending limit that was set in it, as the log keeps it.
+    pub spend_limit: Option<u64>,
     /// The prompt given on the command line, sent before anything is typed.
     pub first_prompt: Option<String>,
     /// Primary workspace.
@@ -208,6 +210,9 @@ struct SessionHost {
     /// Whether the user chose the effort, in the settings or with `/effort`;
     /// otherwise the model's default applies.
     effort_set: std::sync::atomic::AtomicBool,
+    /// Whether the permission mode was chosen for this session, by a flag or in it;
+    /// otherwise it is that of the settings, whatever they say when it is opened again.
+    mode_set: std::sync::atomic::AtomicBool,
     /// The model and requested level pairs whose clamping was already told.
     effort_noticed: Mutex<rune_core::SortedSet<(String, &'static str)>>,
     fast_mode: bool,
@@ -845,10 +850,17 @@ fn converse(live: Live) -> Result<Ended> {
     // it continues on a screen that is not half a frame.
     let mut cleared = host.clear_region()?;
     let kept = host.had_turn.load(std::sync::atomic::Ordering::Relaxed);
-    if kept && (keyed || config.accessible) {
+    if keyed || config.accessible {
         let label = if config.accessible { "Notice: " } else { "" };
         let end = if keyed { "\r\n" } else { "\n" };
-        cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+        // They end with this process.
+        for task in host.background_tasks() {
+            let stopped = saved::named(&task.command);
+            cleared.extend_from_slice(format!("{label}stopped: {stopped}{end}").as_bytes());
+        }
+        if kept {
+            cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+        }
     }
     if !cleared.is_empty()
         && let Ok(mut sink) = out.lock()
@@ -939,6 +951,7 @@ fn assemble(
         accessible: false,
         note: None,
         planning: false,
+        spend_limit: None,
         first_prompt: None,
         paths: paths.clone(),
         resume: None,

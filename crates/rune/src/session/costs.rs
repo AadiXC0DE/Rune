@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use rune_agent::turn::Host;
 use rune_core::error::Result;
 use rune_core::{SortedMap, SortedSet};
-use rune_net::cost::{Cost, Tally};
+use rune_net::cost::{Cost, Tally, short_dollars};
 use rune_session::usage::HelperKind;
 use rune_term::footer;
 
@@ -18,8 +18,14 @@ use super::{SessionHost, lock_value, spending};
 pub(super) struct Costs {
     /// Estimated spend, in millionths of a dollar, at which requests stop.
     pub(super) limit: Mutex<Option<u64>>,
+    /// Whether that was set in the session, and not only by the settings.
+    pub(super) limit_set: std::sync::atomic::AtomicBool,
+    /// What was said last of a limit that does nothing.
+    told: Mutex<String>,
     /// What the main model used in this turn so far.
     pub(super) main_usage: crate::helper_usage::MainUsage,
+    /// What those of them that are written down already cost.
+    written: Mutex<Vec<Option<u64>>>,
     /// What this session has spent, for `/cost`.
     pub(super) totals: Mutex<Totals>,
     /// The same money as a limit counts it.
@@ -27,13 +33,30 @@ pub(super) struct Costs {
 }
 
 impl Costs {
-    /// Goes on from `totals`, up to this many millionths of a dollar.
-    pub(super) fn new(limit: Option<u64>, totals: Totals) -> Self {
+    /// Counts up to this many millionths of a dollar.
+    pub(super) fn new(limit: Option<u64>) -> Self {
         Self {
             limit: Mutex::new(limit),
-            totals: Mutex::new(totals),
             ..Self::default()
         }
+    }
+
+    /// Where requests stop.
+    pub(super) fn limit(&self) -> Option<u64> {
+        *lock_value(&self.limit)
+    }
+
+    /// The limit as the log keeps it, when it was set in the session.
+    pub(super) fn chosen_limit(&self) -> Option<u64> {
+        let set = self.limit_set.load(std::sync::atomic::Ordering::Relaxed);
+        set.then(|| self.limit().unwrap_or(0))
+    }
+
+    /// Sets the limit for this session, as the log keeps it.
+    pub(super) fn set_limit(&self, micros: u64) {
+        *lock_value(&self.limit) = Some(micros).filter(|micros| *micros > 0);
+        self.limit_set
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -41,13 +64,29 @@ impl SessionHost {
     /// Counts what the main model used in the turn that just ended, however it
     /// ended, and returns its estimated cost.
     pub(super) fn settle_main_usage(&self) -> Option<u64> {
-        let (usage, requests) = self.costs.main_usage.take();
-        if requests == 0 {
+        self.write_main_usage();
+        let written = std::mem::take(&mut *lock_value(&self.costs.written));
+        if written.is_empty() {
             return None;
         }
-        // The model is read back rather than captured at start, so a turn that
-        // ran after `/model` is billed to the model that ran.
-        self.charge(HelperKind::Main, &self.model(), &usage, requests)
+        written.into_iter().sum()
+    }
+
+    /// Adds one finished request of the turn.
+    pub(super) fn count_main_request(&self, usage: &rune_net::stream::Usage) {
+        if self.costs.main_usage.add(*usage) {
+            self.write_main_usage();
+        }
+    }
+
+    fn write_main_usage(&self) {
+        let (usage, requests) = self.costs.main_usage.take();
+        if requests > 0 {
+            // The model is read back rather than captured at start, so a turn that
+            // ran after `/model` is billed to the model that ran.
+            let cost = self.charge(HelperKind::Main, &self.model(), &usage, requests);
+            lock_value(&self.costs.written).push(cost);
+        }
     }
 
     /// Adds requests to one model, of a turn or of a helper, to the session's
@@ -104,12 +143,56 @@ impl SessionHost {
         requests: u64,
     ) -> Option<u64> {
         let cost = self.prices.cost_now(provider.as_str(), model, usage);
+        self.count_in(
+            &mut lock_value(&self.costs.totals),
+            provider,
+            kind,
+            model,
+            usage,
+            cost,
+            requests,
+        );
+        lock_value(&self.costs.spending)
+            .tally(&self.session_id_name())
+            .add_all(provider.as_str(), model, usage, cost, requests);
+        if let Some(paths) = &self.usage_paths
+            && let Err(error) = crate::helper_usage::append_to_ledger(
+                paths,
+                rune_session::usage::Place {
+                    folder: &self.workspace,
+                    session: &self.session_id_name(),
+                },
+                provider,
+                kind,
+                model,
+                usage,
+                requests,
+                cost,
+            )
+        {
+            self.draw_notice(&format!("usage was not recorded: {error}"));
+        }
+        cost
+    }
+
+    /// Adds requests to `totals`, in the row they are shown in.
+    #[allow(clippy::too_many_arguments)]
+    fn count_in(
+        &self,
+        totals: &mut Totals,
+        provider: &rune_core::config::Provider,
+        kind: HelperKind,
+        model: &str,
+        usage: &rune_net::stream::Usage,
+        cost: Option<u64>,
+        requests: u64,
+    ) {
         // Only a child is served by another provider than the one in use. What a
         // named account paid is told apart from the rest in any case.
         let elsewhere = (rune_core::config::is_account(provider.as_str())
             || kind == HelperKind::Main && *provider != self.permission_settings.provider)
             .then(|| rune_core::config::provider_key(provider));
-        lock_value(&self.costs.totals).record(
+        totals.record(
             crate::helper_usage::label(kind),
             &Served {
                 provider: provider.as_str(),
@@ -120,17 +203,77 @@ impl SessionHost {
             cost,
             requests,
         );
-        lock_value(&self.costs.spending)
-            .tally(&self.session_id_name())
-            .add_all(provider.as_str(), model, usage, cost, requests);
-        if let Some(paths) = &self.usage_paths
-            && let Err(error) = crate::helper_usage::append_to_ledger(
-                paths, provider, kind, model, usage, requests, cost,
-            )
-        {
-            self.draw_notice(&format!("usage was not recorded: {error}"));
+    }
+
+    /// Counts what a saved session had cost before it was opened here, against the
+    /// limit too, and returns what `/cost` shows of it.
+    ///
+    /// The log says how many requests there were and what they used, and the ledger
+    /// which model served them and at what cost. A request only the log knows, made by
+    /// an earlier version or longer ago than the ledger reaches, stays without a cost.
+    pub(super) fn recall_spending(&self, state: &rune_session::store::SessionState) -> Totals {
+        let own = state.id.to_string();
+        let sessions = state.with_origins();
+        let records = (self.usage_paths.as_ref())
+            .map(|paths| crate::helper_usage::of_sessions(paths, &sessions))
+            .unwrap_or_default();
+        let mut totals = Totals::default();
+        let mut tallies: SortedMap<&str, Tally> = SortedMap::new();
+        // The requests of the turns themselves: the ones the log knows of as well.
+        let mut in_turns = Totals::default();
+        let mut before = 0_u64;
+        for record in &records {
+            let Some(session) = record.session.as_deref() else {
+                continue;
+            };
+            let usage = crate::helper_usage::usage_of(record);
+            let provider =
+                rune_core::config::parse_provider(record.provider.as_deref().unwrap_or_default());
+            let cost = self.prices.cost_of(record);
+            tallies.entry(session).or_default().add_all(
+                provider.as_str(),
+                &record.model,
+                &usage,
+                cost,
+                record.request_count,
+            );
+            let count = |totals: &mut Totals| {
+                self.count_in(
+                    totals,
+                    &provider,
+                    record.helper,
+                    &record.model,
+                    &usage,
+                    cost,
+                    record.request_count,
+                );
+            };
+            match (session == own, record.helper == HelperKind::Main) {
+                (true, main) => {
+                    count(&mut totals);
+                    if main {
+                        count(&mut in_turns);
+                    }
+                }
+                (false, true) => before = before.saturating_add(record.request_count),
+                (false, false) => {}
+            }
         }
-        cost
+        let saved = Totals::from_saved(state);
+        totals.earlier = saved.requests.saturating_sub(in_turns.requests);
+        totals.requests = totals.requests.saturating_add(totals.earlier);
+        let missing = saved.input_tokens.saturating_sub(in_turns.input_tokens);
+        totals.input_tokens = totals.input_tokens.saturating_add(missing);
+        let missing = saved.output_tokens.saturating_sub(in_turns.output_tokens);
+        totals.output_tokens = totals.output_tokens.saturating_add(missing);
+
+        let unknown = totals.earlier.saturating_sub(before);
+        let mut spending = lock_value(&self.costs.spending);
+        for session in &sessions {
+            let tally = tallies.remove(session.as_str()).unwrap_or_default();
+            spending.recall(session, tally, if *session == own { unknown } else { 0 });
+        }
+        totals
     }
 
     /// Writes what a request of the turn used that is no answer of its own.
@@ -139,6 +282,7 @@ impl SessionHost {
             let mut recorder = lock_value(recorder);
             if let Err(error) = recorder.usage(usage) {
                 recorder.journal_failed(error);
+                self.interrupt();
             }
         }
     }
@@ -158,14 +302,26 @@ impl SessionHost {
         lock_value(&self.costs.totals).cost()
     }
 
-    /// Returns what counts against the spending limit: what this process spent
-    /// since it started or since `/new`, whichever sessions it was in. What a
-    /// session on screen cost before that is not known.
+    /// Returns what counts against the spending limit: what the sessions reached
+    /// from one another since the start or since `/new` have cost.
     pub(super) fn counted(&self) -> Cost {
-        let earlier = lock_value(&self.costs.totals).earlier;
-        lock_value(&self.costs.spending).counted().plus(Cost {
-            unpriced: earlier,
-            ..Cost::default()
+        lock_value(&self.costs.spending).counted()
+    }
+
+    /// Says that the spending limit does nothing for the model in use, when there is
+    /// one and it does not.
+    pub(super) fn limit_note(&self) -> Option<String> {
+        self.costs.limit()?;
+        self.prices.limit_note(self.provider_name(), &self.model())
+    }
+
+    /// The same, where it was not said yet of this model.
+    pub(super) fn new_limit_note(&self) -> Option<String> {
+        let note = self.limit_note()?;
+        let mut told = lock_value(&self.costs.told);
+        (*told != note).then(|| {
+            told.clone_from(&note);
+            note
         })
     }
 
@@ -180,7 +336,7 @@ impl SessionHost {
     /// [`Self::check_spend`], with `unsettled` spent beyond the totals.
     pub(super) fn check_spend_with(&self, unsettled: u64) -> Result<()> {
         self.absorb_helper_usage();
-        let limit = self.costs.limit.lock().ok().and_then(|limit| *limit);
+        let limit = self.costs.limit();
         let spent = match self.counted().known {
             None if unsettled == 0 => None,
             spent => Some(spent.unwrap_or_default().saturating_add(unsettled)),
@@ -193,11 +349,6 @@ impl SessionHost {
 
 /// Renders what this session has spent.
 ///
-/// Counted from saved and live turns rather than read back from the
-/// ledger, because the ledger records which model served a request but not
-/// which session asked for it, and a command that reported the machine's whole
-/// spend would be answering a different question.
-///
 /// Amounts are estimates from the prices known for each model. A request no
 /// price is known for is counted as unknown, never as free.
 #[must_use]
@@ -207,7 +358,7 @@ pub(super) fn render_cost(info: &SessionInfo<'_>) -> String {
         return "no requests have been made in this session yet".to_owned();
     }
     let cost = totals.cost();
-    let words = |cost: Cost| cost.words(dollars).unwrap_or_default();
+    let words = |cost: Cost| cost.words(short_dollars).unwrap_or_default();
     let mut out = String::new();
     // A turn makes a request for each step, so the two are told apart.
     let count = |count: u64, what| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
@@ -260,9 +411,9 @@ pub(super) fn render_cost(info: &SessionInfo<'_>) -> String {
         let _ = writeln!(
             out,
             "budget {}: {}{} left",
-            dollars(limit),
+            short_dollars(limit),
             if cost.unpriced > 0 { "at most " } else { "" },
-            dollars(left)
+            short_dollars(left)
         );
         if cost.covered > 0 {
             out.push_str(BUDGET_AND_PLAN);
@@ -271,14 +422,9 @@ pub(super) fn render_cost(info: &SessionInfo<'_>) -> String {
     out.trim_end().to_owned()
 }
 
-/// An amount to the millionth of a dollar, with its currency sign.
-fn dollars(micro: u64) -> String {
-    format!("${}", rune_net::models_dev::dollars(micro))
-}
-
-/// Says what a session spent: `spent $0.001234`, or `cost unknown`.
+/// Says what a session spent: `spent $0.12`, or `cost unknown`.
 fn spent_words(cost: Cost) -> String {
-    match cost.words(dollars) {
+    match cost.words(short_dollars) {
         Some(words) if words != rune_net::cost::UNKNOWN && cost.known.is_some() => {
             format!("spent {words}")
         }
@@ -296,45 +442,39 @@ pub(super) fn set_budget(host: &SessionHost, requested: Option<&str>) -> String 
         spent = format!("{spent}; {BUDGET_AND_PLAN}");
     }
     let Some(requested) = requested else {
-        let limit = host.costs.limit.lock().ok().and_then(|limit| *limit);
-        return match limit {
-            Some(limit) => format!(
-                "spend limit ${}; {spent}",
-                rune_net::models_dev::dollars(limit)
-            ),
+        let said = match host.costs.limit() {
+            Some(limit) => format!("spend limit {}; {spent}", short_dollars(limit)),
             None => format!("no spend limit; {spent}"),
         };
+        return with_note(said, host);
     };
-    let limit = if requested == "off" {
-        None
-    } else {
-        let Some(micro) = requested
-            .trim_start_matches('$')
-            .parse::<f64>()
-            .ok()
-            .filter(|dollars| dollars.is_finite() && *dollars > 0.0 && *dollars < 1e9)
-            .map(|dollars| (dollars * 1_000_000.0).round() as u64)
-        else {
-            return format!("`{requested}` is not an amount; use /budget 0.50 or /budget off");
-        };
-        Some(micro)
-    };
-    if let Ok(mut current) = host.costs.limit.lock() {
-        *current = limit;
+    if requested == "off" {
+        host.costs.set_limit(0);
+        host.keep_choice();
+        return format!("spend limit removed; {spent}");
     }
-    match limit {
-        Some(limit) => format!(
-            "spend limit set to ${}; {spent}",
-            rune_net::models_dev::dollars(limit)
-        ),
-        None => format!("spend limit removed; {spent}"),
+    let asked = crate::spend::micros(requested.trim_start_matches('$'));
+    let Some(limit) = asked.filter(|micros| *micros > 0) else {
+        return format!("`{requested}` is not an amount; use /budget 0.50 or /budget off");
+    };
+    host.costs.set_limit(limit);
+    host.keep_choice();
+    let said = format!("spend limit set to {}; {spent}", short_dollars(limit));
+    with_note(said, host)
+}
+
+/// Adds that the limit does nothing for the model in use, when it does not.
+fn with_note(said: String, host: &SessionHost) -> String {
+    match host.limit_note() {
+        Some(note) => {
+            lock_value(&host.costs.told).clone_from(&note);
+            format!("{said}\n{note}")
+        }
+        None => said,
     }
 }
 
 /// Token and request totals for one session.
-///
-/// Summed here rather than read back from the ledger, which does not record
-/// which session a request belonged to.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub(super) struct Totals {
     /// Requests the session has made.
@@ -353,8 +493,8 @@ pub(super) struct Totals {
     pub(super) by_model: SortedMap<String, ModelTotals>,
     /// The helper requests of this session, by model and helper label.
     pub(super) helper_models: SortedMap<String, ModelTotals>,
-    /// Requests made before the session was resumed. The log keeps their tokens
-    /// but not their model, so they can never be priced.
+    /// Requests made before the session was resumed that only its log knows of. It
+    /// keeps their tokens but not their model, so they can never be priced.
     pub(super) earlier: u64,
 }
 
@@ -663,18 +803,17 @@ mod tests {
         assert_eq!((cost.known, cost.unpriced), (Some(2_000_000), 1));
         assert_eq!(totals.requests, 3);
         let rendered = render_cost(&test_info_with(totals));
-        let dollars = rune_net::models_dev::dollars(2_000_000);
         assert!(
-            rendered.starts_with(&format!(
-                "spent at least ${dollars} this session (3 requests, 300 in, 30 out)\n\
+            rendered.starts_with(
+                "spent at least $2.00 this session (3 requests, 300 in, 30 out)\n\
                  no price is known for 1 of these requests\n"
-            )),
+            ),
             "{rendered}"
         );
         assert!(
-            rendered.contains(&format!(
-                "  m (image analysis)   2 req   in 200  cached 0 (0%)  out 20  reasoning 0   ${dollars}\n"
-            )),
+            rendered.contains(
+                "  m (image analysis)   2 req   in 200  cached 0 (0%)  out 20  reasoning 0   $2.00\n"
+            ),
             "{rendered}"
         );
         assert!(
@@ -789,14 +928,7 @@ mod tests {
         let mut info = test_info_with(totals);
         info.spend_limit = Some(1_000_000);
         let rendered = render_cost(&info);
-        let (limit, left) = (
-            rune_net::models_dev::dollars(1_000_000),
-            rune_net::models_dev::dollars(750_000),
-        );
-        assert!(
-            rendered.ends_with(&format!("budget ${limit}: ${left} left")),
-            "{rendered}"
-        );
+        assert!(rendered.ends_with("budget $1.00: $0.75 left"), "{rendered}");
     }
 
     #[test]
@@ -883,7 +1015,9 @@ mod tests {
         let host = test_host();
         assert_eq!(
             set_budget(&host, Some("0.05")),
-            "spend limit set to $0.050000; nothing spent yet"
+            "spend limit set to $0.05; nothing spent yet\n\
+             the spending limit does nothing while no price is known for test; \
+             declare one under [models.unconfigured] in config.toml"
         );
         assert!(host.check_spend().is_ok());
         let usage = rune_net::stream::Usage {
@@ -893,13 +1027,13 @@ mod tests {
         host.charge(HelperKind::Main, "m", &usage, 1);
         let err = host.check_spend().expect_err("over the limit");
         assert_eq!(err.code(), ErrorCode::LimitExceeded);
-        assert!(err.message().contains("$0.060000"), "{}", err.message());
-        assert!(set_budget(&host, Some("1")).starts_with("spend limit set to $1.000000"));
+        assert!(err.message().contains("$0.06"), "{}", err.message());
+        assert!(set_budget(&host, Some("1")).starts_with("spend limit set to $1.00;"));
         assert!(host.check_spend().is_ok());
         assert!(set_budget(&host, Some("lots")).contains("is not an amount"));
         assert_eq!(
             set_budget(&host, Some("off")),
-            "spend limit removed; spent $0.060000"
+            "spend limit removed; spent $0.06"
         );
     }
 }

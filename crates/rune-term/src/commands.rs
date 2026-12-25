@@ -354,7 +354,7 @@ const HELP_COLUMN: usize = 24;
 
 /// One row of the help text: what to type, then what it does. A long left part
 /// has its description on the next row, at the same column.
-fn help_row(left: &str, summary: &str) -> String {
+pub(crate) fn help_row(left: &str, summary: &str) -> String {
     if left.len().saturating_add(2) > HELP_COLUMN {
         format!("{left}\n{:HELP_COLUMN$}{summary}", "")
     } else {
@@ -376,7 +376,10 @@ pub fn render_first_steps(keys: bool, mode_key: &str) -> String {
         (stop, "stop what is running now"),
         ("/undo", "take back what the last turn did to your files"),
         ("/model", "use another model, or another provider"),
-        (mode, "ask you before each change, work alone, or only plan"),
+        (
+            mode,
+            "ask you before each command, work alone, or only plan",
+        ),
         (
             "/quit",
             "leave; the conversation is kept, and `rune -c` goes on",

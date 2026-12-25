@@ -228,6 +228,87 @@ fn a_turn_that_fails_is_counted_for_what_it_used() {
     assert!(shown.contains("(1 turn, 1 request, "), "{shown}");
 }
 
+/// What was spent, by day, by folder and by session, and nothing of the last two in what
+/// is made to be handed on.
+#[test]
+fn the_report_can_be_split() {
+    let home = Home::new();
+    let say = |folder: &str, args: &[&str]| {
+        let provider = ScriptedProvider::start(vec![Turn::text("done")]);
+        std::fs::create_dir_all(home.dir.path().join(folder)).expect("folder");
+        let output = home
+            .command(&provider.base_url(), args)
+            .current_dir(home.dir.path().join(folder))
+            .output()
+            .expect("rune");
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    say("work", &["ask", "Look at \u{1b}[31mthe bills."]);
+    say("work", &["ask", "--continue", "Go on."]);
+    say("other", &["ask", "--no-save", "Hi."]);
+    let split = |by: &str| {
+        let output = home
+            .command("http://127.0.0.1:9/v1", &["usage", "--by", by, "--json"])
+            .output()
+            .expect("rune");
+        let report = report(&output);
+        assert_eq!(report["period"], "30d", "{report}");
+        assert_eq!(report["requests"], 3, "{report}");
+        report["groups"].as_array().expect("groups").clone()
+    };
+    let requests = |groups: &[Value]| -> Vec<u64> {
+        let all = groups.iter().map(|group| group["requests"].as_u64());
+        all.map(|requests| requests.expect("requests")).collect()
+    };
+
+    let folders = split("folder");
+    assert_eq!(requests(&folders), [2, 1], "{folders:?}");
+    let name = |at: usize| Path::new(folders[at]["name"].as_str().expect("name")).to_owned();
+    assert!(name(0).ends_with("work") && name(1).ends_with("other"));
+    assert!(!folders[0]["name"].to_string().contains('?'), "{folders:?}");
+    assert!(millionths(&folders[0]["total_cost"]) > 0);
+
+    let sessions = split("session");
+    assert_eq!(requests(&sessions), [2, 1], "{sessions:?}");
+    // A run that saves nothing has no session.
+    assert_eq!(sessions[1]["name"], Value::Null);
+    let id = sessions[0]["name"].as_str().expect("a session");
+
+    // Midnight may pass while this runs.
+    let days = split("day");
+    assert_eq!(requests(&days).iter().sum::<u64>(), 3, "{days:?}");
+    assert_eq!(days[0]["name"].as_str().map(str::len), Some(10), "{days:?}");
+
+    let shown = |args: &[&str]| {
+        let output = home.command("http://127.0.0.1:9/v1", args).output();
+        let output = output.expect("rune");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (_, text, _) = shown(&["usage", "--by", "session"]);
+    assert!(
+        text.contains(&format!("  {id} (Look at ")) && text.contains("the bills.): 2 requests, "),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(text.contains("  not recorded: 1 requests, "), "{text}");
+    let (_, exported, _) = shown(&["usage", "export"]);
+    assert_eq!(exported.lines().count(), 3);
+    assert!(
+        !exported.contains(id) && !exported.contains("folder"),
+        "{exported}"
+    );
+    let (worked, _, problem) = shown(&["usage", "--by", "month"]);
+    assert!(
+        !worked && problem.contains("day, folder or session"),
+        "{problem}"
+    );
+}
+
 #[test]
 fn an_editor_session_is_counted() {
     let home = Home::new();
@@ -277,6 +358,14 @@ fn an_editor_session_is_counted() {
         "{usage}"
     );
     assert!(usage["total_cost"].is_string(), "{usage}");
+    let split = home
+        .command(
+            "http://127.0.0.1:9/v1",
+            &["usage", "--by", "session", "--json"],
+        )
+        .output()
+        .expect("rune");
+    assert_eq!(report(&split)["groups"][0]["name"], session);
     drop(input);
     let _ = server.wait();
 }

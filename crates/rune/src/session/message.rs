@@ -121,6 +121,9 @@ impl Conversation<'_> {
         }
         host.show_checkpoint_notices();
         host.show_hook_notices();
+        if let Some(note) = host.new_limit_note() {
+            host.checkpoint_notice(note);
+        }
         let steered = if let Some(input) = keys.lines.as_deref_mut() {
             run_turn_accessible(self.history, host, input)
         } else {
@@ -500,7 +503,7 @@ impl Conversation<'_> {
             .turn(outcome)?;
         host.notify("turn_finished", "turn finished");
         if let Some(checkpoints) = &host.undo.checkpoints {
-            let own = crate::checkpoint::own_changes(&host.context, &host.hooks, &outcome.calls);
+            let own = crate::checkpoint::own_changes(&host.context, &host.hooks, outcome);
             checkpoints.turn_finished(ran.number, own);
         }
         host.capture_history(self.history);

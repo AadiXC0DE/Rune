@@ -11,6 +11,38 @@ use crate::session::test_support::{SharedSink, capture_output, test_host};
 use crate::session::turn_report::report_turn;
 
 #[test]
+fn a_subagent_is_known_by_what_it_was_asked_to_do() {
+    let host = test_host();
+    let call = turn::PreparedCall {
+        id: "c".to_owned(),
+        name: "subagent".to_owned(),
+        arguments: r#"{"task":"Find the total","background":true}"#.to_owned(),
+    };
+    let output = ToolOutput::success(
+        "child child-1: started in the background. Go on with other work; its result comes to \
+         you by itself, so do not wait for it or ask.",
+    );
+    let lines = host.finished_lines(&call, &output, std::time::Duration::ZERO);
+    let plain = transcript::sanitize(&lines.join(" "));
+    assert!(plain.contains("Find the total"), "{plain}");
+    assert!(plain.contains("child-1 in the background"), "{plain}");
+    assert!(!plain.contains("other work"), "{plain}");
+}
+
+#[test]
+fn a_command_that_goes_on_is_said_to_and_nothing_for_the_model() {
+    let output = ToolOutput::success(
+        "$ serve\n[still running after 1.5 s as session shell-66771234 (process tree 7). Do not \
+         run the command again.]",
+    );
+    let line = call_line("shell", "serve", &output, std::time::Duration::from_secs(2));
+    assert_eq!(
+        line,
+        "Tool: done shell serve - running in the background, 2.0s"
+    );
+}
+
+#[test]
 fn the_spinner_has_ten_frames_at_eight_per_second() {
     use std::time::Duration;
     assert_eq!(TICK_INTERVAL, Duration::from_millis(125));

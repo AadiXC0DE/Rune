@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: AadiXC0DE/Rune/packaging/github-action@v0.1.18
+      - uses: AadiXC0DE/Rune/packaging/github-action@v0.2.0
         with:
           mode: review
           provider: anthropic
@@ -39,7 +39,7 @@ jobs:
           api-key: ${{ secrets.RUNE_API_KEY }}
 ```
 
-`@v0.1.18` is the release the action comes from; a commit SHA holds even if somebody
+`@v0.2.0` is the release the action comes from; a commit SHA holds even if somebody
 moves the tag. The full workflow is in
 [`examples/review.yml`](examples/review.yml).
 
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: AadiXC0DE/Rune/packaging/github-action@v0.1.18
+      - uses: AadiXC0DE/Rune/packaging/github-action@v0.2.0
         with:
           mode: issue
           provider: anthropic

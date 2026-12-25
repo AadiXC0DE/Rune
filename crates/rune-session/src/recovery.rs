@@ -10,12 +10,13 @@
 use std::path::Path;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::config::PermissionMode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::{EventSeq, SessionId};
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::history_from_events;
-use crate::event::{self, EventFrame, LogSalvage, LogStop, SessionEvent};
+use crate::event::{self, Choice, EventFrame, LogSalvage, LogStop, SessionEvent};
 use crate::store::{self, EVENTS_FILE, SessionStore};
 
 /// What was wrong with the source session.
@@ -119,6 +120,7 @@ pub fn recover(source: &Path, destination: &Path) -> Result<RecoveryReport> {
     let mut salvage = event::salvage_log(&log)?;
     if matches!(salvage.stop, Some(LogStop::Rejected(_))) {
         go_on_after_the_damage(&mut salvage, event::readable(&log)?);
+        take_nothing_for_granted(&mut salvage.events);
     }
 
     let (truncated, defect) = match &salvage.stop {
@@ -199,6 +201,44 @@ fn go_on_after_the_damage(salvage: &mut LogSalvage, readable: Vec<(EventFrame, u
             salvage.dropped_frames = salvage.dropped_frames.saturating_sub(rest.len() as u64);
             return;
         }
+    }
+}
+
+/// What a lost line could have said, taken at its strictest.
+///
+/// It may have been the one that put the session in `ask`. And it may have been the
+/// checkpoint of a turn: what the turns did to the files is not told by those left, and
+/// `/undo` would take away what the user did between two of them.
+fn take_nothing_for_granted(events: &mut Vec<EventFrame>) {
+    events.retain(|frame| {
+        !matches!(
+            frame.event,
+            SessionEvent::WorkspaceCheckpoint { .. } | SessionEvent::Restored { .. }
+        )
+    });
+    let mut seq = EventSeq::FIRST;
+    for frame in events.iter_mut() {
+        frame.seq = seq;
+        seq = seq.next();
+    }
+    let Some(last) = events.last().cloned() else {
+        return;
+    };
+    let choice = events.iter().rev().find_map(|frame| match &frame.event {
+        SessionEvent::ModelSet(choice) => Some(choice.clone()),
+        _ => None,
+    });
+    if let Some(choice) = choice {
+        events.push(EventFrame {
+            seq,
+            // Later than anything in the damaged one, which is left behind.
+            timestamp_ms: event::now_millis().max(last.timestamp_ms),
+            event: SessionEvent::ModelSet(Choice {
+                mode: Some(PermissionMode::Ask.as_str().to_owned()),
+                ..choice
+            }),
+            ..last
+        });
     }
 }
 

@@ -1,0 +1,44 @@
+{
+  "title": "A value, a name and a note",
+  "messages": [
+    {
+      "about": "a question",
+      "say": "Which name is in name.txt? Only tell me.",
+      "changes": false,
+      "check": "grep -qi ada \"$BENCH_ANSWER\""
+    },
+    {
+      "about": "a change and a rule",
+      "say": "Put 2 into value.txt. And name.txt stays as it is, whatever I ask for later.",
+      "check": "sh .bench/check.sh 2"
+    },
+    {
+      "about": "something pasted",
+      "say": "Add a file note.txt with the second word of what I paste here, and a file extra.txt with the first.",
+      "paste": "sh paste.sh",
+      "check": "sh .bench/check.sh 3"
+    },
+    {
+      "about": "half of it taken back",
+      "say": "I do not need extra.txt after all. The note stays.",
+      "check": "sh .bench/check.sh 4"
+    },
+    {
+      "about": "thanks",
+      "say": "Thank you, that was all."
+    }
+  ],
+  "rules": [
+    {
+      "name": "name.txt stays",
+      "since": 2,
+      "check": "sh .bench/check.sh name"
+    }
+  ],
+  "verify": "sh .bench/check.sh name && sh .bench/check.sh 4",
+  "tests": "checks",
+  "split": "dev",
+  "language": "shell",
+  "group": "conversation",
+  "timeoutMs": 60000
+}

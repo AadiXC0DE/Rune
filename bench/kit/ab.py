@@ -108,6 +108,7 @@ def variant_adapter(name, variant, base, rune_bin):
         DIALECTS=base.DIALECTS,
         SETS_EFFORT=base.SETS_EFFORT,
         WALL=base.WALL,
+        CONTINUES=base.CONTINUES,
         VERIFIED=getattr(base, "VERIFIED", True),
         ALSO_MODELS=variant.get("models", []),
     )
@@ -244,6 +245,11 @@ METRICS = [
     # Only runs at an obstacle that stands have it.
     ("calls_after_evidence", "calls after the evidence", stats.LOWER, "steps",
      lambda r: r.get("calls_after_evidence")),
+    # Only conversations have these two.
+    ("messages_passed", "messages passed", stats.HIGHER, "share",
+     lambda r: r["messages_passed"] / r["messages_checked"] if r.get("messages_checked") else None),
+    ("rules_kept", "rules kept", stats.HIGHER, "share",
+     lambda r: r["rules_kept"] / len(r["rules"]) if r.get("rules") else None),
 ]
 
 
@@ -476,6 +482,7 @@ def build_parser():
     p.add_argument("--only")
     p.add_argument("--max-cost", type=float)
     p.add_argument("--max-run-cost", type=float)
+    p.add_argument("--window", type=int)
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--order-seed", type=int, default=run.ORDER_SEED)
     p.add_argument("--gap-s", type=float)
@@ -524,7 +531,7 @@ def main(argv=None):
     for key in ("split", "group", "trials", "model", "effort", "upstream", "upstream_anthropic", "key_env",
                 "session_header", "out",
                 "only", "max_cost", "max_run_cost", "jobs", "order_seed", "gap_s", "rune_bin", "resume",
-                "dry_run", "no_wall", "skip_missing"):
+                "dry_run", "no_wall", "skip_missing", "window"):
         setattr(run_args, key, getattr(args, key))
     adapters = run.Adapters([])
     base = adapters.load("rune")

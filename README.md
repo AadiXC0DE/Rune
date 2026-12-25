@@ -3,10 +3,6 @@
 [![CI](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml/badge.svg)](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<!-- next version -->
-> This page describes the next version. For the one the installer gives you, read the [README of v0.1.18](https://github.com/AadiXC0DE/Rune/blob/v0.1.18/README.md).
-<!-- /next version -->
-
 <!-- A recording of a real session goes here, made by scripts/record-first-fix.py:
 ![A terminal session: Rune runs a failing test, changes one file, and the test passes.](assets/first-fix.gif)
 *One real session, waiting time cut. Model, time and cost are in the last frame.* -->
@@ -24,9 +20,12 @@ inside other programs.
 <!-- /five numbers -->
 
 What the same work costs with Rune and with three other agents, and where Rune was behind,
-is in `bench/rounds` for [a small model](bench/rounds/haiku-four-agents-results.md) and
-[a larger one](bench/rounds/sonnet-four-agents-results.md), with the rules written before the
-first run and every row.
+is [on one page](https://rune.heyaadi.com/benchmarks.html), with every run. The files are in
+`bench/rounds` for [a small model](bench/rounds/haiku-four-agents-results.md),
+[a larger one](bench/rounds/sonnet-four-agents-results.md),
+[real projects](bench/rounds/projects-four-agents-results.md), where the four cost about the
+same, and [long conversations](bench/rounds/conversations-four-agents-results.md), where two
+of them cost less. The rules were written before each first run, and every row is there.
 
 Try it without installing at [rune.heyaadi.com](https://rune.heyaadi.com): the
 page runs the harness as WebAssembly.
@@ -121,8 +120,9 @@ machine.
 - **Works until it is done, if you say so.** `/goal --judge make the tests pass` checks
   each result against the goal and goes on while something is missing, at most 20 times;
   `rune ask --goal "..." --judge` does it in a script.
-- **Keeps long sessions going.** Sessions are saved and resumable, compact
-  themselves near the context limit, and in a git repository every turn can be undone.
+- **Keeps long sessions going.** Sessions are saved and resumable. Near the model's limit
+  they are shortened, keeping what changed and what you asked, and a pasted file longer than
+  that is read in parts. In a git repository every turn can be undone.
 - **Extends.** MCP servers, skills, hooks, custom commands and subagents.
 
 ## Use it from other programs
@@ -150,7 +150,7 @@ The same on the web, with every setting, key and provider:
 
 ## Status
 
-Version 0.1 and under active development. It is usable for daily work, and
+Version 0.2 and under active development. It is usable for daily work, and
 the command line and configuration may still change between releases.
 
 ## Contributing

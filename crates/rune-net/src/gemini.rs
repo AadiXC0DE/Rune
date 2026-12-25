@@ -242,6 +242,17 @@ fn thinking_config(model: &str, effort: Effort) -> Option<Value> {
     Some(config)
 }
 
+/// Stands for the signature of a call another model made. A step of the running
+/// turn whose first call has none is refused, and this is the one the vendor names
+/// for a conversation that comes from elsewhere.
+const FOREIGN_CALL: &str = "skip_thought_signature_validator";
+
+/// Whether the model refuses a call without a signature, as all from Gemini 3 on.
+fn wants_signatures(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("gemini")
+        && gemini_version(model).is_none_or(|version| version >= (3, 0))
+}
+
 fn encode_parts(
     message: &Message,
     plan: &RequestPlan,
@@ -294,8 +305,16 @@ fn encode_parts(
                 // Without native replay, assign a wire ID that the response
                 // can match even when several calls have the same name.
                 call_ids.insert(id.as_str().to_owned(), Some(id.as_str().to_owned()));
-                parts
-                    .push(json!({"functionCall": {"id": id.as_str(), "name": name, "args": args}}));
+                let mut call =
+                    json!({"functionCall": {"id": id.as_str(), "name": name, "args": args}});
+                // In every turn, not only the running one, so that what is sent
+                // later begins with what was sent before.
+                if wants_signatures(&plan.model)
+                    && !parts.iter().any(|part| part.get("functionCall").is_some())
+                {
+                    call["thoughtSignature"] = json!(FOREIGN_CALL);
+                }
+                parts.push(call);
             }
             ContentPart::ToolResult {
                 id,
@@ -814,6 +833,45 @@ mod tests {
             assert_eq!(reducer.usage().output_tokens, output, "{usage}");
             assert_eq!(reducer.usage().reasoning_tokens, reasoning, "{usage}");
         }
+    }
+
+    #[test]
+    fn calls_of_another_model_carry_the_stand_in_for_a_signature() {
+        let call = |id: &str| ContentPart::ToolCall {
+            id: ToolCallId::new(id).expect("id"),
+            name: "lookup".to_owned(),
+            arguments: "{}".to_owned(),
+        };
+        let signatures = |model: &str| -> Vec<Option<String>> {
+            let mut plan = RequestPlan::new(model);
+            let text = ContentPart::Text {
+                text: "Both.".to_owned(),
+            };
+            let result = |id: &str| ContentPart::ToolResult {
+                id: ToolCallId::new(id).expect("id"),
+                name: "lookup".to_owned(),
+                content: "found".to_owned(),
+                is_error: false,
+            };
+            let mut results = Message::user("");
+            results.role = Role::Tool;
+            results.parts = vec![result("a"), result("b")];
+            plan.messages = vec![
+                Message::user("look"),
+                Message::assistant(vec![text, call("a"), call("b")]),
+                results,
+            ];
+            let body = Gemini.build_request(&plan).expect("request");
+            let parts = body["contents"][1]["parts"].as_array().expect("parts");
+            let signature = |part: &Value| part["thoughtSignature"].as_str().map(str::to_owned);
+            parts.iter().map(signature).collect()
+        };
+        let stand_in = Some(FOREIGN_CALL.to_owned());
+        for model in ["gemini-3.8-flash", "gemini-4-neon", "gemini-helium"] {
+            assert_eq!(signatures(model), [None, stand_in.clone(), None], "{model}");
+        }
+        // There it is optional, and nothing says that a stand-in is taken.
+        assert_eq!(signatures("gemini-2.5-pro"), [None, None, None]);
     }
 
     #[test]

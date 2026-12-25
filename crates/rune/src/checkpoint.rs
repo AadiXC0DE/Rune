@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::channel::{self, Sender};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::{SortedMap, SortedSet};
@@ -90,7 +90,13 @@ pub struct Timeline {
     outside: Vec<(u64, Outside)>,
     /// Turns that began and were cut off, so that nothing says how they left the files.
     open: SortedSet<u64>,
+    /// The turn begun last, and those with a call that can change files and no
+    /// checkpoint so far.
+    running: u64,
+    unsaved: SortedSet<u64>,
     undone: SortedSet<u64>,
+    /// The folder the session works in, as it was recorded last.
+    folder: Option<String>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
 }
@@ -117,6 +123,36 @@ impl Timeline {
     /// Takes one event into account; events of other kinds are ignored.
     pub fn apply(&mut self, event: &SessionEvent) {
         match event {
+            // What was kept of the folder before is in another store, and no undo of a
+            // turn there belongs here.
+            SessionEvent::WorkspaceSet { workspace } => {
+                if self
+                    .folder
+                    .as_ref()
+                    .is_some_and(|before| before != workspace)
+                {
+                    *self = Self::default();
+                }
+                self.folder = Some(workspace.clone());
+            }
+            SessionEvent::ToolCall {
+                name, arguments, ..
+            } => {
+                let changes = match name.as_str() {
+                    "write_file" | "edit_file" | "apply_patch" | "rename_file" => true,
+                    "shell" => serde_json::from_str::<serde_json::Value>(arguments)
+                        .ok()
+                        .and_then(|arguments| {
+                            let command = arguments.get("command")?.as_str()?;
+                            Some(!rune_policy::checks::reads_only(command))
+                        })
+                        .unwrap_or_default(),
+                    _ => false,
+                };
+                if changes && self.before_turn(self.running).is_none() {
+                    self.unsaved.insert(self.running);
+                }
+            }
             // Taken in the middle of a turn: what the turn did is still told by
             // its start and end.
             SessionEvent::WorkspaceCheckpoint {
@@ -147,6 +183,7 @@ impl Timeline {
             }
             SessionEvent::TurnStarted { turn } => {
                 self.open.insert(*turn);
+                self.running = *turn;
             }
             SessionEvent::TurnFinished { turn }
             | SessionEvent::TurnCancelled { turn }
@@ -214,7 +251,12 @@ impl Timeline {
             } => {
                 let left = left.as_ref().unwrap_or(target);
                 match direction {
-                    RestoreDirection::Undo => self.took_back(vec![*turn], saved, left),
+                    RestoreDirection::Undo => {
+                        let mut turns = self.close_from(*turn, saved);
+                        turns.insert(0, *turn);
+                        turns.dedup();
+                        self.took_back(turns, saved, left);
+                    }
                     RestoreDirection::Redo => {
                         self.undone.remove(turn);
                         for turn in self.redo.pop().map(|step| step.turns).unwrap_or_default() {
@@ -224,9 +266,9 @@ impl Timeline {
                     // Going back to before a turn takes back every turn from it
                     // on.
                     RestoreDirection::Turn if self.starts_from(*turn, target) => {
+                        self.close_from(*turn, saved);
                         let turns = self.not_undone(*turn).collect();
                         self.took_back(turns, saved, left);
-                        self.open.retain(|open| open < turn);
                     }
                     // A checkpoint in the middle of one takes back a part, which is
                     // no step of its own here: the turn now ends there.
@@ -271,6 +313,40 @@ impl Timeline {
         self.outside
             .iter()
             .filter_map(move |(of, outside)| of_turn((*of, outside)))
+    }
+
+    /// Takes the turns from `turn` on that were cut off as ended, and returns them:
+    /// each with the files as the next turn found them or, after the last, as they were
+    /// `saved` before a step back.
+    fn close_from(&mut self, turn: u64, saved: &str) -> Vec<u64> {
+        let cut: Vec<u64> = self
+            .open
+            .iter()
+            .copied()
+            .filter(|open| *open >= turn)
+            .collect();
+        self.open.retain(|open| *open < turn);
+        let mut closed = Vec::new();
+        for turn in cut {
+            let Some(start) = self.before_turn(turn) else {
+                continue;
+            };
+            let next = self.starts.iter().find(|(of, _)| **of > turn);
+            let end = next
+                .map_or(saved, |(_, next)| next.tree.as_str())
+                .to_owned();
+            if end == start.tree {
+                continue;
+            }
+            self.starts.insert(turn, start);
+            self.ends.insert(turn, end);
+            if !self.changed.contains(&turn) {
+                self.changed.push(turn);
+                self.changed.sort_unstable();
+            }
+            closed.push(turn);
+        }
+        closed
     }
 
     /// Notes a step back over `turns`, if there were any.
@@ -381,17 +457,20 @@ impl Timeline {
         self.changed.contains(&turn)
     }
 
-    /// Turn and start tree of the newest turn that changed files and is not undone.
+    /// Turn and start tree of the newest turn that changed files and is not undone. When
+    /// there is none, of the newest that was cut off, which may have changed some.
     pub fn undo_target(&self) -> Option<(u64, String)> {
-        self.changed
+        let changed = self
+            .changed
             .iter()
             .rev()
             .find(|turn| !self.undone.contains(turn))
-            .and_then(|turn| {
-                self.starts
-                    .get(turn)
-                    .map(|start| (*turn, start.tree.clone()))
-            })
+            .and_then(|turn| Some((*turn, self.starts.get(turn)?.tree.clone())));
+        changed.or_else(|| {
+            let turn = *self.open.iter().next_back()?;
+            let start = self.before_turn(turn).filter(|start| start.complete)?;
+            Some((turn, start.tree))
+        })
     }
 
     /// Last turn and saved commit of the newest step back not yet redone.
@@ -430,13 +509,19 @@ impl Timeline {
     }
 
     /// The turns not undone whose first snapshot came after they had begun to
-    /// change files.
+    /// change files, and those that have none: Rune was killed before it was there, or a
+    /// run took no checkpoints.
     pub fn late(&self) -> Vec<u64> {
-        self.starts
+        let late = self
+            .starts
             .iter()
             .filter(|(turn, start)| !start.complete && !self.undone.contains(turn))
-            .map(|(turn, _)| *turn)
-            .collect()
+            .map(|(turn, _)| *turn);
+        let never = self.unsaved.iter().copied();
+        let never = never.filter(|turn| !self.starts.contains_key(turn));
+        let mut turns: SortedSet<u64> = late.collect();
+        turns.extend(never);
+        turns.into_iter().collect()
     }
 
     /// The tree or commit the workspace was last known to hold.
@@ -475,6 +560,15 @@ pub fn incomplete(turn: u64) -> RuneError {
         ),
     )
     .with_hint("the turns after it can be undone; `git diff` shows what is changed now")
+}
+
+/// The refusal for a turn that changed files and has no checkpoint.
+fn never_saved(turn: u64) -> RuneError {
+    RuneError::new(
+        ErrorCode::InvalidState,
+        format!("what turn {turn} changed cannot be taken back: no checkpoint is from before it"),
+    )
+    .with_hint("`git diff` shows what is changed now; `rune ask` takes them with --checkpoints")
 }
 
 /// Restores the workspace for one request, the procedure every entry point shares.
@@ -519,11 +613,10 @@ pub fn restore_to(
         )));
     }
     let saved = shadow.commit(session, "before restore", before.clone(), skipped)?;
-    let changes = as_turn(shadow.restore(&before, &back.tree)?);
     let left = if shadow.tree_of(&request.target)? == back.tree {
         None
     } else {
-        let left = shadow.commit(session, "after restore", back.tree, Vec::new())?;
+        let left = shadow.commit(session, "after restore", back.tree.clone(), Vec::new())?;
         Some(left.commit)
     };
     let event = SessionEvent::Restored {
@@ -533,9 +626,34 @@ pub fn restore_to(
         saved: saved.commit,
         left,
     };
-    record(event.clone())?;
+    // Whoever is killed in the middle still finds the way back.
+    shadow.begin_restore(session, &event)?;
+    let restored = shadow.restore(&before, &back.tree);
+    let recorded = restored.and_then(|changes| record(event.clone()).map(|()| changes));
+    shadow.end_restore(session);
+    let changes = as_turn(recorded?);
     timeline.apply(&event);
     Ok(RestoreReport::Done(changes))
+}
+
+/// What to say of a step back that was cut off, once it is in the log.
+pub const CUT_OFF: &str = "the last step back was cut off, so some files did not go back; /redo brings all of them to where they were before it, and then you can go back again";
+
+/// Writes a step back that was cut off into the log, as if it were done: what it had
+/// saved before is what `/redo` then goes to. Says whether there was one.
+pub fn take_up_cut_off(
+    shadow: &Shadow,
+    session: &str,
+    timeline: &mut Timeline,
+    record: &Record,
+) -> Result<bool> {
+    let Some(event) = shadow.cut_off_restore(session) else {
+        return Ok(false);
+    };
+    record(event.clone())?;
+    shadow.end_restore(session);
+    timeline.apply(&event);
+    Ok(true)
 }
 
 /// Which restore a command asks for.
@@ -569,7 +687,11 @@ pub fn undo_or_redo(
                 && !redo
                 && let Some(turn) = timeline.late().last()
             {
-                return Err(incomplete(*turn));
+                return Err(if timeline.starts.contains_key(turn) {
+                    incomplete(*turn)
+                } else {
+                    never_saved(*turn)
+                });
             }
             Ok(found.map(|(turn, target)| RestoreRequest {
                 turn,
@@ -683,7 +805,15 @@ struct Job {
     turn: u64,
     boundary: Boundary,
     /// At the end of a turn, the files it changed, where its calls tell.
-    own: Option<Vec<String>>,
+    own: Option<Own>,
+}
+
+/// The files a turn changed, relative to the workspace and in lower case.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Own {
+    files: Vec<String>,
+    /// Those somebody else changed after it.
+    mixed: Vec<String>,
 }
 
 /// Most files told apart as somebody else's at the end of a turn. More of them come
@@ -707,46 +837,70 @@ pub fn changes_of(
         }
         _ => return None,
     }
-    // As the file is spelled on disk, which is how a snapshot has it.
-    let spelled = |path: &Utf8Path| path.canonicalize_utf8().unwrap_or_else(|_| path.to_owned());
     let workspace = spelled(context.workspace());
     let files = rune_agent::verify::paths_in(name, arguments)
         .iter()
         // One that cannot be resolved is refused, and one outside is in no snapshot.
-        .filter_map(|raw| {
-            let path = rune_tools::resolve(context, raw).ok()?.path;
-            let path = spelled(&path);
-            let relative = path
-                .strip_prefix(&workspace)
-                .or_else(|_| path.strip_prefix(context.workspace()));
-            Some(relative.ok()?.as_str().replace('\\', "/"))
-        })
+        .filter_map(|raw| in_project(context, &workspace, raw).filter(|file| !file.is_empty()))
         .collect();
     Some(files)
 }
 
-/// The files the calls of a turn changed, relative to the workspace and in lower
-/// case. `None` when that is not known: after commands, with `hooks` that may change
-/// any file, and while something runs in the background.
+/// A path as it is spelled on disk, which is how a snapshot has it. What is not there
+/// keeps its name in the folder it was in.
+pub fn spelled(path: &Utf8Path) -> Utf8PathBuf {
+    if let Ok(real) = path.canonicalize_utf8() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) if !folder.as_str().is_empty() => spelled(folder).join(name),
+        _ => path.to_owned(),
+    }
+}
+
+/// A file a call names, relative to the workspace: `None` when it cannot be placed, and
+/// nothing when it is outside. `workspace` is [`spelled`].
+fn in_project(
+    context: &rune_tools::contract::ExecutionContext,
+    workspace: &Utf8Path,
+    raw: &str,
+) -> Option<String> {
+    let named = rune_tools::resolve(context, raw).ok()?.path;
+    let path = spelled(&named);
+    let relative = path
+        .strip_prefix(workspace)
+        // A link that leads out is itself in the project.
+        .or_else(|_| named.strip_prefix(context.workspace()));
+    let relative = relative.map_or("", |path| path.as_str());
+    Some(relative.replace('\\', "/"))
+}
+
+/// The files the calls of a turn changed. `None` when that is not known: after
+/// commands, with `hooks` that may change any file, and while something runs in the
+/// background.
 pub fn own_changes(
     context: &rune_tools::contract::ExecutionContext,
     hooks: &[rune_core::config::Hook],
-    calls: &[rune_agent::turn::CallResult],
-) -> Option<Vec<String>> {
+    outcome: &rune_agent::turn::TurnOutcome,
+) -> Option<Own> {
     if !hooks.is_empty() || rune_tools::shell::background().0 > 0 {
         return None;
     }
-    rune_agent::verify::changed_by_name(calls)?
-        .iter()
-        .map(|raw| {
-            let path = rune_tools::resolve(context, raw).ok()?.path;
-            // One outside the project is in no snapshot.
-            Some(path.strip_prefix(context.workspace()).map_or_else(
-                |_| String::new(),
-                |path| path.as_str().replace('\\', "/").to_lowercase(),
-            ))
-        })
-        .collect()
+    let workspace = spelled(context.workspace());
+    // One outside the project is in no snapshot.
+    let named = |raw: &str| {
+        let file = in_project(context, &workspace, raw)?;
+        Some(file.to_lowercase())
+    };
+    let files = rune_agent::verify::changed_by_name(&outcome.calls)?;
+    let after = &outcome.checks.changed_after;
+    Some(Own {
+        files: files.iter().map(|raw| named(raw)).collect::<Option<_>>()?,
+        mixed: after
+            .iter()
+            .filter_map(|path| named(path.as_str()))
+            .collect(),
+    })
 }
 
 /// What the worker publishes to the threads that wait on it.
@@ -1067,17 +1221,23 @@ impl Checkpoints {
 
     /// Goes on for session `id` from what its log holds, so that the turns of an
     /// earlier run can be undone. `same_files` says that the session goes on from
-    /// the files as they are.
+    /// the files as they are. Returns what the user has to know.
     pub fn follow_log(
         &self,
         paths: &rune_core::paths::Paths,
         id: &rune_core::id::SessionId,
         same_files: bool,
-    ) {
+    ) -> Option<&'static str> {
         let events: Vec<SessionEvent> = rune_session::store::load_read_only(&paths.session_dir(id))
             .map(|log| log.events.into_iter().map(|frame| frame.event).collect())
             .unwrap_or_default();
-        self.follow(id.as_str(), Timeline::from_events(&events), same_files);
+        let mut timeline = Timeline::from_events(&events);
+        let cut_off = {
+            let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
+            take_up_cut_off(&shadow, id.as_str(), &mut timeline, &self.record)
+        };
+        self.follow(id.as_str(), timeline, same_files);
+        cut_off.is_ok_and(|cut_off| cut_off).then_some(CUT_OFF)
     }
 
     /// The session's checkpoints and restores so far.
@@ -1420,7 +1580,7 @@ impl Checkpoints {
 
     /// Queues the end snapshot of `turn`. `own` has the files its calls changed, where
     /// they tell: any other that is not as it was is somebody else's.
-    pub fn turn_finished(&self, turn: u64, own: Option<Vec<String>>) {
+    pub fn turn_finished(&self, turn: u64, own: Option<Own>) {
         self.send(turn, Boundary::End, own);
     }
 
@@ -1430,7 +1590,7 @@ impl Checkpoints {
         self.shared.lock().latest.clone()
     }
 
-    fn send(&self, turn: u64, boundary: Boundary, own: Option<Vec<String>>) {
+    fn send(&self, turn: u64, boundary: Boundary, own: Option<Own>) {
         self.queue(Some(Job {
             turn,
             boundary,
@@ -1500,7 +1660,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
     if complete && previous.as_deref() == Some(tree.as_str()) {
         return Ok(());
     }
-    let mut outside = Vec::new();
+    let (mut outside, mut mixed) = (Vec::new(), Vec::new());
     if let Some(own) = &job.own
         && job.boundary == Boundary::End
         && let Some(start) = shared.lock().timeline.start_of(job.turn)
@@ -1511,7 +1671,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
             .flatten()
             .map(|file| file.path)
             .collect();
-        let others = |path: &&String| !own.contains(&path.to_lowercase());
+        let others = |path: &&String| !own.files.contains(&path.to_lowercase());
         let count = changed.iter().filter(others).count();
         if count > 0 && count == changed.len() {
             // The turn changed nothing, and what there is counts as done after it.
@@ -1520,6 +1680,8 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         if count <= MOST_OUTSIDE {
             outside.extend(changed.iter().filter(others).cloned());
         }
+        let both = |path: &&String| own.mixed.contains(&path.to_lowercase());
+        mixed.extend(changed.iter().filter(both).cloned());
     }
     let side = match job.boundary {
         Boundary::Start => "start",
@@ -1527,6 +1689,20 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
     };
     let message = format!("turn {} {side}", job.turn);
     let snapshot = shadow.commit(session, &message, tree, skipped)?;
+    if !mixed.is_empty() {
+        // Told by a checkpoint of their own, with the same files.
+        let both = CheckpointRecord {
+            turn: job.turn,
+            boundary: job.boundary,
+            snapshot: snapshot.clone(),
+            complete,
+            before: Some("the end of the turn".to_owned()),
+            outside: mixed,
+            mixed: true,
+        };
+        record(both.event())?;
+        shared.lock().timeline.apply(&both.event());
+    }
     let checkpoint = CheckpointRecord {
         turn: job.turn,
         boundary: job.boundary,
@@ -1547,7 +1723,6 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camino::{Utf8Path, Utf8PathBuf};
     use rune_core::paths::Paths;
 
     /// A temporary git repository and a state root outside it.
@@ -1752,6 +1927,27 @@ mod tests {
         assert_eq!(timeline.spans(), both[..1]);
         timeline.apply(&restored(2, RestoreDirection::Redo, "saved-2", "saved-r"));
         assert_eq!(timeline.spans(), both);
+    }
+
+    #[test]
+    fn the_turns_of_another_folder_are_not_undone_in_this_one() {
+        let works_in = |folder: &str| SessionEvent::WorkspaceSet {
+            workspace: folder.to_owned(),
+        };
+        let mut events = vec![
+            works_in("/old"),
+            checkpoint(1, Boundary::Start, "t0"),
+            checkpoint(1, Boundary::End, "t1"),
+            // A copy of a session names its folder again.
+            works_in("/old"),
+        ];
+        let undo = |events: &[SessionEvent]| Timeline::from_events(events).undo_target();
+        assert_eq!(undo(&events), Some((1, "t0".to_owned())));
+        events.push(works_in("/new"));
+        assert_eq!(undo(&events), None);
+        events.push(checkpoint(2, Boundary::Start, "n1"));
+        events.push(checkpoint(2, Boundary::End, "n2"));
+        assert_eq!(undo(&events), Some((2, "n1".to_owned())));
     }
 
     #[test]

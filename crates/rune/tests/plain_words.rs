@@ -450,7 +450,7 @@ fn a_run_at_a_terminal_says_what_each_call_did() {
     let told = [
         "Tool: done read_file app.py - 2 lines",
         "Tool: failed read_file missing.py - ",
-        "Notice: refused shell: ",
+        "Notice: refused shell echo ran-it: ",
     ];
     let place = Place::new(turns());
     std::fs::write(place.project().join("app.py"), "one = 1\ntwo = 2\n").expect("file");

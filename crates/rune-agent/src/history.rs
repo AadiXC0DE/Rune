@@ -101,10 +101,40 @@ impl Turn {
             .collect()
     }
 
+    /// Whether this is a message to the model rather than an answer of it or the
+    /// results of its calls.
+    #[must_use]
+    pub fn is_message(&self) -> bool {
+        self.role == Role::User
+            && !self
+                .parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::ToolResult { .. }))
+    }
+
     /// Returns true when the turn carries no content.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
+    }
+
+    /// Estimates the tokens of this turn's content, with the envelopes
+    /// [`Self::byte_len`] counts.
+    #[must_use]
+    pub fn tokens(&self) -> u64 {
+        let long = self.parts.iter().filter_map(|part| match part {
+            ContentPart::Text { text } | ContentPart::Reasoning { text } => Some(text),
+            ContentPart::ToolCall { arguments, .. } => Some(arguments),
+            ContentPart::ToolResult { content, .. } => Some(content),
+            ContentPart::Image { .. } => None,
+        });
+        let bytes = u64::try_from(self.byte_len()).unwrap_or(u64::MAX);
+        // What the texts take beyond four bytes a token.
+        let more = long.map(|text| {
+            let flat = crate::tokens::estimate_tokens(text.len() as u64);
+            crate::tokens::text_tokens(text.as_bytes()).saturating_sub(flat)
+        });
+        more.fold(crate::tokens::estimate_tokens(bytes), u64::saturating_add)
     }
 
     /// Estimates the byte size of this turn's content.
@@ -194,8 +224,8 @@ pub struct History {
     #[serde(default)]
     ledger: crate::ledger::Ledger,
     /// Call ids whose result was replaced by a receipt.
-    #[serde(default, skip_serializing_if = "rune_core::SortedSet::is_empty")]
-    pruned: rune_core::SortedSet<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pruned: std::collections::BTreeSet<String>,
     /// The tool-result turn whose checks last settled the ledger.
     #[serde(skip)]
     settled_turn: Option<u64>,
@@ -241,7 +271,7 @@ impl Default for History {
             check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: rune_core::SortedSet::new(),
+            pruned: std::collections::BTreeSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
@@ -268,7 +298,7 @@ impl History {
             check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: rune_core::SortedSet::new(),
+            pruned: std::collections::BTreeSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
@@ -355,7 +385,7 @@ impl History {
         let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
         let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
         let wanted = plain.as_deref().unwrap_or(text);
-        let mut calls = rune_core::SortedMap::new();
+        let mut calls = std::collections::BTreeMap::new();
         self.turns
             .iter()
             .flat_map(|turn| &turn.parts)
@@ -650,19 +680,10 @@ impl History {
     /// The newest call with the identifier is changed; the turn's replay
     /// state is left as it is.
     pub fn rewrite_tool_call(&mut self, id: &str, name: &str, arguments: &str) {
-        let part = self.turns.iter_mut().rev().find_map(|turn| {
-            turn.parts.iter_mut().find(
-                |part| matches!(part, ContentPart::ToolCall { id: held, .. } if held.as_str() == id),
-            )
-        });
-        if let Some(ContentPart::ToolCall {
-            name: held_name,
-            arguments: held_arguments,
-            ..
-        }) = part
-        {
-            name.clone_into(held_name);
-            arguments.clone_into(held_arguments);
+        for turn in self.turns.iter_mut().rev() {
+            if rewrite_call(&mut turn.parts, id, name, arguments) {
+                break;
+            }
         }
     }
 
@@ -785,7 +806,7 @@ impl History {
             origin: None,
             effort: None,
         });
-        let mut commands = rune_core::SortedMap::new();
+        let mut commands = std::collections::BTreeMap::new();
         let mut messages: Vec<Message> = self
             .turns
             .iter()
@@ -855,9 +876,12 @@ impl History {
         self.anchor = Some(anchor);
     }
 
-    /// Forgets the anchor, after earlier turns changed.
+    /// Notes that the count of the anchor is of another conversation, after earlier turns
+    /// changed.
     pub fn clear_anchor(&mut self) {
-        self.anchor = None;
+        if let Some(anchor) = &mut self.anchor {
+            anchor.rewritten = true;
+        }
     }
 
     /// Returns true when a retained turn carries replay state the dialect
@@ -1016,8 +1040,7 @@ impl History {
                 .enumerate()
                 .rev()
                 .find_map(|(index, turn)| {
-                    let bytes = u64::try_from(turn.byte_len()).unwrap_or(u64::MAX);
-                    sum = sum.saturating_add(crate::tokens::estimate_tokens(bytes));
+                    sum = sum.saturating_add(turn.tokens());
                     (sum >= keep_tokens).then_some(index)
                 })?
         };
@@ -1028,10 +1051,71 @@ impl History {
                 .rev()
                 .filter(|turn| turn.seq > 1)
         };
+        // A first message that alone is longer than the tail, such as a summary with a
+        // pasted text in it, does not keep the rest from having one.
+        let after = || {
+            let mut after = self.turns.iter().skip(reached.saturating_add(1));
+            after.find(|turn| turn.role == Role::Assistant)
+        };
         reach()
             .find(|turn| turn.role == Role::User)
             .or_else(|| reach().find(|turn| turn.role == Role::Assistant))
+            .or_else(after)
             .map(|turn| turn.seq)
+    }
+
+    /// The texts of the turns from `first` on that can be cut and stored: what the user
+    /// sent and what tools answered.
+    pub(crate) fn long_texts(&self, first: usize) -> Vec<(TextPlace, &str)> {
+        let mut texts = Vec::new();
+        for (turn_at, turn) in self.turns.iter().enumerate().skip(first) {
+            for (part_at, part) in turn.parts.iter().enumerate() {
+                match part {
+                    ContentPart::Text { text } if turn.role == Role::User => {
+                        texts.push((TextPlace::Message(turn_at, part_at), text.as_str()));
+                    }
+                    ContentPart::ToolResult { id, content, .. } => {
+                        texts.push((TextPlace::Result(id.to_string()), content.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        texts
+    }
+
+    /// Puts another text in the place of a part of a message.
+    pub(crate) fn replace_text(&mut self, turn: usize, part: usize, content: String) {
+        let part = self
+            .turns
+            .get_mut(turn)
+            .and_then(|turn| turn.parts.get_mut(part));
+        if let Some(ContentPart::Text { text }) = part {
+            *text = content;
+            self.clear_anchor();
+        }
+    }
+
+    /// The conversation as the last request had it, or with the answer to it when that
+    /// asked for nothing: without a message nobody has answered and without the results
+    /// of the last calls. None when that is all of it or nothing.
+    pub(crate) fn before_unsent(&self) -> Option<Self> {
+        let answer = self
+            .turns
+            .iter()
+            .rposition(|turn| turn.role == Role::Assistant)?;
+        let calls = !self.turns[answer].tool_calls().is_empty();
+        let last = if calls {
+            answer.checked_sub(1)?
+        } else {
+            answer
+        };
+        if last.saturating_add(1) == self.turns.len() {
+            return None;
+        }
+        let mut sent = self.clone();
+        sent.turns.truncate(last.saturating_add(1));
+        Some(sent)
     }
 
     /// Returns a copy of the history containing only turns up to `seq`.
@@ -1145,8 +1229,11 @@ impl JournalQueue {
                 JournalEntry::Note { at, .. }
                 | JournalEntry::Checkpoint { at, .. }
                 | JournalEntry::ResultReplaced { at, .. }
+                | JournalEntry::MessageCut { at, .. }
                 | JournalEntry::ReasoningDropped { at }
                 | JournalEntry::Effort { at, .. } => *at,
+                // It names its call, and is no matter of a place.
+                JournalEntry::Repaired { .. } => 0,
             };
             if ready > len {
                 break;
@@ -1169,11 +1256,45 @@ impl JournalQueue {
                 } => {
                     history.replace_result(&call_id, content);
                 }
+                JournalEntry::MessageCut {
+                    turn,
+                    part,
+                    content,
+                    ..
+                } => history.replace_text(turn, part, content),
                 JournalEntry::ReasoningDropped { .. } => history.forget_reasoning(),
                 JournalEntry::Effort { effort, .. } => history.mark_effort(effort),
+                JournalEntry::Repaired { .. } => {}
             }
         }
     }
+}
+
+/// Where a text stands that can be cut.
+pub(crate) enum TextPlace {
+    /// A part of a message of the user, by turn and part.
+    Message(usize, usize),
+    /// The result of the call with this identifier.
+    Result(String),
+}
+
+/// Replaces the name and arguments of the call `id` among these parts, and says whether
+/// it is there.
+pub fn rewrite_call(parts: &mut [ContentPart], id: &str, name: &str, arguments: &str) -> bool {
+    for part in parts {
+        if let ContentPart::ToolCall {
+            id: held,
+            name: held_name,
+            arguments: held_arguments,
+        } = part
+            && held.as_str() == id
+        {
+            name.clone_into(held_name);
+            arguments.clone_into(held_arguments);
+            return true;
+        }
+    }
+    false
 }
 
 impl History {
@@ -1233,7 +1354,7 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
 /// command when the call before it says the same. `commands` holds the calls seen.
 fn without_echo<'a>(
     part: &'a ContentPart,
-    commands: &mut rune_core::SortedMap<&'a str, &'a str>,
+    commands: &mut std::collections::BTreeMap<&'a str, &'a str>,
 ) -> ContentPart {
     match part {
         ContentPart::ToolCall {
@@ -1666,8 +1787,10 @@ mod tests {
             input_tokens: 100,
             measure: crate::tokens::Measure {
                 text_bytes: 400,
+                text_tokens: 100,
                 images: 0,
             },
+            rewritten: false,
         };
         let mut history = History::new();
         history.push_user("one");
@@ -1679,11 +1802,11 @@ mod tests {
         history.set_anchor(anchor.clone());
         assert_eq!(history.anchor(), Some(&anchor));
         history.replace_with_summary("summary", 3);
-        assert_eq!(history.anchor(), None);
+        assert!(history.anchor().is_some_and(|anchor| anchor.rewritten));
 
         history.set_anchor(anchor);
         history.keep_from(2);
-        assert_eq!(history.anchor(), None);
+        assert!(history.anchor().is_some_and(|anchor| anchor.rewritten));
     }
 
     #[test]

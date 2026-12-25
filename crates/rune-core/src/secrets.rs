@@ -121,6 +121,8 @@ enum Place {
     Anywhere,
     /// Only as the value of this name: the value is an ordinary word too.
     ValueOf(String),
+    /// Only as the password of an address, `://user:password@`.
+    InAddress,
     /// Nowhere: it is kept only to be put back.
     Nowhere,
 }
@@ -335,6 +337,11 @@ fn learn_env_file(path: &std::path::Path) {
     learn_settings(&read_small(path).unwrap_or_default());
 }
 
+/// Characters a password has at least to be hidden. In a `.env` file its name says
+/// what it is, so a short one is hidden there too, where it stands behind its name.
+const LEAST: usize = 8;
+const LEAST_IN_ENV_FILE: usize = 4;
+
 /// Learns from the text of a `.env` file.
 fn learn_settings(text: &str) {
     for line in text.lines() {
@@ -343,7 +350,7 @@ fn learn_settings(text: &str) {
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
-        learn_value(name.trim(), plain_value(value));
+        learn_value_of(name.trim(), plain_value(value), LEAST_IN_ENV_FILE);
     }
 }
 
@@ -362,6 +369,10 @@ fn plain_value(value: &str) -> &str {
 
 /// Remembers what `name` holds, when it is a secret or a URL with a password.
 fn learn_value(name: &str, value: &str) {
+    learn_value_of(name, value, LEAST);
+}
+
+fn learn_value_of(name: &str, value: &str, least: usize) {
     let well_formed = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.');
     if name.starts_with('#')
         || !name.chars().all(well_formed)
@@ -371,17 +382,28 @@ fn learn_value(name: &str, value: &str) {
         return;
     }
     if let Some(password) = password_in_url(value) {
-        if is_distinctive(password) && !is_made_up(password) {
+        let anywhere = is_distinctive(password);
+        // `postgres:postgres@` is what a server starts with, and says nothing.
+        let given = value.contains(&format!("://{password}:"));
+        if !is_made_up(password) && (anywhere || least < LEAST && !given) {
             remember(Known {
                 mark: mark(&format!("password in {name}")),
                 value: password.to_owned(),
-                place: Place::Anywhere,
+                place: if anywhere {
+                    Place::Anywhere
+                } else {
+                    Place::InAddress
+                },
                 typed: false,
             });
         }
         return;
     }
-    if value.len() < 8 || !names_a_secret(name) || is_address(value) {
+    if value.len() < least
+        || !names_a_secret(name)
+        || is_address(value)
+        || value.len() < LEAST && is_plain_setting(name, value)
+    {
         return;
     }
     remember(Known {
@@ -464,6 +486,20 @@ fn names_a_secret(name: &str) -> bool {
     }
     ANYWHERE.iter().any(|part| upper.contains(part))
         || words.iter().any(|word| WORDS.contains(word))
+}
+
+/// Whether a short value of a name such as `MAX_TOKENS` or `USE_KEY` says how much or
+/// whether, and is no secret.
+fn is_plain_setting(name: &str, value: &str) -> bool {
+    let number = value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'_'));
+    let upper = name.to_ascii_uppercase();
+    let password = upper.contains("PASS") || upper.contains("PWD");
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "true" | "false" | "none" | "null"
+    ) || number && !password
 }
 
 /// Whether a value stands out enough to be replaced wherever it appears.
@@ -606,6 +642,23 @@ pub fn token_kind(text: &str) -> Option<&'static str> {
     let random = |part: &str| part.len() >= 16 && is_issued(part);
     (body.len() >= 32 && body.bytes().all(is_token_byte) && body.split(['-', '_']).any(random))
         .then_some("API key")
+}
+
+/// Whether the whole of a text may be a key of a service that gives its keys no shape
+/// of their own: letters and digits that nobody typed, in one part or in two with a dot
+/// between them.
+#[must_use]
+pub fn may_be_key(text: &str) -> bool {
+    let mixed = |wanted: fn(&u8) -> bool| text.as_bytes().iter().any(wanted);
+    let parts: Vec<&str> = text.split('.').collect();
+    text.len() >= 24
+        && parts.len() <= 2
+        && parts
+            .iter()
+            .all(|part| part.len() >= 16 && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && mixed(u8::is_ascii_digit)
+        && mixed(u8::is_ascii_alphabetic)
+        && variety(text) >= 10
 }
 
 /// Whether a text begins as such a token does, and may still become one.
@@ -763,6 +816,7 @@ fn find_known(text: &str, known: &[Known], found: &mut Vec<Found>) {
                 || !(alphanumeric(start.checked_sub(1)) || alphanumeric(Some(end)));
             let placed = match &entry.place {
                 Place::ValueOf(name) => is_value_of(name, &text[..start]),
+                Place::InAddress => text[..start].ends_with(':') && text[end..].starts_with('@'),
                 _ => true,
             };
             if alone && placed {
@@ -1046,9 +1100,58 @@ mod tests {
         ] {
             assert_eq!(token_kind(&text), kind, "{text}");
         }
+        for (text, may) in [
+            (body(ALNUM, 32), true),
+            (format!("{}.{}", body(HEX, 32), body(ALNUM, 16)), true),
+            (format!("what is {}", body(ALNUM, 32)), false),
+            (body(ALNUM, 20), false),
+            ("test_session_restore_2024.py".to_owned(), false),
+            ("internationalizationandlocalization".to_owned(), false),
+            ("https://example.com/a1b2c3d4e5f6a7b8".to_owned(), false),
+        ] {
+            assert_eq!(may_be_key(&text), may, "{text}");
+        }
         assert!(begins_like_token("sk-an") && begins_like_token("gsk_1"));
         for text in ["", "s", "sk", "sketch", "sk-learn is slow"] {
             assert!(!begins_like_token(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_password_in_an_env_file_is_hidden_where_it_is_said_to_be_one() {
+        learn_settings(
+            "SHORTDB_PASSWORD=hunter2\nSHORT_C_TOKEN=abc123\nSHORT_PIN_PASS=4812\n\
+             SHORT_URL=postgres://shop:geheim7@localhost/db\n\
+             SHORT_DEV_URL=postgres://postgres:postgres@localhost/db\n\
+             SHORT_MAX_TOKENS=4096\nSHORT_USE_KEY=true\n",
+        );
+        for (line, shown) in [
+            (
+                "SHORTDB_PASSWORD=hunter2",
+                "SHORTDB_PASSWORD=[hidden by rune: value of SHORTDB_PASSWORD]",
+            ),
+            (
+                "SHORT_C_TOKEN=abc123",
+                "SHORT_C_TOKEN=[hidden by rune: value of SHORT_C_TOKEN]",
+            ),
+            (
+                "SHORT_PIN_PASS=4812",
+                "SHORT_PIN_PASS=[hidden by rune: value of SHORT_PIN_PASS]",
+            ),
+            (
+                "postgres://shop:geheim7@localhost/db",
+                "postgres://shop:[hidden by rune: password in SHORT_URL]@localhost/db",
+            ),
+            // Elsewhere these are words and numbers like any other.
+            ("abc123 hunter2 geheim7", "abc123 hunter2 geheim7"),
+            ("SHORT_MAX_TOKENS=4096", "SHORT_MAX_TOKENS=4096"),
+            ("SHORT_USE_KEY=true", "SHORT_USE_KEY=true"),
+            (
+                "postgres://postgres:postgres@localhost/db",
+                "postgres://postgres:postgres@localhost/db",
+            ),
+        ] {
+            assert_eq!(mask(line), shown);
         }
     }
 

@@ -70,7 +70,7 @@ directory (or `cwd`), so pair it with a local sandbox or pass `cwd`.
 | `doSuspendTurn`, `doContinueTurn` | the turn keeps running in the process and its output is held; a continuation in the same process receives it. |
 | `doStop`, `doDetach` | end the process and return the Rune session id; Rune keeps the conversation on disk, so a later `doStart({ resumeFrom })` reopens it. |
 | `doDestroy` | `session/close`, then ends the process. |
-| plans, usage and other updates | `raw` parts. |
+| plans, usage, notices of Rune and other updates | `raw` parts. |
 
 ## Limits
 

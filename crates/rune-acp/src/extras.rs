@@ -22,6 +22,8 @@ pub struct Abilities {
     pub notices: bool,
     /// A form with questions of the model.
     pub questions: bool,
+    /// That a conversation is being summarized.
+    pub compaction: bool,
 }
 
 impl Abilities {
@@ -37,6 +39,7 @@ impl Abilities {
         Self {
             notices: has("/session/notices"),
             questions: has("/elicitation/form"),
+            compaction: has("/session/compaction"),
         }
     }
 }

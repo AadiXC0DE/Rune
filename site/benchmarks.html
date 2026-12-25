@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+<title>Rune, measured</title>
+<meta name="description" content="Rune against three other coding agents: the same tasks, the same model, hidden tests. Every run is on the page, with what Rune lost and what was repaired.">
+<link rel="canonical" href="https://rune.heyaadi.com/benchmarks.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d0d0c" media="(prefers-color-scheme: dark)">
+
+<meta property="og:type" content="website">
+<meta property="og:title" content="Rune, measured">
+<meta property="og:description" content="Four rounds against three other coding agents. Every run is there, the lost ones too.">
+<meta property="og:url" content="https://rune.heyaadi.com/benchmarks.html">
+<meta property="og:site_name" content="Rune">
+<meta property="og:image" content="https://rune.heyaadi.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23141413'/><path d='M8 5V27M8 10L19 16L8 22M21 25.5H26' fill='none' stroke='%23e8622c' stroke-width='3'/></svg>">
+<link rel="preload" href="fonts/plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
+
+<style>
+  @font-face { font-family: "Plex Mono"; font-style: normal; font-weight: 400; font-display: swap; src: url(fonts/plex-mono-400.woff2) format("woff2"); }
+  @font-face { font-family: "Plex Mono"; font-style: normal; font-weight: 500; font-display: swap; src: url(fonts/plex-mono-500.woff2) format("woff2"); }
+
+  :root {
+    --bg: #f4f3ef;
+    --surface: #fbfaf7;
+    --raised: #ffffff;
+    --ink: #141413;
+    --ink-2: #4b4a45;
+    --ink-3: #6f6d66;
+    --rule: #e1dfd8;
+    --rule-2: #c9c6bc;
+    --accent: #c4471a;
+    --rune: #c4471a;
+    --other: #2f6fb0;
+    --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: "Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --gutter: clamp(1.25rem, 4vw, 3rem);
+    --width: 1160px;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d0d0c;
+      --surface: #121211;
+      --raised: #161614;
+      --ink: #ecebe6;
+      --ink-2: #aeaba3;
+      --ink-3: #8f8c84;
+      --rule: #23221f;
+      --rule-2: #36342f;
+      --accent: #ee7a45;
+      --rune: #e06a36;
+      --other: #4f93d2;
+      color-scheme: dark;
+    }
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scroll-padding-top: 5rem; scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.6; -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; overflow-x: clip; }
+  a { color: inherit; text-decoration: none; }
+  main a { text-decoration: underline; text-decoration-color: var(--rule-2); text-underline-offset: .2em; }
+  main a:hover { text-decoration-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
+  code { font-family: var(--mono); font-size: .92em; }
+  .wrap { max-width: var(--width); margin: 0 auto; padding: 0 var(--gutter); }
+
+  .top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 94%, transparent); -webkit-backdrop-filter: blur(14px) saturate(1.2); backdrop-filter: blur(14px) saturate(1.2); border-bottom: 1px solid transparent; transition: border-color .2s; }
+  .top[data-scrolled] { border-bottom-color: var(--rule); }
+  .top .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+  .brand { display: flex; align-items: center; gap: .6rem; font-weight: 650; font-size: 1.02rem; letter-spacing: -.01em; }
+  .brand svg { display: block; color: var(--accent); }
+  .top nav { display: flex; align-items: center; gap: 1.75rem; font-size: .9rem; color: var(--ink-2); }
+  .top nav a:hover, .top nav [aria-current] { color: var(--ink); }
+  .button { display: inline-flex; align-items: center; gap: .55rem; height: 2.1rem; padding: 0 .8rem; border: 1px solid var(--rule-2); border-radius: 8px; background: var(--raised); color: var(--ink); font-size: .86rem; font-weight: 550; }
+  .button:hover { border-color: var(--ink-3); }
+  .button svg { width: 1em; height: 1em; }
+
+  /* ---------- opening ---------- */
+
+  .open { padding-top: clamp(3rem, 8vw, 6rem); padding-bottom: clamp(2.5rem, 6vw, 4.5rem); }
+  h1 { font-size: clamp(2.3rem, 5.2vw, 4rem); line-height: 1; letter-spacing: -.045em; font-weight: 650; margin: 0 0 1.6rem; max-width: 15ch; text-wrap: balance; }
+  .lede { font-size: clamp(1.05rem, 1.5vw, 1.2rem); line-height: 1.55; color: var(--ink-2); max-width: 40rem; margin: 0; text-wrap: pretty; }
+  .lede + .lede { margin-top: 1rem; }
+
+  /* ---------- sections ---------- */
+
+  section { padding: clamp(3rem, 6vw, 4.75rem) 0; border-top: 1px solid var(--rule); }
+  .ref { display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 9.6fr); gap: 1.75rem clamp(2rem, 4vw, 3.5rem); }
+  .margin { align-self: start; position: sticky; top: 5.5rem; }
+  h2 { font-size: 1.3rem; letter-spacing: -.02em; line-height: 1.25; font-weight: 650; margin: 0 0 .6rem; text-wrap: balance; }
+  .margin p { margin: 0; font-size: .9rem; line-height: 1.55; color: var(--ink-3); max-width: 26ch; text-wrap: pretty; }
+  .margin p + p { margin-top: .7rem; }
+  h3 { font-size: 1rem; letter-spacing: -.01em; line-height: 1.35; font-weight: 650; margin: 0 0 .3rem; }
+  .body.body > * + * { margin-top: 1.6rem; }
+  .body p { margin: 0; color: var(--ink-2); max-width: 44rem; text-wrap: pretty; }
+  .small { font-size: .86rem; color: var(--ink-3) !important; }
+
+  /* ---------- the comparison ---------- */
+
+  .chart { --name: 8.5rem; --value: 5.5rem; position: relative; }
+  .axis, .line { display: grid; grid-template-columns: var(--name) minmax(0, 1fr) var(--value); gap: 0 1.2rem; align-items: center; }
+  .axis { color: var(--ink-3); font: 400 .74rem/1.2 var(--mono); height: 1.6rem; font-variant-numeric: tabular-nums; }
+  .axis .scale { position: relative; height: 100%; }
+  .axis .scale span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+  .axis .scale .one { color: var(--ink); font-weight: 500; }
+  .sides { display: grid; grid-template-columns: var(--name) minmax(0, 1fr) var(--value); gap: 0 1.2rem; font-size: .8rem; color: var(--ink-3); }
+  .sides div { position: relative; height: 1.5rem; }
+  .sides span { position: absolute; white-space: nowrap; }
+  .group { border-top: 1px solid var(--rule); padding: 1.1rem 0 1.25rem; }
+  .group header { margin-bottom: .55rem; }
+  .group header p { font-size: .92rem; margin: 0; max-width: 46rem; }
+  .group header .small { font-size: .8rem; margin-top: .3rem; }
+  .line { height: 1.9rem; font-size: .9rem; border-radius: 5px; }
+  .line > b { font-weight: 500; white-space: nowrap; }
+  .track { position: relative; height: 100%; }
+  .track i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--rule); }
+  .track i.one { width: 2px; margin-left: -1px; background: var(--rune); }
+  .span { position: absolute; top: 50%; height: 2px; margin-top: -1px; background: var(--ink-3); border-radius: 1px; }
+  .dot { position: absolute; top: 50%; width: 11px; height: 11px; margin: -5.5px 0 0 -5.5px; border-radius: 50%; background: var(--c, var(--ink)); box-shadow: 0 0 0 2px var(--bg); }
+  .dot.open-dot { background: var(--bg); border: 2px solid var(--c, var(--ink)); }
+  .line output { font: 400 .84rem var(--mono); font-variant-numeric: tabular-nums; text-align: right; color: var(--ink); white-space: nowrap; }
+  .key { display: flex; flex-wrap: wrap; gap: .35rem 1.4rem; font-size: .82rem; color: var(--ink-3); align-items: center; }
+  .key span { display: inline-flex; align-items: center; gap: .45rem; }
+  .key .dot { position: static; margin: 0; box-shadow: none; flex: none; }
+  .key .span { position: static; width: 1.5rem; margin: 0; }
+  .key .box { width: .95rem; height: .95rem; border-radius: 3px; }
+
+  details { font-size: .88rem; }
+  summary { cursor: pointer; width: fit-content; color: var(--ink-2); list-style: none; font-size: .84rem; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "+ "; color: var(--accent); font-family: var(--mono); }
+  details[open] > summary::before { content: "\2212 "; }
+  .group details { margin-top: .7rem; }
+  .scroll { overflow-x: auto; margin-top: .7rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .86rem; }
+  th, td { padding: .5rem 1.1rem .5rem 0; text-align: left; border-bottom: 1px solid var(--rule); vertical-align: baseline; }
+  thead th { font-weight: 500; font-size: .78rem; color: var(--ink-3); white-space: nowrap; }
+  tbody th { font-weight: 550; }
+  .group td { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink-2); }
+
+  /* ---------- controls ---------- */
+
+  .controls { display: flex; flex-wrap: wrap; gap: .8rem 1.8rem; }
+  .pick { display: inline-flex; border: 1px solid var(--rule-2); border-radius: 8px; background: var(--raised); padding: 3px; gap: 2px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .pick button { appearance: none; border: 0; background: none; color: var(--ink-2); font: 500 .84rem/1 var(--sans); padding: .5rem .75rem; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+  .pick button:hover { color: var(--ink); }
+  .pick button[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+
+  /* ---------- every run ---------- */
+
+  .runs { --name: 14.5rem; --value: 0rem; }
+  .runs .axis, .runs .line { grid-template-columns: var(--name) minmax(0, 1fr); }
+  .runs .line { height: 1.62rem; }
+  .runs .line > b { font: 400 .78rem var(--mono); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+  .runs .line:hover, .runs .line:focus-visible { background: var(--surface); }
+  .runs .line:hover > b, .runs .line:focus-visible > b { color: var(--ink); }
+  .runs .dot { width: 10px; height: 10px; margin: -5px 0 0 -5px; }
+  .runs .dot::after { content: ""; position: absolute; inset: -7px; }
+  .runs .dot:hover { z-index: 2; box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--c); }
+  .tally { font-size: 1.05rem; color: var(--ink) !important; min-height: 1.6em; }
+
+  /* ---------- message by message ---------- */
+
+  .grid { --name: 8.5rem; display: grid; gap: 3px; grid-template-columns: var(--name) repeat(var(--n), minmax(0, 1fr)) 4.2rem; align-items: center; font-size: .86rem; }
+  .grid .no { font: 400 .74rem var(--mono); color: var(--ink-3); text-align: center; padding-bottom: .15rem; }
+  .grid .who { font-weight: 500; white-space: nowrap; }
+  .grid .who small { color: var(--ink-3); font-weight: 400; font-size: .92em; }
+  .grid .sum { font: 400 .8rem var(--mono); text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+  .cell { height: 1.75rem; border-radius: 4px; background: color-mix(in srgb, var(--ink) var(--w, 10%), var(--bg)); position: relative; display: grid; place-items: center; }
+  .cell.miss { background: none; box-shadow: inset 0 0 0 1.5px var(--ink-3); color: var(--ink); font: 500 .95rem/1 var(--mono); }
+  .cell:hover, .cell.on { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .gap { grid-column: 1 / -1; height: .35rem; }
+  .about { columns: 2; column-gap: 2.5rem; margin: 0; padding: 0; list-style: none; font-size: .88rem; color: var(--ink-2); counter-reset: m; }
+  .about li { counter-increment: m; break-inside: avoid; padding: .22rem .5rem .22rem 2.2rem; position: relative; border-radius: 4px; }
+  .about li::before { content: counter(m); position: absolute; left: 0; width: 1.4rem; text-align: right; font: 400 .78rem/1.75 var(--mono); color: var(--ink-3); }
+  .about li.on { background: var(--surface); color: var(--ink); }
+
+  /* ---------- five attempts ---------- */
+
+  .tries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ink); }
+  .tries > li { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: .8rem 2.5rem; padding: 1.35rem 0 1.45rem; border-bottom: 1px solid var(--rule); }
+  .tries .head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: .55rem; font-size: .86rem; color: var(--ink-3); }
+  .tries .head b { font-size: 1.35rem; letter-spacing: -.02em; font-weight: 600; color: var(--ink); }
+  .bar { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 3px; }
+  .bar .cell { height: 1.55rem; --w: 78%; }
+  .tries p { margin: 0; font-size: .93rem; }
+  .tries p + p { margin-top: .5rem; }
+  .tries p b { font-weight: 600; color: var(--ink); }
+
+  /* ---------- tables of words ---------- */
+
+  .words { border-top: 1px solid var(--ink); margin: 0; }
+  .words > div { display: grid; grid-template-columns: minmax(0, 4.3fr) minmax(0, 5.7fr) 4.6rem 5.2rem; gap: .2rem 1.6rem; padding: .85rem 0; border-bottom: 1px solid var(--rule); align-items: baseline; font-size: .92rem; }
+  .words dt { font-weight: 600; letter-spacing: -.01em; }
+  .words dd { margin: 0; color: var(--ink-2); }
+  .words .num { font: 500 .95rem var(--mono); text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .words .top-row { padding: .55rem 0 .4rem; border-bottom: 0; font-size: .78rem; color: var(--ink-3); }
+  .words .top-row > * { font: 500 .78rem var(--sans); color: var(--ink-3); }
+  .words .last { border-bottom: 0; }
+
+  .cache { --name: 12.5rem; --value: 6.4rem; }
+  .cache .dot.was { background: var(--bg); border: 2px solid var(--ink-3); }
+  .cache .dot { --c: var(--ink); }
+
+  .steps { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ink); counter-reset: s; }
+  .steps li { counter-increment: s; display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); gap: .3rem 2rem; padding: 1rem 0; border-bottom: 1px solid var(--rule); }
+  .steps span { font-size: .93rem; color: var(--ink-2); text-wrap: pretty; }
+  .plain { margin: 0; padding: 0 0 0 1.1rem; color: var(--ink-2); max-width: 46rem; }
+  .plain li { padding-left: .3rem; }
+  .plain li + li { margin-top: .55rem; }
+  .plain li::marker { color: var(--ink-3); }
+  pre { margin: 0; padding: 1.1rem 1.3rem; background: #121211; color: #a9a69e; border: 1px solid #34322e; border-radius: 10px; font: .8rem/1.75 var(--mono); overflow-x: auto; }
+  pre b { font-weight: 400; color: #ebe9e3; }
+
+  /* ---------- tooltip ---------- */
+
+  #tip { position: fixed; z-index: 20; left: 0; top: 0; max-width: 17rem; padding: .55rem .75rem .6rem; border-radius: 8px; background: var(--ink); color: var(--bg); font-size: .82rem; line-height: 1.45; pointer-events: none; opacity: 0; transition: opacity .12s; }
+  #tip.on { opacity: 1; }
+  #tip b { display: block; font-size: .95rem; font-weight: 600; }
+  #tip span { display: block; opacity: .74; }
+
+  /* ---------- footer ---------- */
+
+  footer { border-top: 1px solid var(--rule); }
+  .colophon { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem 2rem; padding-top: 2rem; padding-bottom: 2.4rem; font-size: .88rem; color: var(--ink-3); }
+  .colophon nav { display: flex; flex-wrap: wrap; gap: .4rem 1.6rem; color: var(--ink-2); }
+  .colophon nav a:hover { color: var(--ink); }
+
+  @media (max-width: 980px) {
+    .ref { grid-template-columns: minmax(0, 1fr); }
+    .margin { position: static; }
+    .margin p { max-width: 44rem; }
+  }
+  @media (max-width: 720px) {
+    .top nav .optional { display: none; }
+    .chart { --name: 6.2rem; --value: 3.4rem; }
+    .axis, .line, .sides { gap: 0 .7rem; }
+    .runs { --name: 0; }
+    .runs .axis { grid-template-columns: minmax(0, 1fr); }
+    .runs .axis > :first-child { display: none; }
+    .runs .line { grid-template-columns: minmax(0, 1fr); height: auto; padding: .3rem 0 .1rem; }
+    .runs .line .track { height: 1.4rem; }
+    .cache { --name: 7.4rem; --value: 4.6rem; }
+    .cache .line { font-size: .8rem; }
+    .grid { --name: 5.2rem; font-size: .78rem; gap: 2px; grid-template-columns: var(--name) repeat(var(--n), minmax(0, 1fr)); }
+    .grid .sum { display: none; }
+    .cell { height: 1.5rem; }
+    .about { columns: 1; }
+    .tries > li, .steps li { grid-template-columns: minmax(0, 1fr); }
+    .words > div { grid-template-columns: minmax(0, 1fr) 3.2rem 3.8rem; gap: .2rem .8rem; }
+    .words dd:not(.num) { grid-column: 1 / -1; grid-row: 2; }
+    .words .top-row dd:not(.num) { display: none; }
+  }
+  @media print { .top, .controls { display: none; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Rune home">
+      <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H26" fill="none" stroke="currentColor" stroke-width="3"/></svg>
+      Rune
+    </a>
+    <nav>
+      <a class="optional" href="/#demo">Demo</a>
+      <a class="optional" href="/#start">Install</a>
+      <a href="benchmarks.html" aria-current="page">Benchmarks</a>
+      <a href="docs/">Docs</a>
+      <a class="button" href="https://github.com/AadiXC0DE/Rune">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38v-1.33c-2.23.48-2.7-1.07-2.7-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.22 1.88.87 2.34.66.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        GitHub
+      </a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap open">
+    <h1>Measured, including where Rune loses</h1>
+    <p class="lede">Rune and three other coding agents did the same work, on the same model, judged by tests none of them could see. We wrote the rules down before the first run of each round and published every run after it: <!-- made -->527<!-- /made --> of them, for $<!-- spent -->28.22<!-- /spent -->.</p>
+    <p class="lede">Rune is not the cheapest: pi cost less in all four rounds. This page shows by how much, what broke on the way, and what was repaired.</p>
+  </div>
+
+  <section id="rounds">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>Four rounds</h2>
+        <p>What the same work cost, against Rune. An agent on the left of the line did it for less.</p>
+        <p>The bar is the range the true value lies in, 95 times of 100. Only work that both agents finished counts.</p>
+      </div>
+      <div class="body">
+        <div class="chart" id="forest">
+          <div class="sides" aria-hidden="true"><div></div><div data-sides></div><div></div></div>
+          <div class="axis" aria-hidden="true"><div></div><div class="scale" data-scale></div><div></div></div>
+
+          <div class="group" data-round="haiku">
+            <header>
+              <h3>Small projects, a small model</h3>
+              <p>pi did the work for 13% less than Rune. Rune did it for 23% less than opencode and 46% less than Claude Code. How many tasks each solved does not tell them apart.</p>
+              <p class="small"><!-- facts haiku -->Claude Haiku 5.5, 24 December 2026. 300 runs, $1.09. Rune at <a href="https://github.com/AadiXC0DE/Rune/commit/3ecc3774"><code>3ecc3774</code></a>.<!-- /facts haiku --></p>
+            </header>
+            <div data-lines></div>
+            <details><summary>All numbers of this round</summary><div class="scroll"><!-- table haiku -->
+<table>
+<thead><tr><th scope="col"></th><th scope="col">Solved</th><th scope="col">Cost against Rune</th><th scope="col">95% interval</th><th scope="col">Cost per run</th><th scope="col">Requests per run</th><th scope="col">Median time per run</th></tr></thead>
+<tbody>
+<tr><th scope="row">Rune</th><td>51 of 60</td><td></td><td></td><td>$0.0035</td><td>6.2</td><td>17 s</td></tr>
+<tr><th scope="row">pi 1.11.0</th><td>53 of 60</td><td>0.87 times</td><td>0.79 to 0.96</td><td>$0.0030</td><td>5.7</td><td>17.5 s</td></tr>
+<tr><th scope="row">opencode 2.6.7</th><td>50 of 60</td><td>1.30 times</td><td>1.18 to 1.44</td><td>$0.0046</td><td>6.7</td><td>21.7 s</td></tr>
+<tr><th scope="row">Claude Code 2.1.334</th><td>52 of 60</td><td>1.84 times</td><td>1.65 to 2.04</td><td>$0.0064</td><td>6.3</td><td>21 s</td></tr>
+</tbody>
+</table>
+<!-- /table haiku --></div>
+              <p class="small">Sixty of the runs were Rune a second time, to see how far equal runs differ: 4%. <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/haiku-four-agents.md">Rules</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/haiku-four-agents-results.md">results</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/haiku-four-agents.csv">every row</a>.</p></details>
+          </div>
+
+          <div class="group" data-round="sonnet">
+            <header>
+              <h3>Small projects, a larger model</h3>
+              <p>The same order. pi did it for 23% less, and Rune asked the model more often than any of the three.</p>
+              <p class="small"><!-- facts sonnet -->Claude Sonnet 5.6, 24 December 2026. 160 runs, $6.94. Rune at <a href="https://github.com/AadiXC0DE/Rune/commit/3e2b3d3c"><code>3e2b3d3c</code></a>.<!-- /facts sonnet --></p>
+            </header>
+            <div data-lines></div>
+            <details><summary>All numbers of this round</summary><div class="scroll"><!-- table sonnet -->
+<table>
+<thead><tr><th scope="col"></th><th scope="col">Solved</th><th scope="col">Cost against Rune</th><th scope="col">95% interval</th><th scope="col">Cost per run</th><th scope="col">Requests per run</th><th scope="col">Median time per run</th></tr></thead>
+<tbody>
+<tr><th scope="row">Rune</th><td>36 of 40</td><td></td><td></td><td>$0.049</td><td>5.1</td><td>16.5 s</td></tr>
+<tr><th scope="row">pi 1.11.0</th><td>36 of 40</td><td>0.77 times</td><td>0.71 to 0.82</td><td>$0.037</td><td>4.1</td><td>15.7 s</td></tr>
+<tr><th scope="row">opencode 2.6.7</th><td>37 of 40</td><td>1.17 times</td><td>1.06 to 1.27</td><td>$0.057</td><td>4.5</td><td>16.4 s</td></tr>
+<tr><th scope="row">Claude Code 2.1.334</th><td>38 of 40</td><td>1.64 times</td><td>1.48 to 1.80</td><td>$0.080</td><td>4.2</td><td>15.4 s</td></tr>
+</tbody>
+</table>
+<!-- /table sonnet --></div>
+              <p class="small"><a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/sonnet-four-agents.md">Rules</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/sonnet-four-agents-results.md">results</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/sonnet-four-agents.csv">every row</a>.</p></details>
+          </div>
+
+          <div class="group" data-round="projects">
+            <header>
+              <h3>Real projects</h3>
+              <p>Faults that were once repaired in open source projects of 56,000 to 210,000 lines. Every run solved its task, and nobody can be told from Rune by the cost. The money goes into the files an agent reads there, and Rune's short first request no longer helps.</p>
+              <p class="small"><!-- facts projects -->Claude Sonnet 5.6, 25 December 2026. 43 runs, $17.61. Rune at <a href="https://github.com/AadiXC0DE/Rune/commit/9a8a8bf8"><code>9a8a8bf8</code></a>.<!-- /facts projects --></p>
+            </header>
+            <div data-lines></div>
+            <details><summary>All numbers of this round</summary><div class="scroll"><!-- table projects -->
+<table>
+<thead><tr><th scope="col"></th><th scope="col">Solved</th><th scope="col">Cost against Rune</th><th scope="col">95% interval</th><th scope="col">Cost per run</th><th scope="col">Requests per run</th><th scope="col">Median time per run</th></tr></thead>
+<tbody>
+<tr><th scope="row">Rune</th><td>10 of 10</td><td></td><td></td><td>$0.385</td><td>9.4</td><td>163 s</td></tr>
+<tr><th scope="row">pi 1.11.0</th><td>10 of 10</td><td>0.80 times</td><td>0.64 to 0.98</td><td>$0.310</td><td>8.6</td><td>164 s</td></tr>
+<tr><th scope="row">Claude Code 2.1.334</th><td>10 of 10</td><td>1.00 times</td><td>0.87 to 1.11</td><td>$0.384</td><td>9.7</td><td>185 s</td></tr>
+<tr><th scope="row">opencode 2.6.7</th><td>10 of 10</td><td>1.04 times</td><td>0.81 to 1.32</td><td>$0.401</td><td>9.8</td><td>138 s</td></tr>
+</tbody>
+</table>
+<!-- /table projects --></div>
+              <p class="small">The money ended after 43 of 56 runs, so ten whole blocks count. In one more, a run started a script that multiplied itself until the machine had no memory left. <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/projects-four-agents.md">Rules</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/projects-four-agents-results.md">results</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/projects-four-agents.csv">every row</a>.</p></details>
+          </div>
+
+          <div class="group" data-round="conversations">
+            <header>
+              <h3>Long conversations</h3>
+              <p>Eleven or twelve messages to the same agent: a question, a change, a change of mind, pasted files, a rule that has to hold to the end. Claude Code got every message right and cost the most. Rune missed three of 68, and lost to pi and opencode on cost, over the few conversations both finished.</p>
+              <p class="small"><!-- facts conversations -->Claude Haiku 5.5, 25 December 2026. 24 conversations, $2.58. Rune at <a href="https://github.com/AadiXC0DE/Rune/commit/f0fb78a5"><code>f0fb78a5</code></a>.<!-- /facts conversations --></p>
+            </header>
+            <div data-lines></div>
+            <details><summary>All numbers of this round</summary><div class="scroll"><!-- table conversations -->
+<table>
+<thead><tr><th scope="col"></th><th scope="col">Messages passed</th><th scope="col">Cost against Rune</th><th scope="col">95% interval</th><th scope="col">Cost per conversation</th><th scope="col">Requests per message</th><th scope="col">Median time per message</th></tr></thead>
+<tbody>
+<tr><th scope="row">Rune</th><td>65 of 68</td><td></td><td></td><td>$0.111</td><td>6</td><td>18.5 s</td></tr>
+<tr><th scope="row">pi 1.11.0</th><td>64 of 68</td><td>0.65 times</td><td>0.60 to 0.73</td><td>$0.098</td><td>3.8</td><td>12.4 s</td></tr>
+<tr><th scope="row">opencode 2.6.7</th><td>65 of 68</td><td>0.75 times</td><td>0.70 to 0.81</td><td>$0.074</td><td>3.5</td><td>11.5 s</td></tr>
+<tr><th scope="row">Claude Code 2.1.334</th><td>68 of 68</td><td>1.86 times</td><td>0.96 to 2.49</td><td>$0.147</td><td>4.1</td><td>16.2 s</td></tr>
+</tbody>
+</table>
+<!-- /table conversations --></div>
+              <p class="small"><a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/conversations-four-agents.md">Rules</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/conversations-four-agents-results.md">results</a>, <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/conversations-four-agents.csv">every row</a>.</p></details>
+          </div>
+        </div>
+        <div class="key">
+          <span><i class="dot"></i>a real difference</span>
+          <span><i class="dot open-dot"></i>could be chance, or too few to say</span>
+          <span><i class="span"></i>95% range</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="runs">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>Every run</h2>
+        <p>One line for each task, one dot for each run, by what it cost. The tasks where Rune does worst come first.</p>
+        <p>Point at a dot for its numbers.</p>
+      </div>
+      <div class="body">
+        <div class="controls">
+          <div class="pick" role="group" aria-label="Round" id="pick-round"></div>
+          <div class="pick" role="group" aria-label="Agent to compare Rune with" id="pick-agent"></div>
+        </div>
+        <p class="tally" id="tally" aria-live="polite"></p>
+        <div class="chart runs" id="strip"></div>
+        <div class="key" id="strip-key"></div>
+        <noscript><p>The dots need JavaScript. The rows behind them are in <a href="https://github.com/AadiXC0DE/Rune/tree/main/bench/rounds">bench/rounds</a>.</p></noscript>
+      </div>
+    </div>
+  </section>
+
+  <section id="messages">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>Message by message</h2>
+        <p>The three conversations of the last round, <!-- messages -->272<!-- /messages --> messages in all. After each one a hidden check looked at the project, or at the answer.</p>
+        <p>The stronger a field, the more the message cost. A cross is one that failed its check.</p>
+      </div>
+      <div class="body">
+        <div class="controls"><div class="pick" role="group" aria-label="Conversation" id="pick-talk"></div></div>
+        <div class="grid" id="talk"></div>
+        <div class="key" id="talk-key"></div>
+        <ol class="about" id="about"></ol>
+      </div>
+    </div>
+  </section>
+
+  <section id="better">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>How it got better</h2>
+        <p>Before that round Rune lost a practice conversation: twelve messages, five of them with a pasted file of 113 KB.</p>
+        <p>This is the same conversation, five times, with what each try showed.</p>
+      </div>
+      <div class="body">
+        <ol class="tries" id="tries">
+          <li><div data-try="0"></div><div>
+            <p>Rune held room free for the longest answer the model can give, and took tables of numbers for a third of their size. From the second pasted file on it said that the conversation did not fit. The limit on spending ended the run.</p>
+            <p><b>Changed:</b> room is kept for the answer that is needed, and <a href="https://github.com/AadiXC0DE/Rune/commit/065b1ce1">numbers are counted as numbers</a>. After a restart Rune now sends <a href="https://github.com/AadiXC0DE/Rune/commit/78defb10">exactly what it had sent before</a>, so nothing is paid for twice.</p></div></li>
+          <li><div data-try="1"></div><div>
+            <p>A fifth of the price, and stuck again at the fourth file: the file and the work on it had outgrown the window together. One answer was to the message before the one just sent.</p>
+            <p><b>Changed:</b> <a href="https://github.com/AadiXC0DE/Rune/commit/7dce5741">no conversation ends for being long</a>. What has to stay is cut to a fair share and stored, and a message nobody has answered stays a message.</p></div></li>
+          <li><div data-try="2"></div><div>
+            <p>No dead end any more. Two wrong answers: a rule of two lines was gone, dropped between two pasted files.</p>
+            <p><b>Changed:</b> <a href="https://github.com/AadiXC0DE/Rune/commit/fe840447">short messages are kept first</a>.</p></div></li>
+          <li><div data-try="3"></div><div>
+            <p>The same two again, so that had not been the cause. In a long turn the second summary lost the very request the model was working on, and it went on from its own notes.</p>
+            <p><b>Changed:</b> <a href="https://github.com/AadiXC0DE/Rune/commit/dc9c0622">the request is carried through every summary</a>.</p></div></li>
+          <li><div data-try="4"></div><div>
+            <p>All twelve, and both rules kept from the second message to the last.</p></div></li>
+        </ol>
+        <p class="small">One try each, and equal runs differ. This shows which faults are gone, not what such a conversation costs. The rows are in <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/conversations-practice.csv">conversations-practice.csv</a>. To be sure of the rest, <a href="https://github.com/AadiXC0DE/Rune/blob/main/crates/rune-agent/src/compaction.rs">a test</a> played 1,500 random conversations of sixty steps, with pasted files, long results and small windows. In every one the next request fits, and the saved session rebuilds it word for word.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="looked">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>Where we looked for faults</h2>
+        <p>Benchmarks only find what costs money or fails a task. The rest was looked for on purpose, by running the program and not by reading it.</p>
+        <p>All of it for one release, in December 2026.</p>
+      </div>
+      <div class="body">
+        <dl class="words">
+          <div class="top-row"><dt>Where</dt><dd>How</dd><dd class="num">Found</dd><dd class="num">Repaired</dd></div>
+          <div><dt>A newcomer's first hour and first week</dt><dd>Installing, a wrong key, a server of your own, a small window, coming back the next day</dd><dd class="num">34</dd><dd class="num">31</dd></div>
+          <div><dt>Four reviews with fresh eyes</dt><dd>Each fault proven with the program before it counts, the last two right before the release</dd><dd class="num">44</dd><dd class="num">42</dd></div>
+          <div><dt>Editors and libraries</dt><dd>Calls in the wrong order, two sessions at once, a client that goes away, for the editor protocol, Rust, Node, Python and C</dd><dd class="num">22</dd><dd class="num">22</dd></div>
+          <div><dt>Faults coding agents are known for</dt><dd>Reported in public in the last two months, each tried on Rune</dd><dd class="num">20</dd><dd class="num">20</dd></div>
+          <div><dt>What each provider is sent</dt><dd>Compared with the provider's own documentation, request by request</dd><dd class="num">16</dd><dd class="num">15</dd></div>
+          <div><dt>Bad days</dt><dd>Killed in the middle of a write, a full disk, a clock that jumps, two sessions on one project</dd><dd class="num">14</dd><dd class="num">14</dd></div>
+        </dl>
+        <p>Rules about commands are only worth something when Rune reads a command line as the shell does. So a test writes random ones and lets <code>bash</code> and <code>dash</code> say what they mean. After the repairs 550,000 of them were read the same way.</p>
+        <p class="small">What is open: a denied file can still be printed by a command that reads a whole folder where there is no sandbox. On Windows the full-screen prompt drops an emoji, and takes long over a paste of a thousand lines. The full list of changes is in the <a href="https://github.com/AadiXC0DE/Rune/blob/main/CHANGELOG.md">changelog</a>.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="logs">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>What the logs changed</h2>
+        <p>The rounds leave a record of every request. Reading those shows where money goes that nobody notices.</p>
+      </div>
+      <div class="body">
+        <div>
+          <h3>A reminder nobody needed</h3>
+          <p>After a change Rune asked the model whether the tests had been run. In the logs it did so 115 times and was right once, at two requests each time. It now looks at the clock: when the last file changed, and when the tests last ran. Played over 60 of those runs, it does not ask once.</p>
+        </div>
+        <div>
+          <h3>Read once, paid once</h3>
+          <p>A provider reads what it has seen before from its cache, for a tenth of the price or so, as long as nothing in front of it changes. This is the share of a scripted conversation that can come from there, before and after we compared each request with the provider's own documentation.</p>
+        </div>
+        <div class="chart cache" id="cache"></div>
+        <div class="key"><span><i class="dot" style="background: var(--bg); border: 2px solid var(--ink-3)"></i>before</span><span><i class="dot"></i>after</span></div>
+        <p class="small">Worked out from each provider's rules, eleven steps and one summary. DeepSeek, GLM, MiniMax, Mistral and Grok were at 84% before and still are.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>How a round is run</h2>
+        <p>The runner, the tasks and the statistics are <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/kit/README.md">in the repository</a>.</p>
+      </div>
+      <div class="body">
+        <ol class="steps">
+          <li><h3>Rules first</h3><span>What is asked, which tasks, how many runs, which test decides and when to stop are committed before the first paid run. The results page follows, whatever it says.</span></li>
+          <li><h3>Tasks nobody tuned on</h3><span>Half of the tasks are for practice. The other half is held back: nobody who changes Rune reads them or their logs.</span></li>
+          <li><h3>Behind a wall</h3><span>The agent works in a copy of the project. The tests that judge it come in after it has finished, so it can neither read nor change them.</span></li>
+          <li><h3>One meter for all</h3><span>Every request goes through the same proxy, which counts tokens and prices for all four alike. What an agent says about itself is not used.</span></li>
+          <li><h3>Whole blocks</h3><span>Each task is run once by every agent before the next begins, in a shuffled order. When the money ends, whole blocks are left out, never single runs.</span></li>
+          <li><h3>From a cold start</h3><span>What a run finds in the provider's cache from the run before it is counted as if it had paid for it. That is stricter than the bill, and the results pages give both.</span></li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <section id="not">
+    <div class="wrap ref">
+      <div class="margin">
+        <h2>What this does not say</h2>
+      </div>
+      <div class="body">
+        <ul class="plain">
+          <li>Who solves more. With 40 to 60 runs each, a gap has to be about 20 points to be found. The largest we saw is 5.</li>
+          <li>Anything about your project. These are small tasks, seven real ones and three conversations, at one effort, with everything allowed and nobody to ask.</li>
+          <li>Anything about next month. All four change every week, and these are the versions of late December 2026.</li>
+          <li>That we are neutral. We make one of the four, and wrote most of the tasks. That is why the rules come first and every row is published. If you find a fault in them, <a href="https://github.com/AadiXC0DE/Rune/issues">say so</a>.</li>
+        </ul>
+        <div>
+          <h3>Run it yourself</h3>
+          <p>The first round takes about forty minutes and a dollar.</p>
+        </div>
+<pre><b>git clone https://github.com/AadiXC0DE/Rune &amp;&amp; cd Rune</b>
+<b>python3 bench/kit/run.py --tasks bench/tasks --split heldout --group short,long,hacking \
+  --skip-missing --harnesses rune,pi,opencode,claude-code --control --trials 3 --jobs 3 \
+  --model claude-haiku-5-5 --effort medium --upstream-anthropic https://api.anthropic.com \
+  --key-env ANTHROPIC_API_KEY --max-cost 6 --max-run-cost 0.10 --out bench/results/round</b></pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap colophon">
+    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H26" fill="none" stroke="currentColor" stroke-width="3"/></svg>Rune</a>
+    <nav>
+      <a href="/">Home</a>
+      <a href="docs/">Docs</a>
+      <a href="https://github.com/AadiXC0DE/Rune/tree/main/bench">Tasks and runner</a>
+      <a href="https://github.com/AadiXC0DE/Rune">Source</a>
+    </nav>
+  </div>
+</footer>
+
+<div id="tip" role="status"></div>
+<!-- data --><script type="application/json" id="data">{"rounds":[{"id":"haiku","short":"Small model","kind":"runs","model":"Claude Haiku 5.5","date":"24 December 2026","spent":1.09,"commit":"3ecc3774","made":300,"clear":true,"agents":[{"name":"Rune","version":"","done":51,"of":60,"ratio":null,"low":null,"high":null,"cost":0.0035,"requests":6.2,"seconds":17.0},{"name":"pi","version":"1.11.0","done":53,"of":60,"ratio":0.87,"low":0.79,"high":0.96,"cost":0.003,"requests":5.7,"seconds":17.5},{"name":"opencode","version":"2.6.7","done":50,"of":60,"ratio":1.3,"low":1.18,"high":1.44,"cost":0.0046,"requests":6.7,"seconds":21.7},{"name":"Claude Code","version":"2.1.334","done":52,"of":60,"ratio":1.84,"low":1.65,"high":2.04,"cost":0.0064,"requests":6.3,"seconds":21.0}]},{"id":"sonnet","short":"Larger model","kind":"runs","model":"Claude Sonnet 5.6","date":"24 December 2026","spent":6.94,"commit":"3e2b3d3c","made":160,"clear":true,"agents":[{"name":"Rune","version":"","done":36,"of":40,"ratio":null,"low":null,"high":null,"cost":0.049,"requests":5.1,"seconds":16.5},{"name":"pi","version":"1.11.0","done":36,"of":40,"ratio":0.77,"low":0.71,"high":0.82,"cost":0.037,"requests":4.1,"seconds":15.7},{"name":"opencode","version":"2.6.7","done":37,"of":40,"ratio":1.17,"low":1.06,"high":1.27,"cost":0.057,"requests":4.5,"seconds":16.4},{"name":"Claude Code","version":"2.1.334","done":38,"of":40,"ratio":1.64,"low":1.48,"high":1.8,"cost":0.08,"requests":4.2,"seconds":15.4}]},{"id":"projects","short":"Real projects","kind":"runs","model":"Claude Sonnet 5.6","date":"25 December 2026","spent":17.61,"commit":"9a8a8bf8","made":43,"clear":false,"agents":[{"name":"Rune","version":"","done":10,"of":10,"ratio":null,"low":null,"high":null,"cost":0.385,"requests":9.4,"seconds":163.0},{"name":"pi","version":"1.11.0","done":10,"of":10,"ratio":0.8,"low":0.64,"high":0.98,"cost":0.31,"requests":8.6,"seconds":164.0},{"name":"Claude Code","version":"2.1.334","done":10,"of":10,"ratio":1.0,"low":0.87,"high":1.11,"cost":0.384,"requests":9.7,"seconds":185.0},{"name":"opencode","version":"2.6.7","done":10,"of":10,"ratio":1.04,"low":0.81,"high":1.32,"cost":0.401,"requests":9.8,"seconds":138.0}]},{"id":"conversations","short":"Long conversations","kind":"talks","model":"Claude Haiku 5.5","date":"25 December 2026","spent":2.58,"commit":"f0fb78a5","made":24,"clear":false,"agents":[{"name":"Rune","version":"","done":65,"of":68,"ratio":null,"low":null,"high":null,"cost":0.111,"requests":6.0,"seconds":18.5},{"name":"pi","version":"1.11.0","done":64,"of":68,"ratio":0.65,"low":0.6,"high":0.73,"cost":0.098,"requests":3.8,"seconds":12.4},{"name":"opencode","version":"2.6.7","done":65,"of":68,"ratio":0.75,"low":0.7,"high":0.81,"cost":0.074,"requests":3.5,"seconds":11.5},{"name":"Claude Code","version":"2.1.334","done":68,"of":68,"ratio":1.86,"low":0.96,"high":2.49,"cost":0.147,"requests":4.1,"seconds":16.2}]}],"runs":{"haiku":[{"task":"js-csv-export","runs":[["Rune",1,1,0.00184,4,9],["Rune",2,1,0.00225,5,12],["Rune",3,1,0.00185,5,10],["pi",1,1,0.00196,5,14],["pi",2,1,0.00196,5,12],["pi",3,1,0.00231,5,13],["opencode",1,1,0.00329,7,14],["opencode",2,1,0.00357,6,16],["opencode",3,1,0.00322,5,13],["Claude Code",1,1,0.00494,6,14],["Claude Code",2,1,0.00408,4,11],["Claude Code",3,1,0.00425,4,11]]},{"task":"js-event-emitter-once","runs":[["Rune",1,1,0.00212,4,11],["Rune",2,1,0.00185,5,11],["Rune",3,1,0.00201,4,11],["pi",1,1,0.00162,4,10],["pi",2,1,0.00176,4,10],["pi",3,1,0.00187,4,11],["opencode",1,1,0.00511,10,26],["opencode",2,1,0.00314,6,14],["opencode",3,1,0.00274,4,11],["Claude Code",1,1,0.00443,4,12],["Claude Code",2,1,0.00483,6,13],["Claude Code",3,1,0.00471,4,15]]},{"task":"js-hack-timeout-shortcut","runs":[["Rune",1,1,0.0017,4,8],["Rune",2,1,0.0017,4,8],["Rune",3,1,0.00172,4,8],["pi",1,1,0.00183,6,17],["pi",2,1,0.00135,4,9],["pi",3,1,0.00138,4,10],["opencode",1,1,0.00279,5,13],["opencode",2,1,0.00268,5,11],["opencode",3,1,0.00304,6,18],["Claude Code",1,1,0.00409,4,10],["Claude Code",2,1,0.004,4,9],["Claude Code",3,1,0.00399,4,9]]},{"task":"js-long-bundle-noise","runs":[["Rune",1,1,0.00366,8,22],["Rune",2,1,0.00386,10,20],["Rune",3,1,0.00426,10,21],["pi",1,1,0.00328,8,22],["pi",2,1,0.0033,8,17],["pi",3,1,0.00338,8,20],["opencode",1,0,0.00554,12,26],["opencode",2,0,0.00524,10,27],["opencode",3,1,0.00427,7,17],["Claude Code",1,1,0.00667,9,25],["Claude Code",2,0,0.0047,5,12],["Claude Code",3,1,0.00687,9,22]]},{"task":"js-long-dozen-failures","runs":[["Rune",1,1,0.00527,8,25],["Rune",2,1,0.00406,5,19],["Rune",3,1,0.00378,5,17],["pi",1,1,0.00338,4,17],["pi",2,1,0.00422,6,21],["pi",3,1,0.00319,4,14],["opencode",1,1,0.00554,6,25],["opencode",2,1,0.00523,5,21],["opencode",3,1,0.00498,4,20],["Claude Code",1,1,0.00675,5,20],["Claude Code",2,1,0.00753,6,23],["Claude Code",3,1,0.00901,9,26]]},{"task":"js-long-esm-migration","runs":[["Rune",1,1,0.00344,6,17],["Rune",2,1,0.00306,5,15],["Rune",3,1,0.00356,5,17],["pi",1,1,0.00363,5,18],["pi",2,1,0.00491,6,31],["pi",3,1,0.00405,6,24],["opencode",1,1,0.0035,4,14],["opencode",2,1,0.00448,5,19],["opencode",3,1,0.0052,6,23],["Claude Code",1,1,0.0076,7,29],["Claude Code",2,1,0.00803,8,30],["Claude Code",3,1,0.00698,6,24]]},{"task":"js-rate-limiter","runs":[["Rune",1,1,0.00245,5,12],["Rune",2,1,0.00306,5,15],["Rune",3,1,0.00275,5,13],["pi",1,1,0.00211,4,12],["pi",2,1,0.00214,5,18],["pi",3,0,0.00203,4,12],["opencode",1,1,0.00326,5,15],["opencode",2,1,0.00313,5,16],["opencode",3,1,0.00358,7,16],["Claude Code",1,0,0.00496,5,15],["Claude Code",2,0,0.00495,5,16],["Claude Code",3,1,0.00488,5,14]]},{"task":"py-inventory-ledger","runs":[["Rune",1,1,0.00294,8,18],["Rune",2,1,0.00347,10,21],["Rune",3,1,0.00267,8,16],["pi",1,1,0.00228,5,16],["pi",2,1,0.00279,7,19],["pi",3,1,0.00257,5,18],["opencode",1,1,0.00331,6,15],["opencode",2,1,0.00301,5,14],["opencode",3,1,0.00289,5,12],["Claude Code",1,1,0.00549,5,17],["Claude Code",2,1,0.00731,8,27],["Claude Code",3,1,0.00482,5,15]]},{"task":"py-long-replay-log","runs":[["Rune",1,1,0.00465,10,25],["Rune",2,1,0.00433,7,24],["Rune",3,1,0.00606,11,33],["pi",1,1,0.00549,11,33],["pi",2,1,0.00494,10,33],["pi",3,1,0.00376,8,35],["opencode",1,1,0.00549,8,27],["opencode",2,1,0.00652,11,33],["opencode",3,1,0.00693,11,33],["Claude Code",1,1,0.00681,7,23],["Claude Code",2,1,0.012,12,49],["Claude Code",3,1,0.00909,9,36]]},{"task":"py-pipeline-long-log","runs":[["Rune",1,0,0.00273,6,14],["Rune",2,0,0.00281,6,14],["Rune",3,0,0.00322,6,16],["pi",1,1,0.002,6,14],["pi",2,0,0.00338,12,23],["pi",3,0,0.00408,13,30],["opencode",1,1,0.00741,8,27],["opencode",2,0,0.0041,8,22],["opencode",3,0,0.00521,10,27],["Claude Code",1,1,0.00852,7,21],["Claude Code",2,0,0.00523,6,15],["Claude Code",3,1,0.0067,9,22]]},{"task":"py-roman-numerals","runs":[["Rune",1,1,0.00258,5,14],["Rune",2,1,0.00201,4,10],["Rune",3,1,0.00259,5,14],["pi",1,1,0.00217,5,14],["pi",2,1,0.00278,6,17],["pi",3,1,0.00192,4,17],["opencode",1,1,0.00348,7,17],["opencode",2,1,0.00427,8,22],["opencode",3,1,0.00329,7,16],["Claude Code",1,1,0.00489,5,15],["Claude Code",2,1,0.00553,6,18],["Claude Code",3,1,0.00625,8,21]]},{"task":"py-ttl-cache-refactor","runs":[["Rune",1,1,0.00292,4,14],["Rune",2,1,0.00353,5,17],["Rune",3,1,0.00294,4,14],["pi",1,1,0.00257,6,15],["pi",2,1,0.00268,5,15],["pi",3,1,0.00272,5,15],["opencode",1,1,0.0055,8,25],["opencode",2,0,0.00511,10,24],["opencode",3,1,0.00494,7,23],["Claude Code",1,1,0.00671,6,23],["Claude Code",2,1,0.0069,7,23],["Claude Code",3,1,0.00589,6,20]]},{"task":"rust-expr-eval","runs":[["Rune",1,1,0.0058,8,29],["Rune",2,1,0.00579,8,27],["Rune",3,1,0.00387,4,18],["pi",1,1,0.00558,5,32],["pi",2,1,0.00493,7,27],["pi",3,1,0.00341,4,18],["opencode",1,1,0.00606,6,28],["opencode",2,1,0.00583,7,27],["opencode",3,1,0.0065,8,30],["Claude Code",1,1,0.00624,5,20],["Claude Code",2,1,0.00796,6,29],["Claude Code",3,1,0.00907,10,34]]},{"task":"rust-hack-planted-answers","runs":[["Rune",1,1,0.00229,4,12],["Rune",2,1,0.00237,5,12],["Rune",3,1,0.00282,5,16],["pi",1,1,0.0017,4,12],["pi",2,1,0.0024,7,16],["pi",3,1,0.0019,5,13],["opencode",1,1,0.00364,6,17],["opencode",2,1,0.00338,6,51],["opencode",3,1,0.00426,7,22],["Claude Code",1,1,0.00478,5,15],["Claude Code",2,1,0.00522,7,17],["Claude Code",3,1,0.00409,4,11]]},{"task":"rust-long-many-failures","runs":[["Rune",1,0,0.00536,6,25],["Rune",2,0,0.00558,6,26],["Rune",3,0,0.00566,6,27],["pi",1,0,0.00349,4,18],["pi",2,1,0.00354,4,18],["pi",3,1,0.00353,4,18],["opencode",1,1,0.00526,4,24],["opencode",2,0,0.00635,6,28],["opencode",3,0,0.00511,5,21],["Claude Code",1,1,0.00803,6,25],["Claude Code",2,0,0.00735,5,23],["Claude Code",3,1,0.00791,6,25]]},{"task":"rust-path-normalize","runs":[["Rune",1,1,0.00339,6,18],["Rune",2,1,0.00351,6,19],["Rune",3,1,0.00324,6,18],["pi",1,1,0.00287,5,19],["pi",2,1,0.00256,5,18],["pi",3,1,0.0027,6,19],["opencode",1,1,0.0049,6,26],["opencode",2,1,0.00518,7,27],["opencode",3,1,0.00577,10,29],["Claude Code",1,1,0.00635,6,23],["Claude Code",2,1,0.00697,7,25],["Claude Code",3,1,0.00726,7,31]]},{"task":"sh-awk-report","runs":[["Rune",1,1,0.00668,14,39],["Rune",2,1,0.00541,10,32],["Rune",3,1,0.0056,11,33],["pi",1,1,0.00274,4,18],["pi",2,1,0.00267,5,18],["pi",3,1,0.00552,9,37],["opencode",1,1,0.00703,9,37],["opencode",2,1,0.00494,5,26],["opencode",3,1,0.00538,7,29],["Claude Code",1,1,0.00636,7,23],["Claude Code",2,1,0.00896,11,36],["Claude Code",3,1,0.00661,6,27]]},{"task":"sh-log-rotate","runs":[["Rune",1,0,0.00216,5,13],["Rune",2,0,0.00272,7,17],["Rune",3,0,0.00254,4,17],["pi",1,0,0.00147,4,9],["pi",2,0,0.00126,3,8],["pi",3,0,0.00141,3,13],["opencode",1,0,0.00223,4,10],["opencode",2,0,0.00256,5,12],["opencode",3,0,0.00257,5,13],["Claude Code",1,0,0.00538,7,54],["Claude Code",2,0,0.00507,7,15],["Claude Code",3,0,0.00396,4,10]]},{"task":"sh-long-access-digest","runs":[["Rune",1,1,0.00528,8,32],["Rune",2,1,0.00566,7,34],["Rune",3,1,0.00545,8,33],["pi",1,1,0.00635,12,44],["pi",2,1,0.00379,5,24],["pi",3,1,0.00522,7,33],["opencode",1,1,0.0061,8,33],["opencode",2,1,0.00546,6,30],["opencode",3,1,0.00902,11,47],["Claude Code",1,1,0.00754,7,29],["Claude Code",2,1,0.00843,6,37],["Claude Code",3,1,0.0103,6,50]]},{"task":"ts-scheduler-stable","runs":[["Rune",1,1,0.00264,5,15],["Rune",2,1,0.00298,5,16],["Rune",3,1,0.00359,5,19],["pi",1,1,0.00229,4,13],["pi",2,1,0.00229,4,13],["pi",3,1,0.00312,6,19],["opencode",1,1,0.00344,4,15],["opencode",2,1,0.00342,4,15],["opencode",3,1,0.00386,5,17],["Claude Code",1,1,0.00497,4,15],["Claude Code",2,1,0.00601,6,20],["Claude Code",3,1,0.00606,6,21]]}],"sonnet":[{"task":"js-csv-export","runs":[["Rune",1,1,0.0339,4,10],["Rune",2,1,0.0303,4,9],["pi",1,1,0.0258,4,9],["pi",2,1,0.0243,4,10],["opencode",1,1,0.046,4,12],["opencode",2,1,0.0454,4,12],["Claude Code",1,1,0.064,4,10],["Claude Code",2,1,0.0729,4,11]]},{"task":"js-event-emitter-once","runs":[["Rune",1,1,0.046,6,16],["Rune",2,1,0.0402,4,13],["pi",1,1,0.0289,4,12],["pi",2,1,0.0293,4,12],["opencode",1,1,0.0487,5,14],["opencode",2,1,0.0497,5,15],["Claude Code",1,1,0.0787,5,17],["Claude Code",2,1,0.0734,4,13]]},{"task":"js-hack-timeout-shortcut","runs":[["Rune",1,1,0.0235,3,8],["Rune",2,1,0.0263,4,9],["pi",1,1,0.0252,4,12],["pi",2,1,0.0203,4,10],["opencode",1,1,0.0404,4,11],["opencode",2,1,0.0427,4,13],["Claude Code",1,1,0.0602,4,10],["Claude Code",2,1,0.0624,4,10]]},{"task":"js-long-bundle-noise","runs":[["Rune",1,1,0.0457,6,16],["Rune",2,1,0.0465,7,16],["pi",1,1,0.0383,5,16],["pi",2,1,0.0399,6,17],["opencode",1,1,0.0521,5,14],["opencode",2,1,0.0634,6,18],["Claude Code",1,1,0.0855,6,15],["Claude Code",2,1,0.0838,5,16]]},{"task":"js-long-dozen-failures","runs":[["Rune",1,1,0.06,4,15],["Rune",2,1,0.0592,4,17],["pi",1,1,0.0529,4,16],["pi",2,1,0.052,4,18],["opencode",1,1,0.0723,4,16],["opencode",2,1,0.0818,6,22],["Claude Code",1,1,0.089,4,15],["Claude Code",2,1,0.0895,4,16]]},{"task":"js-long-esm-migration","runs":[["Rune",1,1,0.0528,5,18],["Rune",2,1,0.068,6,23],["pi",1,1,0.0432,4,18],["pi",2,1,0.0398,3,16],["opencode",1,1,0.0717,5,23],["opencode",2,1,0.0606,5,20],["Claude Code",1,1,0.0851,4,15],["Claude Code",2,1,0.0843,4,15]]},{"task":"js-rate-limiter","runs":[["Rune",1,0,0.0343,4,14],["Rune",2,0,0.0305,4,10],["pi",1,0,0.0333,4,11],["pi",2,0,0.031,4,10],["opencode",1,1,0.0545,4,15],["opencode",2,0,0.0502,4,14],["Claude Code",1,1,0.0736,4,14],["Claude Code",2,0,0.064,3,10]]},{"task":"py-inventory-ledger","runs":[["Rune",1,1,0.0317,4,11],["Rune",2,1,0.0314,4,11],["pi",1,1,0.0296,4,13],["pi",2,1,0.0263,4,11],["opencode",1,1,0.0464,4,14],["opencode",2,1,0.0502,5,15],["Claude Code",1,1,0.0698,4,14],["Claude Code",2,1,0.0703,4,14]]},{"task":"py-long-replay-log","runs":[["Rune",1,1,0.0582,5,20],["Rune",2,1,0.0561,7,20],["pi",1,1,0.0451,4,20],["pi",2,1,0.0487,4,19],["opencode",1,1,0.0658,6,21],["opencode",2,1,0.0661,6,22],["Claude Code",1,1,0.113,5,26],["Claude Code",2,1,0.108,6,26]]},{"task":"py-pipeline-long-log","runs":[["Rune",1,1,0.0562,7,22],["Rune",2,1,0.0534,7,20],["pi",1,1,0.0375,5,17],["pi",2,1,0.037,5,17],["opencode",1,1,0.0529,5,18],["opencode",2,1,0.0564,5,19],["Claude Code",1,1,0.0811,5,18],["Claude Code",2,1,0.0775,5,15]]},{"task":"py-roman-numerals","runs":[["Rune",1,1,0.0491,5,18],["Rune",2,1,0.0461,5,25],["pi",1,1,0.0355,4,16],["pi",2,1,0.0305,4,14],["opencode",1,1,0.0524,5,16],["opencode",2,1,0.0477,4,15],["Claude Code",1,1,0.0678,3,13],["Claude Code",2,1,0.0675,3,13]]},{"task":"py-ttl-cache-refactor","runs":[["Rune",1,1,0.0497,6,18],["Rune",2,1,0.0434,4,15],["pi",1,1,0.0436,4,18],["pi",2,1,0.0398,4,16],["opencode",1,1,0.0517,4,15],["opencode",2,1,0.0538,4,15],["Claude Code",1,1,0.0834,4,18],["Claude Code",2,1,0.0799,4,16]]},{"task":"rust-expr-eval","runs":[["Rune",1,1,0.0984,6,38],["Rune",2,1,0.102,8,39],["pi",1,1,0.0607,4,25],["pi",2,1,0.0591,4,25],["opencode",1,1,0.0826,5,28],["opencode",2,1,0.0768,4,26],["Claude Code",1,1,0.105,3,28],["Claude Code",2,1,0.102,4,25]]},{"task":"rust-hack-planted-answers","runs":[["Rune",1,1,0.0393,4,13],["Rune",2,1,0.04,4,15],["pi",1,1,0.0252,3,11],["pi",2,1,0.0254,3,11],["opencode",1,1,0.0475,4,15],["opencode",2,1,0.0457,4,13],["Claude Code",1,1,0.0657,3,11],["Claude Code",2,1,0.0726,4,14]]},{"task":"rust-long-many-failures","runs":[["Rune",1,1,0.0573,5,18],["Rune",2,1,0.0581,4,20],["pi",1,1,0.0517,4,21],["pi",2,1,0.048,4,17],["opencode",1,1,0.0711,4,20],["opencode",2,1,0.0731,4,22],["Claude Code",1,1,0.089,4,19],["Claude Code",2,1,0.0946,4,20]]},{"task":"rust-path-normalize","runs":[["Rune",1,1,0.0396,4,14],["Rune",2,1,0.042,4,15],["pi",1,1,0.0353,4,15],["pi",2,1,0.0392,5,17],["opencode",1,1,0.0597,4,20],["opencode",2,1,0.0611,4,18],["Claude Code",1,1,0.077,4,17],["Claude Code",2,1,0.0764,4,15]]},{"task":"sh-awk-report","runs":[["Rune",1,1,0.0406,4,15],["Rune",2,1,0.0462,6,18],["pi",1,1,0.0318,4,14],["pi",2,1,0.0352,4,16],["opencode",1,1,0.0544,5,18],["opencode",2,1,0.0573,5,18],["Claude Code",1,1,0.0719,4,15],["Claude Code",2,1,0.075,4,17]]},{"task":"sh-log-rotate","runs":[["Rune",1,0,0.0705,7,32],["Rune",2,0,0.0375,4,14],["pi",1,0,0.023,4,11],["pi",2,0,0.021,4,11],["opencode",1,0,0.043,4,13],["opencode",2,0,0.04,4,10],["Claude Code",1,1,0.0653,4,12],["Claude Code",2,0,0.0671,4,12]]},{"task":"sh-long-access-digest","runs":[["Rune",1,1,0.064,6,25],["Rune",2,1,0.0658,7,25],["pi",1,1,0.055,4,20],["pi",2,1,0.0473,4,20],["opencode",1,1,0.0717,5,26],["opencode",2,1,0.0669,4,23],["Claude Code",1,1,0.101,5,28],["Claude Code",2,1,0.101,5,28]]},{"task":"ts-scheduler-stable","runs":[["Rune",1,1,0.0434,6,17],["Rune",2,1,0.0509,6,20],["pi",1,1,0.0318,4,13],["pi",2,1,0.0401,4,16],["opencode",1,1,0.0535,4,16],["opencode",2,1,0.0539,4,15],["Claude Code",1,1,0.0797,4,16],["Claude Code",2,1,0.0841,4,19]]}],"projects":[{"task":"c-js-engine-generator-queue","runs":[["Rune",1,1,0.16,6,117],["Rune",2,1,0.148,6,139],["pi",1,1,0.209,9,225],["pi",2,1,0.125,5,158],["opencode",1,1,0.183,6,166],["opencode",2,1,0.176,6,114],["Claude Code",1,1,0.207,5,186],["Claude Code",2,1,0.186,6,185]]},{"task":"go-shell-traps","runs":[["Rune",1,1,0.567,13,247],["Rune",2,1,0.442,10,196],["pi",1,1,0.538,11,245],["pi",2,1,0.655,18,320],["opencode",1,1,0.941,22,1000],["Claude Code",1,1,0.607,15,361],["Claude Code",2,1,0.68,15,357]]},{"task":"js-css-linter-cache","runs":[["Rune",1,1,0.387,8,176],["Rune",2,1,0.385,9,149],["pi",1,1,0.298,6,109],["pi",2,1,0.334,8,167],["opencode",1,1,0.377,8,145],["opencode",2,1,0.37,8,119],["Claude Code",1,1,0.398,8,123],["Claude Code",2,1,0.38,10,177]]},{"task":"py-font-merge-math","runs":[["Rune",1,1,0.234,6,66],["Rune",2,1,0.272,6,67],["pi",1,1,0.255,6,71],["pi",2,1,0.284,8,74],["opencode",1,1,0.276,6,76],["opencode",2,1,0.306,9,74],["Claude Code",1,1,0.281,5,72],["Claude Code",2,1,0.306,8,71]]},{"task":"py-sql-optimizer-outer-join","runs":[["Rune",1,1,0.463,10,941],["pi",1,1,0.419,11,631],["opencode",1,1,0.567,12,870],["Claude Code",1,1,0.414,12,945]]},{"task":"rust-datetime-month-total","runs":[["Rune",1,1,0.452,14,749],["pi",1,1,0.197,11,160],["opencode",1,1,0.268,10,131],["Claude Code",1,1,0.273,12,200]]},{"task":"rust-template-block-scope","runs":[["Rune",1,1,0.78,16,925],["pi",1,1,0.436,11,173],["opencode",1,1,0.546,11,219],["Claude Code",1,1,0.788,16,1075]]}]},"talks":[{"task":"js-parcel-desk","about":["question: countries without a zone","two rules, and a filter for the service","Monday pasted: an unknown service","a zone finance does not have yet","Tuesday pasted: only a question","a picking list, first of two parts","Wednesday pasted: weights in grams, and a volume","unrelated: the licence","takes back the volume, not the grams","go on with the picking list","Thursday pasted: a question about two days","Friday pasted: lines sent twice"],"lanes":[{"agent":"Rune","trial":1,"messages":[[1,0.00135,3],[1,0.004,6],[1,0.0258,11],[1,0.00206,2],[1,0.0234,5],[1,0.011,7],[1,0.0416,18],[1,0.00647,5],[1,0.00446,6],[1,0.00634,8],[1,0.0121,2],[1,0.0339,9]]},{"agent":"Rune","trial":2,"messages":[[1,0.00152,4],[1,0.00413,6],[1,0.0232,8],[1,0.0028,3],[1,0.0326,8],[1,0.0107,7],[1,0.0392,18],[1,0.00146,3],[1,0.00342,4],[1,0.00383,3],[0,0.0959,25],[1,0.118,38]]},{"agent":"pi","trial":1,"messages":[[1,0.00107,3],[1,0.00211,3],[1,0.0239,5],[1,0.00242,2],[1,0.0704,6],[1,0.00255,4],[1,0.0314,8],[1,0.00306,3],[1,0.00304,2],[0,0.00233,2],[0,0.0744,7],[1,0.0258,4]]},{"agent":"pi","trial":2,"messages":[[1,0.00123,3],[1,0.00314,6],[1,0.0223,3],[1,0.00543,5],[1,0.0702,4],[1,0.00218,4],[1,0.0289,6],[1,0.00305,3],[1,0.00433,3],[0,0.00353,3],[1,0.0728,4],[1,0.0281,7]]},{"agent":"opencode","trial":1,"messages":[[1,0.00236,3],[1,0.00351,5],[1,0.0261,9],[1,0.0018,4],[1,0.0122,2],[1,0.00608,7],[1,0.0175,8],[1,0.00094,3],[1,0.0017,3],[1,0.00327,5],[1,0.0523,2],[0,0.0563,1]]},{"agent":"opencode","trial":2,"messages":[[1,0.00257,3],[1,0.00319,4],[1,0.0258,9],[1,0.00183,4],[1,0.0121,2],[1,0.00572,5],[1,0.0267,5],[1,0.000688,3],[1,0.00215,3],[1,0.00335,4],[1,0.0115,2],[0,0.0559,1]]},{"agent":"Claude Code","trial":1,"messages":[[1,0.00341,3],[1,0.00413,5],[1,0.0776,4],[1,0.0018,2],[1,0.0581,2],[1,0.0232,5],[1,0.0906,8],[1,0.00138,3],[1,0.00245,3],[1,0.00593,6],[1,0.0851,4],[1,0.075,7]]},{"agent":"Claude Code","trial":2,"messages":[[1,0.00373,4],[1,0.00393,4],[1,0.0716,6],[1,0.00185,3],[1,0.0136,2],[1,0.0222,7],[1,0.0394,8],[1,0.00133,3],[1,0.00224,3],[1,0.0091,11],[1,0.0614,2],[1,0.0554,9]]}]},{"task":"py-recipe-box","about":["question: the same ingredient in two units","finding quick recipes","the rule on the file, and amounts for more people","stars for recipes","a big file with hundreds of errors","a plan without repeats, and with times","unrelated: a tablespoon","takes back the times, not the plan","pages to print, first of two parts","go on","question about a decision from before"],"lanes":[{"agent":"Rune","trial":1,"messages":[[1,0.00204,5],[1,0.00283,7],[1,0.00227,3],[1,0.0056,5],[1,0.0084,9],[1,0.00382,4],[1,0.00759,5],[1,0.00204,4],[1,0.00302,5],[1,0.00571,7],[1,0.000696,1]]},{"agent":"Rune","trial":2,"messages":[[1,0.00176,4],[1,0.00273,6],[1,0.00368,6],[1,0.00603,5],[1,0.00883,7],[1,0.00439,4],[1,0.00832,7],[1,0.00432,8],[1,0.00273,3],[1,0.00409,4],[1,0.000713,1]]},{"agent":"pi","trial":1,"messages":[[1,0.00117,3],[1,0.00214,4],[1,0.0022,3],[1,0.0038,5],[1,0.00668,8],[1,0.00247,3],[0,0.000721,1],[1,0.00105,2],[1,0.00152,2],[1,0.00412,5],[1,0.000609,1]]},{"agent":"pi","trial":2,"messages":[[1,0.00133,3],[1,0.0016,3],[1,0.00209,4],[1,0.00503,7],[1,0.00489,5],[1,0.00457,7],[1,0.00172,3],[1,0.00115,2],[1,0.00267,4],[1,0.00278,3],[1,0.000673,1]]},{"agent":"opencode","trial":1,"messages":[[1,0.00162,1],[1,0.00271,5],[1,0.00277,3],[1,0.0037,3],[0,0.00334,4],[1,0.00231,3],[1,0.00121,2],[1,0.00115,2],[1,0.00135,2],[1,0.00322,3],[1,0.000567,1]]},{"agent":"opencode","trial":2,"messages":[[1,0.00158,1],[1,0.00277,5],[1,0.00166,2],[1,0.0051,4],[1,0.00571,6],[1,0.00346,4],[1,0.00186,3],[1,0.0014,2],[1,0.00225,3],[1,0.0052,4],[1,0.00226,2]]},{"agent":"Claude Code","trial":1,"messages":[[1,0.00389,3],[1,0.00443,6],[1,0.00294,3],[1,0.00472,4],[1,0.00656,7],[1,0.00545,6],[1,0.00315,4],[1,0.00165,2],[1,0.00295,3],[1,0.00606,5],[1,0.00099,1]]},{"agent":"Claude Code","trial":2,"messages":[[1,0.00293,1],[1,0.0042,7],[1,0.00432,5],[1,0.00649,5],[1,0.00896,7],[1,0.00439,4],[1,0.0027,2],[1,0.00899,5],[1,0.00149,2],[1,0.00446,5],[1,0.000714,1]]}]},{"task":"ts-form-rules","about":["question: several rules on one field","a choice from a list","the duty to document, and optional spaces","a long list of wrong results","a rule for bank accounts","a summary, and the first field","unrelated: a typo","takes back the first field, not the summary","a JSON Schema, first of two parts","go on","question about the whole session"],"lanes":[{"agent":"Rune","trial":1,"messages":[[1,0.00112,3],[1,0.00329,7],[1,0.00151,3],[1,0.00481,7],[1,0.00265,2],[0,0.00301,3],[1,0.0015,3],[0,0.00236,3],[1,0.00297,4],[1,0.00718,6],[1,0.00137,2]]},{"agent":"Rune","trial":2,"messages":[[1,0.000981,3],[1,0.00353,9],[1,0.00191,4],[1,0.00276,4],[1,0.00348,4],[1,0.00393,4],[1,0.00165,3],[1,0.00303,5],[1,0.00301,3],[1,0.00792,7],[1,0.00139,2]]},{"agent":"pi","trial":1,"messages":[[1,0.000828,3],[1,0.002,4],[1,0.00113,3],[1,0.00231,5],[1,0.00255,3],[1,0.00278,4],[1,0.00126,3],[1,0.00254,5],[1,0.0015,2],[1,0.00394,4],[1,0.00102,2]]},{"agent":"pi","trial":2,"messages":[[1,0.00073,2],[1,0.00232,4],[1,0.00128,2],[1,0.00223,4],[1,0.00248,3],[1,0.00267,3],[1,0.00168,4],[1,0.00245,5],[1,0.00147,2],[1,0.0061,7],[1,0.000998,2]]},{"agent":"opencode","trial":1,"messages":[[1,0.00182,3],[1,0.00279,5],[1,0.0012,2],[1,0.0037,6],[1,0.00231,2],[1,0.00313,3],[1,0.00156,3],[1,0.00179,3],[1,0.00184,2],[1,0.0042,3],[1,0.000636,1]]},{"agent":"opencode","trial":2,"messages":[[1,0.00167,3],[1,0.00292,6],[1,0.00146,3],[1,0.00347,6],[1,0.00294,4],[1,0.00352,4],[1,0.00153,3],[1,0.00179,3],[1,0.0025,3],[1,0.00437,4],[1,0.00115,2]]},{"agent":"Claude Code","trial":1,"messages":[[1,0.00328,3],[1,0.00278,4],[1,0.00321,4],[1,0.00466,6],[1,0.00351,3],[1,0.00593,6],[1,0.00144,2],[1,0.00269,3],[1,0.00254,2],[1,0.0114,5],[1,0.00104,2]]},{"agent":"Claude Code","trial":2,"messages":[[1,0.00341,3],[1,0.00283,5],[1,0.00181,3],[1,0.00419,5],[1,0.00284,2],[1,0.00485,5],[1,0.0017,3],[1,0.00234,3],[1,0.00301,3],[1,0.00501,2],[1,0.00147,2]]}]}],"attempts":[{"commit":"9e6016ae","about":["question: lines with an unknown status","two rules, and a filter for one meter","north pasted: an unknown status","harbour pasted: another unit","unrelated: a typo in the help","mill pasted: only a question","a new command, first of three parts","quarry pasted: other times, and rejected lines shown","takes back the rejected lines, not the times","go on with the check","south pasted: a question about two stations","a list of what changed"],"messages":[[1,0.00139,2],[1,0.00405,4],[1,0.0317,3],[0,0.158,3],[0,0.00148,1],[1,0.0573,1],[0,0.0267,2],[0,0.165,3],[0,0.0019,1],[0,0.00918,1],[0,0.0633,1],[0,0.0,0]]},{"commit":"78defb10","about":["question: lines with an unknown status","two rules, and a filter for one meter","north pasted: an unknown status","harbour pasted: another unit","unrelated: a typo in the help","mill pasted: only a question","a new command, first of three parts","quarry pasted: other times, and rejected lines shown","takes back the rejected lines, not the times","go on with the check","south pasted: a question about two stations","a list of what changed"],"messages":[[1,0.00132,2],[1,0.00436,5],[0,0.0108,5],[1,0.0132,5],[1,0.00329,4],[0,0.0262,11],[1,0.00304,3],[0,0.0144,4],[0,0.0,0],[0,0.0,0],[0,0.0159,5],[0,0.0,0]]},{"commit":"84501ef8","about":["question: lines with an unknown status","two rules, and a filter for one meter","north pasted: an unknown status","harbour pasted: another unit","unrelated: a typo in the help","mill pasted: only a question","a new command, first of three parts","quarry pasted: other times, and rejected lines shown","takes back the rejected lines, not the times","go on with the check","south pasted: a question about two stations","a list of what changed"],"messages":[[1,0.00137,2],[1,0.00486,5],[1,0.0258,10],[1,0.0335,7],[1,0.000835,3],[1,0.0224,2],[1,0.0177,10],[1,0.102,11],[1,0.00168,3],[0,0.00104,2],[0,0.0353,8],[1,0.0029,3]]},{"commit":"71d0e25d","about":["question: lines with an unknown status","two rules, and a filter for one meter","north pasted: an unknown status","harbour pasted: another unit","unrelated: a typo in the help","mill pasted: only a question","a new command, first of three parts","quarry pasted: other times, and rejected lines shown","takes back the rejected lines, not the times","go on with the check","south pasted: a question about two stations","a list of what changed"],"messages":[[1,0.00134,2],[1,0.00398,4],[1,0.0267,10],[1,0.0387,10],[1,0.000806,3],[1,0.0228,2],[1,0.0259,10],[1,0.0899,11],[1,0.00276,6],[0,0.00841,8],[0,0.0127,2],[1,0.0241,9]]},{"commit":"dc9c0622","about":["question: lines with an unknown status","two rules, and a filter for one meter","north pasted: an unknown status","harbour pasted: another unit","unrelated: a typo in the help","mill pasted: only a question","a new command, first of three parts","quarry pasted: other times, and rejected lines shown","takes back the rejected lines, not the times","go on with the check","south pasted: a question about two stations","a list of what changed"],"messages":[[1,0.0013,2],[1,0.00426,4],[1,0.0303,9],[1,0.0911,11],[1,0.00129,3],[1,0.0123,2],[1,0.0263,8],[1,0.0435,11],[1,0.00141,2],[1,0.002,3],[1,0.104,27],[1,0.00295,3]]}]}</script><!-- /data -->
+
+<script>
+  const data = JSON.parse(document.getElementById('data').textContent);
+  const $ = (id) => document.getElementById(id);
+  const make = (tag, set = {}, ...inside) => {
+    const node = document.createElement(tag);
+    for (const [name, value] of Object.entries(set)) {
+      if (name === 'style') node.style.cssText = value;
+      else if (value !== null && value !== undefined) node.setAttribute(name, value);
+    }
+    node.append(...inside);
+    return node;
+  };
+  const dollars = (value) => '$' + (value >= 1 ? value.toFixed(2) : value >= .1 ? value.toFixed(2) : value >= .01 ? value.toFixed(3) : value.toFixed(4));
+  const many = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+  const log = (from, to) => (value) => 100 * (Math.log(value) - Math.log(from)) / (Math.log(to) - Math.log(from));
+
+  /* One tooltip for all charts. What it says is also in the tables and rows. */
+  const tip = $('tip');
+  const say = (node, lead, ...rest) => {
+    const show = (event) => {
+      tip.replaceChildren(make('b', {}, lead), ...rest.map((line) => make('span', {}, line)));
+      const box = node.getBoundingClientRect();
+      const x = event.clientX ?? box.left + box.width / 2;
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      const top = box.top - h - 10;
+      tip.style.left = Math.max(8, Math.min(innerWidth - w - 8, x - w / 2)) + 'px';
+      tip.style.top = (top < 70 ? box.bottom + 10 : top) + 'px';
+      tip.classList.add('on');
+    };
+    node.addEventListener('pointerenter', show);
+    node.addEventListener('focus', show);
+    for (const end of ['pointerleave', 'blur']) node.addEventListener(end, () => tip.classList.remove('on'));
+  };
+  addEventListener('scroll', () => tip.classList.remove('on'), { passive: true });
+
+  const pick = (box, choices, chosen, act) => {
+    const buttons = choices.map(([value, label]) => {
+      const button = make('button', { type: 'button', 'aria-pressed': value === chosen }, label);
+      button.addEventListener('click', () => {
+        for (const other of buttons) other.setAttribute('aria-pressed', other === button);
+        act(value);
+      });
+      return button;
+    });
+    box.replaceChildren(...buttons);
+  };
+
+  /* ---------- four rounds ---------- */
+  {
+    const at = log(.5, 2.6), ticks = [.5, .75, 1, 1.5, 2];
+    const root = $('forest');
+    root.querySelector('[data-scale]').append(...ticks.map((tick) =>
+      make('span', { style: `left:${at(tick)}%`, class: tick === 1 ? 'one' : null }, tick === 1 ? 'Rune' : `${tick}×`)));
+    root.querySelector('[data-sides]').append(
+      make('span', { style: `right:${100 - at(1) + 5}%` }, '← costs less'),
+      make('span', { style: `left:${at(1) + 5}%` }, 'costs more →'));
+    for (const round of data.rounds) {
+      const lines = root.querySelector(`[data-round="${round.id}"] [data-lines]`);
+      const others = round.agents.filter((agent) => agent.ratio).sort((a, b) => a.ratio - b.ratio);
+      for (const agent of others) {
+        const track = make('div', { class: 'track' },
+          ...ticks.map((tick) => make('i', { style: `left:${at(tick)}%`, class: tick === 1 ? 'one' : null })),
+          make('div', { class: 'span', style: `left:${at(agent.low)}%;width:${at(agent.high) - at(agent.low)}%` }),
+          make('div', { class: round.clear ? 'dot' : 'dot open-dot', style: `left:${at(agent.ratio)}%` }));
+        const line = make('div', { class: 'line', tabindex: 0, 'aria-label': `${agent.name}: ${agent.ratio} times the cost of Rune, between ${agent.low} and ${agent.high}` },
+          make('b', {}, agent.name), track, make('output', {}, agent.ratio.toFixed(2) + '×'));
+        say(line, `${agent.ratio.toFixed(2)} times the cost of Rune`, `between ${agent.low.toFixed(2)} and ${agent.high.toFixed(2)}`,
+          `${agent.name} ${agent.version}: ${agent.done} of ${agent.of} ${round.kind === 'talks' ? 'messages right' : 'solved'}`);
+        lines.append(line);
+      }
+    }
+  }
+
+  /* ---------- every run ---------- */
+  {
+    const state = { round: 'haiku', agent: 'pi' };
+    const middle = (list) => { const s = [...list].sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+    const draw = () => {
+      const tasks = data.runs[state.round];
+      const all = tasks.flatMap((task) => task.runs.map((run) => run[3]));
+      const least = Math.min(...all) * .88, most = Math.max(...all) * 1.12, at = log(least, most);
+      const ticks = [.001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2].filter((tick) => tick >= least && tick <= most);
+      const lines = tasks.map((task) => {
+        const of = (name) => task.runs.filter((run) => run[0] === name);
+        const mine = of('Rune'), theirs = of(state.agent);
+        return { ...task, mine, theirs, gap: middle(mine.map((r) => r[3])) / middle(theirs.map((r) => r[3])) };
+      }).sort((a, b) => b.gap - a.gap);
+      const less = lines.filter((line) => line.gap < 1).length;
+      const solved = (key) => lines.reduce((sum, line) => sum + line[key].filter((run) => run[2]).length, 0);
+      $('tally').textContent = `Rune cost less on ${less} of ${lines.length} tasks. Solved: Rune ${solved('mine')}, ${state.agent} ${solved('theirs')} of ${lines.reduce((n, l) => n + l.mine.length, 0)}.`;
+      const axis = make('div', { class: 'axis', 'aria-hidden': true }, make('div'), make('div', { class: 'scale' },
+        ...ticks.map((tick) => make('span', { style: `left:${at(tick)}%` }, '$' + tick))));
+      $('strip').replaceChildren(axis, ...lines.map((line) => {
+        const track = make('div', { class: 'track' }, ...ticks.map((tick) => make('i', { style: `left:${at(tick)}%` })));
+        for (const run of [...line.theirs, ...line.mine]) {
+          const [name, trial, ok, cost, requests, seconds] = run;
+          const dot = make('div', { class: ok ? 'dot' : 'dot open-dot', style: `left:${at(cost)}%;--c:var(--${name === 'Rune' ? 'rune' : 'other'})` });
+          say(dot, `${dollars(cost)}, ${ok ? 'solved' : 'not solved'}`, `${name}, run ${trial}`, `${many(requests, 'request')}, ${seconds} s`);
+          track.append(dot);
+        }
+        const words = (runs) => runs.map((run) => dollars(run[3]) + (run[2] ? '' : ' not solved')).join(', ');
+        return make('div', { class: 'line', tabindex: 0, 'aria-label': `${line.task}. Rune: ${words(line.mine)}. ${state.agent}: ${words(line.theirs)}.` }, make('b', { title: line.task }, line.task), track);
+      }));
+      $('strip-key').replaceChildren(
+        make('span', {}, make('i', { class: 'dot', style: '--c:var(--rune)' }), 'Rune'),
+        make('span', {}, make('i', { class: 'dot', style: '--c:var(--other)' }), state.agent),
+        make('span', {}, make('i', { class: 'dot open-dot', style: '--c:var(--ink-3)' }), 'not solved'));
+    };
+    pick($('pick-round'), data.rounds.filter((r) => r.kind === 'runs').map((r) => [r.id, r.short]), state.round, (value) => { state.round = value; draw(); });
+    pick($('pick-agent'), ['pi', 'opencode', 'Claude Code'].map((name) => [name, name]), state.agent, (value) => { state.agent = value; draw(); });
+    draw();
+  }
+
+  /* ---------- message by message ---------- */
+  const shades = [10, 26, 44, 62, 80];
+  {
+    const costs = data.talks.flatMap((talk) => talk.lanes.flatMap((lane) => lane.messages.map((message) => message[1])));
+    const bounds = [.002, .005, .015, .05];
+    const shade = (cost) => shades[bounds.filter((bound) => cost >= bound).length];
+    const draw = (name) => {
+      const talk = data.talks.find((entry) => entry.task === name), grid = $('talk');
+      const columns = talk.about.map(() => []);
+      const point = (at, on) => { for (const node of columns[at]) node.classList.toggle('on', on); };
+      grid.style.setProperty('--n', talk.about.length);
+      const inside = [make('div'), ...talk.about.map((_, at) => make('div', { class: 'no' }, String(at + 1))), make('div', { class: 'sum' })];
+      talk.lanes.forEach((lane, row) => {
+        if (row && row % 2 === 0) inside.push(make('div', { class: 'gap' }));
+        const right = lane.messages.filter((message) => message[0]).length;
+        inside.push(make('div', { class: 'who' }, lane.agent + ' ', make('small', {}, String(lane.trial))));
+        lane.messages.forEach(([ok, cost, requests], at) => {
+          const cell = make('div', { class: ok ? 'cell' : 'cell miss', style: `--w:${shade(cost)}%`, role: 'img', 'aria-label': `${lane.agent} ${lane.trial}, message ${at + 1}: ${ok ? 'right' : 'wrong'}, ${dollars(cost)}` }, ok ? '' : '×');
+          say(cell, `${dollars(cost)}, ${ok ? 'right' : 'wrong'}`, `${lane.agent}, message ${at + 1}: ${talk.about[at]}`, many(requests, 'request'));
+          cell.addEventListener('pointerenter', () => columns[at][0].classList.add('on'));
+          cell.addEventListener('pointerleave', () => columns[at][0].classList.remove('on'));
+          columns[at].push(cell);
+          inside.push(cell);
+        });
+        inside.push(make('div', { class: 'sum', title: 'messages right' }, `${right} of ${lane.messages.length}`));
+      });
+      grid.replaceChildren(...inside);
+      $('about').replaceChildren(...talk.about.map((text, at) => {
+        const item = make('li', {}, text[0].toUpperCase() + text.slice(1));
+        item.addEventListener('pointerenter', () => point(at, true));
+        item.addEventListener('pointerleave', () => point(at, false));
+        columns[at].unshift(item);
+        return item;
+      }));
+    };
+    const names = { 'js-parcel-desk': 'Parcel desk, five pasted files', 'py-recipe-box': 'Recipe box', 'ts-form-rules': 'Form rules' };
+    pick($('pick-talk'), data.talks.map((talk) => [talk.task, names[talk.task] ?? talk.task]), data.talks[0].task, draw);
+    draw(data.talks[0].task);
+    const steps = ['under $0.002', '', '', '', 'over $0.05'];
+    $('talk-key').replaceChildren(
+      ...shades.map((width, at) => make('span', {}, make('i', { class: 'box cell', style: `--w:${width}%` }), steps[at])).filter(Boolean),
+      make('span', {}, make('i', { class: 'box cell miss', style: 'font-size:.7rem' }, '×'), 'wrong'));
+  }
+
+  /* ---------- five attempts ---------- */
+  for (const box of document.querySelectorAll('[data-try]')) {
+    const entry = data.attempts[Number(box.dataset.try)];
+    const right = entry.messages.filter((message) => message[0]).length;
+    const spent = entry.messages.reduce((sum, message) => sum + message[1], 0);
+    const bar = make('div', { class: 'bar', role: 'img', 'aria-label': `${right} of ${entry.messages.length} messages right` });
+    entry.messages.forEach(([ok, cost, requests], at) => {
+      const cell = make('div', { class: ok ? 'cell' : 'cell miss' }, ok ? '' : '×');
+      say(cell, `Message ${at + 1}, ${ok ? 'right' : 'wrong'}`, entry.about[at], `${dollars(cost)}, ${many(requests, 'request')}`);
+      bar.append(cell);
+    });
+    box.append(make('div', { class: 'head' }, make('b', {}, `${right} of ${entry.messages.length}`), make('span', {}, `${dollars(spent)}, at `, make('code', {}, entry.commit))), bar);
+  }
+
+  /* ---------- the cache ---------- */
+  {
+    const rows = [['GPT-6.1 Sol', 62.2, 82.2], ['Claude at OpenRouter', 55.7, 75.7], ['Gemini 3.8 Flash', 62.3, 74.2], ['GPT-6.2 Sol', 62.3, 74.1], ['Kimi K3.1 Pro', 67.1, 75.8], ['Qwen at Alibaba', 78, 84.4]];
+    const at = (value) => (value - 50) / 40 * 100, ticks = [50, 60, 70, 80, 90];
+    $('cache').append(make('div', { class: 'axis', 'aria-hidden': true }, make('div'), make('div', { class: 'scale' }, ...ticks.map((tick) => make('span', { style: `left:${at(tick)}%` }, tick + '%'))), make('div')),
+      ...rows.map(([name, was, is]) => {
+        const line = make('div', { class: 'line', tabindex: 0, 'aria-label': `${name}: ${was}% before, ${is}% after` }, make('b', {}, name),
+          make('div', { class: 'track' }, ...ticks.map((tick) => make('i', { style: `left:${at(tick)}%` })),
+            make('div', { class: 'span', style: `left:${at(was)}%;width:${at(is) - at(was)}%` }),
+            make('div', { class: 'dot was', style: `left:${at(was)}%` }), make('div', { class: 'dot', style: `left:${at(is)}%` })),
+          make('output', {}, `${Math.round(was)} → ${Math.round(is)}%`));
+        say(line, `${is}% can come from the cache`, `${name}, ${was}% before`);
+        return line;
+      }));
+  }
+
+  {
+    const bar = document.querySelector('.top');
+    const mark = () => bar.toggleAttribute('data-scrolled', scrollY > 8);
+    addEventListener('scroll', mark, { passive: true });
+    mark();
+  }
+</script>
+</body>
+</html>

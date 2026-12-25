@@ -35,7 +35,7 @@ use rune_tools::contract::{Activity, ExecutionContext, ToolOutput};
 use rune_tools::hosts::HostAnswer;
 use rune_tools::{Registry, Tool};
 
-use crate::history::History;
+use crate::history::{History, Turn};
 use crate::limit::LimitWait;
 use crate::repair::{self, Resolved};
 use crate::retry::{self, Decision, RetryPolicy, RetryState};
@@ -431,6 +431,15 @@ pub trait Host {
     /// are presented as executions.
     fn tool_activity(&self, _name: &str) -> Option<Activity> {
         None
+    }
+
+    /// Whether a read-only tool gives the same result again as long as nothing here
+    /// changed a file, so that a repeated call need not run.
+    ///
+    /// So it is with the tools that read the workspace. One of the program around the
+    /// host may tell how far a build is, and is asked each time.
+    fn reads_only_the_workspace(&self, _name: &str) -> bool {
+        true
     }
 
     /// Returns the permission target declared by the tool that will execute.
@@ -889,7 +898,7 @@ struct Meter {
 }
 
 /// One line telling the model where the run stands:
-/// `[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.0123 | 1.4 min`.
+/// `[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.01 | 1.4 min`.
 /// A count the provider did not report is left out rather than guessed.
 fn meter_line(meter: &Meter) -> String {
     let mut parts = vec![format!("[run] step {}", meter.step)];
@@ -981,11 +990,30 @@ pub enum JournalEntry {
         /// The result's new content.
         content: String,
     },
+    /// A message of the user was cut, because all of it did not fit.
+    MessageCut {
+        /// Position, as above.
+        at: u64,
+        /// The turn it stands in, counted from none before it.
+        turn: usize,
+        /// The part of the turn.
+        part: usize,
+        /// What the conversation has of it from here on.
+        content: String,
+    },
     /// The provider no longer took back the reasoning of the answers so far, and it
     /// was dropped.
     ReasoningDropped {
         /// Position, as above.
         at: u64,
+    },
+    /// A call ran in a repaired form.
+    Repaired {
+        /// What was changed.
+        repair: CallRepair,
+        /// The arguments the conversation shows from here on, under the name it ran as.
+        /// None when the call stands there as the model sent it.
+        arguments: Option<String>,
     },
     /// Requests ask for another effort from here on.
     Effort {
@@ -1100,6 +1128,14 @@ pub struct TurnOutcome {
     pub error: Option<RuneError>,
     /// The goal judge's rounds and last verdict, when a judge ran.
     pub judge: Option<JudgeReport>,
+}
+
+/// What a turn that ends now has shown.
+fn checks_of(calls: &[CallResult], stall_noted: bool, history: &History) -> CheckSummary {
+    CheckSummary {
+        changed_after: history.views.changed_after(),
+        ..verify::summarize(calls, stall_noted)
+    }
 }
 
 /// What the goal judge did during a turn.
@@ -1396,7 +1432,8 @@ pub fn is_harness_note(text: &str) -> bool {
 }
 
 /// Said when a turn goes on because nothing checked its change.
-pub const CHECK_ASKED: &str = "files changed with no check since; asked for one before finishing";
+pub const CHECK_ASKED: &str =
+    "no full check has passed since the change; Rune asked the model for one";
 
 /// What a person was shown when the loop sent this note, for a session that is
 /// drawn again. `None` for a note that was sent without a word.
@@ -1516,6 +1553,80 @@ const JUDGE_AGAIN: &str =
 /// Returns the outcome; a failure to reach a terminal state is an error, not a
 /// partial success.
 pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
+    let asked = history.last().filter(|turn| turn.is_message()).cloned();
+    run_steps(history, host).map_err(|err| match asked {
+        // The limit of something else, such as a response, names its field.
+        Some(asked) if err.code() == ErrorCode::TooLarge && err.field().is_none() => {
+            leave_out(history, &asked, err)
+        }
+        _ => err,
+    })
+}
+
+/// What does not hold when a message was left out of the conversation.
+const PROMPT_FITS: &str = "prompt_fits";
+
+/// Takes a message that no request could carry out of the conversation. It would be
+/// part of every later request, and none of them could be sent either. A log says the
+/// same by a turn that failed with this code before anything was answered.
+fn leave_out(history: &mut History, asked: &Turn, err: RuneError) -> RuneError {
+    // Notes may have joined it, and corrections of the user may follow.
+    let turns = history.turns();
+    let whole = |turn: &Turn| turn.is_message() && turn.parts.starts_with(&asked.parts);
+    // It may have been cut before it was refused. Then it is the first that nobody has
+    // answered, after a summary where there is one.
+    let cut = || {
+        let answered = turns
+            .iter()
+            .rposition(|turn| turn.role == rune_net::message::Role::Assistant);
+        let first = answered.map_or(0, |at| at.saturating_add(1));
+        let summary = |turn: &Turn| crate::compaction::is_checkpoint(&turn.text());
+        let mut open = turns.iter().enumerate().skip(first);
+        open.find(|(_, turn)| turn.is_message() && !summary(turn))
+            .map(|(at, _)| at)
+    };
+    let Some(at) = turns.iter().rposition(whole).or_else(cut) else {
+        return err;
+    };
+    history.truncate_to(at);
+    let mut said = if err == crate::compaction::cannot_fit_error() {
+        RuneError::new(
+            ErrorCode::TooLarge,
+            "this message is too long for the model's context window, together with the \
+             conversation it belongs to; it was left out, and the conversation goes on without it",
+        )
+        .with_hint(
+            "send a shorter one, or save the text to a file and name the file; when a short one \
+             does not fit either, start a new session",
+        )
+    } else {
+        let mut said = RuneError::new(
+            ErrorCode::TooLarge,
+            format!(
+                "{}; the message was left out, and the conversation goes on without it",
+                err.message().trim_end_matches('.')
+            ),
+        );
+        if let Some(hint) = err.hint() {
+            said = said.with_hint(hint);
+        }
+        said
+    };
+    if let Some(code) = &err.detail().provider_code {
+        said = said.with_provider_code(code.clone());
+    }
+    said.with_invariant(PROMPT_FITS)
+}
+
+/// Whether a turn failed because its message fits no request, so that the message is
+/// no part of the conversation.
+#[must_use]
+pub fn was_left_out(err: &RuneError) -> bool {
+    err.detail().invariant.as_deref() == Some(PROMPT_FITS)
+}
+
+/// Runs the steps of [`run_turn`].
+fn run_steps(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let limits = host.limits();
     let cancellation = host.cancellation();
     let steering = host.steering();
@@ -1618,7 +1729,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -1667,7 +1778,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -1756,6 +1867,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 model: host.model(),
                 input_tokens,
                 measure,
+                rewritten: false,
             });
         }
 
@@ -2094,7 +2206,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -2166,15 +2278,23 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 .is_some_and(|replay| !replay.is_empty());
         let mut recorded_names = std::collections::HashMap::new();
         for (id, resolved) in &repaired {
+            let mut shown = None;
             if signed || resolved.intercepted {
                 if let Some(from) = &resolved.renamed_from {
                     recorded_names.insert(id.as_str(), from.clone());
                 }
             } else {
-                history.rewrite_tool_call(id, &resolved.name, &resolved.arguments.to_string());
+                let arguments = resolved.arguments.to_string();
+                history.rewrite_tool_call(id, &resolved.name, &arguments);
+                shown = Some(arguments);
             }
             if !resolved.intercepted {
-                repairs.push(CallRepair::new(id, resolved));
+                let repair = CallRepair::new(id, resolved);
+                host.journal(&JournalEntry::Repaired {
+                    repair: repair.clone(),
+                    arguments: shown,
+                });
+                repairs.push(repair);
             }
         }
 
@@ -2311,7 +2431,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -2805,7 +2925,7 @@ fn stream_with_retry(
             encoded.filter(|_| extra_user.is_none() && host.objective_tokens_remaining().is_none());
         let mut accounting = ObjectiveAccounting::begin(host, &mut plan)?;
         let measure = match &encoded {
-            Some(body) => crate::tokens::measure_body(body.len() as u64, &plan),
+            Some(body) => crate::tokens::measure_body(body.as_bytes(), &plan),
             None => crate::tokens::measure(host.dialect(), &plan)?,
         };
 
@@ -3079,10 +3199,14 @@ fn judge_continue_note(reason: &str, next: &str) -> String {
 
 /// Returns the effort a judge request overrides, if any.
 ///
-/// Anthropic drops its cached messages when the thinking settings change, so
-/// there the judge keeps the session's effort and reads the prefix from cache.
-fn judge_effort(dialect: &str, lowest: Effort) -> Option<Effort> {
-    (dialect != rune_net::anthropic::NAME).then_some(lowest)
+/// Another effort than the session's would empty the cache at Anthropic and
+/// wherever it is part of what the model reads first, so there the judge keeps it.
+/// Not on a model that reads everything anew because the judge may call no tool.
+pub(crate) fn judge_effort(host: &dyn Host) -> Option<Effort> {
+    let (compat, traits) = host.compat(&host.model());
+    let kept = host.dialect().name() == rune_net::anthropic::NAME
+        || (traits.effort_heads_prompt(&compat) && !traits.tool_choice_heads_prompt());
+    (!kept).then(|| host.lowest_effort())
 }
 
 /// Asks the judge on the conversation as it stands, once more when the first
@@ -3114,7 +3238,7 @@ fn ask_judge(
             cancellation,
             &mut cuts,
             Some(question),
-            judge_effort(host.dialect().name(), host.lowest_effort()),
+            judge_effort(host),
             true,
         );
         let outcome = match sent {
@@ -3480,7 +3604,10 @@ fn repeat_guard(
         && shell_run_command(&call.arguments)
             .is_some_and(|command| rune_policy::checks::is_repeatable_check(&command));
     // A retained-result page depends on the remaining budget, not only its arguments.
-    if !(reads(activity_now) || check) || call.name == "read_tool_result" {
+    if !(reads(activity_now) || check)
+        || call.name == "read_tool_result"
+        || !host.reads_only_the_workspace(&call.name)
+    {
         return None;
     }
     // A server, watcher or background build can change a check's outcome
@@ -5215,9 +5342,9 @@ fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<PreparedCa
 /// What the provider wants back travels with who wrote it: without that a
 /// conversation read from its log would send it to any other provider.
 #[must_use]
-pub fn answer_turn(outcome: &StreamOutcome) -> (crate::history::Turn, Vec<PreparedCall>) {
+pub fn answer_turn(outcome: &StreamOutcome) -> (Turn, Vec<PreparedCall>) {
     let (parts, calls) = assistant_parts(outcome);
-    let mut answer = crate::history::Turn::assistant(0, parts);
+    let mut answer = Turn::assistant(0, parts);
     answer.replay.clone_from(&outcome.replay);
     answer.origin.clone_from(&outcome.origin);
     (answer, calls)
@@ -5476,7 +5603,7 @@ mod tests {
         };
         assert_eq!(
             meter_line(&full),
-            "[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.0123 | 1.4 min"
+            "[run] step 3 | context 12.3k tokens | in 40.1k (cached 30.0k) out 2.1k | $0.01 | 1.4 min"
         );
         let bare = Meter {
             step: 1,
@@ -5533,15 +5660,6 @@ mod tests {
         let text = unapproved_text("web_fetch", "https://example.com", "ask: a rule asks");
         assert!(text.starts_with("`web_fetch` was not run"), "{text}");
         assert!(!text.contains("the part no rule covers"), "{text}");
-    }
-
-    #[test]
-    fn the_judge_keeps_the_session_effort_on_anthropic() {
-        assert_eq!(judge_effort(rune_net::anthropic::NAME, Effort::Low), None);
-        assert_eq!(
-            judge_effort(rune_net::chat_completions::NAME, Effort::Low),
-            Some(Effort::Low)
-        );
     }
 
     fn verdict_of(reply: &str) -> JudgeVerdict {

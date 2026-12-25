@@ -300,7 +300,7 @@ fn a_summary_costs_what_the_provider_that_wrote_it_asks() {
     assert_eq!((provider, model), (json!("first"), json!("large")));
     assert!((cost - 0.301).abs() < 1e-9, "{cost}");
     // Seven steps and the summary there, one answer here.
-    assert!(shown.contains("spent $2.438100 this session"), "{shown}");
+    assert!(shown.contains("spent $2.44 this session"), "{shown}");
 }
 
 #[test]
@@ -507,4 +507,30 @@ fn every_connected_provider_is_listed_and_its_key_removed_by_name() {
     assert!(again && said.contains("no credential was stored"), "{said}");
     let (mistyped, said) = auth(&["logout", "opnai"]);
     assert!(!mistyped, "{said}");
+}
+
+/// An editor shows the models before the first prompt and starts in the one it
+/// remembers, whichever connected provider serves it.
+#[test]
+fn an_editor_starts_a_session_on_the_model_it_chose() {
+    let (first, second) = (server(0), server(0));
+    let home = Home::new(&first, &second, "");
+    let mut command = home.command();
+    command.arg("acp");
+    let mut editor = Editor::over(command);
+    let folder = home.root.path().join("project");
+    let offered = editor.call(2, "session/options", &json!({"cwd": folder}));
+    let models = offered["configOptions"][0]["options"].to_string();
+    assert!(models.contains("second::small"), "{models}");
+    let opened = editor.call(
+        3,
+        "session/new",
+        &json!({"cwd": folder, "mcpServers": [], "configOptions": [
+            {"configId": "model", "value": "second::small"},
+        ]}),
+    );
+    assert_eq!(opened["configOptions"][0]["currentValue"], "second::small");
+    editor.prompt(4, &opened["sessionId"]);
+    drop(editor);
+    assert_eq!((chats(&first).len(), chats(&second).len()), (0, 1));
 }

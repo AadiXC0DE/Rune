@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use super::{DEFAULT_DEADLINE, Shadow, Stored, trimmed};
@@ -177,12 +176,8 @@ impl Shadow {
 
     /// The content of these objects, each by its id. One of more than `largest`
     /// bytes is told by its size.
-    pub fn contents(
-        &self,
-        objects: &[&str],
-        largest: usize,
-    ) -> Result<SortedMap<String, HeldFile>> {
-        let mut found = SortedMap::new();
+    pub fn contents(&self, objects: &[&str], largest: usize) -> Result<HashMap<String, HeldFile>> {
+        let mut found = HashMap::new();
         if objects.is_empty() {
             return Ok(found);
         }

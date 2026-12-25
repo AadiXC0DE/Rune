@@ -8,14 +8,13 @@
 //! A handle is scoped to one session and is not guessable from another, so one
 //! session cannot read another's retained output.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_core::{SortedMap, SortedSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -197,7 +196,7 @@ impl Preview {
 #[derive(Clone, Debug)]
 pub struct Store {
     session: String,
-    entries: SortedMap<Handle, Retained>,
+    entries: BTreeMap<Handle, Retained>,
     /// Total retained bytes, for the session bound.
     total_bytes: usize,
     /// Bytes kept before the oldest results are dropped.
@@ -205,7 +204,7 @@ pub struct Store {
     /// Handles in insertion order, oldest first.
     order: VecDeque<Handle>,
     /// Handles dropped to keep the store under its budget.
-    evicted: SortedSet<Handle>,
+    evicted: BTreeSet<Handle>,
     /// Where results are also kept on disk, when attached.
     directory: Option<Utf8PathBuf>,
     /// Bytes of retained text held in memory.
@@ -230,11 +229,11 @@ impl Store {
     fn with_budget(session: impl Into<String>, budget: usize) -> Self {
         Self {
             session: session.into(),
-            entries: SortedMap::new(),
+            entries: BTreeMap::new(),
             total_bytes: 0,
             budget,
             order: VecDeque::new(),
-            evicted: SortedSet::new(),
+            evicted: BTreeSet::new(),
             directory: None,
             resident: 0,
         }
@@ -254,8 +253,8 @@ impl Store {
 
         // The final state of each handle the index names, then the order the
         // survivors were last inserted in.
-        let mut recorded: SortedMap<Handle, (String, bool)> = SortedMap::new();
-        let mut evicted = SortedSet::new();
+        let mut recorded: BTreeMap<Handle, (String, bool)> = BTreeMap::new();
+        let mut evicted = BTreeSet::new();
         let mut inserted = Vec::new();
         for line in index.lines() {
             let Ok(record) = serde_json::from_str::<IndexLine>(line) else {
@@ -280,7 +279,7 @@ impl Store {
                 inserted.push(handle);
             }
         }
-        let mut seen = SortedSet::new();
+        let mut seen = BTreeSet::new();
         let mut loaded_order: Vec<Handle> = inserted
             .into_iter()
             .rev()
@@ -288,7 +287,7 @@ impl Store {
             .collect();
         loaded_order.reverse();
 
-        let mut on_disk = SortedSet::new();
+        let mut on_disk = BTreeSet::new();
         let mut order = VecDeque::new();
         for handle in loaded_order {
             let Some((tool, is_error)) = recorded.remove(&handle) else {
@@ -302,11 +301,13 @@ impl Store {
             };
             on_disk.insert(handle.clone());
             order.push_back(handle.clone());
-            self.entries.entry(handle.clone()).or_insert_with(|| {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                self.entries.entry(handle.clone())
+            {
                 let mut entry = Retained::new(handle, tool, content, is_error);
                 entry.persisted = true;
-                entry
-            });
+                slot.insert(entry);
+            }
         }
         for handle in std::mem::take(&mut self.order) {
             if !on_disk.contains(&handle) {
@@ -783,12 +784,11 @@ pub fn share_directory(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
     };
     rune_core::paths::create_dir_private(to)?;
     rune_core::paths::write_private(&to.join(INDEX_FILE), &index)?;
-    let handles: SortedSet<Handle> = index
+    let handles = index
         .lines()
         .filter_map(|line| serde_json::from_str::<IndexLine>(line).ok())
-        .filter_map(|line| Handle::parse(&line.handle).ok())
-        .collect();
-    for handle in handles {
+        .filter_map(|line| Handle::parse(&line.handle).ok());
+    for handle in handles.collect::<BTreeSet<_>>() {
         let (kept, shared) = (content_path(from, &handle), content_path(to, &handle));
         // A link is not followed to a file that was never the session's.
         if std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file())

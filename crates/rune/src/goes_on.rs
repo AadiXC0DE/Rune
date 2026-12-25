@@ -1,6 +1,7 @@
 //! What a saved session goes on with: the model, the effort and the permission mode
 //! it was left on. A flag of this run comes before them, and the settings after.
 
+use rune_core::budget::LimitName;
 use rune_core::config::{Effort, Layer, PermissionMode, Settings, provider_key};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
@@ -13,6 +14,8 @@ use crate::connections::Connections;
 pub struct GoesOn {
     /// Whether it is in plan mode.
     pub planning: bool,
+    /// The spending limit that was set in it, in millionths of a dollar; zero for none.
+    pub spend_limit: Option<u64>,
     /// What it goes on with, where that is not what the settings say.
     pub line: Option<String>,
 }
@@ -24,12 +27,9 @@ pub fn left_on(paths: &Paths, id: &SessionId) -> Option<Choice> {
 }
 
 /// The permission mode a session goes on in and whether it plans, and what has to be
-/// said of it. `now` is the one in force.
-pub fn mode(
-    settings: &Settings,
-    now: PermissionMode,
-    left: &Choice,
-) -> (PermissionMode, bool, &'static str) {
+/// said of it.
+pub fn mode(settings: &Settings, left: &Choice) -> (PermissionMode, bool, &'static str) {
+    let now = settings.permission_mode;
     let layer = settings.source_of("permission_mode");
     if layer == Layer::CommandLine {
         return (now, false, "");
@@ -50,6 +50,22 @@ pub fn mode(
         ""
     };
     (mode, left.planning, said)
+}
+
+/// Whether the mode was chosen for this session, by a flag, a variable, an agent
+/// profile or in it, and is not only what the settings say for every session.
+#[must_use]
+pub fn is_chosen(settings: &Settings) -> bool {
+    settings.source_of("permission_mode") > Layer::User
+}
+
+/// The spending limit that was set in a session, in millionths of a dollar and zero for
+/// none, unless a flag or a variable gives this run another.
+#[must_use]
+pub fn own_limit(settings: &Settings, left: &Choice) -> Option<u64> {
+    let given = settings.limits.source(LimitName::SessionSpendCents);
+    left.spend_limit
+        .filter(|_| given.is_none_or(|layer| layer < Layer::Environment))
 }
 
 /// Puts the settings on what the saved session was left on.
@@ -79,9 +95,14 @@ pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn 
         settings.sources.record("effort", Layer::Project);
         differs = true;
     }
-    let (mode, planning, said) = mode(settings, settings.permission_mode, &left);
+    let (mode, planning, said) = mode(settings, &left);
     differs |= planning || mode != settings.permission_mode || !said.is_empty();
     settings.permission_mode = mode;
+    if left.mode.is_some() && !is_chosen(settings) {
+        settings.sources.record("permission_mode", Layer::Project);
+    }
+    let spend_limit = own_limit(settings, &left);
+    differs |= spend_limit.is_some();
     // Named by a flag or a variable, it is meant.
     let elsewhere = there
         .filter(|_| settings.source_of("provider") < Layer::Environment)
@@ -89,9 +110,24 @@ pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn 
         .unwrap_or_default();
     let line = (differs || !elsewhere.is_empty()).then(|| {
         let on = with(&settings.model, settings.effort, mode, planning);
-        format!("this session goes on with {on}{said}{elsewhere}")
+        let limit = limit_words(spend_limit);
+        format!("this session goes on with {on}{limit}{said}{elsewhere}")
     });
-    GoesOn { planning, line }
+    GoesOn {
+        planning,
+        spend_limit,
+        line,
+    }
+}
+
+/// Says which spending limit a session goes on with, when one was set in it.
+#[must_use]
+pub fn limit_words(limit: Option<u64>) -> String {
+    match limit {
+        None => String::new(),
+        Some(0) => ", no spend limit".to_owned(),
+        Some(limit) => format!(", spend limit {}", rune_net::cost::short_dollars(limit)),
+    }
 }
 
 /// A model, an effort where one was chosen, and a mode, in a few words.
@@ -134,6 +170,7 @@ mod tests {
             effort: Effort::Auto,
             mode: mode.map(str::to_owned),
             planning: false,
+            spend_limit: None,
         };
         for (now, layer, saved, expected, said) in [
             (Auto, Layer::Default, Some("ask"), Ask, false),
@@ -170,7 +207,7 @@ mod tests {
                 ..Settings::default()
             };
             settings.sources.record("permission_mode", layer);
-            let (mode, _, words) = mode(&settings, now, &left(saved));
+            let (mode, _, words) = mode(&settings, &left(saved));
             assert_eq!(
                 (mode, !words.is_empty()),
                 (expected, said),

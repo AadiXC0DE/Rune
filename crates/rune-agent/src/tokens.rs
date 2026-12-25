@@ -1,9 +1,8 @@
 //! Token accounting and context budgets.
 //!
 //! The estimate drives the compaction trigger. It is the provider's reported
-//! input for the latest request, plus four bytes per token for whatever was
-//! added since; with no report yet it is four bytes per token for the whole
-//! request.
+//! input for the latest request, plus an estimate for whatever was added since;
+//! with no report yet the whole request is estimated. See [`text_tokens`].
 
 use rune_core::SortedMap;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
@@ -13,12 +12,7 @@ use rune_net::message::{ContentPart, Role};
 use rune_net::provider::{Provider, RequestPlan};
 use serde::{Deserialize, Serialize};
 
-/// Divisor applied to a byte count to estimate tokens.
-///
-/// Four bytes per token is the long-standing working figure for English text and
-/// source code in the byte-pair vocabularies the current models use. It applies
-/// to whatever the provider has not yet counted.
-pub const DEFAULT_BYTES_PER_TOKEN: u64 = 4;
+pub use rune_core::tokens::DEFAULT_BYTES_PER_TOKEN;
 
 /// Tokens charged for one image, whatever its encoded size.
 pub const IMAGE_TOKENS: u64 = 1_500;
@@ -28,6 +22,8 @@ pub const IMAGE_TOKENS: u64 = 1_500;
 pub struct Measure {
     /// Serialized body bytes, minus the base64 bytes of attached images.
     pub text_bytes: u64,
+    /// The tokens those are estimated at.
+    pub text_tokens: u64,
     /// Image parts in the request.
     pub images: u64,
 }
@@ -42,6 +38,9 @@ pub struct Anchor {
     pub input_tokens: u64,
     /// The measure of that request.
     pub measure: Measure,
+    /// Whether earlier turns were rewritten since. The count is of another conversation
+    /// then, and only says how the provider's compare with the estimates.
+    pub rewritten: bool,
 }
 
 /// Most bytes of a request one token can be expected to cover.
@@ -55,6 +54,18 @@ const MOST_BYTES_PER_TOKEN: u64 = 12;
 const JUDGED_BYTES: u64 = 16 * 1024;
 
 impl Anchor {
+    /// What `tokens` that were estimated are likely to be counted as: where the provider
+    /// counted more than was estimated it will again.
+    pub(crate) fn as_counted(&self, tokens: u64) -> u64 {
+        if !self.is_plausible() {
+            return tokens;
+        }
+        let known = self.measure.text_tokens.max(1);
+        let counted = self.input_tokens.clamp(known, known.saturating_mul(2));
+        let scaled = u128::from(tokens).saturating_mul(u128::from(counted));
+        u64::try_from(scaled.div_ceil(u128::from(known))).unwrap_or(u64::MAX)
+    }
+
     /// Returns false when the reported count cannot be the request's size, so
     /// trusting it would let a conversation outgrow its window unseen.
     fn is_plausible(&self) -> bool {
@@ -66,16 +77,16 @@ impl Anchor {
 /// Measures a plan as the dialect would send it.
 pub fn measure(dialect: &dyn Provider, plan: &RequestPlan) -> Result<Measure> {
     let body = dialect.build_request(plan)?;
-    let bytes = serde_json::to_vec(&body)
-        .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?
-        .len() as u64;
-    Ok(measure_body(bytes, plan))
+    let body = serde_json::to_vec(&body)
+        .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
+    Ok(measure_body(&body, plan))
 }
 
-/// Measures a plan whose serialized body is `body_bytes` long.
-pub(crate) fn measure_body(body_bytes: u64, plan: &RequestPlan) -> Measure {
+/// Measures a plan with this serialized body.
+pub(crate) fn measure_body(body: &[u8], plan: &RequestPlan) -> Measure {
     let mut measure = Measure {
-        text_bytes: body_bytes,
+        text_bytes: body.len() as u64,
+        text_tokens: text_tokens(body),
         images: 0,
     };
     for part in plan.messages.iter().flat_map(|message| &message.parts) {
@@ -83,6 +94,8 @@ pub(crate) fn measure_body(body_bytes: u64, plan: &RequestPlan) -> Measure {
             measure.images = measure.images.saturating_add(1);
             if let Some(data) = plan.image_data.get(&image.id) {
                 measure.text_bytes = measure.text_bytes.saturating_sub(data.len() as u64);
+                let counted = text_tokens(data.as_bytes());
+                measure.text_tokens = measure.text_tokens.saturating_sub(counted);
             }
         }
     }
@@ -98,14 +111,16 @@ pub fn estimate_input(
     dialect: &str,
     model: &str,
 ) -> (u64, bool) {
+    let anchor = anchor.filter(|anchor| {
+        anchor.dialect == dialect && anchor.model == model && anchor.is_plausible()
+    });
     if let Some(anchor) = anchor
-        && anchor.dialect == dialect
-        && anchor.model == model
+        && !anchor.rewritten
         && now.text_bytes >= anchor.measure.text_bytes
         && now.images >= anchor.measure.images
-        && anchor.is_plausible()
     {
-        let appended = estimate_tokens(now.text_bytes.saturating_sub(anchor.measure.text_bytes));
+        let appended = now.text_tokens.saturating_sub(anchor.measure.text_tokens);
+        let appended = anchor.as_counted(appended);
         let images = now
             .images
             .saturating_sub(anchor.measure.images)
@@ -118,8 +133,11 @@ pub fn estimate_input(
             true,
         );
     }
+    // Images were counted among the others, so their part in the ratio is not known.
+    let anchor = anchor.filter(|anchor| anchor.rewritten && anchor.measure.images == 0);
+    let text = anchor.map_or(now.text_tokens, |anchor| anchor.as_counted(now.text_tokens));
     (
-        estimate_tokens(now.text_bytes).saturating_add(now.images.saturating_mul(IMAGE_TOKENS)),
+        text.saturating_add(now.images.saturating_mul(IMAGE_TOKENS)),
         false,
     )
 }
@@ -140,6 +158,8 @@ pub struct Estimate {
     pub output_tokens: u64,
     /// Usable input capacity for this model.
     pub capacity: u64,
+    /// The longest answer the request asks for, zero when it names none.
+    pub asked_output: u64,
     /// Whether the estimate was anchored on provider-reported usage.
     pub calibrated: bool,
 }
@@ -153,6 +173,7 @@ impl Estimate {
             input_tokens,
             output_tokens: 0,
             capacity,
+            asked_output: 0,
             calibrated: false,
         }
     }
@@ -191,10 +212,17 @@ impl Estimate {
     }
 }
 
-/// Estimates tokens from a byte count, rounding up.
+pub use rune_core::tokens::{estimate_tokens, text_tokens};
+
+/// Tokens an answer is given room for at least, unless that is a quarter of the window.
+const LEAST_OUTPUT: u64 = 4_096;
+
+/// The part of the output a request asks for that has to be kept free: what an answer
+/// takes, and not all it could take. With 32,000 tokens held back a message of 70,000
+/// had no place in a window of 100,000.
 #[must_use]
-pub fn estimate_tokens(bytes: u64) -> u64 {
-    bytes.div_ceil(DEFAULT_BYTES_PER_TOKEN)
+pub fn needed_output(window: u64, asked: u64) -> u64 {
+    asked.min((window / 16).max(LEAST_OUTPUT.min(window / 4)))
 }
 
 /// The usable input capacity for a model.
@@ -592,8 +620,10 @@ mod tests {
             input_tokens,
             measure: Measure {
                 text_bytes,
+                text_tokens: text_bytes.div_ceil(4),
                 images: 0,
             },
+            rewritten: false,
         }
     }
 
@@ -686,6 +716,7 @@ mod tests {
             model: "model-a".to_owned(),
             input_tokens: 4_321,
             measure: measured,
+            rewritten: false,
         };
         let anchored =
             context_breakdown(&provider, &plan, sample_sizes(), Some(&anchor), None).expect("ok");
@@ -784,10 +815,48 @@ mod tests {
     }
 
     #[test]
+    fn numbers_and_signs_count_for_more_than_prose() {
+        let prose = "The dump holds what each meter had counted when it was read at night. ";
+        assert_eq!(text_tokens(prose.repeat(40).as_bytes()), 40 * 70 / 4);
+        // A provider counted 82,000 tokens in 113,000 bytes of these.
+        let table = "2026-03-01T00:00:00Z;NV-07AE2D;005787.937;kWh;OK;2a99d7185dda\n";
+        let table = table.repeat(1_825);
+        let counted = text_tokens(table.as_bytes());
+        assert!((70_000..85_000).contains(&counted), "{counted}");
+        // Where one proved to be denser still, what is added is taken to be so too.
+        let anchor = anchor(1_500, 4_000);
+        let now = Measure {
+            text_bytes: 8_000,
+            text_tokens: 2_000,
+            images: 0,
+        };
+        let (estimate, _) = estimate_input(now, Some(&anchor), "chat_completions", "model-a");
+        assert_eq!(estimate, 3_000);
+    }
+
+    #[test]
+    fn what_a_provider_counted_is_remembered_after_a_summary() {
+        let mut anchor = anchor(1_200, 4_000);
+        anchor.rewritten = true;
+        let now = Measure {
+            text_bytes: 8_000,
+            text_tokens: 2_000,
+            images: 0,
+        };
+        let estimate =
+            |anchor: &Anchor| estimate_input(now, Some(anchor), "chat_completions", "model-a");
+        assert_eq!(estimate(&anchor), (2_400, false));
+        // One that counted less says nothing of what is there now.
+        anchor.input_tokens = 600;
+        assert_eq!(estimate(&anchor), (2_000, false));
+    }
+
+    #[test]
     fn an_anchor_adds_the_bytes_appended_since_it() {
         let anchor = anchor(1_000, 4_000);
         let now = Measure {
             text_bytes: 4_401,
+            text_tokens: 1_101,
             images: 0,
         };
         assert_eq!(
@@ -801,6 +870,7 @@ mod tests {
         let anchor = anchor(1_000, 4_000);
         let now = Measure {
             text_bytes: 4_401,
+            text_tokens: 1_101,
             images: 0,
         };
         assert_eq!(
@@ -817,6 +887,7 @@ mod tests {
     fn a_count_too_small_for_its_request_is_not_an_anchor() {
         let now = Measure {
             text_bytes: 400_400,
+            text_tokens: 100_100,
             images: 0,
         };
         let estimate = |reported| {
@@ -835,6 +906,7 @@ mod tests {
         let anchor = anchor(5_000, 4_000);
         let now = Measure {
             text_bytes: 3_999,
+            text_tokens: 1_000,
             images: 0,
         };
         assert_eq!(

@@ -646,6 +646,20 @@ fn turns_are_separated_by_one_blank_row() {
 }
 
 #[test]
+fn a_pasted_log_is_echoed_by_its_ends_with_what_was_asked_about_it() {
+    let host = test_host();
+    let log: Vec<String> = (0..300).map(|line| format!("line {line}")).collect();
+    let rows = host.echo_rows(&format!("{}\nwhat is this?", log.join("\n")));
+    assert_eq!(rows.len(), 12, "{rows:#?}");
+    assert!(rows[1].ends_with("line 0"), "{rows:#?}");
+    assert!(
+        rows[6].contains("291 more lines; ctrl-o shows them]"),
+        "{rows:#?}"
+    );
+    assert!(rows[11].ends_with("what is this?"), "{rows:#?}");
+}
+
+#[test]
 fn a_long_prompt_is_echoed_in_full() {
     let host = test_host();
     let first = "word ".repeat(50);

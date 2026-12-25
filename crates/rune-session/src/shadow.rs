@@ -15,6 +15,8 @@ use rune_core::private_files::{Below, PrivateFiles};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
+use crate::event::SessionEvent;
+
 mod back;
 mod exact;
 mod first;
@@ -576,27 +578,18 @@ impl Shadow {
     /// `current`. Returns the changes applied, and what was [kept](Self::restoring).
     ///
     /// Every path is checked before anything is written, so an unsafe entry
-    /// leaves the workspace as it was.
+    /// leaves the workspace as it was. So does a file that cannot be replaced, for
+    /// one because another program has it open: what had changed by then goes back.
     pub fn restore(&self, current: &str, target: &str) -> Result<Vec<FileChange>> {
         let target = &*self.read_as_now(target, current, true)?;
         let changes = self.restoring(current, target)?;
         for change in &changes {
             self.check_safe(&change.path)?;
         }
-        // Deletions go first, so a directory that becomes a file (or the other
-        // way round) is out of the way before the new entry is written.
-        for change in changes
-            .iter()
-            .filter(|change| change.kind == ChangeKind::Deleted)
-        {
-            self.remove_path(&change.path)?;
+        let mut done = Vec::new();
+        if let Err(error) = self.put(target, &changes, &mut done) {
+            return Err(self.put_back(current, &changes, &done, &error));
         }
-        let written: Vec<&str> = changes
-            .iter()
-            .filter(|change| matches!(change.kind, ChangeKind::Added | ChangeKind::Modified))
-            .map(|change| change.path.as_str())
-            .collect();
-        self.write_paths(target, &written)?;
         let kept: Vec<String> = changes
             .iter()
             .filter(|change| change.kind == ChangeKind::Kept)
@@ -614,6 +607,93 @@ impl Shadow {
             .map_err(|failure| failure.error)?;
         }
         Ok(changes)
+    }
+
+    /// Makes the files of `changes` what `target` has, and notes in `done` those that are.
+    fn put(&self, target: &str, changes: &[FileChange], done: &mut Vec<String>) -> Result<()> {
+        // Deletions go first, so a directory that becomes a file (or the other
+        // way round) is out of the way before the new entry is written.
+        for change in changes
+            .iter()
+            .filter(|change| change.kind == ChangeKind::Deleted)
+        {
+            self.remove_path(&change.path)
+                .map_err(|error| self.stuck(&change.path, &error))?;
+            done.push(change.path.clone());
+        }
+        let written: Vec<&str> = changes
+            .iter()
+            .filter(|change| matches!(change.kind, ChangeKind::Added | ChangeKind::Modified))
+            .map(|change| change.path.as_str())
+            .collect();
+        self.write_paths(target, &written, &mut |path| done.push(path.to_owned()))
+    }
+
+    /// Takes back what [`Self::put`] had `done` when it failed with `error`, and says
+    /// what is left of it.
+    fn put_back(
+        &self,
+        current: &str,
+        changes: &[FileChange],
+        done: &[String],
+        error: &RuneError,
+    ) -> RuneError {
+        let mut stuck = Vec::new();
+        let mut again = Vec::new();
+        for change in changes.iter().filter(|change| done.contains(&change.path)) {
+            if change.kind != ChangeKind::Added {
+                again.push(change.path.as_str());
+            } else if self.remove_path(&change.path).is_err() {
+                stuck.push(change.path.as_str());
+            }
+        }
+        for path in again {
+            if self.write_paths(current, &[path], &mut |_| {}).is_err() {
+                stuck.push(path);
+            }
+        }
+        let left = if stuck.is_empty() {
+            "no file was changed".to_owned()
+        } else {
+            format!("already changed and not put back: {}", stuck.join(", "))
+        };
+        RuneError::new(error.code(), format!("{}; {left}", error.message()))
+            .with_hint("close the programs that use it, see that it can be written, and try again")
+    }
+
+    /// Why a file could not be put back or removed.
+    fn stuck(&self, path: &str, error: &RuneError) -> RuneError {
+        let folder = std::fs::symlink_metadata(self.workspace.join(path));
+        let why = if folder.is_ok_and(|meta| meta.is_dir()) {
+            "there is a folder in its place that has other files"
+        } else {
+            error.message()
+        };
+        RuneError::new(error.code(), format!("{path} could not be put back: {why}"))
+    }
+
+    /// Notes that a session is about to put files back, as `event` will say in its log
+    /// once it is done. Whoever is killed meanwhile leaves the note behind.
+    pub fn begin_restore(&self, session: &str, event: &SessionEvent) -> Result<()> {
+        let event = serde_json::to_string(event)
+            .map_err(|error| RuneError::new(ErrorCode::Internal, error.to_string()))?;
+        paths::write_private(&self.restore_note(session), &event)
+    }
+
+    /// Takes the note back, the files being as the log says or as they were.
+    pub fn end_restore(&self, session: &str) {
+        let _ = std::fs::remove_file(self.restore_note(session));
+    }
+
+    /// What a session was about when it was killed while it put files back.
+    #[must_use]
+    pub fn cut_off_restore(&self, session: &str) -> Option<SessionEvent> {
+        let event = std::fs::read_to_string(self.restore_note(session)).ok()?;
+        serde_json::from_str(&event).ok()
+    }
+
+    fn restore_note(&self, session: &str) -> Utf8PathBuf {
+        self.git_dir.join(format!("rune-restoring-{session}"))
     }
 
     /// The tree a commit or tree id names.
@@ -716,8 +796,8 @@ impl Shadow {
     ///
     /// Every path reaching here has passed [`Self::check_safe`]. Starting git takes
     /// longer than reading a file from it, on Windows above all, so it is asked for
-    /// many files at once.
-    fn write_paths(&self, target: &str, paths: &[&str]) -> Result<()> {
+    /// many files at once. `done` is told each file that is written.
+    fn write_paths(&self, target: &str, paths: &[&str], done: &mut dyn FnMut(&str)) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -740,7 +820,8 @@ impl Shadow {
         let modes = self.modes();
         self.read_files(wanted, &mut |path, stored, content| {
             #[cfg(unix)]
-            self.make_folders(path, &modes)?;
+            self.make_folders(path, &modes)
+                .map_err(|error| self.stuck(path, &error))?;
             self.write_path(
                 path,
                 stored.mode,
@@ -748,6 +829,9 @@ impl Shadow {
                 #[cfg(unix)]
                 modes.get(path).copied(),
             )
+            .map_err(|error| self.stuck(path, &error))?;
+            done(path);
+            Ok(())
         })
     }
 
@@ -861,8 +945,10 @@ impl Shadow {
             #[cfg(not(unix))]
             std::fs::write(&temporary, bytes)?;
         }
-        std::fs::rename(&temporary, &destination)?;
-        Ok(())
+        std::fs::rename(&temporary, &destination).map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            error.into()
+        })
     }
 
     /// Removes one path, then the directories it leaves empty, up to the workspace.
@@ -1051,6 +1137,10 @@ impl Shadow {
             FILE_CACHE.to_owned(),
             "-c".to_owned(),
             "gc.auto=0".to_owned(),
+            "-c".to_owned(),
+            // Without it git for Windows passes over a file with a path of more than
+            // 259 characters, and only warns.
+            "core.longpaths=true".to_owned(),
             "-c".to_owned(),
             format!("core.sharedRepository={PRIVATE_SHARING}"),
         ];
@@ -1503,6 +1593,30 @@ mod tests {
 
     /// Read together, whatever the number of spans: a session of a hundred turns
     /// would otherwise start git hundreds of times to be reviewed.
+    /// Git for Windows passes over a path of 260 characters unless it is told otherwise.
+    #[test]
+    fn a_file_far_down_is_in_a_snapshot() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let folder = (0..6).fold(shadow.workspace.clone(), |folder, _| {
+            folder.join("d".repeat(40))
+        });
+        std::fs::create_dir_all(&folder).expect("folders");
+        std::fs::write(folder.join("deep.txt"), "one\n").expect("file");
+        let (tree, skipped) = shadow.stage().expect("staged");
+        assert_eq!(skipped, [""; 0]);
+        let listed = shadow.list(&tree, &[]).expect("listed");
+        assert!(stored(&listed).any(|(path, _)| path.ends_with("/deep.txt")));
+        std::fs::write(folder.join("deep.txt"), "two\n").expect("file");
+        let (now, _) = shadow.stage().expect("staged");
+        assert_eq!(shadow.restore(&now, &tree).expect("restored").len(), 1);
+        let text = std::fs::read_to_string(folder.join("deep.txt")).expect("read");
+        assert_eq!(text, "one\n");
+    }
+
     #[test]
     fn the_files_of_many_spans_are_told_apart() {
         if !git_present() {

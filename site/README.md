@@ -17,6 +17,7 @@ the checkout, with no build.
 | Path | What it is |
 |---|---|
 | `index.html` | The page: markup, styles, and the small scripts for the install tabs, the cards and the mark |
+| `benchmarks.html` | The measured rounds: hand-written, with the numbers and rows put in by `scripts/benchmark_page.py` from `bench/rounds` |
 | `pages/` | The hand-written documentation pages in Markdown; `cargo xtask site` renders them into `docs/` with the generated ones |
 | `og.png` | The share image, 1200 by 630, with the mark drawn in dots |
 | `robots.txt` | Crawler access and the canonical sitemap URL |

@@ -253,6 +253,13 @@ fn reading_any_private_file_is_asked_about_and_the_reviewer_is_told() {
             "{arguments}: {review}"
         );
     }
+    // The reviewer cleared each of them. That is not for a model to do, and nobody is
+    // there who could.
+    for (index, (_, arguments)) in calls.iter().enumerate() {
+        let told = result(&requests, &format!("c{index}"));
+        assert!(!told.contains(NEEDLE), "{arguments}: {told}");
+        assert!(told.contains("was not run"), "{arguments}: {told}");
+    }
     // An ordinary file is read without a question.
     let requests = home.ask(&[("read_file", json!({ "path": "plain.txt" }))], false);
     assert!(result(&requests, "c0").contains(NEEDLE));

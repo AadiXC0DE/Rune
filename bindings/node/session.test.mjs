@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { RuneRequestError, askStream, createRune, tool } from "./index.js";
+import { RuneRequestError, ask, askStream, createRune, tool } from "./index.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 const bin =
@@ -146,6 +146,31 @@ test("leaving a stream stops its turn and the next prompt gets its own answer", 
   assert.match(JSON.stringify(provider.requests[1].messages.at(-1)), /2\+2/);
 });
 
+test("what Rune said outside a turn opens the next one", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ text: "hello" }]);
+  writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { tickets: { command: "nothing" } } }));
+  const session = await rune.session({ cwd: workspace });
+  // The notice about the server comes on its own time.
+  const waited = Date.now() + 30_000;
+  while (session.unheard.length === 0 && Date.now() < waited) await new Promise((done) => setTimeout(done, 10));
+  const first = await session.prompt("hello");
+  assert.equal(first.events[0].kind, "notice");
+  assert.match(first.events[0].data.title, /\.mcp\.json/);
+
+  // Between two turns, and before the answer that names the session.
+  const said = (sessionId, title) =>
+    rune.dispatch(JSON.stringify({ method: "session/update", params: { sessionId, update: { sessionUpdate: "notice", title } } }));
+  const notices = async () =>
+    (await session.prompt("again")).events.filter((event) => event.kind === "notice").map((event) => event.data.title);
+  said(session.id, "between");
+  assert.deepEqual(await notices(), ["between"]);
+  assert.deepEqual(await notices(), []);
+  said("not-yet-open", "early");
+  const opened = rune.add(new session.constructor(rune, "not-yet-open", []));
+  assert.deepEqual(opened.unheard.map((event) => event.data.title), ["early"]);
+  rune.sessions.delete(opened.id);
+});
+
 test("a JavaScript function is a tool the model can call", async (t) => {
   const { rune, provider, workspace } = await fixture(t, [
     { toolCalls: [{ id: "c1", name: "lookupTicket", arguments: { id: "T-7" } }] },
@@ -172,6 +197,20 @@ test("a JavaScript function is a tool the model can call", async (t) => {
   assert.equal(result.toolCalls[0].name, "lookupTicket");
 });
 
+test("the result says what the turn used and whether it was checked", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "write_file", arguments: { path: "made.py", content: "x = 1\n" } }] },
+    { text: "written" },
+  ]);
+  const session = await rune.session({ cwd: workspace });
+  await session.setMode("full_access");
+  const result = await session.prompt("write it");
+  assert.equal(result.usage.inputTokens, 12 * provider.requests.length);
+  assert.equal(result.usage.outputTokens, 3 * provider.requests.length);
+  assert.equal(result.verification, "unverified");
+  assert.ok(result.verificationFacts);
+});
+
 test("a tool that throws is a failed call", async (t) => {
   const { rune, provider, workspace } = await fixture(t, [
     { toolCalls: [{ id: "c1", name: "deploy", arguments: {} }] },
@@ -190,6 +229,29 @@ test("a tool that throws is a failed call", async (t) => {
   assert.match(JSON.stringify(provider.requests.at(-1).messages), /the site is frozen/);
   const updates = result.events.filter((event) => event.kind === "tool_update");
   assert.equal(updates.at(-1).data.status, "failed");
+});
+
+test("what is too large is refused at once, and half an emoji is sent", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "floods", arguments: {} }] },
+    { text: "one" },
+    { toolCalls: [{ id: "c2", name: "cuts", arguments: {} }] },
+    { text: "two" },
+  ]);
+  const large = "x".repeat(8 * 1024 * 1024);
+  const floods = tool({ name: "floods", description: "Read a log.", execute: () => large });
+  const cuts = tool({ name: "cuts", description: "Cut a text.", execute: () => "smile \u{1f600}".slice(0, 7) });
+  const session = await rune.session({ cwd: workspace, tools: [floods, cuts] });
+  await assert.rejects(session.prompt(large), (error) => {
+    assert.equal(error.code, "TOO_LARGE");
+    assert.match(error.message, /at most 8388608/);
+    return true;
+  });
+  // Rune would wait 300 seconds for an answer that never comes.
+  assert.equal((await session.prompt("go")).text, "one");
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /returned too much/);
+  assert.equal((await session.prompt("go")).text, "two");
+  assert.match(JSON.stringify(provider.requests.at(-1).messages), /smile \ufffd/);
 });
 
 test("approval goes to the callback", async (t) => {
@@ -250,6 +312,65 @@ test("steering reaches a running turn", async (t) => {
   const result = await turn;
   assert.equal(result.stopReason, "end_turn");
   assert.match(JSON.stringify(provider.requests.at(-1).messages), /also mention the release/);
+});
+
+test("a tool is told when its turn is stopped", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ toolCalls: [{ id: "c1", name: "deploy", arguments: {} }] }]);
+  let session;
+  let told;
+  const aborted = new Promise((done) => {
+    told = done;
+  });
+  const deploy = tool({
+    name: "deploy",
+    description: "Deploy the site.",
+    execute: (_args, { signal }) => {
+      signal.addEventListener("abort", () => told("told"));
+      session.cancel();
+      return aborted;
+    },
+  });
+  session = await rune.session({ cwd: workspace, tools: [deploy] });
+  assert.equal((await session.prompt("deploy")).stopReason, "cancelled");
+  assert.equal(await aborted, "told");
+});
+
+test("an approval that throws ends the prompt with its error", async (t) => {
+  const { rune, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "write_file", arguments: { path: ".github/workflows/ci.yml", content: "on: push" } }] },
+    { text: "an answer" },
+  ]);
+  const session = await rune.session({
+    cwd: workspace,
+    approve: () => {
+      throw new Error("no such user");
+    },
+  });
+  await session.setMode("ask");
+  await assert.rejects(session.prompt("add the workflow"), /no such user/);
+  assert.equal((await session.prompt("go on")).text, "an answer");
+});
+
+test("a folder that is not there is named", async () => {
+  const cwd = join(tmpdir(), "nowhere-at-all");
+  const named = (error) => error.code === "OPTIONS" && error.message.includes("nowhere-at-all: there is no such folder");
+  await assert.rejects(createRune({ bin, cwd }), named);
+  await assert.rejects(ask("go", { bin, cwd }), named);
+});
+
+test("a prompt after the program ended is refused", async (t) => {
+  const { rune, workspace } = await fixture(t, [{ text: "one" }]);
+  const session = await rune.session({ cwd: workspace });
+  await session.prompt("first");
+  rune.child.kill();
+  await rune.exited;
+  await assert.rejects(session.prompt("second"), (error) => {
+    assert.ok(error instanceof RuneRequestError);
+    // Nothing was said, and the greeting is not taken for the reason.
+    assert.match(error.message, /^rune exited \(\w+\)$/);
+    return true;
+  });
+  await assert.rejects(session.state(), /rune exited/);
 });
 
 test("fork starts a new session from the conversation", async (t) => {

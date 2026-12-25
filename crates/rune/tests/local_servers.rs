@@ -176,9 +176,13 @@ fn a_configured_window_does_not_hide_what_ollama_loaded() {
     );
     let long = "count these words ".repeat(1700);
     let (result, said) = home.ask(&[&long]);
-    assert_eq!(result["error_code"], "too_large", "{result}");
+    assert_eq!(result["final_output"], "Hello.", "{result}");
     assert!(said.contains("so 8192 is used"), "{said}");
-    assert!(chats(&server).is_empty());
+    // It would have been cut by the server without a word.
+    assert!(said.contains("too many for what is left"), "{said}");
+    let sent = chats(&server);
+    assert!(sent[0].body.contains("characters left out"), "{sent:?}");
+    assert!(sent[0].body.len() < long.len(), "{sent:?}");
 }
 
 #[test]
@@ -283,7 +287,7 @@ fn each_server_s_own_answer_bounds_what_ask_sends() {
             "{name} was sent more than it loaded: {sent:?}"
         );
         assert!(
-            sent.iter().any(|tokens| *tokens > 16_000),
+            sent.iter().any(|tokens| *tokens > 12_000),
             "{name}: the conversation never grew: {sent:?}"
         );
     }

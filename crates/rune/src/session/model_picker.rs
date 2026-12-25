@@ -776,12 +776,12 @@ fn menu(
     let keys = if room >= 4 { rows.pop() } else { None };
     rows.extend(notes.iter().map(|note| styled(&dim, note)));
     rows.extend(keys);
-    fitted(rows, width)
+    fitted(rows, width, host.ascii)
 }
 
 /// The effort line under the list.
 fn effort_note(efforts: &[Effort], level: &Level) -> String {
-    if efforts.is_empty() {
+    if efforts.iter().all(|effort| *effort == Effort::Auto) {
         return "this model takes no effort setting".to_owned();
     }
     let effort = rune_net::compat::clamp_effort(level.wanted, efforts);
@@ -1151,10 +1151,12 @@ mod tests {
         }
         assert_eq!(level.wanted, Effort::Low);
         assert!(level.moved);
-        assert_eq!(
-            effort_note(&[], &level),
-            "this model takes no effort setting"
-        );
+        for none in [&[][..], &[Effort::Auto]] {
+            assert_eq!(
+                effort_note(none, &level),
+                "this model takes no effort setting"
+            );
+        }
     }
 
     #[test]

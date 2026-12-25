@@ -326,6 +326,26 @@ pub fn validate(messages: &[Message]) -> Result<()> {
     Ok(())
 }
 
+/// Gives calls of one answer that share an identifier one each: the second `a` becomes
+/// `a-2`. Some servers number calls by name, or not at all, and a result could not be
+/// told whose it is.
+///
+/// The same calls come to the same names whenever this is done, also for their results
+/// and when a saved session is read.
+pub fn tell_apart<'a>(calls: impl Iterator<Item = &'a mut ToolCallId>) {
+    let mut seen: Vec<String> = Vec::new();
+    for call in calls {
+        let given = call.to_string();
+        let same = seen.iter().filter(|one| **one == given).count();
+        if same > 0
+            && let Ok(own) = ToolCallId::new(format!("{given}-{}", same.saturating_add(1)))
+        {
+            *call = own;
+        }
+        seen.push(given);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

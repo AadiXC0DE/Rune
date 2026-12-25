@@ -1,0 +1,14 @@
+{
+  "name": "parcels",
+  "version": "2.3.0",
+  "description": "Counts and prices the parcels of a manifest",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "parcels": "bin/parcels.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

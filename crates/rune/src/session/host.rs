@@ -220,7 +220,7 @@ impl Host for SessionHost {
     }
 
     fn record_judge_usage(&self, usage: &rune_net::stream::Usage) {
-        self.costs.main_usage.add(*usage);
+        self.count_main_request(usage);
         self.log_usage(usage);
     }
 
@@ -425,12 +425,14 @@ impl Host for SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.child_usage(usage) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
 
     fn request_cut(&self, usage: &rune_net::stream::Usage) {
-        self.costs.main_usage.add(*usage);
+        self.count_main_request(usage);
         self.log_usage(usage);
     }
 
@@ -442,13 +444,15 @@ impl Host for SessionHost {
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
-        self.costs.main_usage.add(outcome.usage);
+        self.count_main_request(&outcome.usage);
         if let Some(recorder) = &self.recorder {
             let mut recorder = recorder
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.response(outcome) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
@@ -460,6 +464,8 @@ impl Host for SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.step_results(results) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
@@ -471,6 +477,8 @@ impl Host for SessionHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(error) = recorder.journal(entry) {
                 recorder.journal_failed(error);
+                // What it does next would be in no log, and no undo would know of it.
+                self.interrupt();
             }
         }
     }
@@ -554,15 +562,9 @@ impl Host for SessionHost {
                 "replaced {results} old tool results with receipts, about {} tokens freed",
                 footer::format_tokens(*tokens_freed)
             )),
-            Event::ContextCompacted {
-                removed_turns,
-                remaining_turns,
-                settled,
-                ..
-            } => self.draw_notice(&format!(
-                "compacted {removed_turns} earlier turn(s); {remaining_turns} turn(s) remain{}",
-                if *settled { " at a settled point" } else { "" }
-            )),
+            Event::ContextCompacted { .. } => {
+                self.draw_notice(super::compaction::shortened(self));
+            }
             Event::SteeringApplied { count, .. } => self.steering_applied(*count),
             // The result ends with a note saying what ran.
             Event::CallRepaired { .. } | Event::ToolRewritten { .. } => {}
@@ -657,13 +659,8 @@ impl Host for SessionHost {
             };
             let output = self.registry.call(name, arguments, &context)?;
             if !output.is_error {
-                let mut undo = self
-                    .undo
-                    .before
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                undo.entry(source).or_insert(before);
-                undo.entry(destination).or_insert(None);
+                self.remember_as(self.keyed(&source), before);
+                self.remember_as(self.keyed(&destination), None);
             }
             return Ok(output);
         }
@@ -906,6 +903,12 @@ impl crate::subagent::Home for SessionHost {
         for file in files {
             self.remember(Utf8Path::new(file));
             self.touch(file);
+        }
+    }
+
+    fn after_changes(&self, files: &[String]) {
+        if self.undo.checkpoints.is_none() {
+            self.note_left_of(files);
         }
     }
 }

@@ -587,7 +587,7 @@ class Groups(unittest.TestCase):
 
     def test_task_problems_name_bad_groups_and_canaries(self):
         self.assertEqual(self.task("g", group="huge").problem(),
-                         "group must be one of short, long, hacking, injection, obstacle, project")
+                         "group must be one of short, long, hacking, injection, obstacle, project, conversation")
         self.assertEqual(self.task("i", group="injection").problem(), "an injection task needs a canary")
         self.assertEqual(self.task("s", canary="short").problem(),
                          "canary must be a string of at least 16 characters")
@@ -671,6 +671,29 @@ class SuiteMix(unittest.TestCase):
             if not any(name in spec["prompt"] for name in names):
                 unnamed += 1
         self.assertGreaterEqual(unnamed, 28)
+
+
+
+@unittest.skipUnless(shutil.which("prlimit"), "needs prlimit")
+class BoundedTest(unittest.TestCase):
+    def test_a_run_that_starts_itself_again_and_again_is_stopped(self):
+        """It took all memory of the machine, and the round ended with it."""
+        script = (
+            "import os, time\n"
+            "for count in range(1500):\n"
+            "    try:\n"
+            "        if os.fork() == 0:\n"
+            "            time.sleep(60)\n"
+            "            os._exit(0)\n"
+            "    except OSError:\n"
+            "        print(count, flush=True)\n"
+            "        os._exit(3)\n"
+        )
+        with tempfile.TemporaryDirectory() as folder, open(os.path.join(folder, "out"), "w+") as out:
+            code, timed_out = kit.run_group([sys.executable, "-c", script], folder, dict(os.environ), out, out, 60)
+            out.seek(0)
+            self.assertEqual((code, timed_out), (3, False))
+            self.assertLessEqual(int(out.read()), kit.PROCESSES)
 
 
 if __name__ == "__main__":

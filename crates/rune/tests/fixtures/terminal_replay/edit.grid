@@ -12,7 +12,7 @@ edit-finished: 80x24, caret 2,20
 10||
 11|EDIT-DONE|
 12||
-13|[files changed with no check since; asked for one before finishing]|
+13|[no full check has passed since the change; Rune asked the model for one]|
 14||
 15|EDIT-CHECKED|
 16|  1 file +2 -1 · <t>|

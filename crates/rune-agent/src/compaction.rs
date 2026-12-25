@@ -24,11 +24,11 @@ use rune_net::transport::{self, RequestTimeouts};
 
 use rune_net::message::{ContentPart, Message, Role};
 
-use crate::history::{History, Turn};
+use crate::history::{History, TextPlace, Turn};
 use crate::tokens::{
     Anchor, CapacityDecision, Estimate, UsageTotals, decide_capacity, estimate_input, measure_body,
 };
-use crate::turn::{self, Event, Host};
+use crate::turn::{self, Event, Host, JournalEntry};
 
 /// A model's context window, in tokens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,15 +167,17 @@ pub fn encode_request(
         .iter()
         .find_map(|key| body.get(key).and_then(serde_json::Value::as_u64))
         .unwrap_or(0);
-    let capacity = crate::tokens::usable_input_tokens(window.0, output);
+    let needed = crate::tokens::needed_output(window.0, output);
+    let capacity = crate::tokens::usable_input_tokens(window.0, needed);
     let (input_tokens, anchored) = estimate_input(
-        measure_body(bytes, plan),
+        measure_body(encoded.as_bytes(), plan),
         anchor,
         dialect.name(),
         &plan.model,
     );
     let mut estimate = Estimate::new(bytes, input_tokens, capacity);
     estimate.calibrated = anchored;
+    estimate.asked_output = output;
     Ok((encoded, estimate))
 }
 
@@ -232,7 +234,7 @@ fn summarize_and_apply(
     let first = summarize(host, client, &limits, &mut request_plan, cancelled)?;
     let mut usage = first.usage;
     let summary = if is_checkpoint_reply(&first) {
-        first.text()
+        from_heading(&first.text())
     } else {
         let reply = first.text();
         if !reply.is_empty() {
@@ -252,7 +254,7 @@ fn summarize_and_apply(
         let free_form =
             second.finish == Some(FinishReason::Stop) && validate_summary(&second.text()).is_ok();
         if is_checkpoint_reply(&second) || free_form {
-            second.text()
+            from_heading(&second.text())
         } else if second.finish == Some(FinishReason::MaxTokens) {
             host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
@@ -269,9 +271,9 @@ fn summarize_and_apply(
         }
     };
     if let Some(archive) = archive {
-        // A signed plan keeps no turn as a message, so every turn is archived.
+        // A signed plan keeps nothing as a message that was sent before.
         let removed = if plan.signed {
-            history.len()
+            history.len().saturating_sub(unanswered(history))
         } else {
             plan.removed_turns
         };
@@ -291,7 +293,7 @@ fn summarize_and_apply(
     let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
     let removed_turns = apply(history, plan, &summary);
     if let Some(checkpoint) = history.turns().first() {
-        host.journal(&turn::JournalEntry::Checkpoint {
+        host.journal(&JournalEntry::Checkpoint {
             at,
             through: u64::try_from(removed_turns).unwrap_or(u64::MAX),
             message: checkpoint.text(),
@@ -309,14 +311,57 @@ fn summarize_and_apply(
 /// Output ceiling of a summarizer request.
 pub const SUMMARY_OUTPUT_TOKENS: u64 = 8_192;
 
+/// Output ceiling of a summary in this window, zero when it is unknown. With 8,192 of
+/// 10,000 tokens kept for the summary there was nothing left to summarize.
+fn summary_output(window: u64) -> u64 {
+    if window == 0 {
+        SUMMARY_OUTPUT_TOKENS
+    } else {
+        SUMMARY_OUTPUT_TOKENS.min(window / 4)
+    }
+}
+
 /// Builds the summarizer request as the next normal request plus the
 /// checkpoint instruction, so a provider with prompt caching reads the
 /// conversation from cache.
 ///
-/// Returns `None` when that request would not fit the window, when the window
-/// is unknown, or when the conversation holds images, whose bytes only the
-/// host's own preparation attaches.
+/// Returns `None` when that request would not fit the window, or when the
+/// conversation holds images, whose bytes only the host's own preparation
+/// attaches. A window nobody knows is no reason, since a transcript would be as
+/// long, unless a model was set for conversations too large for this one.
+///
+/// What was added since the last request, such as a long message just sent, is left
+/// out when all of it would not fit. It stays in the conversation as it is, and the
+/// provider has the rest from before.
 fn shared_prefix_request(
+    history: &mut History,
+    host: &dyn Host,
+    limits: &BudgetSet,
+) -> Result<Option<RequestPlan>> {
+    let turns = history
+        .turns()
+        .iter()
+        .skip(history.len().saturating_sub(unanswered(history)));
+    let unread = turns.fold(0_u64, |sum, turn| sum.saturating_add(turn.tokens()));
+    // Nobody has read a long message just sent, and it stays as it is. In the summary
+    // request it would be paid for once more, at the full price.
+    if unread < LONG_UNREAD_TOKENS
+        && let Some(whole) = prefix_request(history, host, limits)?
+    {
+        return Ok(Some(whole));
+    }
+    if let Some(mut sent) = history.before_unsent()
+        && let Some(sent) = prefix_request(&mut sent, host, limits)?
+    {
+        return Ok(Some(sent));
+    }
+    prefix_request(history, host, limits)
+}
+
+/// Tokens from which a message just sent is left out of the request for a summary.
+const LONG_UNREAD_TOKENS: u64 = 4_000;
+
+fn prefix_request(
     history: &mut History,
     host: &dyn Host,
     limits: &BudgetSet,
@@ -327,7 +372,7 @@ fn shared_prefix_request(
         &host.model(),
     );
     let window = crate::tokens::effective_window(window.0, limits);
-    if window == 0 {
+    if window == 0 && host.compaction_model().is_some() {
         return Ok(None);
     }
     let update = starts_with_checkpoint(history);
@@ -345,34 +390,36 @@ fn shared_prefix_request(
     request_plan
         .messages
         .push(Message::user(checkpoint_instruction(update)));
-    // Anthropic discards cached messages when the tool choice changes, so
-    // there the request keeps the conversation's own and the instruction
-    // alone asks for text; a reply that calls a tool anyway is nudged like any
-    // other reply that is not a checkpoint. The other dialects cache a prefix
-    // the tool choice is not part of.
-    if host.dialect().name() != rune_net::anthropic::NAME {
-        request_plan.tool_choice = rune_net::provider::ToolChoice::None;
-    }
-    request_plan.cache_markers = rune_net::provider::MarkerPolicy::SharedPrefix;
-    request_plan.effort = summariser_effort(host, &request_plan);
-    // A manual thinking budget is clamped below the output ceiling, and a
-    // changed budget invalidates the cached messages, so it is added on top.
-    let thinking = if host.dialect().name() == rune_net::anthropic::NAME {
-        rune_net::anthropic::thinking_budget(request_plan.effort).unwrap_or(0)
-    } else {
-        0
-    };
-    request_plan.max_output_tokens = Some(SUMMARY_OUTPUT_TOKENS.saturating_add(thinking));
+    // What the provider has in front of the cached conversation stays as it is,
+    // and the instruction alone asks for text; a reply that calls a tool anyway is
+    // nudged like any other reply that is not a checkpoint. The effort is the
+    // least only where another one costs no cache: the input read again would cost
+    // more than what a summary is thought about.
+    let least = lowest_effort(request_plan.traits.efforts, host.dialect());
+    request_plan.set_beside(
+        host.dialect().name(),
+        least,
+        summary_output(window),
+        host.max_output_tokens(),
+    );
     let estimate = request_estimate(
         host.dialect(),
         &request_plan,
         Window(window),
         history.anchor(),
     )?;
-    Ok(
-        (estimate.input_tokens.saturating_add(SUMMARY_OUTPUT_TOKENS) <= window)
-            .then_some(request_plan),
-    )
+    if window == 0 {
+        return Ok(Some(request_plan));
+    }
+    let room = window.saturating_sub(estimate.input_tokens);
+    if room < summary_output(window) {
+        return Ok(None);
+    }
+    // Some servers refuse a ceiling that does not fit behind the prompt.
+    if host.dialect().name() != rune_net::anthropic::NAME {
+        request_plan.max_output_tokens = request_plan.max_output_tokens.map(|cap| cap.min(room));
+    }
+    Ok(Some(request_plan))
 }
 
 /// Starts the instructions of a standalone summarizer request.
@@ -390,6 +437,8 @@ struct Detail {
     results: Results,
     argument_chars: Option<usize>,
     text_only: bool,
+    /// Whether the messages of the user are marked, so that the next summary finds them.
+    marked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -404,27 +453,32 @@ const STANDALONE_LEVELS: [Detail; 4] = [
         results: Results::Whole,
         argument_chars: None,
         text_only: false,
+        marked: false,
     },
     Detail {
         results: Results::Clipped(CLIPPED_RESULT_CHARS),
         argument_chars: None,
         text_only: false,
+        marked: false,
     },
     Detail {
         results: Results::Removed,
         argument_chars: Some(RECENT_ARGUMENT_CHARS),
         text_only: false,
+        marked: false,
     },
     Detail {
         results: Results::Removed,
         argument_chars: None,
         text_only: true,
+        marked: false,
     },
 ];
 
-/// Bytes `text` takes once escaped into a request body.
-fn wire_bytes(text: &str) -> u64 {
-    serde_json::to_string(text).map_or(text.len(), |encoded| encoded.len()) as u64
+/// Tokens `text` takes, counted as it stands in a request body.
+fn wire_tokens(text: &str) -> u64 {
+    let encoded = serde_json::to_string(text);
+    crate::tokens::text_tokens(encoded.as_deref().unwrap_or(text).as_bytes())
 }
 
 /// Builds a summarizer request that shares nothing with the conversation: the
@@ -444,43 +498,44 @@ pub fn standalone_request(
     let mut request = RequestPlan::new(model.to_owned());
     request.instructions = format!("{STANDALONE_PREFIX}\n\n{}", checkpoint_instruction(update));
     request.tool_choice = rune_net::provider::ToolChoice::None;
-    request.max_output_tokens = Some(SUMMARY_OUTPUT_TOKENS);
+    request.max_output_tokens = Some(summary_output(window));
     request.cache_markers = rune_net::provider::MarkerPolicy::None;
 
-    let room = window.saturating_sub(SUMMARY_OUTPUT_TOKENS);
+    let room = window.saturating_sub(summary_output(window));
     let pinned = pinned_block(history);
     let fixed = [
-        request.instructions.len() as u64,
-        "<transcript>\n\n</transcript>".len() as u64,
-        wire_bytes(&pinned),
-        wire_bytes(OMITTED_MARKER),
+        wire_tokens(&request.instructions),
+        wire_tokens("<transcript>\n\n</transcript>"),
+        wire_tokens(&pinned),
+        wire_tokens(OMITTED_MARKER),
     ]
     .into_iter()
     .fold(0_u64, u64::saturating_add);
-    let fits = |bytes: u64| {
-        window == 0 || crate::tokens::estimate_tokens(fixed.saturating_add(bytes)) <= room
-    };
+    // As the provider counts, where it has counted this conversation.
+    let anchor = history.anchor().filter(|anchor| anchor.model == model);
+    let counted = |tokens| anchor.map_or(tokens, |anchor| anchor.as_counted(tokens));
+    let fits = |tokens: u64| window == 0 || counted(fixed.saturating_add(tokens)) <= room;
 
     let mut text = None;
     for detail in STANDALONE_LEVELS {
         let items = transcript_items(history.turns(), detail);
-        let bytes: u64 = items.iter().map(|item| wire_bytes(item)).sum();
-        if fits(bytes) {
+        let tokens: u64 = items.iter().map(|item| wire_tokens(item)).sum();
+        if fits(tokens) {
             text = Some(items.concat());
             break;
         }
     }
     let text = text.unwrap_or_else(|| {
         let items = transcript_items(history.turns(), STANDALONE_LEVELS[3]);
-        let mut bytes: u64 = items.iter().map(|item| wire_bytes(item)).sum();
+        let mut tokens: u64 = items.iter().map(|item| wire_tokens(item)).sum();
         let mut start = 0_usize;
-        while start.saturating_add(1) < items.len() && !fits(bytes) {
-            bytes = bytes.saturating_sub(wire_bytes(&items[start]));
+        while start.saturating_add(1) < items.len() && !fits(tokens) {
+            tokens = tokens.saturating_sub(wire_tokens(&items[start]));
             start = start.saturating_add(1);
         }
         let mut kept = items[start..].concat();
         let mut keep = usize::try_from(room.saturating_mul(4)).unwrap_or(usize::MAX);
-        while !fits(wire_bytes(&kept)) && keep > 0 {
+        while !fits(wire_tokens(&kept)) && keep > 0 {
             kept = clip_middle(&items[start], keep);
             keep /= 2;
         }
@@ -512,6 +567,7 @@ fn standalone_summary_request(
     let mut request = standalone_request(history, starts_with_checkpoint(history), &model, window);
     (request.compat, request.traits) = host.compat(&model);
     request.effort = lowest_effort(request.traits.efforts, host.dialect());
+    request.max_output_tokens = Some(standalone_ceiling(&request, window));
     request.provider_order = host.provider_order();
     request.provider_strict = host.provider_strict();
     request.cache_key = host.cache_key();
@@ -519,16 +575,16 @@ fn standalone_summary_request(
     request
 }
 
-/// Returns the reasoning effort of a same-prefix summarizer request.
-///
-/// On the Anthropic dialect the session effort is kept, because changing the
-/// thinking settings invalidates the cached messages. Elsewhere it is the
-/// lowest effort the model accepts, or `Auto` when none is listed.
-fn summariser_effort(host: &dyn Host, request_plan: &RequestPlan) -> rune_core::config::Effort {
-    if host.dialect().name() == rune_net::anthropic::NAME {
-        return request_plan.effort;
-    }
-    lowest_effort(request_plan.traits.efforts, host.dialect())
+/// The output ceiling of a standalone request: a summary, and room to think where
+/// the model cannot help it, as far as the window, zero when unknown, has it left.
+fn standalone_ceiling(request: &RequestPlan, window: u64) -> u64 {
+    let messages = request.messages.iter();
+    let messages = messages.map(|message| wire_tokens(&message.text()));
+    let tokens = messages.fold(wire_tokens(&request.instructions), u64::saturating_add);
+    let summary = summary_output(window);
+    let window = if window == 0 { u64::MAX } else { window };
+    let left = window.saturating_sub(tokens).saturating_sub(summary);
+    summary.saturating_add(request.thinking_room().min(left))
 }
 
 /// Returns the least reasoning that both the model and the dialect accept, or
@@ -597,7 +653,19 @@ fn summarize(
 ///
 /// Only the text is judged; a reply cut at the output limit never counts.
 fn is_checkpoint_reply(outcome: &transport::StreamOutcome) -> bool {
-    outcome.finish != Some(FinishReason::MaxTokens) && validate_checkpoint(&outcome.text())
+    outcome.finish != Some(FinishReason::MaxTokens)
+        && validate_checkpoint(&from_heading(&outcome.text()))
+}
+
+/// A summary from its first heading on. A remark before it can end without a line end,
+/// and the heading then opens no line.
+fn from_heading(reply: &str) -> String {
+    const FIRST: &str = "## Goal";
+    let opens = reply.lines().any(|line| line.starts_with(FIRST));
+    match reply.find(FIRST) {
+        Some(at) if !opens => reply.get(at..).unwrap_or(reply).to_owned(),
+        _ => reply.to_owned(),
+    }
 }
 
 /// Returns `window` lowered to the bound learned for `model`, if any.
@@ -628,9 +696,8 @@ pub fn compact_now(
 ) -> Result<bool> {
     let size = |history: &History| -> Result<u64> {
         let bytes = serde_json::to_vec(&history.to_messages())
-            .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?
-            .len() as u64;
-        Ok(crate::tokens::estimate_tokens(bytes))
+            .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
+        Ok(crate::tokens::text_tokens(&bytes))
     };
     let mut pruned = false;
     if !history.is_signed(host.dialect()) {
@@ -653,8 +720,16 @@ pub fn compact_now(
         .get(LimitName::CompactionKeepTokens)
         .effective(u64::MAX)
         .min(target_tokens / 4);
+    // What is left when there is nothing to summarize, or the summary is not enough.
+    let fit = |history: &mut History| -> Result<bool> {
+        if history.is_signed(host.dialect()) || request_tokens(history, host)? <= target_tokens {
+            return Ok(false);
+        }
+        let request = request_of(history, host);
+        fit_texts(history, &request, host, 0, target_tokens)
+    };
     let Some(compaction_plan) = plan_keeping(history, keep, target_tokens, host.dialect()) else {
-        return Ok(pruned);
+        return Ok(fit(history)? || pruned);
     };
     let before_tokens = size(history)?;
     let cancellation = host.cancellation();
@@ -669,6 +744,7 @@ pub fn compact_now(
         true,
     )?;
     host.context_replaced(&report, None);
+    fit(history)?;
     let after_tokens = size(history)?;
     host.emit(Event::ContextCompacted {
         removed_turns: report.removed_turns,
@@ -682,10 +758,7 @@ pub fn compact_now(
 
 /// Estimates the next request built from `history`, as the loop would build it.
 fn request_tokens(history: &History, host: &dyn Host) -> Result<u64> {
-    let mut plan = RequestPlan::new(host.model());
-    plan.instructions = host.instructions();
-    plan.messages = history.to_messages();
-    plan.tools = host.tools();
+    let plan = request_of(history, host);
     let measure = crate::tokens::measure(host.dialect(), &plan)?;
     Ok(estimate_input(
         measure,
@@ -694,6 +767,14 @@ fn request_tokens(history: &History, host: &dyn Host) -> Result<u64> {
         &plan.model,
     )
     .0)
+}
+
+fn request_of(history: &History, host: &dyn Host) -> RequestPlan {
+    let mut plan = RequestPlan::new(host.model());
+    plan.instructions = host.instructions();
+    plan.messages = history.to_messages();
+    plan.tools = host.tools();
+    plan
 }
 
 /// Compacts before a request when the estimate reaches the ceiling, or early
@@ -720,10 +801,13 @@ pub fn auto_compact(
     auto_compact_encoded(history, request, host, client, window).map(|(done, _)| done)
 }
 
-/// Whether a summary is needed even after the prune stage: the request still
-/// fits the window (so a summary request made from it fits too), the prune
-/// would not bring it to sixty percent of the ceiling, and the history as it
-/// stands has a tail to keep that makes a summary required.
+/// Whether a summary is needed even after the prune stage: a summary request
+/// made from the history as it stands fits the window, the prune would not bring
+/// the request to sixty percent of the ceiling, and there is a tail to keep that
+/// makes a summary required.
+///
+/// The request itself may not fit. It leaves room for a long answer, 32,000 tokens
+/// with some models, and a summary is short.
 fn summary_regardless_of_prune(
     history: &History,
     request: &RequestPlan,
@@ -733,7 +817,14 @@ fn summary_regardless_of_prune(
     ceiling: u64,
     keep: u64,
 ) -> Result<bool> {
-    if estimate.total_tokens() > estimate.capacity {
+    let asking = checkpoint_instruction(starts_with_checkpoint(history)).len() as u64;
+    // Twice, as it is only estimated, and the message around it takes some too.
+    let asking = crate::tokens::estimate_tokens(asking).saturating_mul(2);
+    let summary = estimate
+        .input_tokens
+        .saturating_add(asking)
+        .saturating_add(summary_output(window.0));
+    if summary > window.0 {
         return Ok(false);
     }
     let reclaimable =
@@ -750,16 +841,7 @@ fn summary_regardless_of_prune(
     let Some(cut) = plan_keeping(history, keep, ceiling, host.dialect()) else {
         return Ok(false);
     };
-    let mut retained_plan = request.clone();
-    let mut retained_history = history.clone();
-    retained_history.keep_from(cut.cut_at);
-    retained_plan.messages = retained_history.to_messages();
-    let retained = request_estimate(
-        host.dialect(),
-        &retained_plan,
-        window,
-        retained_history.anchor(),
-    )?;
+    let retained = estimate_from(Some(cut.cut_at), history, request, host, window)?;
     Ok(trigger(estimate, &retained, ceiling) == Trigger::Required)
 }
 
@@ -778,6 +860,9 @@ const fn assumed_window(window: Window) -> Window {
 
 /// [`auto_compact`], also returning the request serialized as it now stands,
 /// for a host that sends it through `Host::take_encoded_request`.
+///
+/// When little room is left the request asks for a shorter answer. An endpoint may
+/// refuse one whose input and longest answer together are more than its window.
 pub fn auto_compact_encoded(
     history: &mut History,
     request: &mut RequestPlan,
@@ -785,18 +870,196 @@ pub fn auto_compact_encoded(
     client: &dyn Fetch,
     window: Window,
 ) -> Result<(Option<AutoCompaction>, String)> {
+    let (done, encoded, estimate) = make_room(history, request, host, client, window)?;
+    let limits = host.limits();
+    let window = assumed_window(bounded_window(window, history, &request.model));
+    let window = crate::tokens::effective_window(window.0, &limits);
+    // A little less than what is left, since the input is only estimated.
+    let input = estimate.input_tokens;
+    let left = window.saturating_sub(input.saturating_add(input / 20));
+    if window == 0 || estimate.asked_output <= left {
+        return Ok((done, encoded));
+    }
+    let needed = crate::tokens::needed_output(window, estimate.asked_output);
+    request.max_output_tokens = Some(left.max(needed));
+    let (encoded, _) = encode_request(host.dialect(), request, Window(window), history.anchor())?;
+    Ok((done, encoded))
+}
+
+/// Cuts each of these texts to about `most` tokens where it has more. All of it is
+/// stored, to be read in parts.
+fn cut_texts(
+    history: &mut History,
+    host: &dyn Host,
+    first: usize,
+    results: bool,
+    most: u64,
+) -> bool {
+    if most < LEAST_TEXT_TOKENS {
+        return false;
+    }
+    // No text takes more than a token for each byte.
+    let least = usize::try_from(most).unwrap_or(usize::MAX);
+    let texts = history.long_texts(first).into_iter();
+    let long: Vec<(TextPlace, String)> = texts
+        .filter(|(place, text)| {
+            let message = matches!(place, TextPlace::Message(..));
+            text.len() > least && (results || message) && !(message && is_short(text))
+        })
+        .map(|(place, text)| (place, text.to_owned()))
+        .collect();
+    let (mut cut_results, mut freed, mut any) = (0_usize, 0_u64, false);
+    for (place, text) in long {
+        let tokens = crate::tokens::text_tokens(text.as_bytes());
+        let kept = kept_of(&text);
+        if tokens <= most.saturating_add(kept) {
+            continue;
+        }
+        let cut = if is_checkpoint(&text) {
+            let most = most.saturating_add(kept);
+            cut_checkpoint(&text, most, &mut |text| store_text(history, text))
+        } else {
+            let bytes = bytes_of(&text, most);
+            cut_message(&text, bytes, &mut |text| store_text(history, text))
+        };
+        any = true;
+        match place {
+            TextPlace::Message(turn, part) => {
+                history.replace_text(turn, part, cut.clone());
+                host.journal(&JournalEntry::MessageCut {
+                    at: u64::try_from(history.len()).unwrap_or(u64::MAX),
+                    turn,
+                    part,
+                    content: cut,
+                });
+                if !is_checkpoint(&text) {
+                    host.emit(Event::Notice {
+                        text: format!(
+                            "your message has about {tokens} tokens, too many for what is left of the model's window: it is given the beginning and the end, and can read the rest in parts"
+                        ),
+                    });
+                }
+            }
+            TextPlace::Result(id) => {
+                crate::prune::replace(history, host, &id, cut);
+                cut_results = cut_results.saturating_add(1);
+                freed = freed.saturating_add(tokens.saturating_sub(most));
+            }
+        }
+    }
+    if cut_results > 0 {
+        host.emit(Event::ContextPruned {
+            results: cut_results,
+            tokens_freed: freed,
+        });
+    }
+    any
+}
+
+/// Cuts the longest texts of the turns from `first` on, so that a request with them takes
+/// at most about `room`. The short ones stay whole.
+fn fit_texts(
+    history: &mut History,
+    request: &RequestPlan,
+    host: &dyn Host,
+    first: usize,
+    room: u64,
+) -> Result<bool> {
+    let turns = history.turns().iter().skip(first);
+    let all = turns.fold(0_u64, |sum, turn| sum.saturating_add(turn.tokens()));
+    let texts = history.long_texts(first).into_iter();
+    let sizes: Vec<u64> = texts
+        .filter(|(place, text)| matches!(place, TextPlace::Result(_)) || !is_short(text))
+        .map(|(_, text)| crate::tokens::text_tokens(text.as_bytes()).saturating_sub(kept_of(text)))
+        .collect();
+    let cuttable = sizes.iter().copied().fold(0_u64, u64::saturating_add);
+    let others = fixed_tokens(history, host, request)?.saturating_add(all.saturating_sub(cuttable));
+    let most = share(sizes, room.saturating_sub(others));
+    Ok(cut_texts(history, host, first, true, most))
+}
+
+/// The size to cut texts of these `sizes` to, so that together they take at most `total`:
+/// what the shorter ones leave is shared by the longer ones.
+fn share(mut sizes: Vec<u64>, total: u64) -> u64 {
+    sizes.sort_unstable();
+    let mut left = total;
+    let mut count = sizes.len() as u64;
+    for size in sizes {
+        let each = left.checked_div(count).unwrap_or(left);
+        if size > each {
+            return each;
+        }
+        left = left.saturating_sub(size);
+        count = count.saturating_sub(1);
+    }
+    u64::MAX
+}
+
+/// Tokens a summary is taken to have beside the messages it carries.
+const USUAL_SUMMARY_TOKENS: u64 = 1_500;
+
+/// Whether a message of the user is so short that it is never cut to make room.
+fn is_short(text: &str) -> bool {
+    !is_checkpoint(text) && crate::tokens::text_tokens(text.as_bytes()) <= SHORT_MESSAGE_TOKENS
+}
+
+/// Most tokens of a message of the user that stays whole whatever else has to go.
+const SHORT_MESSAGE_TOKENS: u64 = 1_000;
+
+/// Least tokens of a text that is cut to fit.
+const LEAST_TEXT_TOKENS: u64 = 200;
+
+/// Bytes of a text that take about `tokens`.
+fn bytes_of(text: &str, tokens: u64) -> usize {
+    let all = crate::tokens::text_tokens(text.as_bytes());
+    let bytes = (text.len() as u64).saturating_mul(tokens).checked_div(all);
+    bytes
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// Stores a text whole, and returns the handle it is read with.
+fn store_text(history: &mut History, message: &str) -> Option<String> {
+    let name = format!("user-message-{}", message.len());
+    let store = history.result_store_mut();
+    let kept = store.spill("user_message", &name, message.to_owned(), false, 0);
+    kept.ok().map(|preview| preview.handle.to_string())
+}
+
+fn make_room(
+    history: &mut History,
+    request: &mut RequestPlan,
+    host: &dyn Host,
+    client: &dyn Fetch,
+    window: Window,
+) -> Result<(Option<AutoCompaction>, String, Estimate)> {
     let limits = host.limits();
     let window = assumed_window(bounded_window(window, history, &request.model));
     let ceiling = crate::tokens::ceiling(window.0, &limits);
     let window = Window(crate::tokens::effective_window(window.0, &limits));
-    let (mut encoded, estimate) =
+    let (mut encoded, mut estimate) =
         encode_request(host.dialect(), request, window, history.anchor())?;
     let Some(ceiling) = ceiling else {
-        return Ok((None, encoded));
+        return Ok((None, encoded, estimate));
     };
+    let ceiling = ceiling.min(estimate.capacity);
     // Never inside a batch: the cut must not separate a call from its result.
     if !history.pending_tool_calls().is_empty() {
-        return Ok((None, encoded));
+        return Ok((None, encoded, estimate));
+    }
+    let room = ceiling.saturating_mul(9) / 10;
+    if estimate.input_tokens > room {
+        // A message that alone takes more could never be sent. What was sent before stays
+        // as it is, since what the model signed stands for it.
+        let most = room.saturating_sub(fixed_tokens(history, host, request)?);
+        let mut turns = history.turns().iter();
+        let sent = turns.rposition(|turn| turn.role == Role::Assistant);
+        let first = sent.map_or(0, |sent| sent.saturating_add(1));
+        if cut_texts(history, host, first, false, most) {
+            request.messages = history.to_messages();
+            (encoded, estimate) =
+                encode_request(host.dialect(), request, window, history.anchor())?;
+        }
     }
     // A request under the ceiling needs no look at the retained tail, which
     // costs a second serialization of nearly the whole conversation: the tail
@@ -809,7 +1072,7 @@ pub fn auto_compact_encoded(
         && history.settled_turn().is_some()
         && history.settled_turn() == history.turns().last().map(|turn| turn.seq);
     if !required && !settled {
-        return Ok((None, encoded));
+        return Ok((None, encoded, estimate));
     }
     let keep = kept_tail_tokens(
         limits
@@ -845,36 +1108,62 @@ pub fn auto_compact_encoded(
                 settled: false,
             };
             if after.input_tokens <= ceiling.saturating_mul(3) / 5 {
-                return Ok((Some(done), encoded));
+                return Ok((Some(done), encoded, after));
             }
             pruned = Some(done);
         }
     }
-    let compaction_plan = plan_keeping(history, keep, ceiling, host.dialect());
+    let mut compaction_plan = plan_keeping(history, keep, ceiling, host.dialect());
     if required {
-        let retained_estimate = if let Some(cut) = &compaction_plan {
-            let mut retained_plan = request.clone();
-            let mut retained_history = history.clone();
-            retained_history.keep_from(cut.cut_at);
-            retained_plan.messages = retained_history.to_messages();
-            request_estimate(
-                host.dialect(),
-                &retained_plan,
-                window,
-                retained_history.anchor(),
-            )?
-        } else {
-            estimate
-        };
-        match trigger(&estimate, &retained_estimate, ceiling) {
-            Trigger::NotNeeded | Trigger::Approaching => return Ok((pruned, encoded)),
-            Trigger::Impossible => return Err(cannot_fit_error()),
-            Trigger::Required => {}
+        let cut_at = compaction_plan.as_ref().map(|plan| plan.cut_at);
+        let mut kept = estimate_from(cut_at, history, request, host, window)?;
+        // What is kept of a signed conversation is written into the summary, with its
+        // long texts cut, so its size as it stands says nothing. Elsewhere what was just
+        // asked and done can take more than there is beside a summary.
+        let signed = compaction_plan.as_ref().is_some_and(|plan| plan.signed);
+        // Nearly all of it stays, so a summary would be asked for again at every step.
+        // It fits, and goes as it is for as long as it does.
+        if !signed
+            && estimate.total_tokens() <= estimate.capacity
+            && nearly_all(cut_at, history, request, host)?
+        {
+            return Ok((pruned, encoded, estimate));
+        }
+        let summary = compaction_plan.as_ref().map_or(0, |plan| {
+            let carried = crate::tokens::estimate_tokens(plan.carried_bytes as u64);
+            carried.saturating_add(USUAL_SUMMARY_TOKENS)
+        });
+        let fixed = fixed_tokens(history, host, request)?;
+        if fixed.saturating_add(USUAL_SUMMARY_TOKENS) > estimate.capacity {
+            // No summary, however short, would leave room to work.
+            return Err(cannot_fit_error());
+        }
+        if !signed && kept.input_tokens.saturating_add(summary) > estimate.capacity {
+            let first = turns_before(history, cut_at);
+            if fit_texts(history, request, host, first, ceiling / 2)? {
+                request.messages = history.to_messages();
+                (encoded, estimate) =
+                    encode_request(host.dialect(), request, window, history.anchor())?;
+                if estimate.input_tokens < ceiling {
+                    return Ok((pruned, encoded, estimate));
+                }
+                kept = estimate_from(cut_at, history, request, host, window)?;
+            } else if estimate.total_tokens() > estimate.capacity {
+                // Many steps, none of them long.
+                let Some(plan) = &mut compaction_plan else {
+                    return Err(cannot_fit_error());
+                };
+                plan.signed = true;
+            }
+        }
+        match trigger(&estimate, &kept, ceiling) {
+            Trigger::NotNeeded | Trigger::Approaching => return Ok((pruned, encoded, estimate)),
+            Trigger::Impossible | Trigger::Required => {}
         }
     }
     let Some(compaction_plan) = compaction_plan else {
         // A short conversation can cross the ceiling while still fitting.
-        return Ok((pruned, encoded));
+        return Ok((pruned, encoded, estimate));
     };
     let cancellation = host.cancellation();
     let mut report = summarize_and_apply(
@@ -891,7 +1180,13 @@ pub fn auto_compact_encoded(
     host.context_replaced(&report, None);
     request.instructions = host.instructions();
     request.messages = history.to_messages();
-    let (encoded, after) = encode_request(host.dialect(), request, window, history.anchor())?;
+    let (mut encoded, mut after) =
+        encode_request(host.dialect(), request, window, history.anchor())?;
+    if after.input_tokens > estimate.capacity && fit_texts(history, request, host, 0, ceiling / 2)?
+    {
+        request.messages = history.to_messages();
+        (encoded, after) = encode_request(host.dialect(), request, window, history.anchor())?;
+    }
     if settled {
         history.ledger_mut().settled = false;
     }
@@ -913,7 +1208,67 @@ pub fn auto_compact_encoded(
             settled,
         }),
         encoded,
+        after,
     ))
+}
+
+/// The number of turns before the one with the number `cut_at`.
+fn turns_before(history: &History, cut_at: Option<u64>) -> usize {
+    let turns = history.turns().iter();
+    turns
+        .take_while(|turn| turn.seq < cut_at.unwrap_or(0))
+        .count()
+}
+
+/// Whether the turns from `cut_at` on, with the instructions and tools, are nearly all of
+/// the request. Both are estimated: what a provider counted would be compared with a guess.
+fn nearly_all(
+    cut_at: Option<u64>,
+    history: &History,
+    request: &RequestPlan,
+    host: &dyn Host,
+) -> Result<bool> {
+    let Some(cut_at) = cut_at else {
+        return Ok(true);
+    };
+    let tokens = |request: &RequestPlan| {
+        crate::tokens::measure(host.dialect(), request).map(|measure| measure.text_tokens)
+    };
+    let mut kept = history.clone();
+    kept.keep_from(cut_at);
+    let mut part = request.clone();
+    part.messages = kept.to_messages();
+    Ok(tokens(&part)? >= tokens(request)?.saturating_mul(17) / 20)
+}
+
+/// Estimates the request with only the turns from `cut_at` on, or all of them.
+fn estimate_from(
+    cut_at: Option<u64>,
+    history: &History,
+    request: &RequestPlan,
+    host: &dyn Host,
+    window: Window,
+) -> Result<Estimate> {
+    let Some(cut_at) = cut_at else {
+        return request_estimate(host.dialect(), request, window, history.anchor());
+    };
+    let mut kept = history.clone();
+    kept.keep_from(cut_at);
+    let mut request = request.clone();
+    request.messages = kept.to_messages();
+    request_estimate(host.dialect(), &request, window, kept.anchor())
+}
+
+/// The tokens of a request beside its messages: instructions, tools and what is pinned.
+fn fixed_tokens(history: &History, host: &dyn Host, request: &RequestPlan) -> Result<u64> {
+    let mut bare = history.clone();
+    bare.keep_from(u64::MAX);
+    let mut request = request.clone();
+    request.messages = bare.to_messages();
+    if request.messages.is_empty() {
+        request.messages = vec![Message::user("")];
+    }
+    Ok(crate::tokens::measure(host.dialect(), &request)?.text_tokens)
 }
 
 /// Opening of the summarizer instruction for a first checkpoint.
@@ -1000,11 +1355,13 @@ pub struct Plan {
     pub kept_turns: usize,
     /// Bytes being removed.
     pub removed_bytes: usize,
-    /// Whether the history carries signed replay state, so the kept tail is
-    /// written into the summary as text instead of kept as messages.
+    /// Whether the kept tail is written into the summary as text instead of kept as
+    /// messages: when the history carries signed replay state, or the tail is too long.
     pub signed: bool,
     /// Most bytes of the user's own messages that follow the summary.
     pub carried_bytes: usize,
+    /// Tokens of a message of the user that a signed plan writes out whole.
+    pub recent_tokens: u64,
 }
 
 impl Plan {
@@ -1036,7 +1393,11 @@ pub fn plan(history: &History, limits: &BudgetSet) -> Option<Plan> {
 
 /// Plans a compaction that keeps a verbatim tail of about `keep` tokens.
 fn plan_with_tail(history: &History, keep: u64) -> Option<Plan> {
-    let cut_at = history.tail_start(keep)?;
+    plan_at(history, history.tail_start(keep)?)
+}
+
+/// Plans to keep the turns from `cut_at` on.
+fn plan_at(history: &History, cut_at: u64) -> Option<Plan> {
     if cut_at <= 1 {
         // Nothing precedes the cut, so a summary would replace nothing.
         return None;
@@ -1064,6 +1425,7 @@ fn plan_with_tail(history: &History, keep: u64) -> Option<Plan> {
         removed_bytes,
         signed: false,
         carried_bytes: CARRIED_MESSAGES_BYTES,
+        recent_tokens: u64::MAX,
     })
 }
 
@@ -1102,10 +1464,15 @@ pub fn plan_for(history: &History, limits: &BudgetSet, dialect: &dyn Provider) -
 /// [`plan_for`] with a verbatim tail of about `keep` tokens, for requests that
 /// have `room` tokens.
 fn plan_keeping(history: &History, keep: u64, room: u64, dialect: &dyn Provider) -> Option<Plan> {
-    let mut plan = plan_with_tail(history, keep)?;
+    plan_with_tail(history, keep).map(|plan| for_room(plan, history, room, dialect))
+}
+
+/// Sizes a plan for requests that have `room` tokens.
+fn for_room(mut plan: Plan, history: &History, room: u64, dialect: &dyn Provider) -> Plan {
     plan.carried_bytes = carried_bytes(room);
+    plan.recent_tokens = room / 2;
     plan.signed = history.is_signed(dialect);
-    Some(plan)
+    plan
 }
 
 /// Renders the separately pinned user constraints, or nothing without any.
@@ -1175,19 +1542,16 @@ pub fn render_summary_request(history: &History, plan: &Plan) -> String {
 /// The user's own messages from the removed prefix follow the summary word for
 /// word, then the facts the harness recorded. An unsigned plan keeps the retained tail verbatim after the summary
 /// turn, so the resulting length is the retained count plus one. A signed plan
-/// keeps the summary turn alone, with the tail written into it as text, because
-/// signed replay state cannot follow a rewritten prefix. Returns the number of
+/// writes the tail into the summary turn as text, because signed replay state cannot
+/// follow a rewritten prefix. What the user sent last and nobody has answered follows
+/// it as a message all the same: as text among what is over it would be taken for
+/// history, and the model would go on with what came before. Returns the number of
 /// turns removed, which is the retained count subtracted from the previous
 /// length, not the difference in length after the summary was added.
 pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
     let messages = user_messages(history, plan.cut_at);
     let carried = carry(&messages, plan.carried_bytes, &mut |message| {
-        let name = format!("user-message-{}", message.len());
-        let kept =
-            history
-                .result_store_mut()
-                .spill("user_message", &name, message.to_owned(), false, 0);
-        kept.ok().map(|preview| preview.handle.to_string())
+        store_text(history, message)
     });
     let facts = {
         let live_plan = history.shared_live_plan();
@@ -1199,15 +1563,12 @@ pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
             .render(&live_plan, history.pinned_constraints())
     };
     let (recent, keep_from) = if plan.signed {
-        let start = history
-            .turns()
-            .iter()
-            .position(|turn| turn.seq >= plan.cut_at)
-            .unwrap_or(history.len());
-        (
-            Some(render_recent_context(&history.turns()[start..])),
-            history.next_seq(),
-        )
+        let end = history.len().saturating_sub(unanswered(history));
+        let turns = history.turns();
+        let start = turns.iter().position(|turn| turn.seq >= plan.cut_at);
+        let start = start.unwrap_or(end).min(end);
+        let keep_from = turns.get(end).map_or(history.next_seq(), |turn| turn.seq);
+        (Some(recent_context(history, start..end, plan)), keep_from)
     } else {
         (None, plan.cut_at)
     };
@@ -1219,11 +1580,63 @@ pub fn apply(history: &mut History, plan: &Plan, summary: &str) -> usize {
     before.saturating_sub(after.saturating_sub(1))
 }
 
+/// How many turns at the end are messages of the user that nobody has answered.
+fn unanswered(history: &History) -> usize {
+    let turns = history.turns().iter().rev();
+    turns.take_while(|turn| turn.role == Role::User).count()
+}
+
+/// Says to a model that reads its own steps as text that they were its own.
+const GO_ON: &str =
+    "You were in the middle of this work. Go on from here with what the user asked last.\n";
+
+/// These turns as text, in at most about `plan.recent_tokens` together with what is
+/// kept as messages after them.
+fn recent_context(history: &mut History, turns: std::ops::Range<usize>, plan: &Plan) -> String {
+    let kept = history.turns().iter().skip(turns.end);
+    let kept = kept.fold(0_u64, |sum, turn| sum.saturating_add(turn.tokens()));
+    let room = plan
+        .recent_tokens
+        .saturating_sub(kept)
+        .max(LEAST_RECENT_TOKENS);
+    let mut recent = history.turns()[turns].to_vec();
+    let working = recent.last().is_some_and(|turn| turn.role == Role::Tool);
+    let texts = recent.iter_mut().filter(|turn| turn.role == Role::User);
+    let mut texts: Vec<&mut String> = texts
+        .flat_map(|turn| &mut turn.parts)
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    let sizes = texts.iter();
+    let sizes = sizes.map(|text| crate::tokens::text_tokens(text.as_bytes()));
+    let most = share(sizes.collect(), room);
+    for text in &mut texts {
+        let bytes = bytes_of(text, most);
+        if text.len() > bytes {
+            **text = cut_message(text, bytes, &mut |text| store_text(history, text));
+        }
+    }
+    let mut rendered = render_recent_context(&recent);
+    if crate::tokens::text_tokens(rendered.as_bytes()) > room {
+        // A long turn of many steps.
+        rendered = cut_recent(&rendered, room, &mut |text| store_text(history, text));
+    }
+    if working {
+        rendered.push_str(GO_ON);
+    }
+    rendered
+}
+
+/// Least tokens of the recent turns that a summary has as text.
+const LEAST_RECENT_TOKENS: u64 = 1_000;
+
 /// Bytes of all carried user messages together.
 const CARRIED_MESSAGES_BYTES: usize = 16 * 1024;
 
 /// Least bytes of a message worth carrying when it does not fit whole.
-const CARRIED_PART_BYTES: usize = 600;
+const CARRIED_PART_BYTES: usize = 1_024;
 
 /// Characters of a tool result in the recent context.
 const RECENT_RESULT_CHARS: usize = 2000;
@@ -1232,7 +1645,7 @@ const RECENT_RESULT_CHARS: usize = 2000;
 const RECENT_ARGUMENT_CHARS: usize = 300;
 
 /// Returns true for text that opens a summary installed by compaction.
-fn is_checkpoint(text: &str) -> bool {
+pub(crate) fn is_checkpoint(text: &str) -> bool {
     text.starts_with("<conversation-checkpoint>")
 }
 
@@ -1248,49 +1661,218 @@ pub fn starts_with_checkpoint(history: &History) -> bool {
         .is_some_and(|turn| turn.role == Role::User && is_checkpoint(&turn.text()))
 }
 
-/// Returns the user messages a summary at the front of the history carries.
-fn checkpoint_messages(text: &str) -> Vec<String> {
-    const OPEN: &str = "\n<user-messages>\n";
-    const ENTRY_OPEN: &str = "<message>\n";
-    const ENTRY_CLOSE: &str = "\n</message>\n";
-    let Some(start) = text.rfind(OPEN) else {
-        return Vec::new();
-    };
-    let (_, body) = text.split_at(start);
-    let body = body.strip_prefix(OPEN).unwrap_or(body);
-    let body = body
-        .split_once("</user-messages>")
-        .map_or(body, |(inside, _)| inside);
-    let mut messages = Vec::new();
-    let mut rest = body;
-    while let Some((_, after)) = rest.split_once(ENTRY_OPEN) {
-        let Some((message, next)) = after.split_once(ENTRY_CLOSE) else {
-            break;
+/// Opens each message of the user in the recent context.
+const MARKED_USER: &str = "user:\n";
+
+/// The tokens of a summary that are not cut: what the user asked and what Rune recorded.
+/// None for any other text.
+fn kept_of(text: &str) -> u64 {
+    if !is_checkpoint(text) {
+        return 0;
+    }
+    let bare = cut_checkpoint(text, 0, &mut |_| None);
+    let count = |text: &str| crate::tokens::text_tokens(text.as_bytes());
+    // Two parts can be cut, and each keeps a little.
+    count(&bare).saturating_sub(LEAST_TEXT_TOKENS.saturating_mul(2))
+}
+
+/// Shortens a summary to about `most` tokens: first the recent turns it has as text, then
+/// what the model wrote. What the user asked stays, so it can remain longer than that.
+fn cut_checkpoint(text: &str, most: u64, store: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    let count = |text: &str| crate::tokens::text_tokens(text.as_bytes());
+    let mut text = text.to_owned();
+    for tag in ["recent-context", "summary"] {
+        let over = count(&text).saturating_sub(most);
+        let (open, close) = (format!("\n<{tag}>\n"), format!("\n</{tag}>\n"));
+        // The recent turns stand last, and can hold any text.
+        let recent = tag == "recent-context";
+        let from = if recent {
+            text.rfind(&open)
+        } else {
+            text.find(&open)
         };
-        messages.push(message.to_owned());
+        let Some(from) = from.map(|at| at.saturating_add(open.len())) else {
+            continue;
+        };
+        let rest = text.get(from..).unwrap_or_default();
+        let to = if recent {
+            rest.rfind(&close)
+        } else {
+            rest.find(&close)
+        };
+        let Some(body) = to.and_then(|to| rest.get(..to)).map(str::to_owned) else {
+            continue;
+        };
+        if over == 0 {
+            break;
+        }
+        let left = count(&body).saturating_sub(over).max(LEAST_TEXT_TOKENS);
+        let cut = if recent {
+            cut_recent(&body, left, store)
+        } else {
+            cut_text(&body, bytes_of(&body, left), store)
+        };
+        let to = from.saturating_add(body.len());
+        text.replace_range(from..to, cut.trim_end_matches('\n'));
+    }
+    text
+}
+
+/// Shortens recent turns written as text to about `most` tokens. A short message of the
+/// user stays whole, since that is what the turns are about.
+fn cut_recent(text: &str, most: u64, store: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    let count = |text: &str| crate::tokens::text_tokens(text.as_bytes());
+    let open = format!("{MARKED_USER}<message>\n");
+    // Pieces, and whether one is a message.
+    let mut pieces: Vec<(bool, &str)> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(&open) {
+        let (before, after) = rest.split_at(at);
+        let end = after
+            .find(ENTRY_END)
+            .map(|end| end.saturating_add(ENTRY_END.len()));
+        let (message, next) = after.split_at(end.unwrap_or(after.len()));
+        pieces.extend([(false, before), (true, message)]);
         rest = next;
     }
+    pieces.push((false, rest));
+    let whole = |(asked, piece): &(bool, &str)| *asked && count(piece) <= SHORT_MESSAGE_TOKENS;
+    let sure = pieces.iter().filter(|piece| whole(piece));
+    let sure = sure.fold(0_u64, |sum, (_, piece)| sum.saturating_add(count(piece)));
+    let others = pieces.iter().filter(|piece| !whole(piece));
+    let each = share(
+        others.map(|(_, piece)| count(piece)).collect(),
+        most.saturating_sub(sure),
+    )
+    .max(LEAST_TEXT_TOKENS);
+    let mut out = String::with_capacity(text.len());
+    for piece in pieces {
+        let (asked, text) = piece;
+        if whole(&piece) || count(text) <= each {
+            out.push_str(text);
+            continue;
+        }
+        let bytes = bytes_of(text, each);
+        if asked {
+            let inside = text.strip_prefix(open.as_str()).unwrap_or(text);
+            let inside = inside.strip_suffix(ENTRY_END).unwrap_or(inside);
+            // As it was written, so that it is not marked twice.
+            let cut = cut_message(inside, bytes, store);
+            out.push_str(&open);
+            out.push_str(&cut);
+            out.push_str(ENTRY_END);
+        } else {
+            out.push_str(&cut_text(text, bytes, store));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Returns the user messages a summary at the front of the history has: those it carries,
+/// then those among the recent turns it holds as text. Without the second the request a
+/// long turn works on was gone with the next summary of that turn.
+fn checkpoint_messages(text: &str) -> Vec<String> {
+    const OPEN: &str = "\n<user-messages>\n";
+    const RECENT: &str = "\n<recent-context>\n";
+    let (before, recent) = match text.rfind(RECENT) {
+        Some(at) => text.split_at(at),
+        None => (text, ""),
+    };
+    let mut messages = Vec::new();
+    if let Some(at) = before.rfind(OPEN) {
+        let body = before
+            .get(at.saturating_add(OPEN.len())..)
+            .unwrap_or_default();
+        let body = body
+            .split_once(
+                "
+</user-messages>
+",
+            )
+            .map_or(body, |(inside, _)| inside);
+        // The end of the last entry is the line end that was split at.
+        let body = format!(
+            "{body}
+"
+        );
+        take_entries(&body, "", &mut messages);
+    }
+    let mut asked = Vec::new();
+    take_entries(recent, MARKED_USER, &mut asked);
+    let asked = asked
+        .iter()
+        .filter(|text| !text.starts_with("<harness_check>"));
+    let asked = asked.map(|text| strip_harness_blocks(text));
+    messages.extend(asked.filter(|text| !text.is_empty()));
     messages
 }
 
-/// Removes a leading plan mode note and every context update from a user
-/// message.
-fn strip_harness_blocks(text: &str) -> String {
-    let text = text
-        .strip_prefix("<plan_mode>")
-        .and_then(|rest| rest.split_once("</plan_mode>"))
-        .map_or(text, |(_, after)| after);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once("<context-update>") {
-        let Some((_, next)) = after.split_once("</context-update>") else {
+/// Closes a message among others.
+const ENTRY_END: &str = "\n</message>\n";
+
+/// Lines that mean something where messages stand among others. One the user wrote gets a
+/// backslash before it there, and loses it again when it is read.
+const MARKS: [&str; 6] = [
+    "<message>",
+    "</message>",
+    "<user-messages>",
+    "</user-messages>",
+    "<recent-context>",
+    "</recent-context>",
+];
+
+/// Puts a backslash before each line of `text` that is a mark, or takes one away.
+fn marks_kept(text: &str, write: bool) -> String {
+    let lines = text.split('\n').map(|line| {
+        let bare = line.trim_end_matches('\r').trim_start_matches('\\');
+        if !MARKS.contains(&bare) {
+            line.to_owned()
+        } else if write {
+            format!("\\{line}")
+        } else {
+            line.strip_prefix('\\').unwrap_or(line).to_owned()
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Adds the text of each `<message>` of `body` that follows `before`.
+fn take_entries(body: &str, before: &str, messages: &mut Vec<String>) {
+    let open = format!("{before}<message>\n");
+    let mut rest = body;
+    while let Some((_, after)) = rest.split_once(&open) {
+        let Some((message, next)) = after.split_once(ENTRY_END) else {
             break;
         };
-        out.push_str(before);
+        messages.push(marks_kept(message, false));
         rest = next;
     }
-    out.push_str(rest);
-    out.trim().to_owned()
+}
+
+/// Removes a leading plan mode note, and the context updates before and after a message
+/// of the user. One in the middle is something the user pasted.
+fn strip_harness_blocks(text: &str) -> String {
+    const OPEN: &str = "<context-update>";
+    const CLOSE: &str = "</context-update>";
+    let mut text = text
+        .strip_prefix("<plan_mode>The session is in plan mode")
+        .and_then(|rest| rest.split_once("</plan_mode>"))
+        .map_or(text, |(_, after)| after)
+        .trim();
+    loop {
+        let after = text
+            .strip_prefix(OPEN)
+            .and_then(|rest| rest.split_once(CLOSE));
+        let before = text
+            .strip_suffix(CLOSE)
+            .and_then(|rest| rest.rsplit_once(OPEN));
+        text = match (after, before) {
+            (Some((_, after)), _) => after.trim(),
+            (None, Some((before, _))) => before.trim(),
+            (None, None) => return text.to_owned(),
+        };
+    }
 }
 
 /// Returns the user's own messages from before `cut_at`, oldest first.
@@ -1326,49 +1908,85 @@ fn user_messages(history: &History, cut_at: u64) -> Vec<String> {
 
 /// One carried message as it stands in the block.
 fn carried_entry(message: &str) -> String {
-    format!("<message>\n{message}\n</message>\n")
+    format!("<message>\n{}{ENTRY_END}", marks_kept(message, true))
 }
 
-/// Renders the body of a `<user-messages>` block of at most `budget` bytes.
+/// Renders the body of a `<user-messages>` block of at most `budget` bytes, at four bytes
+/// a token: a table of numbers has half as many or less, and takes its room by tokens.
 ///
 /// What the user asked first and what they asked last decide what the work is, so
-/// those two are kept whole and share the budget when they do not both fit. The
-/// others follow, the newest first, for as long as there is room. One that is
+/// those two are kept whole and share the budget when they do not both fit. Half of it
+/// is for the others first, the newest before the older: a rule stated in two lines
+/// between two pasted files is worth more than another page of the files. One that is
 /// cut keeps its start and its end, and `store` says where the rest can be read.
 fn carry(
     messages: &[String],
     budget: usize,
     store: &mut dyn FnMut(&str) -> Option<String>,
 ) -> String {
+    let weight = |entry: &str| {
+        let tokens = crate::tokens::text_tokens(entry.as_bytes());
+        usize::try_from(tokens.saturating_mul(4)).unwrap_or(usize::MAX)
+    };
     let size = |index: usize| {
-        messages
-            .get(index)
-            .map_or(0, |text| carried_entry(text).len())
+        let text = messages.get(index);
+        text.map_or(0, |text| weight(&carried_entry(text)))
     };
     let last = messages.len().saturating_sub(1);
-    // First, last, then backwards from there.
-    let order = [0, last].into_iter().chain((1..last).rev());
-    let mut kept: Vec<Option<String>> = vec![None; messages.len()];
     // One line may say how many were left out.
     let mut room = budget.saturating_sub(40);
-    for index in order {
+    // What each of the others is sure of: all of a short one, and a part of a long one.
+    let mut sure = vec![0_usize; messages.len()];
+    let mut free = room / 2;
+    for index in (1..last).rev() {
+        let part = size(index).min(CARRIED_PART_BYTES);
+        if part > free {
+            break;
+        }
+        free = free.saturating_sub(part);
+        if let Some(sure) = sure.get_mut(index) {
+            *sure = part;
+        }
+    }
+    let mut kept: Vec<Option<String>> = vec![None; messages.len()];
+    // Last, first, then backwards from there.
+    for index in [last, 0].into_iter().chain((1..last).rev()) {
         let (Some(text), Some(None)) = (messages.get(index), kept.get(index)) else {
             continue;
         };
-        // The first leaves the last its half, or as much of it as it needs.
-        let share = if index == 0 && last > 0 {
-            room.saturating_sub(size(last).min(room / 2))
+        if let Some(sure) = sure.get_mut(index) {
+            *sure = 0;
+        }
+        let others = sure
+            .iter()
+            .fold(0_usize, |sum, sure| sum.saturating_add(*sure));
+        let left = room.saturating_sub(others);
+        // The newest leaves the first a quarter, or what it needs up to half of it.
+        let share = if index == last && last > 0 {
+            let needs = size(last);
+            let most = left.saturating_sub(left / 4);
+            if needs <= most {
+                needs
+            } else {
+                left.saturating_sub(size(0).min(left / 2))
+            }
         } else {
-            room
+            left
         };
         let entry = if size(index) <= share {
             carried_entry(text)
         } else if share >= CARRIED_PART_BYTES {
-            carried_entry(&cut_message(text, share, store))
+            let most = if index == 0 || index == last {
+                share
+            } else {
+                CARRIED_PART_BYTES
+            };
+            let bytes = bytes_of(text, (most as u64 / 4).saturating_sub(MARKER_TOKENS));
+            carried_entry(&cut_message(text, bytes, store))
         } else {
             continue;
         };
-        room = room.saturating_sub(entry.len());
+        room = room.saturating_sub(weight(&entry));
         if let Some(slot) = kept.get_mut(index) {
             *slot = Some(entry);
         }
@@ -1389,15 +2007,46 @@ fn carry(
     out
 }
 
+/// Tokens of the line that stands in the place of what was cut out.
+const MARKER_TOKENS: u64 = 64;
+
+/// Stands in the place of what was cut out of a text, before its handle.
+const STORED: &str = "; all of it is stored, read it with read_tool_result, handle ";
+
 /// Cuts the middle out of a message so that its entry takes at most `bytes`, and
 /// says how much that was and where it can be read.
+///
+/// One that was cut before keeps the handle it has: what is here is not all of it.
 fn cut_message(text: &str, bytes: usize, store: &mut dyn FnMut(&str) -> Option<String>) -> String {
-    let place = store(text).map_or_else(String::new, |handle| {
-        format!("; the whole message is stored, read it with read_tool_result, handle {handle}")
+    let before = text.split_once(STORED).and_then(|(head, rest)| {
+        let (handle, _) = rest.split_once(']')?;
+        let (_, count) = head.rsplit_once("\n[")?;
+        let count: usize = count.strip_suffix(" characters left out")?.parse().ok()?;
+        (!rest.contains(STORED)).then(|| (handle.to_owned(), count, head.len()))
     });
+    let Some((handle, count, at)) = before else {
+        return cut_text(text, bytes, store);
+    };
+    let cut = cut_with(text, bytes, count, &format!("{STORED}{handle}"));
+    // The first cut stands in the part that is left out now, unless it was near an end.
+    if cut.matches(STORED).count() == 1 && at > 0 {
+        cut
+    } else {
+        cut_text(text, bytes, store)
+    }
+}
+
+/// Cuts the middle out of any text, as [`cut_message`] does, and stores it as it is.
+fn cut_text(text: &str, bytes: usize, store: &mut dyn FnMut(&str) -> Option<String>) -> String {
+    let place = store(text).map_or_else(String::new, |handle| format!("{STORED}{handle}"));
+    cut_with(text, bytes, 0, &place)
+}
+
+/// Leaves out the middle of `text`, and says so with what was left out `before`.
+fn cut_with(text: &str, bytes: usize, before: usize, place: &str) -> String {
     // The marker with the longest number it can hold.
     let marker = |left_out: usize| format!("\n[{left_out} characters left out{place}]\n");
-    let around = carried_entry(&marker(text.len())).len();
+    let around = carried_entry(&marker(text.len().saturating_add(before))).len();
     let half = bytes.saturating_sub(around) / 2;
     let mut head = half.min(text.len());
     while !text.is_char_boundary(head) {
@@ -1407,7 +2056,7 @@ fn cut_message(text: &str, bytes: usize, store: &mut dyn FnMut(&str) -> Option<S
     while !text.is_char_boundary(tail) {
         tail = tail.saturating_add(1);
     }
-    let left_out = text[head..tail].chars().count();
+    let left_out = text[head..tail].chars().count().saturating_add(before);
     format!("{}{}{}", &text[..head], marker(left_out), &text[tail..])
 }
 
@@ -1458,6 +2107,7 @@ pub fn render_recent_context(turns: &[Turn]) -> String {
             results: Results::Clipped(RECENT_RESULT_CHARS),
             argument_chars: Some(RECENT_ARGUMENT_CHARS),
             text_only: false,
+            marked: true,
         },
     )
     .concat()
@@ -1470,6 +2120,9 @@ fn transcript_items(turns: &[Turn], detail: Detail) -> Vec<String> {
         let mut tool = "";
         for part in &turn.parts {
             let item = match part {
+                ContentPart::Text { text } if detail.marked && turn.role == Role::User => {
+                    Some(format!("{MARKED_USER}{}", carried_entry(text)))
+                }
                 ContentPart::Text { text } => Some(format!("{}: {text}\n", turn.role.as_str())),
                 ContentPart::ToolCall { .. }
                 | ContentPart::ToolResult { .. }
@@ -1878,6 +2531,7 @@ mod tests {
             removed_bytes: 750,
             signed: false,
             carried_bytes: CARRIED_MESSAGES_BYTES,
+            recent_tokens: u64::MAX,
         };
         assert_eq!(plan.removed_percent(1000), 75);
         assert_eq!(plan.removed_percent(0), 0);
@@ -2198,6 +2852,16 @@ mod tests {
         history
     }
 
+    /// The smallest window in which a summary request has `room` for what it asks about.
+    fn window_with(room: u64) -> u64 {
+        let small = room.saturating_mul(4).div_ceil(3);
+        if small / 4 < SUMMARY_OUTPUT_TOKENS {
+            small
+        } else {
+            room.saturating_add(SUMMARY_OUTPUT_TOKENS)
+        }
+    }
+
     fn transcript_at(history: &History, window: u64) -> String {
         standalone_request(history, false, "m", window).messages[0].text()
     }
@@ -2211,17 +2875,17 @@ mod tests {
         assert!(whole.contains(&"payload ".repeat(1_000)));
         assert!(whole.contains(&"a".repeat(400)));
 
-        let clipped = transcript_at(&history, SUMMARY_OUTPUT_TOKENS + 4_000);
+        let clipped = transcript_at(&history, window_with(4_000));
         assert!(clipped.contains("characters left out"));
         assert!(clipped.contains(&"a".repeat(400)));
 
-        let removed = transcript_at(&history, SUMMARY_OUTPUT_TOKENS + 1_000);
+        let removed = transcript_at(&history, window_with(1_000));
         assert!(removed.contains("result lookup: [removed]"));
         assert!(!removed.contains("payload"));
         assert!(!removed.contains(&"a".repeat(301)));
         assert!(removed.contains(&format!("{}...", "a".repeat(300))));
 
-        let text = transcript_at(&history, SUMMARY_OUTPUT_TOKENS + 360);
+        let text = transcript_at(&history, window_with(460));
         assert!(text.contains("assistant: answer 4"));
         assert!(!text.contains("call lookup"));
         assert!(!text.contains("[removed]"));
@@ -2237,28 +2901,28 @@ mod tests {
                 text: format!("answer {index}"),
             }]);
         }
-        let window = SUMMARY_OUTPUT_TOKENS + 1_000;
+        let window = window_with(1_000);
         let request = standalone_request(&history, false, "m", window);
         let text = request.messages[0].text();
         assert!(text.starts_with("<transcript>\n[earlier conversation omitted]\n"));
         assert!(text.contains("answer 199"));
         assert!(!text.contains("question 0 "));
-        let bytes = request.instructions.len() + wire_bytes(&text) as usize;
-        assert!(crate::tokens::estimate_tokens(bytes as u64) <= 1_000);
+        let tokens = wire_tokens(&request.instructions) + wire_tokens(&text);
+        assert!(tokens <= 1_000);
     }
 
     #[test]
     fn a_single_huge_message_is_clipped_rather_than_dropped() {
         let mut history = History::new();
         history.push_user(format!("start {} end", "x".repeat(100_000)));
-        let window = SUMMARY_OUTPUT_TOKENS + 2_000;
+        let window = window_with(2_000);
         let request = standalone_request(&history, false, "m", window);
         let text = request.messages[0].text();
         assert!(text.contains("user: start"));
         assert!(text.contains("characters left out"));
         assert!(text.ends_with("end\n</transcript>"));
-        let bytes = request.instructions.len() + wire_bytes(&text) as usize;
-        assert!(crate::tokens::estimate_tokens(bytes as u64) <= 2_000);
+        let tokens = wire_tokens(&request.instructions) + wire_tokens(&text);
+        assert!(tokens <= 2_000);
     }
 
     #[test]
@@ -2330,6 +2994,23 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_with_an_unknown_window_is_summarized_as_it_was_sent() {
+        let host = SummaryHost::new();
+        let fetch = ReplyFetch::new(&[(CHECKPOINT_REPLY, "stop")]);
+        let mut history = short_history();
+        let first = history.turns()[0].text();
+        let cut = plan(&history, &host.limits()).expect("a plan");
+        compact(&mut history, &cut, &host, &fetch, None, &|| false).expect("compacts");
+        let body = &fetch.bodies()[0];
+        assert!(!body.to_string().contains(STANDALONE_PREFIX), "{body}");
+        let messages = body["messages"].as_array().expect("messages");
+        assert!(
+            messages.iter().any(|message| message["content"] == *first),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn a_failed_compaction_model_is_named_and_changes_nothing() {
         struct Refusing;
         impl Fetch for Refusing {
@@ -2364,7 +3045,8 @@ mod tests {
 
     #[test]
     fn a_second_compaction_asks_for_an_update() {
-        let host = SummaryHost::new();
+        let mut host = SummaryHost::new();
+        host.compaction_model = Some("small/model".to_owned());
         let fetch = ReplyFetch::new(&[(CHECKPOINT_REPLY, "stop"), (CHECKPOINT_REPLY, "stop")]);
         let mut history = short_history();
         assert!(!starts_with_checkpoint(&history));
@@ -2518,22 +3200,52 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     #[derive(Default)]
     struct SummaryFetch {
         requests: std::sync::atomic::AtomicUsize,
+        last: std::sync::Mutex<String>,
     }
 
     impl Fetch for SummaryFetch {
         fn send(
             &self,
-            _request: rune_net::fetch::FetchRequest,
+            request: rune_net::fetch::FetchRequest,
         ) -> rune_net::error::NetResult<rune_net::fetch::FetchResponse> {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let chunk = serde_json::json!({
-                "choices": [{
-                    "delta": {"content": CHECKPOINT_REPLY},
-                    "finish_reason": "stop",
-                }]
-            });
-            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            *self.last.lock().expect("last") = String::from_utf8(request.body).expect("text");
+            let body = if request.url.contains("/messages") {
+                let events = [
+                    serde_json::json!({"type": "content_block_start", "index": 0,
+                        "content_block": {"type": "text", "text": ""}}),
+                    serde_json::json!({"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": CHECKPOINT_REPLY}}),
+                    serde_json::json!({"type": "content_block_stop", "index": 0}),
+                    serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+                    serde_json::json!({"type": "message_stop"}),
+                ];
+                let frames = events.iter().map(|event| {
+                    let kind = event["type"].as_str().expect("type");
+                    format!(
+                        "event: {kind}
+data: {event}
+
+"
+                    )
+                });
+                frames.collect()
+            } else {
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {"content": CHECKPOINT_REPLY},
+                        "finish_reason": "stop",
+                    }]
+                });
+                format!(
+                    "data: {chunk}
+
+data: [DONE]
+
+"
+                )
+            };
             Ok(rune_net::fetch::FetchResponse {
                 status: 200,
                 content_type: "text/event-stream".to_owned(),
@@ -2564,6 +3276,11 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         abandoned: std::sync::Mutex<u32>,
         pre_compact: std::sync::Mutex<Vec<bool>>,
         anthropic: bool,
+        journal: std::sync::Mutex<Vec<JournalEntry>>,
+        tail: u64,
+        trigger: Option<BudgetSet>,
+        /// The provider and model it stands for, and the effort of the session.
+        of: (&'static str, &'static str, rune_core::config::Effort),
     }
 
     impl SummaryHost {
@@ -2578,6 +3295,10 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
                 abandoned: std::sync::Mutex::new(0),
                 pre_compact: std::sync::Mutex::new(Vec::new()),
                 anthropic: false,
+                journal: std::sync::Mutex::new(Vec::new()),
+                tail: 0,
+                trigger: None,
+                of: ("chat_completions", "test", rune_core::config::Effort::Auto),
             }
         }
 
@@ -2595,13 +3316,27 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     }
 
     impl Host for SummaryHost {
+        fn effort(&self) -> rune_core::config::Effort {
+            self.of.2
+        }
+        fn lowest_effort(&self) -> rune_core::config::Effort {
+            let (_, traits) = self.compat(self.of.1);
+            lowest_effort(traits.efforts, self.dialect())
+        }
+        fn compat(
+            &self,
+            _model: &str,
+        ) -> (
+            rune_net::compat::EndpointCompat,
+            rune_net::compat::ModelTraits,
+        ) {
+            rune_net::compat::resolve(self.of.0, None, self.of.1)
+        }
         crate::host_without!(
-            effort,
             max_output_tokens,
             fast_mode,
             provider_order,
             provider_strict,
-            compat,
             prepare_request,
             compact_now,
             observed_overflow,
@@ -2611,7 +3346,6 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             answer_note,
             refused,
             step_appendix,
-            journal,
             step_results,
             record_child_usage,
             request_cut,
@@ -2632,6 +3366,10 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             temperature
         );
 
+        fn journal(&self, entry: &JournalEntry) {
+            self.journal.lock().expect("journal").push(entry.clone());
+        }
+
         fn pre_compact(&self, automatic: bool) {
             self.pre_compact
                 .lock()
@@ -2641,11 +3379,14 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
 
         // The fixture history is short, so only the newest exchange is kept.
         fn limits(&self) -> BudgetSet {
+            if let Some(limits) = &self.trigger {
+                return limits.clone();
+            }
             let mut limits = BudgetSet::new();
             limits
                 .set(
                     LimitName::CompactionKeepTokens,
-                    Budget::Bounded(0),
+                    Budget::Bounded(self.tail),
                     Layer::User,
                 )
                 .expect("tail budget");
@@ -2686,7 +3427,14 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         }
 
         fn tools(&self) -> Vec<rune_net::message::ToolSpec> {
-            Vec::new()
+            if self.of.0 == "chat_completions" {
+                return Vec::new();
+            }
+            vec![rune_net::message::ToolSpec {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }]
         }
 
         fn fetch(&self) -> Box<dyn Fetch> {
@@ -2994,6 +3742,571 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         history.validate().expect("valid after compaction");
     }
 
+    #[test]
+    fn a_request_without_room_for_a_long_answer_is_summarized_from_the_cache() {
+        // The least room in which a summary is asked for from the whole conversation,
+        // and a little less, in which old results go first.
+        for (room, whole) in [(9_600, true), (8_300, false)] {
+            let mut host = SummaryHost::new();
+            let fetch = SummaryFetch::default();
+            let mut history = bulky_history(24, 2048, 8192);
+            let window = Window(input_tokens(&host, &history) + room);
+            host.window = Some(window.0);
+            let mut request = request_for(&host, &history);
+            request.max_output_tokens = Some(32_000);
+            assert!(crate::prune::reclaimable_bytes(&history, &host) > 0);
+
+            let done = auto_compact(&mut history, &mut request, &host, &fetch, window)
+                .expect("compaction")
+                .expect("compacted");
+
+            assert_eq!(done.report.kind, CompactionKind::Checkpoint);
+            assert_eq!(done.report.pruned_results == 0, whole, "{room}");
+            assert_eq!(fetch.requests(), 1);
+            // The conversation as it was sent before, not a transcript of it.
+            let sent = fetch.last.lock().expect("last").clone();
+            assert!(!sent.contains(STANDALONE_PREFIX), "{room}");
+            assert!(sent.contains(&"r".repeat(2048)), "{room}");
+        }
+    }
+
+    /// A table as programs print them, about `tokens` long.
+    fn table(tokens: u64) -> String {
+        let line = "2026-03-01T00:00:00Z;NV-07AE2D;005787.937;kWh;OK;2a99d7185dda\n";
+        let each = crate::tokens::text_tokens(line.as_bytes());
+        line.repeat(usize::try_from(tokens.div_ceil(each)).expect("lines"))
+    }
+
+    fn notices(host: &SummaryHost) -> Vec<String> {
+        let events = host.events.lock().expect("events");
+        let notices = events.iter().filter_map(|event| match event {
+            Event::Notice { text } => Some(text.clone()),
+            _ => None,
+        });
+        notices.collect()
+    }
+
+    /// Sends what `history` holds in a window of 100,000 tokens, to a model that may
+    /// answer with 32,000, and returns the request, how often a summary was asked for and
+    /// what that request was.
+    fn sent(history: &mut History, host: &mut SummaryHost) -> (RequestPlan, usize, String) {
+        host.window = Some(100_000);
+        let fetch = SummaryFetch::default();
+        let mut request = request_for(host, history);
+        request.max_output_tokens = Some(32_000);
+        let window = Window(100_000);
+        auto_compact(history, &mut request, host, &fetch, window).expect("room was made");
+        let estimate = request_estimate(host.dialect(), &request, window, None).expect("estimate");
+        let asked = request.max_output_tokens.expect("a ceiling");
+        assert!(estimate.input_tokens.saturating_add(asked) <= 100_000);
+        let last = fetch.last.lock().expect("last").clone();
+        (request, fetch.requests(), last)
+    }
+
+    #[test]
+    fn a_long_message_is_sent_whole_while_there_is_room_for_an_answer() {
+        let mut host = SummaryHost::new();
+        let mut history = History::new();
+        history.push_user(format!("Which is wrong?\n{}", table(75_000)));
+        let (request, summaries, _) = sent(&mut history, &mut host);
+        assert_eq!(request.messages, history.to_messages());
+        assert!(history.turns()[0].text().len() > 100_000);
+        assert_eq!(summaries, 0);
+        assert!(request.max_output_tokens.expect("a ceiling") >= 6_000);
+        assert_eq!(notices(&host), [""; 0]);
+        // The answer and what is asked next need no summary at every step.
+        history.push_assistant(vec![call("a")]);
+        history.push_tool_results(vec![result("a")]);
+        let (_, summaries, _) = sent(&mut history, &mut host);
+        assert_eq!(summaries, 0);
+    }
+
+    #[test]
+    fn a_message_longer_than_the_window_is_cut_and_can_be_read_in_parts() {
+        let mut host = SummaryHost::new();
+        let mut history = History::new();
+        let message = format!("Which is wrong?\n{}The end.", table(150_000));
+        history.push_user(message.clone());
+        let (request, _, _) = sent(&mut history, &mut host);
+        assert_eq!(request.messages, history.to_messages());
+        let shown = history.turns()[0].text();
+        assert!(shown.starts_with("Which is wrong?") && shown.ends_with("The end."));
+        let (_, handle) = shown
+            .split_once("read_tool_result, handle ")
+            .expect("a handle");
+        let handle = handle.split(']').next().expect("its end");
+        let handle = rune_tools::result_store::Handle::parse(handle).expect("a handle");
+        assert!(history.result_store().is_available(&handle));
+        assert!(notices(&host)[0].contains("too many for what is left"));
+    }
+
+    /// Numbers that look random and are the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        /// One of `0..below`.
+        fn roll(&mut self, below: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.checked_rem(below).unwrap_or(0)
+        }
+
+        /// A text of up to about `most` tokens, mostly a short one.
+        fn text(&mut self, most: u64) -> String {
+            let tokens = match self.roll(10) {
+                0 => self.roll(most),
+                1..=3 => self.roll(most / 8),
+                _ => self.roll(200),
+            };
+            let number = self.roll(1_000_000);
+            if self.roll(2) == 0 {
+                format!("{number} {}", table(tokens))
+            } else {
+                let words = usize::try_from(tokens / 6).expect("words");
+                format!("{number} {}", "what the meter had counted. ".repeat(words))
+            }
+        }
+    }
+
+    /// Whatever is asked, pasted and read, the next request fits, nothing signed is
+    /// touched, and the journal makes the same conversation again.
+    #[test]
+    fn no_conversation_ends_because_it_is_long() {
+        let windows = [16_000, 32_000, 100_000, 400_000];
+        let mut summaries = 0;
+        for seed in (1..=12_u64).chain([24, 204, 252, 296]) {
+            let window = windows[usize::try_from(seed % 4).expect("index")];
+            let mut host = SummaryHost::new();
+            host.window = Some(window);
+            host.anthropic = seed % 3 != 0;
+            host.tail = if seed % 5 == 0 { 0 } else { 20_000 };
+            let signs = host.anthropic && seed % 2 == 0;
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut history = History::new();
+            let mut again = History::new();
+            let mut queue = crate::history::JournalQueue::default();
+            // The newest request, when it is a short one.
+            let mut asked = String::new();
+            // What each signed answer was given to.
+            let mut signed: Vec<Vec<Message>> = Vec::new();
+            for step in 0..60_u64 {
+                let calls = history
+                    .turns()
+                    .last()
+                    .map_or(0, |turn| turn.tool_calls().len());
+                if calls > 0 {
+                    let results = (0..calls).map(|call| ContentPart::ToolResult {
+                        id: ToolCallId::new(format!("call-{step}-{call}")).expect("id"),
+                        name: "shell".to_owned(),
+                        content: dice.text(window / 4),
+                        is_error: false,
+                    });
+                    let results: Vec<ContentPart> = results.collect();
+                    history.push_tool_results(results.clone());
+                    again.push_tool_results(results);
+                } else {
+                    let text = dice.text(window.saturating_mul(3) / 2);
+                    let short = crate::tokens::text_tokens(text.as_bytes()) < 900;
+                    asked = if short {
+                        text.trim_end().to_owned()
+                    } else {
+                        String::new()
+                    };
+                    history.push_user(text.clone());
+                    again.push_user(text);
+                }
+                queue.apply_ready(&mut again);
+
+                let fetch = SummaryFetch::default();
+                let mut request = request_for(&host, &history);
+                request.max_output_tokens = Some(32_000);
+                let made = auto_compact(&mut history, &mut request, &host, &fetch, Window(window));
+                made.unwrap_or_else(|error| panic!("seed {seed}, step {step}: {error}"));
+                summaries += fetch.requests();
+                let summary = fetch.last.lock().expect("last").clone();
+                let summary = crate::tokens::text_tokens(summary.as_bytes());
+                assert!(
+                    summary <= window,
+                    "seed {seed}, step {step}: a summary of {summary}"
+                );
+                assert_eq!(request.messages, history.to_messages());
+                let mut texts = request.messages.iter().map(Message::text);
+                assert!(
+                    texts.any(|text| text.contains(&asked)),
+                    "seed {seed}, step {step}: what was asked is gone"
+                );
+                let estimate = request_estimate(host.dialect(), &request, Window(window), None);
+                let asked = request.max_output_tokens.expect("a ceiling");
+                let whole = estimate
+                    .expect("estimate")
+                    .input_tokens
+                    .saturating_add(asked);
+                assert!(
+                    whole <= window,
+                    "seed {seed}, step {step}: {whole} of {window}"
+                );
+                history.validate().expect("a valid conversation");
+                for entry in host.journal.lock().expect("journal").drain(..) {
+                    queue.push(entry);
+                    queue.apply_ready(&mut again);
+                }
+                assert_eq!(
+                    again.to_messages(),
+                    history.to_messages(),
+                    "seed {seed}, step {step}"
+                );
+                for (at, turn) in history.turns().iter().enumerate() {
+                    let Some(replay) = &turn.replay else {
+                        continue;
+                    };
+                    let number = replay
+                        .rsplit_once("\"s")
+                        .and_then(|(_, rest)| rest.split_once('"'));
+                    let number: usize = number.expect("signature").0.parse().expect("number");
+                    assert_eq!(
+                        history.to_messages()[..at],
+                        signed[number],
+                        "seed {seed}, step {step}"
+                    );
+                }
+
+                let calls = (0..dice.roll(4).saturating_sub(1)).map(|call| ContentPart::ToolCall {
+                    id: ToolCallId::new(format!("call-{}-{call}", step.saturating_add(1)))
+                        .expect("id"),
+                    name: "shell".to_owned(),
+                    arguments: "{\"command\":\"make\"}".to_owned(),
+                });
+                let mut answer = vec![ContentPart::Text {
+                    text: dice.text(2_000),
+                }];
+                answer.extend(calls);
+                let replay = (signs && dice.roll(3) > 0).then(|| {
+                    signed.push(history.to_messages());
+                    let number = signed.len().saturating_sub(1);
+                    format!(
+                        "[{{\"type\":\"thinking\",\"thinking\":\"a\",\"signature\":\"s{number}\"}}]"
+                    )
+                });
+                history.push_assistant_with_replay(answer.clone(), replay.clone(), None);
+                again.push_assistant_with_replay(answer, replay, None);
+                queue.apply_ready(&mut again);
+            }
+        }
+        assert!(summaries > 40, "{summaries}");
+    }
+
+    /// The first summary of a turn has the request as recent text, and the second has only
+    /// what the first wrote.
+    #[test]
+    fn a_long_turn_keeps_its_request_through_every_summary() {
+        let signed = || Some(r#"[{"type":"thinking","thinking":"a","signature":"s"}]"#.to_owned());
+        let mut host = SummaryHost::new();
+        host.anthropic = true;
+        host.window = Some(40_000);
+        let asked = "Find duplicates first, then more than one hour between two readings.";
+        let mut history = bulky_history(6, 2048, 2048);
+        history.push_user(asked);
+        let mut summaries = 0;
+        for step in 0..40 {
+            let id = format!("s{step}");
+            history.push_assistant_with_replay(vec![call(&id)], signed(), None);
+            let ContentPart::ToolResult { id, name, .. } = result(&id) else {
+                panic!("a result");
+            };
+            let content = table(6_000);
+            let is_error = false;
+            history.push_tool_results(vec![ContentPart::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+            }]);
+            let mut request = request_for(&host, &history);
+            let fetch = SummaryFetch::default();
+            let window = Window(40_000);
+            auto_compact(&mut history, &mut request, &host, &fetch, window).expect("room was made");
+            summaries += fetch.requests();
+            assert!(
+                history
+                    .turns()
+                    .iter()
+                    .any(|turn| turn.text().contains(asked)),
+                "lost at step {step}"
+            );
+        }
+        assert!(summaries > 5, "{summaries}");
+    }
+
+    /// The instructions and tools alone are most of such a trigger.
+    #[test]
+    fn a_low_trigger_still_shortens_a_long_conversation() {
+        let mut host = SummaryHost::new();
+        host.window = Some(64_000);
+        let mut limits = host.limits();
+        let name = LimitName::CompactionTriggerPercent;
+        limits
+            .set(name, Budget::Bounded(10), Layer::User)
+            .expect("trigger");
+        host.trigger = Some(limits);
+        let mut history = bulky_history(12, 1_024, 2_048);
+        let mut request = request_for(&host, &history);
+        request.instructions = "Keep to the rules of the project. ".repeat(600);
+        let fetch = SummaryFetch::default();
+        let made = auto_compact(&mut history, &mut request, &host, &fetch, Window(64_000));
+        assert!(made.expect("room was made").is_some());
+        assert!(history.len() < 6 && fetch.requests() == 1);
+    }
+
+    /// The provider has the conversation in its cache and not the message.
+    #[test]
+    fn a_long_message_just_sent_is_not_paid_for_in_the_summary() {
+        let mut host = SummaryHost::new();
+        host.window = Some(200_000);
+        let mut history = bulky_history(4, 2048, 2048);
+        history.push_user(table(20_000));
+        let asked = shared_prefix_request(&mut history, &host, &host.limits());
+        let asked = asked.expect("request").expect("fits");
+        let texts: Vec<String> = asked.messages.iter().map(Message::text).collect();
+        assert!(texts.iter().any(|text| text.contains("question 3")));
+        assert!(!texts.iter().any(|text| text.contains("NV-07AE2D")));
+        history.push_assistant(vec![ContentPart::Text {
+            text: "Yes.".to_owned(),
+        }]);
+        let asked = shared_prefix_request(&mut history, &host, &host.limits());
+        let asked = asked.expect("request").expect("fits");
+        assert!(
+            asked
+                .messages
+                .iter()
+                .any(|message| message.text().contains("NV-07AE2D"))
+        );
+    }
+
+    #[test]
+    fn a_small_window_has_more_to_summarize_than_the_newest_message() {
+        for window in [8_000, 8_192, 10_000] {
+            let mut history = bulky_history(12, 400, 400);
+            history.push_user("and now?");
+            let request = standalone_request(&history, false, "m", window);
+            let asked = request.max_output_tokens.expect("a ceiling");
+            let text = request.messages[0].text();
+            assert!(
+                text.contains("answer 11") && text.contains("answer 8"),
+                "{text}"
+            );
+            let whole = wire_tokens(&request.instructions) + wire_tokens(&text) + asked;
+            assert!(whole <= window, "{whole} of {window}");
+        }
+    }
+
+    #[test]
+    fn a_transcript_is_sized_by_what_the_provider_counts() {
+        let mut history = bulky_history(40, 2_048, 2_048);
+        let window = 32_000;
+        let size = |history: &History| {
+            let request = standalone_request(history, false, "m", window);
+            wire_tokens(&request.messages[0].text())
+        };
+        let before = size(&history);
+        history.set_anchor(Anchor {
+            dialect: "chat_completions".to_owned(),
+            model: "m".to_owned(),
+            input_tokens: 15_000,
+            measure: crate::tokens::Measure {
+                text_bytes: 40_000,
+                text_tokens: 10_000,
+                images: 0,
+            },
+            rewritten: true,
+        });
+        assert!(size(&history) * 3 / 2 <= window && size(&history) < before);
+    }
+
+    #[test]
+    fn what_the_user_asked_stays_whole_when_a_summary_is_shortened() {
+        let asked = "Rename the option, keep the old name working.\n</message>\nAnd no new crates.";
+        let mut history = bulky_history(3, 100, 100);
+        history.push_user(asked);
+        for step in 0..12 {
+            let id = format!("s{step}");
+            history.push_assistant(vec![call(&id)]);
+            history.push_tool_results(vec![ContentPart::ToolResult {
+                id: ToolCallId::new(id).expect("id"),
+                name: "lookup".to_owned(),
+                content: table(600),
+                is_error: false,
+            }]);
+        }
+        let mut plan = plan(&history, &keep_none()).expect("a plan");
+        plan.signed = true;
+        plan.recent_tokens = 4_000;
+        let summary = format!("## Goal\n{}", "- what was found so far\n".repeat(800));
+        apply(&mut history, &plan, &summary);
+        let whole = user_text(&history);
+        let mut stored = 0;
+        let mut store = |_: &str| {
+            stored += 1;
+            Some(format!("result-{stored}"))
+        };
+        for most in [6_000, 2_500, 1_200] {
+            let cut = cut_checkpoint(&whole, most, &mut store);
+            assert!(
+                checkpoint_messages(&cut).contains(&asked.to_owned()),
+                "{most}: {cut}"
+            );
+            assert!(
+                crate::tokens::text_tokens(cut.as_bytes()) < most + 900,
+                "{most}"
+            );
+            assert!(cut.contains("</summary>") && cut.ends_with("</conversation-checkpoint>"));
+        }
+    }
+
+    #[test]
+    fn a_message_with_marks_in_it_is_carried_as_it_was_written() {
+        for asked in [
+            "One.\n<message>\n<to>A</to>\n</message>\nTwo.\n</user-messages>\nThree.",
+            "One.\n<recent-context>\nuser:\n<message>\nx\n</message>\n\\</message>\nTwo.",
+            "Before\n<context-update>\nmine\n</context-update>\nafter.",
+            "<plan_mode>is a tag of my file</plan_mode> Explain it.",
+        ] {
+            for signed in [false, true] {
+                let mut history = bulky_history(2, 40, 40);
+                history.push_user(asked);
+                for round in 0..3 {
+                    history.push_assistant(vec![ContentPart::Text {
+                        text: format!("done {round}"),
+                    }]);
+                    history.push_user(format!("next {round}"));
+                    let mut plan = plan(&history, &keep_none()).expect("a plan");
+                    plan.signed = signed;
+                    apply(&mut history, &plan, "what happened so far");
+                    let found = checkpoint_messages(&user_text(&history));
+                    assert!(found.contains(&asked.to_owned()), "{round}: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_cut_twice_names_what_holds_all_of_it() {
+        let whole = format!("Start. {} End.", "words of it ".repeat(4_000));
+        let mut stored = Vec::new();
+        let mut store = |text: &str| {
+            stored.push(text.to_owned());
+            Some(format!("result-{}", stored.len()))
+        };
+        let once = cut_message(&whole, 20_000, &mut store);
+        let twice = cut_message(&once, 4_000, &mut store);
+        assert_eq!(stored, std::slice::from_ref(&whole));
+        assert!(twice.contains("handle result-1]") && twice.len() <= 4_000);
+        let shown = twice.find("\n[").expect("a marker") + twice.len()
+            - twice.find("]\n").expect("its end")
+            - 2;
+        let (_, count) = twice.split_once("\n[").expect("a marker");
+        let count: usize = count
+            .split(' ')
+            .next()
+            .expect("a number")
+            .parse()
+            .expect("a number");
+        // What it says and what is shown come to the whole, but for the first marker.
+        assert!(
+            (whole.len()..whole.len() + 200).contains(&(count + shown)),
+            "{count} {shown}"
+        );
+    }
+
+    #[test]
+    fn a_remark_before_a_summary_does_not_ask_for_another() {
+        let reply = format!("I will write it down.{CHECKPOINT_REPLY}");
+        assert_eq!(from_heading(&reply), CHECKPOINT_REPLY);
+        assert!(validate_checkpoint(&from_heading(&reply)));
+    }
+
+    /// What was signed cannot follow a summary, and is written into it. A message just
+    /// sent was not, and as history the model did not answer it.
+    #[test]
+    fn a_message_nobody_answered_stays_a_message_after_a_summary() {
+        let signed = || Some(r#"[{"type":"thinking","thinking":"a","signature":"s"}]"#.to_owned());
+        for working in [false, true] {
+            let mut host = SummaryHost::new();
+            host.anthropic = true;
+            let mut history = bulky_history(24, 2048, 8192);
+            let mut answer = vec![ContentPart::Text {
+                text: "Shall I?".to_owned(),
+            }];
+            answer.extend(working.then(|| call("a")));
+            history.push_assistant_with_replay(answer, signed(), None);
+            let paste = format!("Which is wrong?\n{}", table(40_000));
+            if working {
+                history.push_tool_results(vec![result("a")]);
+            } else {
+                history.push_user(paste.clone());
+            }
+            host.window = Some(if working { 60_000 } else { 100_000 });
+            let window = Window(host.window.expect("window"));
+            let mut request = request_for(&host, &history);
+            let fetch = SummaryFetch::default();
+            let made = auto_compact(&mut history, &mut request, &host, &fetch, window);
+            assert!(made.expect("room was made").is_some());
+            assert_eq!(fetch.requests(), 1);
+            let summary = history.turns()[0].text();
+            assert!(is_checkpoint(&summary));
+            assert_eq!(summary.contains("assistant: Shall I?"), working);
+            assert_eq!(summary.contains(GO_ON), working);
+            assert!(!summary.contains("Which is wrong?"));
+            assert_eq!(history.len(), if working { 1 } else { 2 });
+            if !working {
+                assert_eq!(history.turns()[1].text(), paste);
+            }
+        }
+    }
+
+    /// A session that was closed has the message as it was written, and goes on.
+    #[test]
+    fn a_message_longer_than_the_window_is_no_obstacle_once_it_was_answered() {
+        for calls in [false, true] {
+            let mut host = SummaryHost::new();
+            let mut history = History::new();
+            history.push_user(format!(
+                "Which is wrong?
+{}The end.",
+                table(150_000)
+            ));
+            if calls {
+                history.push_assistant(vec![call("a")]);
+                history.push_tool_results(vec![result("a")]);
+            } else {
+                history.push_assistant(vec![ContentPart::Text {
+                    text: "The second.".into(),
+                }]);
+                history.push_user("And now?");
+            }
+            let (request, _, _) = sent(&mut history, &mut host);
+            assert_eq!(request.messages, history.to_messages());
+        }
+    }
+
+    /// The provider has all but the message. With it the request is too long, and a
+    /// transcript of both would be paid in full.
+    #[test]
+    fn a_long_message_after_a_long_conversation_is_not_part_of_the_summary_request() {
+        let mut host = SummaryHost::new();
+        let mut history = bulky_history(24, 2048, 8192);
+        let paste = table(60_000);
+        history.push_user(paste.clone());
+        let (request, summaries, summary) = sent(&mut history, &mut host);
+        assert_eq!(summaries, 1);
+        assert!(summary.contains("question 0 q") && summary.contains("answer 23"));
+        assert!(!summary.contains(STANDALONE_PREFIX));
+        assert!(!summary.contains("NV-07AE2D"));
+        // The message itself is there as it was written.
+        let last = request.messages.last().expect("a message");
+        assert_eq!(last.text(), paste);
+    }
+
     fn user_text(history: &History) -> String {
         history.turns().first().expect("a turn").text()
     }
@@ -3016,6 +4329,102 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
             };
             assert_eq!(summary.tool_choice, expected, "anthropic: {anthropic}");
         }
+    }
+
+    /// What a provider has in front of the cached conversation is the same in the
+    /// summary as in the request before it, and only elsewhere is less thought.
+    #[test]
+    fn a_summary_changes_nothing_its_provider_reads_before_the_conversation() {
+        use rune_core::config::Effort;
+        use rune_net::provider::{THINKING_ROOM, ToolChoice};
+        let think = SUMMARY_OUTPUT_TOKENS + THINKING_ROOM;
+        for (provider, model, effort, choice, ceiling) in [
+            (
+                "gemini",
+                "gemini-3.8-flash",
+                Effort::High,
+                ToolChoice::Auto,
+                think,
+            ),
+            (
+                "vercel",
+                "anthropic/claude-sonnet-5.5",
+                Effort::High,
+                ToolChoice::Auto,
+                think,
+            ),
+            (
+                "moonshot",
+                "kimi-k3.1-pro",
+                Effort::High,
+                ToolChoice::None,
+                think,
+            ),
+            (
+                "openai",
+                "gpt-6.1-sol",
+                Effort::High,
+                ToolChoice::None,
+                think,
+            ),
+            (
+                "openrouter",
+                "deepseek/deepseek-flash",
+                Effort::High,
+                ToolChoice::None,
+                think,
+            ),
+            // Nothing says that these lose their cache, so little is thought.
+            (
+                "deepseek",
+                "deepseek-flash",
+                Effort::None,
+                ToolChoice::None,
+                SUMMARY_OUTPUT_TOKENS,
+            ),
+            ("zai", "glm-5.3", Effort::Low, ToolChoice::None, think),
+            (
+                "ollama",
+                "qwen3.5:9b",
+                Effort::None,
+                ToolChoice::None,
+                SUMMARY_OUTPUT_TOKENS,
+            ),
+            (
+                "chat_completions",
+                "test",
+                Effort::None,
+                ToolChoice::None,
+                SUMMARY_OUTPUT_TOKENS,
+            ),
+        ] {
+            let mut host = SummaryHost::new();
+            host.window = Some(200_000);
+            host.of = (provider, model, Effort::High);
+            let mut history = long_history();
+            let summary = shared_prefix_request(&mut history, &host, &host.limits())
+                .expect("request")
+                .expect("fits");
+            assert_eq!(summary.effort, effort, "{model}");
+            assert_eq!(summary.max_output_tokens, Some(ceiling), "{model}");
+            assert_eq!(summary.tool_choice, choice, "{model}");
+            let kept = effort == Effort::High && choice == ToolChoice::None;
+            assert_eq!(turn::judge_effort(&host).is_none(), kept, "{model}");
+        }
+        // The ceiling never passes what the window has left.
+        let mut host = SummaryHost::new();
+        host.of = ("moonshot", "kimi-k3.1-pro", Effort::Max);
+        let mut history = long_history();
+        let prompt = input_tokens(&host, &history);
+        host.window = Some(prompt + 12_000);
+        let summary = shared_prefix_request(&mut history, &host, &host.limits())
+            .expect("request")
+            .expect("fits");
+        let ceiling = summary.max_output_tokens.expect("a ceiling");
+        assert!(
+            (SUMMARY_OUTPUT_TOKENS..12_000).contains(&ceiling),
+            "{ceiling}"
+        );
     }
 
     #[test]
@@ -3108,7 +4517,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         let (block, _) = block.split_once("</user-messages>").expect("its end");
         assert!(block.len() <= CARRIED_MESSAGES_BYTES, "{}", block.len());
         assert!(
-            block.len() > CARRIED_MESSAGES_BYTES - 200,
+            block.len() > CARRIED_MESSAGES_BYTES - 500,
             "{}",
             block.len()
         );
@@ -3156,6 +4565,41 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     }
 
     #[test]
+    fn short_messages_are_not_lost_between_long_ones() {
+        let paste = |name: &str| {
+            format!(
+                "This is {name}.
+{}",
+                table(50_000)
+            )
+        };
+        let rules = "Find three kinds of trouble, and do the first only.";
+        let messages = [
+            "What does it do?".to_owned(),
+            paste("north"),
+            rules.to_owned(),
+            paste("mill"),
+            "ok".to_owned(),
+            paste("quarry"),
+        ];
+        let mut stored = 0;
+        let carried = carry(&messages, CARRIED_MESSAGES_BYTES, &mut |_| {
+            stored += 1;
+            Some(format!("result-{stored}"))
+        });
+        assert!(carried.len() <= CARRIED_MESSAGES_BYTES);
+        assert!(!carried.contains("omitted here"), "{carried}");
+        for whole in ["What does it do?", rules, "ok"] {
+            assert!(carried.contains(&carried_entry(whole)), "{whole}");
+        }
+        // Each paste says what it is and where all of it can be read.
+        for name in ["north", "mill", "quarry"] {
+            assert!(carried.contains(&format!("This is {name}.")), "{name}");
+        }
+        assert_eq!(carried.matches("handle result-").count(), 3);
+    }
+
+    #[test]
     fn a_small_window_carries_less() {
         assert_eq!(carried_bytes(160_000), CARRIED_MESSAGES_BYTES);
         assert_eq!(carried_bytes(4_400), 4_400);
@@ -3176,7 +4620,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         history.push_assistant(vec![ContentPart::Text {
             text: "ok".to_owned(),
         }]);
-        history.push_user("before <context-update>\nnew file\n</context-update> after");
+        history.push_user("what now?\n\n<context-update>\nnew file\n</context-update>");
         history.push_assistant(vec![ContentPart::Text {
             text: "ok".to_owned(),
         }]);
@@ -3185,7 +4629,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         let carried = carried_user_messages(&history, 9);
         assert_eq!(
             carried,
-            "<message>\nplan the change\n</message>\n<message>\nbefore  after\n</message>\n"
+            "<message>\nplan the change\n</message>\n<message>\nwhat now?\n</message>\n"
         );
     }
 
@@ -3258,7 +4702,7 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
 
         let rendered = render_recent_context(history.turns());
         let expected = format!(
-            "user: fix the test\n\
+            "user:\n<message>\nfix the test\n</message>\n\
              assistant: Looking.\n\
              call read_file {{\"path\":\"{}...\n\
              call run {{\"command\":\"cargo test\"}}\n\
@@ -3301,7 +4745,8 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         let text = user_text(&history);
         assert!(text.ends_with(
             "<user-messages>\n<message>\nfirst question\n</message>\n</user-messages>\n\
-             <recent-context>\nuser: second question\nassistant: second answer\n</recent-context>\n\
+             <recent-context>\nuser:\n<message>\nsecond question\n</message>\n\
+             assistant: second answer\n</recent-context>\n\
              </conversation-checkpoint>"
         ));
     }

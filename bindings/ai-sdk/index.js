@@ -143,7 +143,8 @@ class RuneSession {
         "initialize",
         {
           protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: {},
+          // Kept apart from the answer: these arrive as `raw` parts.
+          clientCapabilities: { session: { notices: {} } },
           clientInfo: { name: "rune-ai-sdk", version: VERSION },
         },
         this.requestTimeoutMs,

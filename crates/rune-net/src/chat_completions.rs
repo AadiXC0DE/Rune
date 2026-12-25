@@ -156,10 +156,14 @@ impl Provider for ChatCompletions {
                 })
                 .collect();
             body.insert("tools".to_owned(), serde_json::Value::Array(tools?));
-            body.insert(
-                "tool_choice".to_owned(),
-                serde_json::json!(plan.tool_choice.as_str()),
-            );
+            // Z.ai takes no other word than this one. Whether it refuses the others
+            // or passes them over nobody says, and what is asked for in the message
+            // is asked for either way.
+            let choice = match compat.thinking_format {
+                ThinkingFormat::Zai => "auto",
+                _ => plan.tool_choice.as_str(),
+            };
+            body.insert("tool_choice".to_owned(), serde_json::json!(choice));
             if compat.parallel_tool_calls_field {
                 body.insert(
                     "parallel_tool_calls".to_owned(),
@@ -240,7 +244,7 @@ impl Provider for ChatCompletions {
             );
         }
 
-        if compat.cache_control == CacheMarkers::Anthropic
+        if compat.cache_control != CacheMarkers::None
             && plan.cache_markers != MarkerPolicy::None
             && let Some(messages) = body
                 .get_mut("messages")
@@ -251,13 +255,23 @@ impl Provider for ChatCompletions {
             } else {
                 &mut messages[..]
             };
-            mark_cache_breakpoints(marked, !plan.instructions.is_empty());
+            let automatic = compat.cache_control == CacheMarkers::Automatic;
+            mark_cache_breakpoints(marked, !plan.instructions.is_empty(), !automatic);
             if let [stable, rest] = plan.system_blocks()[..] {
                 let marker = serde_json::json!({ "type": "ephemeral" });
                 messages[0]["content"] = serde_json::json!([
                     { "type": "text", "text": stable, "cache_control": marker },
                     { "type": "text", "text": rest, "cache_control": marker },
                 ]);
+            }
+            // The gateway puts this one on the last block, whatever that is. A
+            // request beside the conversation reads the cache through it as well
+            // and writes its own few lines.
+            if automatic {
+                body.insert(
+                    "cache_control".to_owned(),
+                    serde_json::json!({ "type": "ephemeral" }),
+                );
             }
         }
 
@@ -266,8 +280,9 @@ impl Provider for ChatCompletions {
 }
 
 /// Marks the system message and the newest user or assistant message that has
-/// text as prompt cache breakpoints. Tool messages are never marked.
-fn mark_cache_breakpoints(messages: &mut [serde_json::Value], has_system: bool) {
+/// text as prompt cache breakpoints, and with `results` a newer tool message, or
+/// a model that calls tool after tool would pay for all of them again each time.
+fn mark_cache_breakpoints(messages: &mut [serde_json::Value], has_system: bool, results: bool) {
     let is_text = |part: &serde_json::Value| {
         part.get("type").and_then(serde_json::Value::as_str) == Some("text")
     };
@@ -282,19 +297,19 @@ fn mark_cache_breakpoints(messages: &mut [serde_json::Value], has_system: bool) 
         }),
         _ => false,
     };
-    let newest = messages
-        .iter()
-        .enumerate()
-        .skip(usize::from(has_system))
-        .rev()
-        .find(|(_, message)| {
-            matches!(
-                message.get("role").and_then(serde_json::Value::as_str),
-                Some("user" | "assistant")
-            ) && has_text(message)
-        })
-        .map(|(index, _)| index);
-    for index in has_system.then_some(0).into_iter().chain(newest) {
+    let newest = |tool: bool| {
+        messages
+            .iter()
+            .enumerate()
+            .skip(usize::from(has_system))
+            .rev()
+            .find(|(_, message)| (message["role"] == "tool") == tool && has_text(message))
+            .map(|(index, _)| index)
+    };
+    let said = newest(false);
+    let result = newest(true).filter(|index| results && Some(*index) > said);
+    let system = has_system.then_some(0);
+    for index in system.into_iter().chain(said).chain(result) {
         let Some(content) = messages
             .get_mut(index)
             .and_then(|message| message.get_mut("content"))
@@ -434,6 +449,9 @@ struct StoredReasoning {
     /// The `reasoning_details` entries, verbatim.
     #[serde(default)]
     details: Vec<serde_json::Value>,
+    /// The signature of a thinking part.
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 /// Returns the reasoning stored with a message.
@@ -460,9 +478,8 @@ fn reasoning_of(message: &Message) -> Option<StoredReasoning> {
         })
         .collect();
     (!text.is_empty()).then_some(StoredReasoning {
-        field: None,
         text,
-        details: Vec::new(),
+        ..StoredReasoning::default()
     })
 }
 
@@ -479,6 +496,20 @@ fn encode_reasoning(
     }
     let stored = reasoning_of(message).unwrap_or_default();
     let observed = stored.field.as_deref();
+    if compat.reasoning_replay == ReasoningReplay::ContentParts
+        || (compat.reasoning_replay == ReasoningReplay::AsObserved && observed == Some(CONTENT))
+    {
+        put_thinking_first(value, stored);
+        return;
+    }
+    // Thinking a server left in the text came in no field, and only MiniMax is
+    // known to take it in one.
+    if compat.reasoning_replay == ReasoningReplay::AsObserved
+        && observed.is_none()
+        && plan.traits.family != Family::MiniMax
+    {
+        return;
+    }
     let merged = plan.traits.family == Family::Kimi
         && compat.reasoning_replay != ReasoningReplay::ReasoningDetails
         && !stored.details.is_empty();
@@ -516,6 +547,30 @@ fn encode_reasoning(
     if compat.reasoning_always && plan.has_tools() && !value.contains_key(text_field) {
         value.insert(text_field.to_owned(), serde_json::json!(stored.text));
     }
+}
+
+/// Rewrites the content as a list of parts that begins with the thinking.
+fn put_thinking_first(
+    value: &mut serde_json::Map<String, serde_json::Value>,
+    stored: StoredReasoning,
+) {
+    if stored.text.is_empty() {
+        return;
+    }
+    let text = |text: &str| serde_json::json!({ "type": "text", "text": text });
+    let mut thinking = serde_json::json!({ "type": "thinking", "thinking": [text(&stored.text)] });
+    if let Some(signature) = stored.signature {
+        thinking["signature"] = serde_json::json!(signature);
+    }
+    let mut parts = vec![thinking];
+    parts.extend(
+        value
+            .get(CONTENT)
+            .and_then(serde_json::Value::as_str)
+            .filter(|answer| !answer.is_empty())
+            .map(text),
+    );
+    value.insert(CONTENT.to_owned(), serde_json::Value::Array(parts));
 }
 
 /// Joins streamed `reasoning_details` fragments into whole entries.
@@ -701,6 +756,7 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
                     serde_json::json!(effort != Effort::None),
                 );
             }
+            insert_level(body, plan);
         }
         ThinkingFormat::ChatTemplate => {
             if effort != Effort::Auto {
@@ -709,12 +765,23 @@ fn insert_thinking(body: &mut serde_json::Map<String, serde_json::Value>, plan: 
                     serde_json::json!({ "enable_thinking": effort != Effort::None }),
                 );
             }
+            insert_level(body, plan);
         }
     }
 }
 
-/// Writes Kimi's controls: `reasoning_effort` in three levels, except the
-/// K2 models, of which only K2.6 can switch thinking off.
+/// Writes the level beside a switch, for a model with more than on and off.
+fn insert_level(body: &mut serde_json::Map<String, serde_json::Value>, plan: &RequestPlan) {
+    if plan.effort != Effort::None
+        && plan.traits.efforts.contains(&Effort::Low)
+        && let Some(level) = effort_wire(clamp_effort(plan.effort, plan.traits.efforts))
+    {
+        body.insert("reasoning_effort".to_owned(), serde_json::json!(level));
+    }
+}
+
+/// Writes Kimi's controls: `reasoning_effort` in three levels, or five where the
+/// model has them, except the K2 models, of which only K2.6 can switch thinking off.
 fn insert_kimi_thinking(
     body: &mut serde_json::Map<String, serde_json::Value>,
     effort: Effort,
@@ -732,6 +799,8 @@ fn insert_kimi_thinking(
             return;
         }
         Effort::Minimal | Effort::Low => "low",
+        Effort::Medium if efforts_of(Family::Kimi, id).contains(&effort) => "medium",
+        Effort::Xhigh if efforts_of(Family::Kimi, id).contains(&effort) => "xhigh",
         Effort::Medium | Effort::High | Effort::Xhigh => "high",
         Effort::Max => "max",
     };
@@ -765,6 +834,10 @@ fn insert_deepseek_thinking(body: &mut serde_json::Map<String, serde_json::Value
 
 /// The text fields reasoning arrives in, in the order they are read.
 const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+
+/// The field of the answer, in which Mistral sends its thinking too, as parts of
+/// a list.
+const CONTENT: &str = "content";
 
 /// Accumulates one tool call across streamed deltas.
 #[derive(Debug, Default)]
@@ -802,6 +875,8 @@ pub struct Reducer {
     /// Every `reasoning_details` entry, verbatim, because some endpoints need
     /// them sent back exactly.
     reasoning_details: Vec<serde_json::Value>,
+    /// The signature of the thinking, where it has one.
+    signature: Option<String>,
     /// The field reasoning first arrived in.
     observed_field: Option<&'static str>,
     /// Takes thinking out of the content, when the endpoint may leave it there.
@@ -836,6 +911,7 @@ impl Reducer {
             event_count: 0,
             reasoning: String::new(),
             reasoning_details: Vec::new(),
+            signature: None,
             observed_field: None,
             splitter: None,
             billed_cost: false,
@@ -959,6 +1035,17 @@ impl Reducer {
                     "the provider broke off its answer without a reason",
                 ));
             }
+            // Z.ai and DeepSeek name what broke it off, which passes.
+            if matches!(
+                reason,
+                "network_error" | "insufficient_system_resource" | "aborted"
+            ) {
+                let error = serde_json::json!({
+                    "type": "stream_error",
+                    "message": format!("the provider broke off its answer: {reason}"),
+                });
+                return Err(stream_failure(&error, reason));
+            }
             self.finish_reason = Some(map_finish_reason(reason));
             self.saw_terminal = true;
         }
@@ -1049,26 +1136,16 @@ impl Reducer {
             }
         }
 
-        if let Some(content) = delta
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            self.content.push_str(content);
-            if self.content.len() > self.limits.max_content_bytes {
-                return Err(RuneError::too_large(
-                    "stream.content",
-                    self.content.len(),
-                    self.limits.max_content_bytes,
-                ));
+        match delta.get(CONTENT) {
+            Some(serde_json::Value::String(text)) => self.push_content(text, out)?,
+            // While it thinks, and once more with the first piece of its answer,
+            // Mistral sends a list of parts.
+            Some(serde_json::Value::Array(parts)) => {
+                for part in parts {
+                    self.push_part(part, out)?;
+                }
             }
-            let pieces = match &mut self.splitter {
-                Some(splitter) => splitter.push(content),
-                None => vec![Piece::Answer(content.to_owned())],
-            };
-            for piece in pieces {
-                self.push_piece(piece, out)?;
-            }
+            _ => {}
         }
 
         if let Some(calls) = delta
@@ -1083,6 +1160,63 @@ impl Reducer {
         }
 
         Ok(())
+    }
+
+    /// Records and emits one piece of the content.
+    fn push_content(
+        &mut self,
+        text: &str,
+        out: &mut Vec<crate::stream::ProviderEvent>,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.content.push_str(text);
+        if self.content.len() > self.limits.max_content_bytes {
+            return Err(RuneError::too_large(
+                "stream.content",
+                self.content.len(),
+                self.limits.max_content_bytes,
+            ));
+        }
+        let pieces = match &mut self.splitter {
+            Some(splitter) => splitter.push(text),
+            None => vec![Piece::Answer(text.to_owned())],
+        };
+        for piece in pieces {
+            self.push_piece(piece, out)?;
+        }
+        Ok(())
+    }
+
+    /// Reads one part of a content that is a list. A part that is neither text
+    /// nor thinking has nothing to show.
+    fn push_part(
+        &mut self,
+        part: &serde_json::Value,
+        out: &mut Vec<crate::stream::ProviderEvent>,
+    ) -> Result<()> {
+        let text = |part: &serde_json::Value| part["text"].as_str().map(str::to_owned);
+        match part["type"].as_str() {
+            Some("text") => self.push_content(&text(part).unwrap_or_default(), out),
+            Some("thinking") => {
+                self.observed_field.get_or_insert(CONTENT);
+                if let Some(signature) = part["signature"].as_str().filter(|it| !it.is_empty()) {
+                    self.signature = Some(signature.to_owned());
+                }
+                let thought: String = part["thinking"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(text)
+                    .collect();
+                if thought.is_empty() {
+                    return Ok(());
+                }
+                self.push_reasoning(&thought, out)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Records and emits one reasoning delta.
@@ -1417,6 +1551,9 @@ impl StreamReducer for Reducer {
                     serde_json::Value::Array(self.reasoning_details.clone()),
                 );
             }
+            if let Some(signature) = &self.signature {
+                reasoning.insert("signature".to_owned(), serde_json::json!(signature));
+            }
             replay.insert("reasoning".to_owned(), serde_json::Value::Object(reasoning));
         }
         serde_json::to_string(&replay).ok()
@@ -1485,11 +1622,33 @@ impl StreamReducer for Reducer {
 }
 
 /// Reads a usage object.
+///
+/// Grok counts what it thought apart from `completion_tokens` and bills it all the
+/// same: its reference shows 32 and 9 tokens, 94 of reasoning, and 135 in total. The
+/// others hold it in that count. The total tells which it is; more reasoning than
+/// output can only be apart from it. No key was at hand to see it in a real answer,
+/// so where it could be either, the reading that charges more is taken.
 fn parse_usage(value: &serde_json::Value) -> Usage {
     let field = |name: &str| value.get(name).and_then(serde_json::Value::as_u64);
+    let reasoning = value
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(serde_json::Value::as_u64);
+    let output = field("completion_tokens").map(|counted| {
+        let thought = reasoning.unwrap_or_default();
+        let apart = if thought > counted {
+            thought
+        } else {
+            let known = field("prompt_tokens")
+                .unwrap_or_default()
+                .saturating_add(counted);
+            let total = field("total_tokens").unwrap_or_default();
+            total.saturating_sub(known).min(thought)
+        };
+        counted.saturating_add(apart)
+    });
     Usage {
         input_tokens: field("prompt_tokens"),
-        output_tokens: field("completion_tokens"),
+        output_tokens: output,
         // DeepSeek reports hits at the top level; its `prompt_tokens` already
         // counts them.
         cache_read_tokens: value
@@ -1501,15 +1660,14 @@ fn parse_usage(value: &serde_json::Value) -> Usage {
             .get("prompt_tokens_details")
             .and_then(|details| details.get("cache_write_tokens"))
             .and_then(serde_json::Value::as_u64),
-        reasoning_tokens: value
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .and_then(serde_json::Value::as_u64),
+        reasoning_tokens: reasoning,
         ..Usage::default()
     }
 }
 
-/// Reads what a gateway says a request cost, in millionths of a dollar.
+/// Reads what a provider says a request cost, in millionths of a dollar.
+///
+/// Grok says it in ticks, ten thousand of which are such a millionth.
 ///
 /// OpenRouter's `cost` is only its own share when the user's key for the vendor
 /// was used, so what the vendor charges is added then.
@@ -1519,7 +1677,11 @@ fn billed_micros(usage: &serde_json::Value) -> Option<u64> {
             .as_f64()
             .filter(|dollars| dollars.is_finite() && *dollars >= 0.0)
     };
-    let mut total = dollars(usage.get("cost")?)?;
+    let Some(cost) = usage.get("cost") else {
+        let ticks = usage.get("cost_in_usd_ticks")?.as_u64()?;
+        return Some(ticks.div_ceil(10_000));
+    };
+    let mut total = dollars(cost)?;
     if usage.get("is_byok").and_then(serde_json::Value::as_bool) == Some(true) {
         total += dollars(usage.pointer("/cost_details/upstream_inference_cost")?)?;
     }
@@ -1540,7 +1702,7 @@ fn map_finish_reason(raw: &str) -> FinishReason {
         "length" | "model_length" | "max_tokens" | "model_context_window_exceeded" => {
             FinishReason::MaxTokens
         }
-        "content_filter" => FinishReason::ContentFilter,
+        "content_filter" | "sensitive" => FinishReason::ContentFilter,
         _ => FinishReason::Stop,
     }
 }
@@ -2612,6 +2774,32 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_counted_apart_from_the_output_is_added_to_it() {
+        let read = |total: Option<u64>, output: u64, reasoning: u64| {
+            let mut usage = serde_json::json!({
+                "prompt_tokens": 32,
+                "completion_tokens": output,
+                "completion_tokens_details": { "reasoning_tokens": reasoning },
+            });
+            if let Some(total) = total {
+                usage["total_tokens"] = serde_json::json!(total);
+            }
+            parse_usage(&usage).output_tokens
+        };
+        // As Grok's reference shows it, and where little was thought.
+        assert_eq!(read(Some(135), 9, 94), Some(103));
+        assert_eq!(read(Some(144), 100, 12), Some(112));
+        // More reasoning than output is apart from it whatever else is said.
+        assert_eq!(read(None, 9, 94), Some(103));
+        // Everybody else counts it as part of the output.
+        assert_eq!(read(Some(132), 100, 40), Some(100));
+        assert_eq!(read(None, 100, 40), Some(100));
+        // A total that holds something else adds no more than was thought.
+        assert_eq!(read(Some(9_000), 100, 40), Some(140));
+        assert_eq!(read(Some(9_000), 100, 0), Some(100));
+    }
+
+    #[test]
     fn an_error_finish_reason_is_a_break_with_its_reason() {
         for (frame, said) in [
             (
@@ -2629,6 +2817,24 @@ mod tests {
             assert!(error.message().contains(said), "{error}");
             assert_eq!(error.code(), ErrorCode::RequestRejected);
         }
+    }
+
+    #[test]
+    fn a_named_break_is_asked_again_and_no_answer() {
+        for reason in ["network_error", "insufficient_system_resource", "aborted"] {
+            let frame = format!(
+                r#"{{"choices":[{{"index":0,"delta":{{"content":"par"}},"finish_reason":"{reason}"}}]}}"#
+            );
+            let error = Reducer::new()
+                .apply(Some(&frame), &mut Vec::new())
+                .expect_err("not a complete answer");
+            assert!(error.message().contains(reason), "{error}");
+            assert_eq!(
+                crate::error::NetError::from(error).kind(),
+                crate::FailureKind::ProviderError
+            );
+        }
+        assert_eq!(map_finish_reason("sensitive"), FinishReason::ContentFilter);
     }
 
     #[test]
@@ -3124,6 +3330,99 @@ mod tests {
         assert_eq!(body["messages"][4]["content"], "thanks");
     }
 
+    /// The request after `steps` calls the model made one by one without a word,
+    /// as `model` is sent it at OpenRouter.
+    fn silent_steps(model: &str, steps: usize, markers: MarkerPolicy) -> serde_json::Value {
+        let mut plan = plan_with_user("read them all");
+        let url = Some("https://openrouter.ai/api/v1");
+        (plan.compat, plan.traits) = crate::compat::resolve("openrouter", url, model);
+        plan.cache_markers = markers;
+        for step in 0..steps {
+            let id = ToolCallId::new(format!("call_{step}")).expect("id");
+            plan.messages
+                .push(Message::assistant(vec![ContentPart::ToolCall {
+                    id: id.clone(),
+                    name: "read_file".to_owned(),
+                    arguments: "{}".to_owned(),
+                }]));
+            plan.messages.push(Message {
+                role: Role::Tool,
+                parts: vec![ContentPart::ToolResult {
+                    id,
+                    name: "read_file".to_owned(),
+                    content: format!("file {step}"),
+                    is_error: false,
+                }],
+                replay: None,
+                origin: None,
+                effort: None,
+            });
+        }
+        if markers == MarkerPolicy::SharedPrefix {
+            plan.messages.push(Message::user("what is that?"));
+        }
+        ChatCompletions.build_request(&plan).expect("build")
+    }
+
+    #[test]
+    fn the_cache_moves_on_while_a_model_only_calls_tools() {
+        let marker = serde_json::json!({ "type": "ephemeral" });
+        let marked = |body: &serde_json::Value| -> Vec<usize> {
+            let messages = body["messages"].as_array().expect("messages");
+            (0..messages.len())
+                .filter(|index| messages[*index].to_string().contains("cache_control"))
+                .collect()
+        };
+        // Claude has a field for the end of the conversation.
+        let claude = "anthropic/claude-sonnet-5.5";
+        let body = silent_steps(claude, 3, MarkerPolicy::Full);
+        assert_eq!(body["cache_control"], marker);
+        assert_eq!(marked(&body), [0, 1]);
+        let body = silent_steps(claude, 3, MarkerPolicy::SharedPrefix);
+        assert_eq!(body["cache_control"], marker);
+        let body = silent_steps(claude, 3, MarkerPolicy::None);
+        assert!(!body.to_string().contains("cache_control"), "{body}");
+
+        // The others take a marker on the content of the newest result.
+        let qwen = "qwen/qwen3-coder-plus";
+        let body = silent_steps(qwen, 3, MarkerPolicy::Full);
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(marked(&body), [0, 1, 7]);
+        assert_eq!(
+            body["messages"][7]["content"],
+            serde_json::json!([{ "type": "text", "text": "file 2", "cache_control": marker }])
+        );
+        // A question on the side reads up to there and marks nothing of its own.
+        let body = silent_steps(qwen, 3, MarkerPolicy::SharedPrefix);
+        assert_eq!(marked(&body), [0, 1, 7]);
+
+        // One that caches by itself is sent none.
+        let body = silent_steps("google/gemini-3.8-flash", 3, MarkerPolicy::Full);
+        assert!(!body.to_string().contains("cache_control"), "{body}");
+    }
+
+    #[test]
+    fn a_cache_key_goes_to_every_vendor_that_routes_by_one() {
+        for (preset, model, sent) in [
+            ("moonshot", "kimi-k3.1-pro", true),
+            ("mistral", "mistral-large-latest", true),
+            ("xai", "grok-4.7", true),
+            ("openrouter", "openai/gpt-6.1-sol", true),
+            ("deepseek", "deepseek-flash", false),
+            ("zai", "glm-5.3", false),
+            ("groq", "moonshotai/kimi-k2", false),
+        ] {
+            let mut plan = plan_with_user("hi");
+            (plan.compat, plan.traits) = crate::compat::resolve(preset, None, model);
+            plan.cache_key = Some("rune-key".to_owned());
+            let body = ChatCompletions.build_request(&plan).expect("build");
+            let key = body
+                .get("prompt_cache_key")
+                .is_some_and(|key| key == "rune-key");
+            assert_eq!(key, sent, "{preset}");
+        }
+    }
+
     #[test]
     fn a_cache_key_is_sent_when_enabled() {
         let body = shaped(|compat| compat.prompt_cache_key = true);
@@ -3214,6 +3513,17 @@ mod tests {
         }
         let off = thinking_body("zai", None, "glm-5", Effort::None);
         assert_eq!(off["thinking"], serde_json::json!({ "type": "disabled" }));
+    }
+
+    #[test]
+    fn z_ai_is_sent_the_only_tool_choice_it_takes() {
+        for (provider, choice) in [("zai", "auto"), ("opencode", "none")] {
+            let mut plan = default_body_plan();
+            (plan.compat, plan.traits) = crate::compat::resolve(provider, None, "glm-5.3");
+            plan.tool_choice = ToolChoice::None;
+            let body = ChatCompletions.build_request(&plan).expect("build");
+            assert_eq!(body["tool_choice"], choice, "{provider}");
+        }
     }
 
     #[test]
@@ -3323,7 +3633,109 @@ mod tests {
                 serde_json::json!({ "enable_thinking": true }),
                 "{effort}"
             );
-            assert!(body(effort).get("reasoning_effort").is_none(), "{effort}");
+        }
+        // The level goes to the template as well, which knows three of them.
+        assert_eq!(body(Effort::Low)["reasoning_effort"], "low");
+        assert_eq!(body(Effort::Medium)["reasoning_effort"], "medium");
+        assert_eq!(body(Effort::Max)["reasoning_effort"], "high");
+        assert!(body(Effort::None).get("reasoning_effort").is_none());
+        assert!(body(Effort::Auto).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_level_is_sent_wherever_the_vendor_has_one() {
+        let level = |provider: &str, base: Option<&str>, model: &str, effort| {
+            let body = thinking_body(provider, base, model, effort);
+            let level = body["reasoning_effort"].as_str().unwrap_or("-").to_owned();
+            format!("{level} {}", body["enable_thinking"])
+        };
+        let alibaba = Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1");
+        let mistral = Some("https://api.mistral.ai/v1");
+        for (provider, base, model, effort, sent) in [
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::Low,
+                "low true",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::Xhigh,
+                "xhigh true",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::None,
+                "- false",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen4-max",
+                Effort::Auto,
+                "- null",
+            ),
+            (
+                "chat_completions",
+                alibaba,
+                "qwen3.8-max",
+                Effort::Medium,
+                "medium true",
+            ),
+            // It has a switch and nothing between.
+            (
+                "chat_completions",
+                alibaba,
+                "qwen3.7-max",
+                Effort::High,
+                "- true",
+            ),
+            (
+                "mistral",
+                mistral,
+                "mistral-large-latest",
+                Effort::Medium,
+                "medium null",
+            ),
+            (
+                "mistral",
+                mistral,
+                "mistral-small-latest",
+                Effort::None,
+                "none null",
+            ),
+            (
+                "mistral",
+                mistral,
+                "devstral-medium-latest",
+                Effort::High,
+                "- null",
+            ),
+            (
+                "moonshot",
+                None,
+                "kimi-k3.2-flash",
+                Effort::Medium,
+                "medium null",
+            ),
+            (
+                "moonshot",
+                None,
+                "kimi-k3.2-flash",
+                Effort::Xhigh,
+                "xhigh null",
+            ),
+        ] {
+            assert_eq!(
+                level(provider, base, model, effort),
+                sent,
+                "{model} {effort}"
+            );
         }
     }
 

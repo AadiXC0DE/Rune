@@ -116,6 +116,7 @@ pub fn ready(
     }
     if !moved {
         notices.append(&mut tools.notices);
+        notices.extend(crate::subfolder::settings_line(workspace));
         notices.extend(unapproved_project_rules(&settings));
         notices.append(&mut settings.notices);
     }
@@ -134,7 +135,7 @@ pub fn ready(
                     crate::mcp::connect_interactive(&settings, paths, workspace, late)?
             {
                 notices.extend(connection.warnings);
-                servers = Panel::new(Some(connection.client), connection.servers);
+                servers = Panel::new(connection.client, connection.servers);
             }
         }
         Start::Idle => {}

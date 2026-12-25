@@ -180,6 +180,12 @@ fn dollars(micros: u64) -> String {
     rune_net::models_dev::dollars(micros)
 }
 
+/// The same amount as a person is shown it.
+fn shown_as(dollars: &str) -> String {
+    let dollars: f64 = dollars.parse().expect("an amount");
+    rune_net::cost::short_dollars((dollars * 1_000_000.0).round() as u64)
+}
+
 #[test]
 fn each_request_is_priced_by_its_own_size_however_rune_runs() {
     let total = dollars(SHORT * 2 + LONG);
@@ -206,7 +212,7 @@ fn each_request_is_priced_by_its_own_size_however_rune_runs() {
     let terminal = Home::listed(reading(2), "");
     let shown = terminal.session("go\n/cost\n/quit\n");
     assert!(
-        shown.contains(&format!("spent ${total} this session")),
+        shown.contains(&format!("spent {} this session", shown_as(&total))),
         "{shown}"
     );
     assert_eq!(terminal.ledger(), total.as_str());
@@ -234,7 +240,7 @@ fn a_spending_limit_stops_on_the_higher_price() {
     let limit = "limits = { session_spend_cents = 25 }";
     let terminal = Home::listed(reading(2), limit);
     let shown = terminal.session("go\nagain\n/quit\n");
-    assert!(shown.contains("reaches its $0.250000 limit"), "{shown}");
+    assert!(shown.contains("reaches its $0.25 limit"), "{shown}");
     assert_eq!(terminal.chats(), 3, "{shown}");
 
     let edited = Home::listed(reading(8), limit);
@@ -283,7 +289,7 @@ fn helpers_and_subagents_are_priced_by_the_size_of_their_requests() {
     assert_eq!(home.chats(), 7, "{shown}");
     let total = dollars(SHORT * 4 + LONG * 3);
     assert!(
-        shown.contains(&format!("spent ${total} this session")),
+        shown.contains(&format!("spent {} this session", shown_as(&total))),
         "{total}: {shown}"
     );
     assert_eq!(home.ledger(), total.as_str());
@@ -315,7 +321,9 @@ fn a_summary_is_priced_by_the_size_of_each_request_it_took() {
                 let path = json!({"path": format!("f{done}.txt")});
                 call(done, "read_file", &path, &little)
             }),
-            "[models.mistral]\nid = 'm'\ncontext_window = 20000\n",
+            // Clearing old results alone does not come below this.
+            "[models.mistral]\nid = 'm'\ncontext_window = 20000\n\
+             [limits]\ncompaction_trigger_percent = 40\n",
         );
         for index in 0..6 {
             home.write(
@@ -329,7 +337,7 @@ fn a_summary_is_priced_by_the_size_of_each_request_it_took() {
         let others = home.chats() - summaries;
         let total = dollars(summaries as u64 * each + others as u64 * 1_000);
         assert!(
-            shown.contains(&format!("spent ${total} this session")),
+            shown.contains(&format!("spent {} this session", shown_as(&total))),
             "{summaries} of {each} and {others}, {total}: {shown}"
         );
         assert_eq!(home.ledger(), total.as_str());
@@ -377,4 +385,54 @@ fn the_prices_in_the_binary_know_long_prompts() {
         cost.parse::<f64>().expect("a number") > ordinary.parse::<f64>().expect("a number"),
         "{cost} is the ordinary price"
     );
+}
+
+/// A message the provider refuses as too long, also what is left of it when it is cut,
+/// is left out, so the conversation goes on: in the terminal, and in a headless run
+/// that takes it up.
+#[test]
+fn a_message_too_long_for_the_model_does_not_end_the_conversation() {
+    let home = Home::new(
+        RouteServer::start(|asked| {
+            if asked.body.contains("a line of the log") {
+                let error = json!({"code": "context_length_exceeded",
+                    "message": "Your input exceeds the context window of this model."});
+                Reply::error(400, &json!({ "error": error }))
+            } else if asked.path.ends_with("/chat/completions") {
+                let usage = json!({"prompt_tokens": 3_000, "completion_tokens": 5});
+                Reply::chat(&["fine"], &usage)
+            } else {
+                Reply::missing()
+            }
+        }),
+        "",
+    );
+    let paste = "a line of the log ".repeat(40_000);
+    let shown = home.session(&format!(
+        "remember seven
+{paste}
+forget the log
+/quit
+"
+    ));
+    assert!(shown.contains("the message was left out"), "{shown}");
+    let output = home
+        .command("mistral", "m", &["ask", "--resume", "last", "opened again"])
+        .output()
+        .expect("ask");
+    assert!(output.status.success(), "{output:?}");
+    let asked = home.server.asked();
+    let chats: Vec<&str> = asked
+        .iter()
+        .filter(|asked| asked.path == "/v1/chat/completions")
+        .map(|asked| asked.body.as_str())
+        .filter(|body| !body.contains("a line of the log"))
+        .collect();
+    assert_eq!(chats.len(), 3, "{shown}");
+    for (body, text) in chats
+        .iter()
+        .zip(["remember seven", "forget the log", "opened again"])
+    {
+        assert!(body.contains("remember seven") && body.contains(text));
+    }
 }

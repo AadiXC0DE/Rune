@@ -4,17 +4,24 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
-`rune` opens a session at once and lets you connect a provider from inside it: a key in
-your shell, a model server on your machine, or a ChatGPT plan. `/model` goes on with
-another provider's model in the same conversation. In `auto`, commands that undo can take
-back run without a question, and undo gives back what a command did to your files. On
-Windows 11 commands can run in a sandbox, off until you turn it on. Runs can go on in the
-background, and secrets Rune recognizes are masked before a model sees them.
+## 0.2.0
+
+`rune` opens a session at once and lets you connect a provider from inside it: a key in your
+shell, a model server on your machine, or a ChatGPT plan. `/model` goes on with another
+provider's model in the same conversation. In `auto`, commands that undo can take back run
+without a question, and undo gives back what a command did to your files. On Windows 11
+commands can run in a sandbox, off until you turn it on. Runs can go on in the background,
+secrets Rune recognizes are masked before a model sees them, and a conversation goes on
+however long it gets. What the same work costs with Rune and with three other agents, and
+where Rune loses, is measured run by run: https://rune.heyaadi.com/benchmarks.html
 
 ### Added
 
 #### Providers and models
 
+- `rune usage --by day`, `--by folder` and `--by session` say where the money went. A session
+  stands there with its title. The ledger keeps the folder and the session from now on; an
+  export leaves both out.
 - Several accounts at one provider: `rune connect anthropic --as work` keeps a second key as
   `anthropic@work`, with the protocol, prices, helper models and prompt caching of the
   provider, which a second connection under a name of its own did not have. It works for a
@@ -262,6 +269,14 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editors and libraries
 
+- An editor can show the models, efforts and modes before a session is opened
+  (`session/options`) and start or reopen one with those it chose (`configOptions`), in
+  one step.
+- While a long conversation is summarized, an editor that can show it (`session.compaction`)
+  is told so with `compaction_update`. It showed nothing for as long as that took.
+- An editor can rename a session (`session/set_title`), an open one as well as a saved one,
+  and `rune sessions` shows that name. It can withdraw a prompt with `$/cancel_request`,
+  also one that still waits, and closing a session twice is no error.
 - The model can ask the user a question in an editor or application that shows forms, such
   as T3 Code and Zed, and waits for the answer. It could only do that in the terminal.
 - An application can delete a session, so one it opened just to read the models does not
@@ -530,6 +545,50 @@ background, and secrets Rune recognizes are masked before a model sees them.
   prefix, by name or header, by their shape (32 hexadecimal digits included),
   and the configured credentials themselves are still redacted.
 
+#### What providers send and are sent
+
+- On Mistral the first piece of every answer was lost, and an answer of one word was lost
+  whole, because models that think send the start of an answer inside a list. It is read,
+  the thinking is shown, and it goes back with the conversation as Mistral asks.
+- What Grok thinks was not counted, so a run could be shown, and held to `--max-cost` and
+  `/budget`, at a tenth of its price. It is counted, and where the answer says what was
+  charged, that is the cost.
+- `--fast` was shown at the ordinary price. It has its own, twice that for most models,
+  unless OpenAI answered in the ordinary tier, as it can under load.
+- An answer that Z.ai or DeepSeek broke off was taken for a finished one, with half a
+  sentence and exit code 0. It is asked for again, and one Z.ai stopped as sensitive is
+  reported as refused.
+- Claude through OpenRouter paid the full price again for every tool result at each step,
+  as long as it called tools without a word in between. The cache now moves on with them,
+  for the Qwen and DeepSeek models that need markers there too.
+- Kimi and Mistral are sent the key they ask for to find a conversation in their cache
+  again.
+- The summary of a long conversation and `/btw` were sent at a lower effort, for which
+  Gemini, Kimi, GPT and every model behind OpenRouter read the whole conversation again at
+  the full price. They keep the effort there and are read from the cache. A conversation
+  on an endpoint whose window is not known is summarized from the cache as well.
+- Going on with Gemini in the middle of a turn that another model began, as Rune offers
+  when a limit is reached, sent something Google refuses. It sends what Google asks for.
+- What a GPT model thinks after it has spoken goes back in its place, and its words with
+  the note that they were a remark or the answer. OpenAI drops reasoning whose place has
+  changed from GPT-6.2 on, and can take a remark without the note for the answer.
+- Qwen models and local servers get back what the model thought, in the field it came in, as
+  Alibaba, Ollama and llama.cpp document it. `reasoning_replay = "none"` under
+  `[providers.<name>.compat]` turns it off for a server that refuses it.
+- In `auto` mode a model that cannot stop thinking, such as Kimi K3, GLM-5.3 or MiniMax
+  M3.1, could use up the 200 tokens of a safety review before it decided, and the action
+  was held. It has room to think now, and a review that ran out of it is asked once more
+  with more. The same goes for the description of an image.
+- More of the efforts that exist can be chosen: low, medium and high on Mistral Large 4,
+  none and high on Mistral Small 4 and Medium 3.5, low, high and xhigh on Qwen4 at
+  Alibaba, all five of Kimi K3.2 Flash, and low, medium and high on llama.cpp.
+- Z.ai's weekly limit was asked again ten times and is now taken for the limit it is, a
+  conversation Kimi finds too long is summarized instead of given up, and Z.ai is no
+  longer sent a tool choice it does not take.
+- On GPT-6 Sol and Luna, GPT-6.1 Sol and Terra and GPT-6.3 Astra `/effort` begins with
+  your next message and no longer makes OpenAI read the whole conversation again. With
+  other models where it does, `/effort` says so, as it did for Claude.
+
 #### Costs and limits
 
 - `/effort` in a conversation with a recent Claude model no longer pays for all of it again.
@@ -590,9 +649,106 @@ background, and secrets Rune recognizes are masked before a model sees them.
   request. They are now the first message of the conversation there, which the
   documentation names as the way to have them cached, with an API key and on a ChatGPT
   plan. Older models and other services with the same API get what they got before.
+- A session that was opened again started its spending limit from nothing and forgot the one
+  `/budget` had set, so three visits could spend it three times. It goes on with the limit
+  and with what it has cost, in the terminal and in editors, and `/cost` shows the same
+  amounts as before you left.
+- A spending limit given for an editor, with `--limit session_spend_cents=...` or as a
+  variable, held for nothing in a session where `/budget` had been used. It comes first
+  now, as in the terminal, and the error names what raises the limit that was reached.
+- `rune ask --continue` and `--resume` said that the session goes on with the limit
+  `/budget` gave it, and spent past it. Such a run now stops at the limit with exit code 3,
+  and sends nothing when the session has reached it already.
+- In an editor, and with `fork()` in Python and Node, a copy of a session started its
+  spending limit from nothing. What was spent before the copy counts, as after `/fork`.
+- A spending limit does nothing while no price is known for the model. Rune now says so when
+  you set one, when a session or `rune ask` starts with such a model and when you choose one.
+- An amount is written the same way everywhere, `$0.17`, with more digits only below a cent.
+  There were four ways, one of them without the dollar sign.
+
+#### What Rune says
+
+- `/help` said that Shift-Tab can have you asked before each change. It is before each
+  command: no mode asks before an edit in the project, and the reference now has the rules
+  that do.
+- A change that `/undo` took back looked as if it still stood when the session was opened
+  again. A line says where the files went back, and forward again.
+- `/mcp` said that no servers are configured where a project brings some that wait for your
+  approval. It lists them, and the start of a session names them.
+- A turn that goes on because no check has passed says who asked whom: "no full check has
+  passed since the change; Rune asked the model for one". A failed check is no longer said
+  to have come after the last change where notes changed since.
+- The list of providers named its keys twice, and differently. At 50 columns a row that is
+  cut now ends with a mark.
+- `/compact` counted messages as turns and named a command that did not fit the line. It says
+  that the earlier messages are a summary now and which key shows them.
+- The status row of a summarized session that was opened again showed the size from before.
+- `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
+  session, which is `rune -c`. `rune help` lists the three.
+
+#### Installing and reading about it
+
+- The Windows installer, piped into `iex`, left `$ErrorActionPreference` at `Stop` in the
+  window it ran in, where the next error then ended the whole line.
+- The reference says at its beginning where instruction files, long conversations, goals,
+  models for smaller work and screen readers are described, and begins each section with the
+  usual case. The troubleshooting page answers what people come with, and links inside a
+  sentence work on the site. `examples/first-fix` has the commands for PowerShell.
+
+#### The screen
+
+- `?` lists every key in the viewer, one to a row and those you need first at the top. It
+  was cut at every size, and showed a few letters of its second column at 80.
+- The line that teaches the keys was grey and dim at once, about 2:1. It is grey.
+- A pasted log came back as 300 lines when it was sent. A message of more than 24 lines is
+  shown by its first and last lines, and Ctrl-O shows it whole. What is typed behind a
+  pasted block is a line of its own, for the model as well.
+- When the first message does not fit, Rune says that the window of the model is too small
+  for its own instructions, and no longer to shorten a conversation of one word.
+- What helps after an error is wrapped at words.
+- The row of a command that goes on says `running in the background`. It named the command's
+  session in full and was cut twice.
+- Enter within a moment of a paste, where the console gives a paste as keys, became a line
+  of it without a word. Rune says that another Enter sends.
+
+#### Connecting a server of your own
+
+- An address without a path, `http://host:8080`, ended in a bare 404. Rune asks at `/v1` as
+  well and takes the address that answers.
+- A server that needs no key can be connected: Enter alone, where the key is asked for.
+- The row for any other service is called `your own server` and is the first behind `more`.
+- The name of a provider, typed where the list is open, marks its row. It was kept as a
+  message and sent to the model later.
+- `rune connect` numbers its list from 1 to 7.
+
+#### Secrets and private files
+
+- A `deny` rule for a file and every tool (`tool = "*"`, `match = ".env"`) kept `read_file`
+  from it, but not `grep_files`, `git_diff` and `cat .env`. It holds for all of them, and a
+  search says how many files it left out.
+- A call that names one of your private files is no longer cleared by the safety reviewer
+  alone. You are asked.
+- Passwords of four to seven characters in a `.env` file are hidden from the model too, and
+  so are such passwords in an address there.
+- A key pasted at the prompt before a provider was connected went out as the first message
+  when it had no shape Rune knows, as those of Mistral and Z.ai. It is taken for a key, and
+  one that several providers could have given is used for the one you choose.
+- A command that still ran when you left, such as a server, was stopped without a word, and
+  the next day the model believed that it was running. It is named when you leave, and both
+  of you are told when the session is opened again. `rune ask --resume` tells the model too.
+- `rune ask` names on standard error what it was not allowed to do, in a pipe as well.
+- The row of a subagent shows what it was asked to do, and not a sentence for the model.
+- `rune permissions` lists the mode and your own rules. It printed over a thousand built-in
+  ones, which `--all` still does.
+- In a subfolder of a project `rune -c` and `rune sessions` say that the folder above has
+  sessions, and a session says which settings of the project are not read there.
 
 #### Sessions and undo
 
+- One message that was too long for the model, such as a pasted log, ended the conversation:
+  every later message was refused as well, in a copy, after opening the session again and
+  in the Rust SDK too. It is now left out, which the refusal says, and the conversation
+  goes on. A saved session that got stuck this way goes on again.
 - A saved session goes on with the model, provider, effort and permission mode it was left
   on, in the terminal, in `rune ask --continue` and in editors, and one line says so. It
   took them from the settings: a session left in `ask` or in plan mode could change files,
@@ -605,6 +761,57 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A session with one damaged line in its log is listed as `damaged`, with the command that
   helps. It was in no list, and `rune -c` said there was no session. `rune session recover`
   keeps what follows the bad line too; it dropped all of it.
+- A turn ends when its conversation can no longer be saved, in the terminal and in editors. It
+  went on changing files that no log and no undo knew of, and a log that failed only for a
+  moment had a gap nobody could see.
+- An answer with two calls under one identifier no longer ends the session for good. Some local
+  servers and gateways send them. A session it happened to can be gone on with again.
+- On Windows files with a path of more than 259 characters are in checkpoints, and `/undo`
+  brings them back. They were left out without a word.
+- `/undo` says so when what a turn changed has no checkpoint: Rune was ended before the first
+  one was ready, or the run took none. It said that no turn had changed files.
+- A `/undo` that is cut off can be taken forward whole with `/redo`, and one that is cut off in
+  `/rewind <n> both` leaves you in the conversation that knows of the files.
+- What a long turn spends is in `rune usage` while it runs, not only once it has ended.
+- A clock that was wrong once no longer empties the usage ledger, makes `rune -c` go on with
+  the session of that day, or deletes the newest backup of the settings. A line of the ledger
+  that cannot be read is left out of the report, which says so, and does not end the recording.
+- A web page in place of an answer, as a hotel network sends it, is named at once with its
+  title. It was asked for ten times and then called an incomplete stream.
+- A `.rune-stage-` file that stayed in the project when Rune was killed while it wrote is
+  removed when the session goes on.
+- `rune -c` goes on with a recovered session, whatever the damaged one did last.
+- Permission rules read a command line as the shell does in more places. A refusal that names
+  a whole command holds with a blank before it, behind `coproc`, and after `&>` where the shell
+  is not bash. Leave for one command, `cat notes`, no longer covers `cat notes > ~/.bashrc`, nor
+  one that ends in a backslash, a carriage return or a space that does not break. A test holds
+  thousands of random lines against real shells.
+- `/undo` asks before it takes away a folder you made where a file of the session was, or a
+  file where a folder was. It deleted them, and with an ignored file among them it stopped
+  half way and `/redo` had nothing.
+- A file that cannot be put back, for one because another program has it open, is named, and
+  no other file is changed either. The undo stopped in the middle, without a name.
+- After a crash the second `/undo` no longer brings the work of the later turn back, and
+  `/redo` brings back a turn that was cut off, as was promised.
+- What you add to a file after the model changed it, while the turn still runs, is asked about
+  before `/undo` takes it away.
+- A file the model reached through a link, a short name or another spelling of the project's
+  path goes back with the others. It was left as it was, without a word.
+- Without a git repository `/undo` asks in a session opened again, too, before it replaces or
+  removes what you wrote since, and so it does with a renamed file. Both were gone for good.
+  What went back once does not go back again after a restart, and a rename can be undone after
+  one.
+- A permission mode belongs to a session only if it was chosen for it, by a flag, a variable or
+  `/permissions`. A `permission_mode = "ask"` set later holds for older sessions as well, and in
+  editors a stricter mode given for a run is not loosened by the session. `/permissions` and
+  `/plan` are kept at once and not with the next message.
+- A recovered session goes on in `ask`, and `/undo` in it takes back only what it changes from
+  then on: the lost line may have said something of either. A session that lost the line with
+  its folder is listed, and recovered into the folder you are in.
+- On Windows with Git's shell every line of a command without a blank runs. Only the first did,
+  and the command counted as done.
+- A file in UTF-16 that the model has read whole counts as read, and can be written.
+- `rune session restore --checkpoint` names the files that are not as in the checkpoint.
 - Several `/undo` in a row, `/rewind` and `rune session restore` leave your own files alone.
   The second `/undo` deleted files you had made between two turns, without asking, and
   `rune session restore` did so with exit code 0. A file only you touched stays, and one you
@@ -838,6 +1045,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Scripts and checks
 
+- `rune usage export --by day` ignored `--by` and is refused now, since an export is not split.
+- `rune resume` and `rune ask --resume` with a name that no session has said only how many
+  characters were expected. They say that there is no such session and name `rune sessions`.
 - `rune ask` at a terminal showed nothing until its answer. Each tool call now has one line on
   standard error when it ends: the tool, what it was about and how it went. Pipes, `--json`,
   `--jsonl` and standard output are as they were.
@@ -918,6 +1128,44 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- Errors such as "must contain some text", which an editor shows alone, name the field.
+- A conversation opened again in an editor shows what its edits and writes changed, the
+  reasoning of the model and the plan as it was left. They were gone.
+- A call that was running when the user stopped the turn stayed "in progress" for a program
+  that does not close such calls itself. It is told as failed before the turn is answered.
+  A stopped or failed turn told the size of the context twice.
+- The editor's context meter fell to nothing after each answer of a server that sends no
+  token counts, however long the conversation was. It keeps what it showed.
+- `session/list` without a folder listed the sessions of the folder `rune acp` was started
+  in, often none. It lists those of all folders, each with its own, in pages when there
+  are more than `list_entries`. A `cursor` Rune did not give is refused.
+- An editor that chose a model of a provider or account which is not connected any more was
+  told yes, and the request went to the provider in use, with its key, for a model that is
+  not there. It is refused now and says which one is not connected.
+- `session/resume` and a fork offer `/undo`, `/redo` and the custom commands, and say what
+  `session/load` says: that the session went on at another provider because its own is not
+  connected, or that full access has to be given again.
+- A call that plan mode or a `deny` rule refused reached the editor as the failure of a call
+  it had never heard of, which Zed shows as "Tool call not found". The call is told first.
+- A request that Rune could not read was answered without its id, so the client waited for
+  ever: a photo of more than about 6 MB, a text cut in the middle of an emoji, a frame
+  without its version. Each is answered under its own id now, and half an emoji becomes
+  the replacement character. A tool of the client whose answer is too large fails at once
+  instead of after 300 seconds.
+- While one session opened, no other of the same connection heard a stop, an answer to a
+  permission or a prompt: for half a minute when an MCP server did not answer, and up to
+  two seconds when another process had the session open. Opening, closing and deleting no
+  longer hold up anything but the session they are for.
+- An editor that opened a conversation which was deleted, or is on another computer, got an
+  empty one and heard nothing. It worked in the folder `rune acp` was started in, not in
+  the project. `session/load` and `session/resume` now answer with the error -32002 and a
+  sentence for the user, and nothing is made. The other requests that name a session which
+  is not there have that code too, in place of -32602.
+- A conversation whose project was moved or renamed worked on in the old place, which it
+  made again. It now works in the folder the editor names, is listed there, and says so,
+  also when both folders exist. `/undo` takes back what was done there.
+- A `cwd` that does not exist, or is a file, is refused. The session opened, and the
+  first file written made the folder.
 - An editor opened and closed without a word leaves no untitled session in its list any more.
 - After connecting a provider in the terminal an editor opens, the thread goes on. The
   connection the editor kept went on refusing every session until the editor was restarted.
@@ -1001,6 +1249,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   ways of running Rune do. Used only from an editor, Rune never fetched them.
 - A setting that the model's provider cannot take is refused when a session opens in the
   folder that has it, instead of failing at the first request.
+- A prompt that waited behind a running turn was still sent, and its commands run, after the
+  client had deleted the session or left. It is answered as `cancelled` without having run.
+- A signal that came while Rune waited for the next message could end the connection to an
+  editor, an MCP server or a plugin. The read is repeated.
 
 #### Windows
 
@@ -1011,6 +1263,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A paste of 200 lines took 22 seconds and more, during which the lines ran over the screen,
   and could end up in several pieces. It takes about two now and is one. The path of an
   image that is pasted or dropped becomes an attachment, as on other systems.
+- A paste whose lines end with a line feed, as some terminals send it, was sent line by
+  line, each as a message. It is one paste now, and Ctrl-J makes a line break where it sent
+  the message. So does Ctrl-Enter, which the console does not tell from it.
 - The list of keys that `?` opens stays until a key is pressed. It closed when the `?` key
   was let go.
 - Characters that need AltGr can be typed: `@`, `{`, `[`, `\`, `|`, `~` and the euro sign on
@@ -1066,6 +1321,33 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Python and Node: an `approve` that raises ends the prompt with that error. The model was
+  told that nobody had answered, and the program never heard of its mistake.
+- Failures of the Python and Node packages name their cause: a program that cannot be
+  started and a `cwd` that is no folder were both "file not found", and a `rune` that was
+  ended seemed to have ended because a client had opened a connection.
+- The result of a prompt in Python and Node has the tokens of the turn (`usage`) and whether
+  what it changed was checked (`verification`). Rune told them and the packages left them out.
+- Rust SDK: `Agent::close` returned the failure of the last turn, though the agent was
+  closed. The turn's own result tells it.
+- Rust SDK: `Turn::canceller()` stops a turn from another thread, as a stop button does.
+  Only closing the agent did that, which ended its conversation.
+- A tool of a program is told that the user stopped the turn, with `$/cancel_request` over
+  the protocol, `cancel_event()` in Python and a `signal` in Node. It worked on for as
+  long as it took. An open question and an approval are withdrawn the same way.
+- A read-only tool of a program, over the protocol, in the Rust SDK or in the browser, was
+  asked only every second time when the model called it again with the same arguments: the
+  model was told that nothing had changed, which Rune cannot know. It is asked each time.
+- Python, Node and the AI SDK adapter: what Rune itself has to say, such as that it tries a
+  request again, is an event of its own (`notice`, in the adapter a `raw` part) and no
+  longer mixed with the text or the reasoning of the model.
+- Python and Node: a notice of Rune that came while no turn ran, such as one that names the
+  project's MCP servers that were not started, reached nobody. The next turn begins with it.
+- Node: a prompt sent after the `rune` process had ended never settled. It is rejected with
+  what the process said.
+- Python and Node: a prompt over 8 MiB never returned. It is refused at once. A tool that
+  returned more than that, or in Python called `sys.exit()` or returned a file name that is
+  not text, stalled the turn for 300 seconds; the model is told of the failure at once.
 - `askStream` of the Node package failed on every run, since it did not know the newer
   records of `rune ask --jsonl`. It yields all of them, and what a later version adds.
 - The C library sent the key in the wrong header for the `anthropic` and `gemini` dialects.
@@ -1094,6 +1376,43 @@ background, and secrets Rune recognizes are masked before a model sees them.
   program, unasked in `auto` and past a rule that denies it. What runs is now what was judged,
   letter by letter.
 - Tests that began in the background before an edit no longer verify it.
+- A long conversation is summarized from the provider's cache with models that may answer at
+  length, too. Old results were taken out just before, so the summary of 165,000 tokens was paid
+  in full.
+- A long message, such as a pasted log, ended the conversation when it took more than about two
+  thirds of the model's window. Room is now kept for what an answer needs, not for the longest
+  one the model can give, and a table of numbers is no longer taken for a third of its tokens.
+  A message longer than the window is given in part, and the model can read the rest.
+- A conversation no longer ends with "the retained conversation does not fit the context
+  window" when what was just pasted, read and answered is more than the window holds. The
+  longest texts are cut to a fair share and stored, and the model can read the rest.
+- With a window of 8,000 to 10,000 tokens a summary was made of nearly nothing, or refused, and
+  the session stopped. A quarter of the window is for the summary there, and the rest for what it
+  is made from. Where a provider counts more than Rune, the summary is sized by its count.
+- A message with a line such as `</message>` in it, as in pasted XML, lost what stood after that
+  line at the second summary.
+- A server that calls its stream of events a page is read all the same.
+- The list of models offered the arrows for the effort of a model that takes none.
+- A resumed session was paid for in full where Rune had repaired a tool call: the call came back
+  as the model had written it, not as it had been sent. Claude models refused their own signed
+  reasoning then, and it was dropped. In a conversation of ten messages this happened twice.
+- A message sent when the conversation was just due to be summarized could go unanswered with
+  Claude, GPT and Gemini models: it stood in the summary as history, and the model went on with
+  the work before it. It is a message of its own now, and a model that was in the middle of its
+  work is told so.
+- In a long turn with Claude, GPT and Gemini models the second summary lost the request the
+  model was working on, and whatever else you had sent in the turns before it that were kept as
+  text. The model went on from its own notes and guessed the rest.
+- A summary due when you send a long message no longer pays for that message as well.
+- After a summary the model could have forgotten a rule of two lines, because a pasted file
+  before or after it took the space for your own messages. Short ones are kept first, and each
+  long one with its beginning, its end and the place of the rest.
+- What was said before a long message is summarized from the provider's cache. Both together did
+  not fit, so the whole conversation was paid for once more, at every step.
+- Reading a data file whole put 20,000 tokens into the conversation, twice what a source file
+  may take, and every later request carried them. A table is cut where its tokens reach the
+  same limit, with the line to go on from.
+- With a low output ceiling, models that think within a budget had one token left for the answer.
 - A model that had only changed tests it had just written was told that it had changed existing
   ones, and one that had said which tests fail was told that a check failed. In seven real
   projects these two notes caused a fifth of the requests. A test counts as changed when it

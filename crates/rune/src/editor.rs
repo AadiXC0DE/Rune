@@ -61,6 +61,27 @@ pub fn open(
     provider: Option<&str>,
     client: Abilities,
 ) -> Result<ServerConfig> {
+    let start = Start::Session(load, client);
+    begin(load, paths, workspace, provider, &start)
+}
+
+/// Builds the same for a look at its models and modes. It starts no server.
+pub fn preview(
+    load: &Load,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    provider: Option<&str>,
+) -> Result<ServerConfig> {
+    begin(load, paths, workspace, provider, &Start::Connection)
+}
+
+fn begin(
+    load: &Load,
+    paths: &Paths,
+    workspace: &Utf8Path,
+    provider: Option<&str>,
+    start: &Start<'_>,
+) -> Result<ServerConfig> {
     let mut settings = load(workspace, None)?;
     let mut missing = None;
     if let Some(provider) = provider.filter(|name| *name != provider_key(&settings.provider)) {
@@ -72,7 +93,7 @@ pub fn open(
             None => missing = Some(provider),
         }
     }
-    let config = configure(&settings, paths, workspace, &Start::Session(load, client))?;
+    let config = configure(&settings, paths, workspace, start)?;
     if let (Some(provider), Some(extras)) = (missing, &config.extras) {
         extras.add_notice(format!(
             "this session was on {provider}, which is not connected now; it goes on with {} on {}",
@@ -226,6 +247,7 @@ pub fn configure(
             crate::permissions::rules_for(&settings, &rune_policy::rules::RuleSet::new())
         }),
         mode: settings.permission_mode,
+        mode_chosen: crate::goes_on::is_chosen(&settings),
         effort: settings.effort,
         limits: settings.limits.clone(),
         log_file: None,
@@ -252,6 +274,7 @@ pub fn configure(
         allow_unsandboxed: context.allow_unsandboxed,
         cache_roots: context.cache_roots,
         session_setup: None,
+        session_preview: None,
         extras: Some(Arc::new(session)),
         login: true,
     })
@@ -593,7 +616,8 @@ impl Extras for EditorSession {
                 && resumed
                 && let Ok(id) = session.parse()
             {
-                checkpoints.follow_log(&self.paths, &id, false);
+                let said = checkpoints.follow_log(&self.paths, &id, false);
+                lock(&self.late).extend(said.map(str::to_owned));
             }
             // Stored while the user reads and types, as a session does.
             if let Some(checkpoints) = &checkpoints {
@@ -746,7 +770,7 @@ impl Extras for EditorSession {
         if let Some(checkpoints) = self.checkpoints() {
             let own = outcome.ok().and_then(|outcome| {
                 let hooks = &self.settings.hooks;
-                crate::checkpoint::own_changes(&turn.host.context(), hooks, &outcome.calls)
+                crate::checkpoint::own_changes(&turn.host.context(), hooks, outcome)
             });
             checkpoints.turn_finished(turn.number, own);
         }

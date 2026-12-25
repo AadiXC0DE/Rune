@@ -82,7 +82,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
         "- ",
         "return a - b",
         "return a + b",
-        "[files changed with no check since; asked for one before finishing]",
+        "[no full check has passed since the change; Rune asked the model for one]",
         "+ first = 1",
         "read_file missing.py",
     ] {
@@ -119,6 +119,46 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
     morning.submit("/undo");
     morning.see("restored");
     assert!(!place.project().join("new.py").exists());
+}
+
+#[test]
+fn a_change_that_was_undone_is_said_to_be_when_the_work_is_opened_again() {
+    let git = std::process::Command::new("git").arg("--version").output();
+    if !git.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: git is not installed");
+        return;
+    }
+    let place = Place::new(vec![
+        Turn::call("e1", "edit_file", EDIT),
+        Turn::text("Fixed."),
+        Turn::text("There is nothing to run here."),
+    ]);
+    std::fs::write(place.project().join("app.py"), "return a - b\n").expect("file");
+    let mut run = std::process::Command::new("git");
+    let made = run
+        .args(["init", "-q"])
+        .current_dir(place.project())
+        .status();
+    assert!(made.expect("git init").success());
+    let lines = "fix the sum\n/undo\n/redo\n/undo\n/quit\n";
+    let arguments = ["--accessible", "--permission-mode", "full-access"];
+    let output = place.run(&arguments, lines);
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        shown.contains("restored the workspace to before turn 1"),
+        "{shown}"
+    );
+
+    let output = place.run(&["--accessible", "-c"], "/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    let steps: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("edit_file") || line.contains("done: the files"))
+        .collect();
+    let back = "Notice: undone: the files went back to before \"fix the sum\"";
+    let forward = "Notice: redone: the files went forward to after \"fix the sum\"";
+    assert_eq!(steps.len(), 4, "{shown}");
+    assert_eq!(steps[1..], [back, forward, back], "{shown}");
 }
 
 #[test]
@@ -337,4 +377,121 @@ fn the_next_day_says_what_was_denied() {
         screen.contains("[denied: npm install left-pad (use no packages)]"),
         "{screen}"
     );
+}
+
+#[test]
+fn a_command_that_ended_with_its_session_is_not_said_to_run_the_next_day() {
+    let wait = if cfg!(windows) {
+        "Start-Sleep -Seconds 300"
+    } else {
+        "sleep 300"
+    };
+    let start = json!({"action": "run", "command": wait, "yield_time_ms": 200});
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &start.to_string()),
+        Turn::text("It runs."),
+        Turn::text("No, it ended."),
+        Turn::text("Still not."),
+    ]);
+    let arguments = ["--accessible", "--permission-mode", "full-access"];
+    let output = place.run(&arguments, "start it\n/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stopped = format!("Notice: stopped: {wait}");
+    let left: Vec<&str> = shown.lines().skip_while(|line| *line != stopped).collect();
+    assert_eq!(
+        left,
+        [&stopped, "Notice: saved; rune -c goes on here"],
+        "{shown}"
+    );
+
+    // Looking in tells the person, and the model hears of it with the next message, once.
+    let ended = format!("Notice: ended when this session was closed: {wait}");
+    let arguments = ["--accessible", "-c", "--permission-mode", "full-access"];
+    let output = place.run(&arguments, "does it still run?\n/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(shown.matches(&ended).count(), 1, "{shown}");
+    assert!(!shown.contains("stopped:"), "{shown}");
+    let asked = |at: usize| -> serde_json::Value {
+        serde_json::from_str(&place.provider.requests()[at].body).expect("a body")
+    };
+    let last = |body: &serde_json::Value| {
+        let messages = body["messages"].as_array().expect("messages");
+        messages.last().expect("a message")["content"].to_string()
+    };
+    let told = last(&asked(2));
+    assert!(
+        told.contains("ended when this conversation was closed"),
+        "{told}"
+    );
+    let output = place.run(&["ask", "--resume", "last", "and now?"], "");
+    assert!(output.status.success(), "{output:?}");
+    let told = last(&asked(3));
+    assert!(told.contains("and now?"), "{told}");
+    assert!(!told.contains("conversation was closed"), "{told}");
+}
+
+#[test]
+fn a_run_that_goes_on_with_a_session_hears_what_ended_with_it() {
+    let wait = if cfg!(windows) {
+        "Start-Sleep -Seconds 300"
+    } else {
+        "sleep 300"
+    };
+    let start = json!({"action": "run", "command": wait, "yield_time_ms": 200});
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &start.to_string()),
+        Turn::text("It runs."),
+        Turn::text("No."),
+    ]);
+    let mode = ["--permission-mode", "full-access"];
+    let output = place.run(&[&["ask", "start it"], &mode[..]].concat(), "");
+    assert!(output.status.success(), "{output:?}");
+    let more = ["ask", "--resume", "last", "does it run?"];
+    let output = place.run(&[&more, &mode[..]].concat(), "");
+    assert!(output.status.success(), "{output:?}");
+    let body = &place.provider.requests()[2].body;
+    assert!(
+        body.contains("ended when this conversation was closed"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_subfolder_names_the_project_it_is_in() {
+    let place = Place::new(vec![Turn::text("Hello."), Turn::text("Hello again.")]);
+    let output = place.run(&["ask", "hi"], "");
+    assert!(output.status.success(), "{output:?}");
+    let inside = place.project().join("src/deep");
+    std::fs::create_dir_all(&inside).expect("folders");
+    std::fs::create_dir(place.project().join(".git")).expect("a repository");
+    std::fs::write(place.project().join(".rune.toml"), "").expect("settings");
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .env_clear()
+            .envs(place.environment())
+            .current_dir(&inside)
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("rune");
+        [output.stdout, output.stderr]
+            .map(|shown| String::from_utf8_lossy(&shown).into_owned())
+            .concat()
+    };
+    let above = "project above has 1: start rune there, or see rune sessions --all";
+    let shown = run(&["sessions"]);
+    assert!(shown.starts_with("no sessions stored\n"), "{shown}");
+    assert!(shown.contains(above), "{shown}");
+    let mut session = place.start_in(&inside, &["-c"], 160, 40);
+    session.see("above has 1: start rune there");
+    session.submit("/quit");
+    assert_eq!(session.ended(), Some(0));
+
+    let unread = "project; read only when rune is started there: .rune.toml";
+    let shown = run(&["ask", "hi"]);
+    assert!(shown.contains(unread), "{shown}");
+    // In the project itself there is nothing to say.
+    let output = place.run(&["sessions"], "");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!shown.contains("above has"), "{shown}");
 }

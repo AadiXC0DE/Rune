@@ -15,7 +15,7 @@ use rune_core::config::Effort;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_net::compat::{Sampling, accepts_sampling, clamp_effort};
 use rune_net::message::Message;
-use rune_net::provider::{MarkerPolicy, Provider, RequestPlan, ToolChoice};
+use rune_net::provider::{Provider, RequestPlan};
 use rune_net::stream::Usage;
 use rune_net::transport::Endpoint;
 use rune_session::usage::HelperKind;
@@ -132,22 +132,19 @@ pub(super) fn prepare(
          nor your answer stays in the conversation.\n\n{}</side_question>",
         rune_core::secrets::mask_typed(question)
     )));
-    // The cache is read and nothing is written to it.
-    plan.cache_markers = MarkerPolicy::SharedPrefix;
-    plan.max_output_tokens = Some(ANSWER_TOKENS);
-    if host.dialect.name() == rune_net::anthropic::NAME {
-        // Another tool choice or thinking budget would discard the cached
-        // messages, so both stay, and the budget comes on top.
-        let thinking = rune_net::anthropic::thinking_budget(plan.effort).unwrap_or(0);
-        plan.max_output_tokens = Some(ANSWER_TOKENS.saturating_add(thinking));
-    } else {
-        plan.tool_choice = ToolChoice::None;
-        if !matches!(plan.effort, Effort::None | Effort::Minimal | Effort::Low) {
-            plan.effort = clamp_effort(Effort::Low, plan.traits.efforts);
-        }
-        if !accepts_sampling(&plan.traits, plan.effort, &plan.compat) {
-            plan.sampling = Sampling::default();
-        }
+    // At low effort, unless that would empty the cache the question is read from.
+    let least = match plan.effort {
+        Effort::None | Effort::Minimal => plan.effort,
+        _ => clamp_effort(Effort::Low, plan.traits.efforts),
+    };
+    plan.set_beside(
+        host.dialect.name(),
+        least,
+        ANSWER_TOKENS,
+        host.max_output_tokens(),
+    );
+    if !accepts_sampling(&plan.traits, plan.effort, &plan.compat) {
+        plan.sampling = Sampling::default();
     }
     let window = host.meter.limit.load(Ordering::Relaxed);
     let needed = request_estimate(host, &plan, None)?
@@ -159,6 +156,11 @@ pub(super) fn prepare(
             "the conversation leaves no room for a question on the side",
         )
         .with_hint("run /compact first"));
+    }
+    // Some servers refuse a ceiling that does not fit behind the prompt.
+    if window > 0 && host.dialect.name() != rune_net::anthropic::NAME {
+        let room = window.saturating_sub(needed.saturating_sub(ANSWER_TOKENS));
+        plan.max_output_tokens = plan.max_output_tokens.map(|cap| cap.min(room));
     }
     Ok(Aside {
         question: question.to_owned(),

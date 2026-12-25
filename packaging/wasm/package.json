@@ -1,6 +1,6 @@
 {
   "name": "@rune-sh/web",
-  "version": "0.1.18",
+  "version": "0.2.0",
   "description": "Run the rune coding agent harness in a browser tab or in Node, over WebAssembly.",
   "license": "Apache-2.0",
   "repository": {

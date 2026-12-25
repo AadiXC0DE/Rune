@@ -258,7 +258,7 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
             !screen.contains("every other provider")
         })
         .unwrap_or_else(|message| panic!("{message}"));
-    take_row(&mut console, "chat_completions");
+    take_row(&mut console, "your own server");
     expect_screen(&mut console, "address of the service");
     submit(&mut console, &fixture.provider.base_url());
     expect_screen(&mut console, "paste your API key");
@@ -448,6 +448,31 @@ fn a_large_paste_becomes_a_chip() {
     assert_eq!(fixture.provider.request_count(), 0, "the paste was sent");
 }
 
+/// Some terminals leave the line ends of a paste as they are.
+#[test]
+fn a_paste_with_line_feeds_is_one_message() {
+    for ending in ["\r\n", "\n"] {
+        let fixture = Fixture::new(vec![Turn::text("PASTE_READ")]);
+        let mut console = fixture.spawn(&[], 100, 24);
+        expect_screen(&mut console, "session ");
+        let line = |n: usize| format!("pasted line {n} ends");
+        let text = (1..=40).map(line).collect::<Vec<_>>().join(ending);
+        console.write(text.as_bytes()).expect("paste");
+        let screen = expect_screen(&mut console, "[pasted #1:");
+        assert!(screen.contains("40 lines"), "{screen}");
+        std::thread::sleep(Duration::from_millis(300));
+        console.write(b"\r").expect("send");
+        expect_screen(&mut console, "PASTE_READ");
+        assert_eq!(fixture.provider.request_count(), 1);
+        let sent = &fixture.provider.requests()[0].body;
+        assert!(
+            sent.contains(&format!("{}\\n{}", line(1), line(2))),
+            "{sent}"
+        );
+        assert!(sent.contains(&line(40)), "{sent}");
+    }
+}
+
 /// The console hands a paste over key by key, and to draw the prompt after each
 /// one took half a minute for a page of a log.
 #[test]
@@ -487,20 +512,20 @@ fn a_dropped_image_file_is_attached() {
 
 /// A Windows console tells of a key that is let go, which is no key.
 #[test]
-fn the_list_of_keys_stays_until_a_key_is_pressed() {
+fn the_list_of_keys_stays_until_it_is_closed() {
     let fixture = Fixture::new(Vec::new());
     let mut console = fixture.spawn(&[], 100, 40);
     expect_screen(&mut console, "session ");
     // The console's own form of a key: down, and then up.
     console.write(b"\x1b[191;53;63;1;16;1_").expect("down");
-    expect_screen(&mut console, "type ? after other text to insert it");
+    expect_screen(&mut console, "every key; /help has the commands");
     console.write(b"\x1b[191;53;63;0;16;1_").expect("up");
     std::thread::sleep(Duration::from_millis(700));
-    let screen = expect_screen(&mut console, "type ? after other text to insert it");
+    let screen = expect_screen(&mut console, "every key; /help has the commands");
     assert!(!screen.contains("> ?"), "{screen}");
-    console.write(b"x").expect("any key");
+    console.write(b"q").expect("close");
     let gone = Instant::now();
-    while console.screen().contains("type ? after other text") {
+    while console.screen().contains("every key; /help") {
         assert!(gone.elapsed() < Duration::from_secs(10), "still open");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1143,8 +1168,9 @@ fn a_file_made_a_moment_ago_is_found_by_its_mention() {
     console.write(b"@made_by").expect("type");
     expect_screen(&mut console, "> notes/made_by_the_turn.md");
     console.write(b"\x15").expect("clear");
-    // One made in another window is in no list yet.
-    std::fs::write(fixture.path("later.txt"), "x").expect("file");
-    console.write(b"@later").expect("type");
-    expect_screen(&mut console, "> later.txt");
+    // One made in another window is in no list yet. The random name of a session, whose
+    // files lie here too, once had the letters of a plainer one in it.
+    std::fs::write(fixture.path("qqqqqq.txt"), "x").expect("file");
+    console.write(b"@qqqqqq").expect("type");
+    expect_screen(&mut console, "> qqqqqq.txt");
 }

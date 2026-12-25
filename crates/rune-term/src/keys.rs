@@ -60,93 +60,57 @@ pub struct ActionInfo {
     pub summary: &'static str,
 }
 
-/// The overlay's groups, in order, with the contexts each lists.
-const HELP_GROUPS: [(&str, &[Context]); 4] = [
-    ("editing", &[Context::Editor]),
-    ("during a turn", &[Context::Turn]),
-    ("menus", &[Context::Menu, Context::Approval]),
-    ("viewer", &[Context::Viewer]),
+/// The keys somebody needs first, in this order.
+const FIRST: [&str; 8] = [
+    "interrupt",
+    "submit",
+    "newline",
+    "queue",
+    "mode_cycle",
+    "transcript",
+    "complete",
+    "clear",
 ];
 
-/// Returns the key overlay: each group's heading in `accent`, then
-/// `{keys}  {summary}` for every action with a key, keys joined by `/`.
-/// Entries flow top to bottom in three columns from 120 columns, two from 80,
-/// else one; no row is wider than `width`.
+/// The other groups of the list of keys, in order, with the context each lists.
+const HELP_GROUPS: [(&str, Context); 4] = [
+    ("when Rune asks about an action", Context::Approval),
+    ("during a turn", Context::Turn),
+    ("editing", Context::Editor),
+    ("in the transcript and on this page", Context::Viewer),
+];
+
+/// Renders the list of keys, one to a row: the ones that are needed first, then the
+/// rest by where they work. Keys of one action are joined by `/`.
 #[must_use]
-pub fn help_rows(keymap: &Keymap, width: usize, accent: &str, reset: &str) -> Vec<String> {
-    let mut cells: Vec<(String, bool)> = Vec::new();
-    for (heading, contexts) in HELP_GROUPS {
-        cells.push((heading.to_owned(), true));
-        for info in ACTIONS
+pub fn help_text(keymap: &Keymap) -> String {
+    let first = FIRST
+        .iter()
+        .filter_map(|id| ACTIONS.iter().find(|info| info.id == *id));
+    let first = ("first of all", first.collect::<Vec<_>>());
+    let rest = HELP_GROUPS.iter().map(|(heading, context)| {
+        let listed = ACTIONS
             .iter()
-            .filter(|info| contexts.contains(&info.context))
-        {
+            .filter(|info| info.context == *context && !FIRST.contains(&info.id));
+        (*heading, listed.collect())
+    });
+    let mut out = String::new();
+    for (heading, actions) in std::iter::once(first).chain(rest) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(heading);
+        out.push('\n');
+        for info in actions {
             let keys = keymap.keys(info.id);
             if !keys.is_empty() {
-                cells.push((format!("{}  {}", keys.join("/"), info.summary), false));
+                out.push_str("  ");
+                out.push_str(&crate::commands::help_row(&keys.join("/"), info.summary));
+                out.push('\n');
             }
         }
     }
-    let columns = if width >= 120 {
-        3
-    } else if width >= 80 {
-        2
-    } else {
-        1
-    };
-    let per_column = cells.len().div_ceil(columns).max(1);
-    let widths: Vec<usize> = cells
-        .chunks(per_column)
-        .map(|column| {
-            column
-                .iter()
-                .map(|(text, _)| crate::width::str_width(text))
-                .max()
-                .unwrap_or(0)
-                .saturating_add(2)
-        })
-        .collect();
-    (0..per_column)
-        .map(|row| {
-            let mut line = String::new();
-            let mut used = 0_usize;
-            for (column, cell_width) in widths.iter().enumerate() {
-                let Some((text, heading)) =
-                    cells.get(column.saturating_mul(per_column).saturating_add(row))
-                else {
-                    continue;
-                };
-                let room = width.saturating_sub(used);
-                if room == 0 {
-                    break;
-                }
-                let shown = if crate::width::str_width(text) > room {
-                    let (kept, _) = crate::width::truncate_to_width(text, room.saturating_sub(1));
-                    format!("{kept}\u{2026}")
-                } else {
-                    text.clone()
-                };
-                let shown_width = crate::width::str_width(&shown);
-                if *heading && !accent.is_empty() {
-                    line.push_str(accent);
-                    line.push_str(&shown);
-                    line.push_str(reset);
-                } else {
-                    line.push_str(&shown);
-                }
-                used = used.saturating_add(shown_width);
-                let last = column.saturating_add(1) == widths.len();
-                if !last {
-                    let pad = cell_width
-                        .saturating_sub(shown_width)
-                        .min(width.saturating_sub(used));
-                    line.push_str(&" ".repeat(pad));
-                    used = used.saturating_add(pad);
-                }
-            }
-            line.trim_end().to_owned()
-        })
-        .collect()
+    out.trim_end().to_owned()
 }
 
 const fn action(
@@ -685,6 +649,16 @@ impl Keymap {
         }
     }
 
+    /// Whether exactly this key, with its modifiers, has an action in a context.
+    #[must_use]
+    pub fn names(&self, context: Context, key: &KeyEvent) -> bool {
+        let key = Key::from_event(key);
+        [Some(context), context.fallback()]
+            .into_iter()
+            .flatten()
+            .any(|context| self.map.contains_key(&(context, key)))
+    }
+
     /// Returns the action a key means in a context, if any.
     #[must_use]
     pub fn action(&self, context: Context, key: &KeyEvent) -> Option<&'static str> {
@@ -718,43 +692,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn help_rows_use_three_two_or_one_column() {
+    fn the_list_of_keys_has_every_action_once_and_begins_with_what_is_needed_first() {
         let keymap = Keymap::defaults();
-        let one = help_rows(&keymap, 40, "", "");
-        let two = help_rows(&keymap, 100, "", "");
-        let three = help_rows(&keymap, 160, "", "");
-        assert_eq!(two.len(), one.len().div_ceil(2));
-        assert_eq!(three.len(), one.len().div_ceil(3));
-        assert_eq!(one[0], "editing");
-        assert!(one.iter().any(|row| row == "during a turn"), "{one:?}");
-        assert!(one.iter().any(|row| row == "menus"), "{one:?}");
-        assert!(one.iter().any(|row| row == "viewer"), "{one:?}");
-        assert!(
-            one.iter()
-                .any(|row| row == "?  show every key, on an empty draft"),
-            "{one:?}"
-        );
-        // Rebound keys are what the overlay names.
+        let text = help_text(&keymap);
+        let rows: Vec<&str> = text.lines().collect();
+        assert_eq!(rows[0], "first of all");
+        assert!(rows[1].trim_start().starts_with("esc "), "{text}");
+        assert!(rows[1].contains("stop the running turn"), "{text}");
+        for info in ACTIONS {
+            let keys = keymap.keys(info.id).join("/");
+            assert!(text.contains(&keys), "{}: {text}", info.id);
+            assert_eq!(text.matches(info.summary).count(), 1, "{}: {text}", info.id);
+        }
+        // Rebound keys are what it names.
         let mut file = SortedMap::new();
         file.insert("queue".to_owned(), vec!["ctrl+q".to_owned()]);
         let rebound = Keymap::with_overrides(&file).expect("valid");
-        let rows = help_rows(&rebound, 40, "", "");
-        assert!(
-            rows.iter().any(|row| row.starts_with("ctrl+q  ")),
-            "{rows:?}"
-        );
-        let styled = help_rows(&keymap, 40, "<", ">");
-        assert_eq!(styled[0], "<editing>");
-    }
-
-    #[test]
-    fn help_rows_never_exceed_the_width() {
-        let keymap = Keymap::defaults();
-        for width in [10, 20, 40, 79, 80, 119, 120, 160, 300] {
-            for row in help_rows(&keymap, width, "", "") {
-                assert!(crate::width::str_width(&row) <= width, "{width}: {row}");
-            }
-        }
+        assert!(help_text(&rebound).contains("\n  ctrl+q "), "{text}");
     }
 
     fn overrides(pairs: &[(&str, &[&str])]) -> SortedMap<String, Vec<String>> {

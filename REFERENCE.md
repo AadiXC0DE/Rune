@@ -5,7 +5,7 @@ The complete description of Rune's commands, configuration and behaviour. The
 every command and flag.
 
 The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
-stripped, measured 7.47 MiB. Every published binary is held to an 8 MiB ceiling.
+stripped, measured 7.54 MiB. Every published binary is held to an 8 MiB ceiling.
 The build also enforces startup work budgets based on baseline-subtracted
 minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
@@ -21,9 +21,16 @@ Contents:
   [a server on your network](#a-server-elsewhere-on-your-network),
   [the providers](#providers)
 - [Using it](#use): [writing a prompt](#writing-a-prompt),
-  [session commands](#session-commands), [keys](#keys), [saved sessions](#saved-sessions),
+  [session commands](#session-commands), [keys](#keys),
+  [saved sessions](#saved-sessions),
+  [going on after an interruption](#going-on-after-an-interruption),
   [undoing](#undoing), [cost and limits](#cost-and-limits),
+  [long conversations](#long-conversations) (`/compact`),
+  [objectives](#objectives-plans-and-approvals) (`/goal`),
   [custom commands](#custom-commands)
+- Telling it about your project: [instruction files](#instruction-files-and-the-repository-map)
+  (`AGENTS.md`), for all your projects too
+- [Colours, ASCII and screen readers](#screen-readers-ascii-and-colours)
 - Scripts and CI: [`rune ask`](#one-answer-rune-ask), [headless runs](#headless-runs),
   [reviews](#reviews), [in a container](#running-in-a-container)
 - What may happen without you: [permissions](#permissions),
@@ -32,10 +39,13 @@ Contents:
 - [The sandbox](#the-sandbox): [Linux](#linux-sandbox), [Windows](#windows-sandbox),
   [hosts commands may reach](#hosts-commands-may-reach)
 - [Configuration](#configuration): [more settings](#more-settings),
-  [variables](#environment-variables), [agent profiles](#agent-profiles)
+  [variables](#environment-variables), [agent profiles](#agent-profiles),
+  [models for smaller work](#sampling-images-and-helper-models), such as reviews, summaries
+  and subagents (the screen and the text also call these children)
 - Extending it: [MCP servers](#mcp-servers) and
   [their declarations](#mcp-server-declarations), [skills](#skills), [hooks](#hooks),
-  [command tools](#command-tools), [embedding](#embedding)
+  [command tools](#command-tools), [embedding](#embedding),
+  [T3 Code, Paseo and Zed](#t3-code-paseo-and-zed)
 - [What leaves this machine](#what-leaves-this-machine) and
   [offline mode](#offline-enforcement-boundary)
 - For people who work on Rune: [unsafe code](#unsafe-code-boundaries),
@@ -273,7 +283,10 @@ without one and shows a list of providers under the prompt:
   and `/theme` work without a provider.
 - An API key typed or pasted there is not a message: it is taken out of the draft, and
   is not shown, saved or sent. If only one provider issues keys of that kind, the list
-  offers it with the key, and Enter connects it. Escape forgets the key.
+  offers it with the key, and Enter connects it; otherwise you choose whose it is, and that
+  provider alone gets it. A key without a shape of its own, one word of 24 letters and digits
+  or more, is recognized when you press Enter. Escape forgets the key.
+- The name of a provider, typed and entered, marks its row.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
 
@@ -331,7 +344,8 @@ something to say about the choice, `note`.
 An exported key is used before a stored one, until it is refused and you give another
 in its place, in `rune connect` or with `/connect NAME`. The stored key is then used for
 that provider while the variable is still set, in every session and run, and
-`rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable.
+`rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable. Stored
+keys are in `credentials.json` in the state folder, which only you can read.
 `--key-env VARIABLE` names the variable to read the key from, and keeps it as
 `api_key_env`.
 
@@ -594,6 +608,13 @@ since it may point somewhere else tomorrow, nor can a public, link-local or carr
 address (100.64.0.0/10). These requests skip any proxy and follow no redirect. Where
 you can, prefer HTTPS or a tunnel to this machine, such as
 `ssh -L 11434:127.0.0.1:11434 homeserver`, which needs no exception.
+
+### A server of your own
+
+`your own server`, the first row behind `more`, and `rune connect chat_completions` connect
+any OpenAI-compatible service by its address. Where an address without a path gives no list
+of models, Rune asks at `/v1` too and keeps the one that answers. For a server that needs no
+key, press Enter alone where the key is asked for.
 
 ### A local server without a key
 
@@ -932,6 +953,12 @@ carriage returns in another way is kept as printed.
 
 ### Sampling, images and helper models
 
+Smaller work can go to smaller models: `review_model` for the
+[safety review](#safety-review), `compaction_model` for summaries of a
+[long conversation](#long-conversations), `child_model` for subagents, `vision_model` for
+images and `plan_model` for planning. Without them the provider's own choice reviews and the
+model of the session does the rest.
+
 Models whose vendors publish sampling values get them: Qwen, Gemini, GLM 4.6
 and later, and MiniMax. Set `temperature` (0 to 2) in the user configuration
 (or `RUNE_TEMPERATURE`) to replace the default temperature. Claude, GPT and
@@ -1040,15 +1067,22 @@ documentation describes:
 | `vercel` | `x-session-id` | `providerOptions.gateway.caching = "auto"`, and `provider_order` beside it | estimated |
 | `opencode`, `opencode-go` | `x-opencode-session` | none | charged amount |
 
-The session header keeps a conversation with the upstream provider that holds its
-prompt cache. Its value is a hash of the session's name: the same for the whole
-session, also when it is resumed, different for every other session and for each
-subagent. Where a gateway reports what it charged, that is the cost Rune shows,
-records and holds a limit against; anywhere else the cost is estimated from the
-published prices. A request made with your own vendor key through OpenRouter counts
-what the vendor charges as well. The settings `gateway_caching`, `billed_cost` and
-`cache_control` under `[providers.<name>.compat]` change this for one provider, and
-`rune models --explain` shows what applies.
+The session header keeps a conversation with the upstream provider that holds its prompt
+cache. Its value is a hash of the session's name: the same for the whole session, also
+when it is resumed, different for every other session and for each subagent. Where a
+gateway reports what it charged, that is the cost Rune shows, records and holds a limit
+against, and so is what xAI reports; anywhere else the cost is estimated from the
+published prices. Gemini does not say how much it wrote to the prompt cache, so for a model
+where writing costs more everything it did not read counts as written, and the estimate is
+not below the bill. A request made with your own vendor key through
+OpenRouter counts what the vendor charges as well.
+
+Claude behind OpenRouter is also sent `cache_control` for the whole request, which keeps
+the end of the conversation in the cache while the model works with tools. OpenAI, xAI,
+Moonshot, Mistral and OpenRouter get a `prompt_cache_key`, a hash of the instructions
+and the tools, which sends requests that begin alike to the same cache. The settings
+`gateway_caching`, `billed_cost` and `cache_control` under `[providers.<name>.compat]`
+change this for one provider, and `rune models --explain` shows what applies.
 
 OpenAI is sent Rune's instructions, `AGENTS.md` among them, as the first message of the
 conversation when the model is GPT-6.2 or later or has a name without a version. Its
@@ -1295,23 +1329,33 @@ The text is sent as written: a leading `/` or `!` has no meaning there. Without 
 terminal, `rune "..."` prints one answer as `rune ask` does, and what is piped in
 goes with the prompt.
 
-`rune -c` (or `rune --resume`) opens the latest session of this folder, `rune -c "..."`
-continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r` lists
-the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune -c` opens the latest session of this folder, `rune -c "..."`
+continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r`, or
+`rune --resume` without an id, lists the sessions to choose from. A session you said nothing in is in none of these, nor in
 `rune sessions`; `rune sessions prune` still removes it. In a folder without a session
 `rune -c` says so and opens a new one. A session that had a turn ends with
-`saved; rune -c goes on here`.
+`saved; rune -c goes on here`. Commands that still run then are stopped and named, and when
+the session is opened again you and the model are told that they ended.
 
-A saved session goes on as it was left: with its provider, model, effort and permission
-mode, plan mode included. A flag of this run comes first, and a variable such as
-`RUNE_MODEL`; the settings come after the session's own values. One line says what it goes
-on with where that is not what the settings say. Full access is not taken over and has to
-be given again. A session left in `ask` or in plan mode stays there whatever the settings
-or `RUNE_PERMISSION_MODE` say, and only `--permission-mode`, `/permissions` or `/plan off`
+The folder Rune is started in is the project. In a subfolder of a repository it has sessions
+of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
+`.rune/hooks.toml`, `.rune/commands`, `.rune/tools` and `.rune/agents`; Rune names what there
+is when it starts, and the folder above when it has the sessions. Instruction files and
+skills of the folders above are read.
+
+A saved session goes on as it was left: with its provider, model and effort, in plan mode
+if it was, and in the permission mode that was chosen for it, by a flag, a variable or
+`/permissions`. A mode nobody chose for it is that of the settings, as they are when it is
+opened again. A flag of this run comes first, and a variable such as `RUNE_MODEL`; the
+settings come after the session's own values. One line says what it goes on with where that
+is not what the settings say. Full access is not taken over and has to be given again. A
+session put in `ask` or in plan mode stays there whatever the settings or
+`RUNE_PERMISSION_MODE` say, and only `--permission-mode`, `/permissions` or `/plan off`
 change that. A model that is no longer in its provider's list is named. All of this holds
-for `rune ask --resume` and `--continue`, for `/resume` and in editors too, where the flags
-of `rune acp` count as settings. `rune ask` only reads in a session left in plan mode. A
-session of an earlier version goes on with the settings.
+for `rune ask --resume` and `--continue`, for `/resume` and in editors too, where a mode
+given to `rune acp` by a flag or a variable is the most a saved session goes on with.
+`rune ask` only reads in a session left in plan mode. A session of an earlier version goes
+on with the settings.
 
 ### Reviews
 
@@ -1438,7 +1482,8 @@ Line-input sessions report their input mode instead of composer shortcuts.
 ### Writing a prompt
 
 In the default interactive composer, Shift-Enter, Ctrl-J or Alt-Enter inserts a newline at
-the caret; Enter submits the whole prompt. Not every terminal reports Shift-Enter:
+the caret; Enter submits the whole prompt. On Windows Ctrl-Enter inserts one too, since the
+console does not tell it from Ctrl-J. Not every terminal reports Shift-Enter:
 `/terminal-setup` configures yours, or says how. Draft newlines appear on separate rows and reach
 the provider as newline characters. Left and Right move across line breaks;
 the terminal caret follows the line being edited. Long lines scroll horizontally
@@ -1507,7 +1552,7 @@ with the keys.
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
 | `/agent [name]` | list agent profiles, or switch to one |
-| `/tasks` | list the commands still running, show their output or stop them |
+| `/tasks` | list the commands still running, show their output or stop them; leaving the session ends them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
@@ -1530,7 +1575,7 @@ with the keys.
 
 ### Keys
 
-`?` on an empty prompt shows every key, and `rune keys` lists them with the name of the
+`?` on an empty prompt lists every key, and `rune keys` lists them with the name of the
 action each belongs to. Those used most:
 
 | Key | What it does |
@@ -1544,6 +1589,14 @@ action each belongs to. Those used most:
 | Alt-T | change how much of the model's reasoning is shown |
 | Ctrl-V, Alt-V | attach the image on the clipboard; Windows Terminal keeps Ctrl-V for itself |
 | Ctrl-C | clear the prompt; when it is empty stop the turn, or leave on a second press |
+
+To change a key, name its action in `keys.toml` in the configuration directory, with one
+key or a list. An action named there loses its usual keys:
+
+```toml
+queue = "ctrl+q"
+newline = ["shift+enter", "ctrl+j"]
+```
 
 ### Reading what changed
 
@@ -1570,14 +1623,6 @@ repository, or with `checkpoints = false`, only what the file tools changed is k
 review says so above the list, as it does when a snapshot came late or is still being
 written, or when more than 1,000 files changed. With `--accessible` or without keys the same changes are
 printed in the same order.
-
-To change a key, name its action in `keys.toml` in the configuration directory, with one
-key or a list. An action named there loses its usual keys:
-
-```toml
-queue = "ctrl+q"
-newline = ["shift+enter", "ctrl+j"]
-```
 
 ### Instruction files and the repository map
 
@@ -1797,7 +1842,9 @@ so the provider's prompt cache still applies. What changed on disk since, such a
 edited `AGENTS.md`, is told in the new message. Another model or provider, chosen on
 the command line or in the configuration, builds the instructions anew. A session
 that another process has open is refused with `locked`, and `--no-save` cannot be
-combined with it. Limits such as `--max-cost` count this run alone.
+combined with it. `--max-cost` and `session_spend_cents` count this run alone, while a
+limit that `/budget` gave the session counts all of it: see
+[Cost and limits](#cost-and-limits).
 
 `rune ask --output-schema <file> "prompt"` makes the final answer one JSON value
 that matches the JSON Schema in the file, and nothing else. The model is told the
@@ -1841,7 +1888,8 @@ The exit code says how the run ended, and `stop_reason` in the `--json` result w
 (`provider_error`, `refused`, `content_filter`, `stalled`, or an error before the first
 request); 2 a `user_prompt` hook blocked the prompt; 3
 a limit ended it and the output is usable (`max_model_turns`,
-`max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`); 4 the
+`max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`), though empty
+for `spend_limit` when the session had reached its limit before the run; 4 the
 answer does not match `--output-schema`; 5 with `--judge`, the model finished and the goal
 is not met; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
 help ask` lists the same table.
@@ -2029,7 +2077,9 @@ removes one session, and `rune sessions prune --older-than <days>` the old ones,
 `--keep <n>` spares the newest; `--dry-run` only lists them. One that cannot be removed is
 named, in `failed` with `--json`, the others still go, and the exit status is 1. Nothing is
 removed by itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
-`rune session recover <id>` saves what can be read of a damaged one as a new session.
+`rune session recover <id>` saves what can be read of a damaged one as a new session. It
+goes on in the mode `ask`, and `/undo` in it takes back only what it changes from then on:
+a lost line may have said something of either.
 
 A session with a line in its log that cannot be read is listed as `damaged`, with that
 command, and is not opened; `rune -c` does not go on with an older one in its place. The new
@@ -2079,6 +2129,13 @@ conversation as it happened, also what a compaction took out of the model's cont
 one line for each tool call. Under `You` stands only what you wrote, not what a command of
 the project, an attached file, a hook or Rune itself added to it.
 
+`rune usage --by <day|folder|session>` says where the money went: the days with the newest
+first, the folders and the sessions with the dearest first, for 30 days unless `--period`
+says otherwise. A session stands there with its title, and `rune resume <id>` opens it.
+Text has the first 30 rows, `--json` has all of them in `groups`. Records from before the
+folder and the session were kept, and those of `--no-save` where a session is asked for,
+stand under `not recorded`.
+
 `rune usage export` writes the global usage ledger to stdout as versioned JSONL,
 one retained record per line in ledger order. `--period <24h|7d|30d>` selects
 the same inclusive time window as the usage report; without it all retained
@@ -2088,11 +2145,11 @@ records are exported. Each line uses `schema_version: 1`, `created_at_ms`,
 `provider` is included where the record has it. Reported token counts and the exact
 `total_cost` string are included; unreported values stay absent and reported zeroes
 stay zero. A request made before its price was known has no `total_cost` here;
-`rune usage` prices it when it can. No session is named. The ledger holds what
+`rune usage` prices it when it can. An export names no folder and no session. The ledger holds what
 sessions, `rune ask`, `rune review`, `rune bench` and editor sessions used: the main
 model, the reviewer and other helpers, and subagents, also for a turn that failed or
 was stopped, and for a request that broke off once the provider had said what it
-used. A record covers the requests of one turn to one model. An incomplete
+used. A record covers up to ten requests of one turn to one model. An incomplete
 ledger tail is omitted with a warning
 on stderr; other ledger corruption fails before writing any records. Export
 does not rewrite or lock the ledger. `rune usage --json` remains a summary: `by_helper`,
@@ -2181,9 +2238,11 @@ take becomes the nearest one above it that it does, or else the nearest below, a
 Rune says so once; `rune ask` says it on standard error. At Anthropic's own address, Opus 5,
 5.5 and 5.6, Sonnet 5.5 and 5.6, Haiku 5.5, and Fable and Mythos 5.1 and 5.2 take the new
 level inside the conversation, from your next message on, and what is cached of the
-conversation stays in use. With another Claude model, or when thinking is turned off or on,
-the next request pays for the whole conversation again, and `/effort` says so. For a gateway
-that passes the `anthropic-beta` header on, `effort_in_messages = true` under
+conversation stays in use. So do GPT-6 Sol and Luna, GPT-6.1 Sol and Terra and GPT-6.3 Astra
+at OpenAI with an API key. With another Claude or GPT model, with Gemini and Kimi, behind
+OpenRouter, or when thinking is turned off or on, the next request pays for the whole
+conversation again, and `/effort` says so. For a gateway that passes the `anthropic-beta`
+header on, or takes OpenAI's `configuration_update`, `effort_in_messages = true` under
 `[providers.<name>.compat]` does the same, and `false` goes back to the old way. `/permissions` shows
 the permission mode, the session's remembered approvals and the configured rules
 with where each came from, and `/permissions ask|auto|full-access` switches it
@@ -2229,13 +2288,26 @@ for every session: once the turns run so far reach it, the next request is
 refused with `limit_exceeded` until the limit is raised, removed with
 `/budget off`, or `/new` starts a session. `/rewind`, `/fork` and `/resume` take what
 was spent along: the limit counts the sessions reached that way together, while
-`/cost` shows the one on screen. The turn that crosses the limit finishes,
-but a subagent in it stops. An editor session is held to `session_spend_cents` as
-well, checked before each request; the prompt that reaches it ends with that error.
+`/cost` shows the one on screen. A session that is opened again goes on with the limit
+`/budget` gave it and with what it has cost, which the ledger of `rune usage` keeps for
+35 days once it has grown past 1 MB. A `session_spend_cents` that a flag or a variable gives
+comes before the limit of the session. The turn that crosses the limit finishes,
+but a subagent in it stops. An editor session is held to the same limit, checked before
+each request; the prompt that reaches it ends with that error. So is a run of `rune ask`
+that goes on with a session whose limit `/budget` set: it stops before the request that
+would come after the limit, with exit code 3, and when the session has reached it already,
+nothing is sent or added to the session. For other runs `session_spend_cents`
+bounds each run by itself, as `--max-cost` does. A limit does nothing for
+a model without a known price: Rune says so when the limit is set, when a session or
+`rune ask` starts with such a model and when one is chosen, and `rune ask --max-cost`
+refuses to start. There is no limit per day or month; `rune usage --by day` shows what
+was spent.
 
 At a terminal, standard error shows one line for each tool call when it ends, in the words
 of `--accessible`: `Tool: done read_file app.py - 12 lines`. There are none in a pipe or with
-`--json` or `--jsonl`, and standard output holds the answer alone.
+`--json` or `--jsonl`, and standard output holds the answer alone. A call that was not
+allowed is named there in a pipe too, as `Notice: refused shell git push: ...`, since the
+answer may not mention it; the JSON result and the records hold it themselves. The exit status stays 0 when the model finished.
 
 ### Going on after an interruption
 
@@ -2281,7 +2353,8 @@ request. Prompts are remembered and recallable with
 ### Custom commands
 
 Custom slash commands live in `.rune/commands/*.md` in a repository,
-so a team can ship a workflow with the code. Discovered project and user commands
+so a team can ship a workflow with the code, and your own for every project in
+`commands/*.md` beside your `config.toml`. Discovered project and user commands
 appear alongside builtins in slash-command completion, with descriptions and
 argument hints. Up/Down selects a candidate; Tab or Enter completes a partial
 name. Enter on the complete name shows its expanded prompt for review.
@@ -2303,7 +2376,12 @@ the first run of the command name what was ignored.
 Before each request of an interactive session or a `rune ask` run, Rune estimates
 the serialized input, including instructions and tool schemas,
 and summarizes earlier turns at `compaction_trigger_percent` of usable input
-capacity. Requests above capacity remain eligible for compaction when the retained
+capacity. Of the output a request asks for, a sixteenth of the window is kept free, or
+4,096 tokens where that is more, but no more than a quarter of a small window; with less than all of it left, the request asks for a
+shorter answer. The summary is asked for from what the provider has in its cache, without
+a long message just sent when both do not fit. A message that alone is longer than the
+window is sent with its beginning and its end, and the model is told where to read the
+rest. Requests above capacity remain eligible for compaction when the retained
 tail fits with instructions, tool schemas, and the output reserve. A failed summary,
 including one stopped at the token limit, preserves the conversation and stops
 that request with an explicit error. `rune ask` uses the configured
@@ -2318,15 +2396,17 @@ A request the provider rejects as longer than the context window is compacted
 and sent again, at most twice per step and without using a provider attempt.
 
 Your own messages are kept beside the summary, word for word, in up to 16 KiB, or less
-with a small window. The first and the newest are kept whole, so a long specification you
-began with stays in force; of the others the newest go first, and a line says how many were
-left out. A message that does not fit keeps its beginning and its end, and the model is told
-where to read the rest.
+with a small window. The first and the newest are kept whole where they fit, so a long
+specification you began with stays in force. Up to half of the space is for the others, the
+newest first: short ones whole, long ones with their beginning, their end and where the
+model can read the rest. A line says how many were left out.
 
 `/btw <question>` asks something about the conversation without adding to it, such as
 what a function above does while the agent works on another. It is one request: the
 conversation as it was last sent, which the provider reads from its prompt cache, and
-the question, answered in a few sentences at low effort and without tools. The answer
+the question, answered in a few sentences and without tools. It is asked at low effort,
+except on Claude, GPT, Gemini and Kimi and behind OpenRouter, where another effort than
+the conversation's would empty that cache; a summary keeps to the same rule. The answer
 is printed when it arrives and you can go on typing meanwhile; during a turn it knows
 what the turn knew at its last request. Neither the question nor the answer is sent
 again or saved with the session. Its cost counts in `/cost`, `rune usage` and
@@ -2349,16 +2429,21 @@ automatically. Pins remain user content and count toward request capacity.
 
 ### Undoing
 
+In a git repository `/undo` takes back the last turn that changed files, one turn each
+time, and `/redo` brings it forward again. It goes through the session's checkpoints, which
+hold what commands changed too, and lists each file with what happens to it: `delete` for a
+file the turn created, `restore` with the lines that come back and go for one it
+changed or deleted.
+
+Without a git repository `/undo` restores each file that a file tool changed to its state
+before this session first changed it, all of them at once, and removes the files the session
+created. What commands change is not tracked there, and there is no `/redo`.
+
 Use `/undo preview` to see affected file paths and diffs from current contents
 to the bytes `/undo` would restore. It leaves files and the mutation journal
-unchanged and works offline. `/undo` restores each recorded file to its state
-before this session first changed it, removing files the session created.
+unchanged and works offline.
 Renames show both paths. Binary files show a difference notice and byte counts;
-files that cannot be read show a per-file error.
-In a git repository undo goes through the session's checkpoints, which hold what
-commands changed too, and lists each file with what happens to it: `delete` for a
-file the turn created, `restore` with the lines that come back and go for one it
-changed or deleted. Outside one, what commands change is not tracked. A file you saved
+files that cannot be read show a per-file error. A file you saved
 between two changes of the session goes back to that first, and with another `/undo` to
 before the session changed it. One that changed after the session's last change to it is
 named, and only `/undo confirm` replaces it, for good. A session
@@ -2545,7 +2630,8 @@ and reading one says so.
   it (up to 1 MiB of a result) and Shift-E all of them. `v` opens everything in your
   pager. Escape, `q` or Ctrl-O closes it with the draft and caret preserved.
 - **Permission first.** Every sensitive action passes a policy gate, and
-  `rune permissions` explains exactly which rule decided it.
+  `rune permissions --explain` says exactly which rule decided it. Without it the command
+  lists the mode and your own rules, and with `--all` the built-in ones too.
   `rune permissions --simulate sequence.json` replays an ordered JSON array of
   recorded policy calls, for example
   `[{"tool":"read_file","target":"src/main.rs"},{"tool":"shell","target":"pwd"}]`.
@@ -2743,10 +2829,10 @@ described nowhere else here:
 
 | Setting | Values, the default first | What it does |
 | --- | --- | --- |
-| `fast_mode` | `false`, `true` | ask for the provider's fast mode, as `--fast` does |
+| `fast_mode` | `false`, `true` | ask for the provider's fast mode, as `--fast` does; it has a higher price, which is the one shown |
 | `provider_order` | a list | upstream providers to prefer behind OpenRouter and Vercel AI Gateway, in order |
 | `provider_strict` | `false`, `true` | use only those in `provider_order` |
-| `compaction_model` | the session's model | the model that summarizes a conversation too large for its own |
+| `compaction_model` | the session's model | the model that summarizes a conversation too large for its own, or of a model whose window is not known |
 | `child_model`, `child_effort` | the session's | the model and effort of [subagents](#children-on-another-model); `provider::model` names one of another provider |
 | `plan_model` | the session's | the model of [plan mode](#objectives-plans-and-approvals); `provider::model` names one of another provider |
 | `checkpoints` | `true`, `false` | record the project at each turn of a session, so that `/undo` covers commands too |
@@ -3142,6 +3228,10 @@ The permission mode says what happens to an action no rule decides:
 | `auto`, the default | runs | known reading, test and build commands run; the rest is [reviewed](#safety-review) by a model, and only what that does not clear asks you | reviewed likewise |
 | `full-access` | runs | runs | runs |
 
+No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
+same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
+`rename_file`, with `match = "*"` and `decision = "ask"`.
+
 **In `full-access` nothing is asked and no built-in rule holds.** A `deny` rule that you or
 a project wrote still refuses what it names, for every tool and in subagents, editor
 sessions and `!` commands too; an `ask` rule does not ask. What also stays is the sandbox,
@@ -3273,8 +3363,9 @@ under `~`, absolute, or in the project. A folder covers what is in it:
 private_files = ["~/vault", "deploy/secrets", ".env"]
 ```
 
-- The file tools and commands ask before they touch one, and in `auto` mode the
-  safety reviewer is told that the call names a private file.
+- The file tools and commands ask before they touch one. In `auto` mode the
+  safety reviewer is told that the call names a private file and cannot clear it: you are
+  asked, and `rune ask`, where nobody can be, refuses it.
 - A sandboxed command cannot read or write it.
 - Without a sandbox that hides them, a command can also read one it does not name, as
   `grep -r key ~` or `cat ~/.*/credentials` does. So no built-in rule covers a command that
@@ -3289,6 +3380,22 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
 
 A project that needs a private file at run time, such as `.env`, cannot read it from a
 sandboxed command once it is on the list.
+
+To be asked is not to refuse. A `deny` rule for every tool keeps a file from Rune
+altogether, in every mode:
+
+```toml
+private_files = [".env"]
+
+[[permission.rules]]
+tool = "*"
+match = ".env"
+decision = "deny"
+```
+
+The file tools and a command that names it are refused, and `grep_files`, `glob_files`,
+`git_diff` and `rune review` leave it out. What still gets through is a command that reads
+the folder without naming the file, such as `grep -r key .`, where no sandbox hides it.
 
 ### Secrets
 
@@ -3307,7 +3414,8 @@ export: `[hidden by rune: value of DB_PASSWORD]`, `[hidden by rune: GitHub token
   are read when a turn starts, others when a call names them. When a command or its
   output names such a file, a line `NAME=value` in the output counts as well, wherever
   the file is. A value that is an ordinary word, such as `postgres`, is hidden only where
-  its name stands before it.
+  its name stands before it. In a `.env` file four characters are enough to be hidden,
+  there and in an address; elsewhere it takes eight.
 - The same in a file you attach in an editor, saved or not.
 
 The model can use a variable by name. When it edits a file that holds a secret it writes
@@ -3408,6 +3516,17 @@ timeout_ms = 5000
 | `tools` | Tool names a `pre_tool` or `post_tool` hook applies to; absent means all |
 
 Hooks run as you, outside the sandbox, with a minimal environment.
+
+To run a formatter after each edit, give a `post_tool` hook the tools that edit. The program
+finds the file under `arguments.path` of what it reads:
+
+```toml
+[[hooks]]
+event = "post_tool"
+name = "format"
+argv = ["/usr/local/bin/format-edited-file"]
+tools = ["edit_file", "write_file"]
+```
 
 Each hook gets one JSON object on standard input, at most 256 KiB, and
 `RUNE_HOOK_EVENT` set to the event name. The object has `event`, `session_id`
@@ -3543,9 +3662,16 @@ settings of that folder and the flags `rune acp` was started with, the tools,
 skills, subagents and MCP servers beside those the editor brings (one the editor brings
 replaces a configured one of the same name), the permission rules, and the instruction files, those of a
 folder once a tool works in it. `session/list` takes a `cwd` and
-lists the sessions of every way of running Rune there, but for those nothing was said in
-unless something has them open. `session/delete` removes one, with
-the children its turns started; a session another process has open stays. A client that says
+lists the sessions of every way of running Rune there, or without one those of all
+folders, but for those nothing was said in unless something has them open. A long list
+comes in pages, with a `nextCursor`. `session/set_title` names a session, open or not, and
+`$/cancel_request` withdraws a prompt that runs or waits. `session/delete` removes one, with
+the children its turns started; a session another process has open stays. A session works
+in the `cwd` it is opened with, which has to exist. When `session/load` or
+`session/resume` names another one than before, because the project was moved or by
+mistake, the session goes on there and says where it was; without a `cwd` it goes on where
+it was. A request that names a session which is not there gets the error -32002, with the
+id as `data.sessionId`. A client that says
 it can show a form (`elicitation.form`) is asked what the model wants to know with
 `ask_user_question`, and waited for as for an approval; any other client's model is not
 offered that tool. In `auto` mode
@@ -3557,7 +3683,8 @@ in the terminal; `notification` hooks run when a request waits for approval and 
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`. So
 does one the provider refuses on policy grounds, after a message that says so and names
 the category if the provider did.
-A client that knows notices (`session.notices`) gets what is no part of the answer as
+A client that can show a summary being written (`session.compaction`) is told when one
+begins and how it ended. A client that knows notices (`session.notices`) gets what is no part of the answer as
 `notice` updates. For any other, notices during a turn arrive as `agent_thought_chunk`,
 and what the session has to say when it opens, such as project rules that are not
 approved, as a first message. The first prompt names the session, which the client is
@@ -3568,7 +3695,10 @@ The `model` option lists the models of every connected provider as they were las
 listed, those used last first. With more than one provider its values read
 `provider::model`. Choosing one of another provider continues the conversation there
 from the next prompt, as `/model` does in the terminal; while a turn runs it is refused
-with `data.code` `turn_running`. The choice is kept with the session and does not change
+with `data.code` `turn_running`. `session/options` answers with the options a session in a
+folder would start with, or a saved one would go on with, and opens nothing;
+`configOptions` in `session/new`, `session/load` and `session/resume` sets them at once,
+and what cannot be set stays as it is. The choice is kept with the session and does not change
 your configuration.
 
 Started before any provider is connected, `rune acp` still answers: the
@@ -3655,15 +3785,17 @@ list them under `_meta.rune.tools` in `session/new`, `session/load` or
 }}
 ```
 
-A call arrives as `{"sessionId", "name", "arguments"}` and is answered with
-`{"content": [{"type": "text", "text": "..."}], "isError": false}`; an error
-answer, `isError: true`, or no answer within 300 seconds reaches the model as a
-failed call, and cancelling the turn stops the wait. A name must be 1 to 64
-letters, digits, `_` or `-` and may not repeat a built-in or MCP tool; a session
-takes at most 64 tools. The program defined the tool, so a call needs no
-approval unless the tool sets `requiresApproval: true`, which sends each call
-through `session/request_permission` first. A `readOnly` tool runs in `plan`
-mode and beside other reads; any other one is refused in `plan` mode.
+A call arrives as `{"sessionId", "name", "arguments"}` and is answered with `{"content":
+[{"type": "text", "text": "..."}], "isError": false}`; an error answer, `isError: true`,
+one of more than 8 MiB, the largest message Rune takes, or no answer within 300 seconds
+reaches the model as a failed call. Cancelling the turn stops the wait, and the request
+is withdrawn with `$/cancel_request` and its `requestId`, so the tool can stop too. A
+name must be 1 to 64 letters, digits, `_` or `-` and may not repeat a built-in or MCP
+tool; a session takes at most 64 tools. The program defined the tool, so a call needs no
+approval unless the tool sets `requiresApproval: true`, which sends each call through
+`session/request_permission` first. A `readOnly` tool runs in `plan` mode and beside
+other reads, and is asked again each time the model calls it; any other one is refused
+in `plan` mode.
 
 Three more requests round out a session for an embedding program:
 
@@ -3682,15 +3814,16 @@ Requests are shaped for the endpoint and the model as everywhere else in Rune.
 answers; set the output limit for a model whose dialect requires one, or a long answer
 is cut at a small default.
 
-An agent can also take `with_hooks`, whose `pre_tool`, `post_tool` and
-`turn_end` callbacks run where the terminal's hooks run (a rewritten call is
-checked by policy again, and a turn is continued at most three times), and
-`with_snapshots`, which records the workspace's tree at the start and end of
-each prompt in a private git store, leaving the workspace's repository alone.
-A turn that fails after producing text or calls returns them, with the failure
-in `TurnResult::error`. `Turn::steer` hands the running turn more text, which
-the model reads at its next step; every tool in an embedded agent is the host's
-own, so the host decides in its tool what a call may do.
+An agent can also take `with_hooks`, whose `pre_tool`, `post_tool` and `turn_end`
+callbacks run where the terminal's hooks run (a rewritten call is checked by policy
+again, and a turn is continued at most three times), and `with_snapshots`, which records
+the workspace's tree at the start and end of each prompt in a private git store, leaving
+the workspace's repository alone. A turn that fails after producing text or calls
+returns them, with the failure in `TurnResult::error`. `Turn::steer` hands the running
+turn more text, which the model reads at its next step, and `Turn::canceller` returns a
+handle that stops the turn from another thread, after which the agent takes the next
+prompt; every tool in an embedded agent is the host's own, so the host decides in its
+tool what a call may do.
 
 Rust hosts can call `Agent::diagnostics()` before the first turn, without a
 network request, and serialize the snapshot with `serde_json::to_string`.
@@ -3707,7 +3840,9 @@ fallback or emergency ceiling; `null` means unlimited. Zero agent steps means
 unlimited, unbounded head timeout falls back to 120 seconds, and checkpoint
 capacity has a one-byte minimum. A nonzero `PromptOptions::max_steps` overrides
 the reported agent step limit for that turn. `ParallelToolCalls` controls the
-request's parallel-call permission; host tools execute sequentially. The fixed
+request's parallel-call permission; host tools execute
+sequentially, but for
+`read_only()` ones of one step, which run at the same time. The fixed
 event queue capacity is also reported. Diagnostics omit credentials, endpoint
 URLs, model identifiers, instruction text, tool definitions, and conversation
 data. They do not infer model context capacity or host implementation policies.
@@ -3961,6 +4096,9 @@ plus minimum, median and nearest-rank p95. These measurements use no baseline
 subtraction. They run serially with no warmup, stdout and stderr discarded,
 and inherited stdin, environment and working directory. Caches are uncontrolled;
 these are host-specific process timings, not a cold-start guarantee.
+
+The static Linux targets are linked with the linker of the pinned toolchain, which
+keeps one copy of functions with the same code.
 
 To repeat the method without rebuilding, extract the archive and run from this
 repository, using the extracted executable's path (use `rune.exe` on Windows):

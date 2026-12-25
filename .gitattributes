@@ -11,3 +11,5 @@ packaging/github-action/tests/fixtures/* text eol=lf
 
 # Patches and tests for files of other projects, which have to stay as they are, byte for byte.
 bench/projects/** -text
+# Their checks compare files by their hash.
+bench/conversations/** -text

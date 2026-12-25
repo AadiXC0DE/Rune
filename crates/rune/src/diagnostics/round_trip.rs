@@ -449,6 +449,7 @@ fn replay_field(settings: &Settings) -> Option<&'static str> {
                 ReasoningReplay::Reasoning => Some("reasoning"),
                 ReasoningReplay::ReasoningDetails => Some("reasoning_details"),
                 ReasoningReplay::AsObserved => Some("the field it arrived in"),
+                ReasoningReplay::ContentParts => Some("a thinking part of the content"),
             }
         }
     }

@@ -87,6 +87,7 @@ pub fn render(state: &SessionState) -> String {
                 from,
                 to,
                 repairs: changes,
+                ..
             } => {
                 let mut line = format!("Sent as {from}, ran as {to}");
                 if !changes.is_empty() {
@@ -553,6 +554,7 @@ mod tests {
                 provider: None,
                 mode: None,
                 planning: false,
+                spend_limit: None,
             }),
             SessionEvent::TurnStarted { turn: 1 },
             SessionEvent::UserMessage {
@@ -585,6 +587,7 @@ mod tests {
                 from: "patch".into(),
                 to: "apply_patch".into(),
                 repairs: vec!["renamed the tool".into()],
+                arguments: None,
             },
             SessionEvent::ToolResult {
                 call_id: "call_2".into(),

@@ -36,6 +36,16 @@ pub fn clock(at: SystemTime) -> String {
     }
 }
 
+/// The day a moment in milliseconds since the epoch falls on where the user is,
+/// `2026-12-25`.
+#[must_use]
+pub fn day(at_ms: u64) -> Option<String> {
+    let at = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(at_ms))?;
+    let offset = rune_exec::local_time::utc_offset(at).unwrap_or_default();
+    let there = i64::try_from(at_ms / 1000).ok()?.checked_add(offset)?;
+    rune_core::time::day(u64::try_from(there).ok()?.checked_mul(1000)?)
+}
+
 /// [`clock`] for a place `offset` seconds ahead of UTC.
 fn in_zone(at: SystemTime, now: SystemTime, offset: i64) -> Option<String> {
     // Moved by the offset, the moment reads in UTC as it does there.

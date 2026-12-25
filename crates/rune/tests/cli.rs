@@ -1004,6 +1004,33 @@ fn usage_rejects_an_invalid_period_flag() {
 }
 
 #[test]
+fn an_export_of_the_usage_is_not_split() {
+    let output = run(&["usage", "export", "--by", "day"]);
+    assert_eq!(output.status, Some(1), "{}", output.stdout);
+    let said = output.stderr;
+    assert!(said.contains("use `rune usage export"), "{said}");
+}
+
+#[test]
+fn a_session_that_is_not_there_is_said_not_to_be() {
+    let connected = [
+        ("RUNE_PROVIDER", "chat_completions"),
+        ("RUNE_BASE_URL", "http://127.0.0.1:1/v1"),
+        ("RUNE_MODEL", "m"),
+        ("OPENAI_API_KEY", "fixture-key"),
+    ];
+    for name in ["nosuch", "aaaaaaaaaaaa"] {
+        for arguments in [&["resume", name][..], &["ask", "--resume", name, "hello"]] {
+            let output = run_with_env(arguments, &connected);
+            assert_ne!(output.status, Some(0), "{}", output.stdout);
+            let said = output.stderr;
+            assert!(said.contains(&format!("no session `{name}`")), "{said}");
+            assert!(said.contains("rune sessions"), "{said}");
+        }
+    }
+}
+
+#[test]
 fn usage_period_flag_filters_the_ledger_to_seven_days() {
     use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
 
@@ -1214,11 +1241,23 @@ fn permissions_say_when_the_settings_file_could_not_be_read() {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    rune_core::paths::write_private(
-        &path,
-        "[[permission.rules]]\ntool = \"shell\"\nmatch = \"echo *\"\ndecision = \"deny\"\n[\n",
-    )
-    .expect("config");
+    let rule = "[[permission.rules]]\ntool = \"shell\"\nmatch = \"echo *\"\ndecision = \"deny\"\n";
+    rune_core::paths::write_private(&path, rule).expect("config");
+    // The rules of the user, and how many others there are.
+    let own = run(&["permissions"]);
+    assert!(own.lines().count() < 12, "{own}");
+    for part in [
+        "mode: ",
+        "echo *",
+        " built-in rules; `rune permissions --all` lists them",
+    ] {
+        assert!(own.contains(part), "{own}");
+    }
+    let all = run(&["permissions", "--all"]);
+    assert!(all.lines().count() > 100, "{all}");
+    assert!(all.contains("echo *"), "{all}");
+
+    rune_core::paths::write_private(&path, &format!("{rule}[\n")).expect("config");
     for arguments in [&["--explain", "shell:echo hi"][..], &[]] {
         let shown = run(&[&["permissions"], arguments].concat());
         let first = shown.lines().next().expect("a line");
@@ -1391,7 +1430,7 @@ fn permissions_without_an_action_still_lists_rules() {
     );
     assert!(value.get("outcome").is_none(), "{value}");
 
-    let text = run(&["permissions"]);
+    let text = run(&["permissions", "--all"]);
     assert_eq!(text.status, Some(0), "{}", text.stderr);
     assert!(text.stdout.contains("mode: auto"), "{}", text.stdout);
     assert!(text.stdout.contains("pattern"), "{}", text.stdout);

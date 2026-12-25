@@ -996,12 +996,21 @@ impl Composer {
                 continue;
             }
             out.push_str(self.text.get(at..range.start).unwrap_or_default());
-            match &chip.kind {
-                ChipKind::Paste => out.push_str(&chip.text),
-                // The image travels as its own part; the text names it.
-                ChipKind::Image { .. } => out.push_str(&chip.text),
-            }
+            // The image travels as its own part; the text names it.
+            out.push_str(&chip.text);
             at = range.end;
+            // What is typed behind a paste of several lines is no part of the last one.
+            let behind = self.text.get(at..).unwrap_or_default();
+            let typed = behind.trim_start_matches(' ');
+            if chip.kind == ChipKind::Paste
+                && chip.text.contains('\n')
+                && !chip.text.ends_with('\n')
+                && !typed.is_empty()
+                && !typed.starts_with('\n')
+            {
+                out.push('\n');
+                at = at.saturating_add(behind.len().saturating_sub(typed.len()));
+            }
         }
         out.push_str(self.text.get(at..).unwrap_or_default());
         out
@@ -2221,7 +2230,7 @@ mod tests {
         // One undo brings it back, chip included.
         assert!(composer.undo());
         assert_eq!(composer.text(), format!("x {marker} y"));
-        assert_eq!(composer.expanded(), format!("x {} y", lines(5)));
+        assert_eq!(composer.expanded(), format!("x {}\ny", lines(5)));
 
         // Delete at the start of the marker removes it whole too.
         composer.move_home();
@@ -2308,7 +2317,7 @@ mod tests {
         );
         assert_eq!(
             composer.expanded(),
-            format!("first {} then {} end", lines(4), "z".repeat(900))
+            format!("first {}\nthen {} end", lines(4), "z".repeat(900))
         );
 
         // A pasted text that looks like a marker is not expanded again.
@@ -2317,7 +2326,7 @@ mod tests {
         nested.paste_text(&lines(6));
         assert_eq!(
             nested.expanded(),
-            format!("[pasted #2: 4 lines]\n{}{}", lines(4), lines(6))
+            format!("[pasted #2: 4 lines]\n{}\n{}", lines(4), lines(6))
         );
     }
 
@@ -2335,7 +2344,7 @@ mod tests {
         composer.move_end();
         composer.paste_text(&lines(6));
         assert_eq!(composer.text(), " [pasted #2: 5 lines][pasted #3: 6 lines]");
-        assert_eq!(composer.expanded(), format!(" {}{}", lines(5), lines(6)));
+        assert_eq!(composer.expanded(), format!(" {}\n{}", lines(5), lines(6)));
 
         // A cleared draft has no chips left, so numbering starts again.
         composer.clear();
@@ -2384,5 +2393,24 @@ mod tests {
         assert!(composer.history_next(&entries));
         assert_eq!(composer.text(), "[pasted #1: 4 lines]");
         assert_eq!(composer.expanded(), lines(4));
+    }
+
+    #[test]
+    fn what_is_typed_behind_a_pasted_block_is_a_line_of_its_own() {
+        for (typed, sent) in [
+            (" what is this?", "l1\nl2\nl3\nl4\nwhat is this?"),
+            ("", "l1\nl2\nl3\nl4"),
+        ] {
+            let mut composer = Composer::new();
+            composer.paste_text("l1\nl2\nl3\nl4");
+            composer.insert(typed);
+            assert_eq!(composer.expanded(), sent);
+        }
+        // A long line is a word of the sentence it is in.
+        let mut composer = Composer::new();
+        let long = "x".repeat(900);
+        composer.paste_text(&long);
+        composer.insert(" is what?");
+        assert_eq!(composer.expanded(), format!("{long} is what?"));
     }
 }

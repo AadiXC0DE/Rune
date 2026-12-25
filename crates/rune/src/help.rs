@@ -13,7 +13,7 @@ pub fn render_top_level() -> String {
     let mut out = String::new();
     out.push_str("rune: a tiny, native coding agent harness\n\n");
     out.push_str("Usage:\n  rune [global flags] [command] [flags] [arguments]\n\n");
-    out.push_str("Run `rune` with no command to start an interactive session, `rune \"<prompt>\"` to\nstart one with a prompt, or `rune -p \"<prompt>\"` to print one answer. `rune -c`\ncontinues the latest session of this folder and `rune -r` lists them to choose from.\n\n");
+    out.push_str("Run `rune` with no command to start an interactive session, `rune \"<prompt>\"` to\nstart one with a prompt, or `rune -p \"<prompt>\"` to print one answer.\n\n");
 
     for (group, specs) in spec::GROUPS {
         out.push_str(group);
@@ -25,7 +25,15 @@ pub fn render_top_level() -> String {
         out.push('\n');
     }
 
-    out.push_str("Global flags:\n");
+    out.push_str("Going on with a session:\n");
+    for (flags, does) in [
+        ("-c, --continue", "The latest one of this folder."),
+        ("-r, --resume", "Choose from a list."),
+        ("--resume <id>", "The one with this id."),
+    ] {
+        let _ = writeln!(out, "  {flags:<15} {does}");
+    }
+    out.push_str("\nGlobal flags:\n");
     for flag in spec::GLOBAL_FLAGS {
         out.push_str(&render_flag(flag, 2));
     }
@@ -104,6 +112,19 @@ const HABITS: &[(&[&str], &str)] = &[
         "run `rune sessions` to list saved sessions",
     ),
     (&["init"], "type /init in a session"),
+    (
+        &[
+            "agents.md",
+            "claude.md",
+            "hooks",
+            "hook",
+            "spend",
+            "budget",
+            "sandboxing",
+            "docs",
+        ],
+        "it is described in the reference: https://rune.heyaadi.com/docs/ and REFERENCE.md in the repository",
+    ),
 ];
 
 /// Says what to run instead of a word that is not a command: the one that

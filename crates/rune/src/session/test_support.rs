@@ -272,6 +272,7 @@ pub(super) fn test_host() -> SessionHost {
         user_rules: Mutex::new(Vec::new()),
         effort: Mutex::new(Effort::Auto),
         effort_set: std::sync::atomic::AtomicBool::new(false),
+        mode_set: std::sync::atomic::AtomicBool::new(false),
         effort_noticed: Mutex::new(rune_core::SortedSet::new()),
         fast_mode: false,
         limits: BudgetSet::new(),

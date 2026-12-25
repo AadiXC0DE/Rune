@@ -12,7 +12,7 @@ use rune_core::config::Provider;
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::stream::{ProviderEvent, Usage};
-use rune_session::usage::{HelperKind, Ledger, UsageRecord, now_ms};
+use rune_session::usage::{HelperKind, Ledger, Place, UsageRecord, now_ms};
 
 /// Model and usage of each finished helper request, oldest first.
 #[derive(Clone, Debug, Default)]
@@ -72,8 +72,10 @@ pub const fn label(kind: HelperKind) -> Option<&'static str> {
 
 /// Appends what `requests` requests to one model used to the usage ledger.
 /// Nothing is written for none.
+#[allow(clippy::too_many_arguments)]
 pub fn append_to_ledger(
     paths: &Paths,
+    place: Place<'_>,
     provider: &Provider,
     kind: HelperKind,
     model: &str,
@@ -93,22 +95,70 @@ pub fn append_to_ledger(
     record.cache_read_tokens = usage.cache_read_tokens;
     record.cache_write_tokens = usage.cache_write_tokens;
     record.reasoning_tokens = usage.reasoning_tokens;
+    if !place.folder.is_empty() {
+        // One folder has one name here, however it was reached.
+        let folder = rune_policy::trust::canonical_workspace(place.folder.into());
+        record.folder = Some(crate::undoable::without_verbatim(&folder).into_string());
+    }
+    record.session = Some(place.session.to_owned()).filter(|session| !session.is_empty());
     Ledger::from_paths(paths).append(&record).map(|_| ())
 }
 
+/// Returns what the ledger has of these sessions, oldest first. A line that cannot be
+/// read says nothing, as in a report.
+#[must_use]
+pub fn of_sessions(paths: &Paths, sessions: &[String]) -> Vec<UsageRecord> {
+    let ledger = Ledger::from_paths(paths);
+    let limit = rune_core::budget::EMERGENCY_CEILING_BYTES;
+    let Ok(Some(text)) = rune_core::paths::read_private(ledger.path(), limit) else {
+        return Vec::new();
+    };
+    // Only the lines that name one of them are worth reading as records.
+    let named = |line: &&str| sessions.iter().any(|session| line.contains(&**session));
+    text.lines()
+        .filter(named)
+        .filter_map(|line| UsageRecord::decode(line).ok())
+        .filter(|record| {
+            let session = record.session.as_ref();
+            session.is_some_and(|session| sessions.contains(session))
+        })
+        .collect()
+}
+
+/// Returns the usage a record of the ledger holds.
+#[must_use]
+pub fn usage_of(record: &UsageRecord) -> Usage {
+    Usage {
+        input_tokens: record.input_tokens,
+        output_tokens: record.output_tokens,
+        cache_read_tokens: record.cache_read_tokens,
+        cache_write_tokens: record.cache_write_tokens,
+        reasoning_tokens: record.reasoning_tokens,
+        // Of a summary, two requests can be counted as one.
+        summed: record.request_count != 1 || record.helper == HelperKind::Compaction,
+        ..Usage::default()
+    }
+}
+
+/// Requests that share a record of the ledger at most. Each on its own would fill it
+/// ten times as fast.
+const REQUESTS_TOGETHER: u64 = 10;
+
 /// What the main model used since it was last written to the ledger.
 ///
-/// Requests are added as they finish and written together when the turn ends,
-/// however it ends, so a turn that fails or is stopped still counts.
+/// Requests are added as they finish and written together, [`REQUESTS_TOGETHER`] at a
+/// time and the rest when the turn ends, however it ends. So a turn that fails or is
+/// stopped still counts, and one that is killed nearly whole.
 #[derive(Debug, Default)]
 pub struct MainUsage(Mutex<(Usage, u64)>);
 
 impl MainUsage {
-    /// Adds one finished request.
-    pub fn add(&self, usage: Usage) {
+    /// Adds one finished request, and says whether there are enough to be written.
+    pub fn add(&self, usage: Usage) -> bool {
         let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         pending.0 = pending.0.merge_sum(usage);
         pending.1 = pending.1.saturating_add(1);
+        pending.1 >= REQUESTS_TOGETHER
     }
 
     /// Returns the sum so far, leaving it to be written later.
@@ -253,8 +303,13 @@ mod tests {
             None,
             None,
         );
+        let place = Place {
+            folder: "",
+            session: "s1",
+        };
         append_to_ledger(
             &paths,
+            place,
             &Provider::Anthropic,
             HelperKind::Compaction,
             "m",
@@ -268,6 +323,7 @@ mod tests {
         .expect("append");
         append_to_ledger(
             &paths,
+            place,
             &Provider::Anthropic,
             HelperKind::Main,
             "m",
@@ -282,6 +338,8 @@ mod tests {
         assert_eq!(read.records[0].helper, HelperKind::Compaction);
         assert_eq!(read.records[0].provider.as_deref(), Some("anthropic"));
         assert_eq!(read.records[0].output_tokens, Some(3));
+        assert_eq!(read.records[0].folder, None);
+        assert_eq!(read.records[0].session.as_deref(), Some("s1"));
         assert!(read.records[0].total_cost.is_some());
     }
 }

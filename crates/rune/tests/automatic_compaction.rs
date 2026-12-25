@@ -176,7 +176,7 @@ provider_request_timeout_ms = 5000
     );
     let stdout = String::from_utf8(output.stdout).expect("stdout");
     assert!(
-        stdout.contains("compacted "),
+        stdout.contains("are now a summary for the model"),
         "no CLI compaction event; requests: {:?}; stdout tail: {}",
         requests
             .iter()
@@ -225,7 +225,10 @@ provider_request_timeout_ms = 5000
             );
         }
     }
-    assert_eq!(stdout.matches("compacted ").count(), compactions);
+    assert_eq!(
+        stdout.matches("are now a summary for the model").count(),
+        compactions
+    );
     assert_eq!(requests.iter().filter(|(summary, _)| !summary).count(), 7);
     assert!(
         requests.iter().any(|(_, request)| request["messages"]

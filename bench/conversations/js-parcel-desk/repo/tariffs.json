@@ -1,0 +1,24 @@
+{
+  "source": "finance, nightly export",
+  "zones": {
+    "DE": 1,
+    "AT": 2,
+    "BE": 2,
+    "CZ": 2,
+    "DK": 2,
+    "FR": 2,
+    "NL": 2,
+    "NO": 2,
+    "PL": 2,
+    "CH": 3,
+    "ES": 3,
+    "GB": 3,
+    "IT": 3,
+    "SE": 3
+  },
+  "otherCountries": 4,
+  "services": {
+    "std": { "base": [490, 890, 1290, 2990], "perKilo": [40, 90, 130, 450] },
+    "express": { "base": [990, 1790, 2590, 4990], "perKilo": [80, 160, 240, 790] }
+  }
+}

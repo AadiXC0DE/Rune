@@ -9,13 +9,23 @@ import queue
 import shutil
 import subprocess
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Union
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, List, Optional, Sequence, Union
 
-from ._tools import Tool
+from ._tools import _CALL, Tool, _failure
 
 PROTOCOL_VERSION = 1
+
+#: The largest message Rune reads, in bytes.
+_MAX_MESSAGE = 8 * 1024 * 1024
+
+#: How many notices are kept for the next turn of a session; the oldest go first.
+_KEPT_NOTICES = 64
+
+#: The code of an error that says the program has ended.
+_ENDED = -32000
 
 #: What an approval callback may answer: ``True`` or ``"once"`` allows this
 #: call, ``"always"`` allows it for the rest of the session, ``False`` or
@@ -37,7 +47,8 @@ class Event:
     """One thing that happened during a turn.
 
     ``kind`` is ``text``, ``thought``, ``tool_call``, ``tool_update``, ``plan``,
-    ``usage``, ``mode`` or ``other``; ``data`` is the update as Rune sent it.
+    ``usage``, ``mode``, ``notice`` or ``other``; ``data`` is the update as Rune sent it.
+    A ``notice`` is what Rune itself has to say, such as that it tries again.
     """
 
     kind: str
@@ -45,7 +56,10 @@ class Event:
 
     @property
     def text(self) -> str:
-        """The text of a ``text`` or ``thought`` event, else an empty string."""
+        """The text of a ``text``, ``thought`` or ``notice`` event, else an empty string."""
+        if self.kind == "notice":
+            said = (self.data.get("title"), self.data.get("description"))
+            return "\n".join(str(part) for part in said if part)
         content = self.data.get("content")
         if isinstance(content, dict) and content.get("type") == "text":
             return str(content.get("text", ""))
@@ -69,6 +83,15 @@ class TurnResult:
     stop_reason: str
     text: str
     events: List[Event] = field(default_factory=list)
+    #: The tokens of the turn, those of children and helpers included: ``inputTokens``,
+    #: ``outputTokens``, ``totalTokens`` and, where the provider says them,
+    #: ``cachedReadTokens``, ``cachedWriteTokens`` and ``thoughtTokens``. ``None`` when
+    #: it counts none.
+    usage: Optional[Dict[str, int]] = None
+    #: For a turn that changed files, whether a check passed after the last change, and
+    #: what is known of that. ``None`` for any other.
+    verification: Optional[str] = None
+    verification_facts: Optional[Dict[str, Any]] = None
 
     @property
     def tool_calls(self) -> List[Dict[str, Any]]:
@@ -84,6 +107,7 @@ _KINDS = {
     "plan": "plan",
     "usage_update": "usage",
     "current_mode_update": "mode",
+    "notice": "notice",
 }
 
 
@@ -122,31 +146,48 @@ class Rune:
         self._write_lock = threading.Lock()
         self._pending: Dict[int, "queue.Queue[Dict[str, Any]]"] = {}
         self._sessions: Dict[str, "Session"] = {}
+        # Notices about a session that came before the answer that names it.
+        self._early: Dict[str, Deque[Event]] = {}
+        # What Rune asked of this program and waits for, by the id of the request.
+        self._asked: Dict[Any, threading.Event] = {}
         self._workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="rune-tool")
         self._stderr: List[str] = []
         self._closed = False
-        self._process = subprocess.Popen(
-            [find_binary(binary), *args, "rpc"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-        )
+        # What the program said when it ended.
+        self._ended: Optional[str] = None
+        program = find_binary(binary)
+        if cwd is not None and not os.path.isdir(cwd):
+            raise RuneError(f"rune cannot start in {cwd}: there is no such folder")
+        try:
+            self._process = subprocess.Popen(
+                [program, *args, "rpc"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+        except OSError as error:
+            raise RuneError(f"{program} could not be started: {error.strerror or error}") from error
+        self._errors = threading.Thread(target=self._drain_stderr, name="rune-stderr", daemon=True)
+        self._errors.start()
         self._reader = threading.Thread(target=self._read, name="rune-read", daemon=True)
         self._reader.start()
-        threading.Thread(target=self._drain_stderr, name="rune-stderr", daemon=True).start()
-        self.info = self.request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "rune-agent-python", "version": _version()},
-            },
-        )
+        try:
+            self.info = self.request(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "clientCapabilities": {"session": {"notices": {}}},
+                    "clientInfo": {"name": "rune-agent-python", "version": _version()},
+                },
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> "Rune":
         return self
@@ -174,10 +215,7 @@ class Rune:
         if tools:
             params["_meta"] = {"rune": {"tools": [tool.declaration() for tool in tools]}}
         result = self.request("session/new", params)
-        session = Session(self, result["sessionId"], tools, approve)
-        with self._lock:
-            self._sessions[session.id] = session
-        return session
+        return self._add(Session(self, result["sessionId"], tools, approve))
 
     def request(self, method: str, params: Dict[str, Any], timeout: Optional[float] = None) -> Any:
         """Sends a request and waits for its result, raising ``RuneError`` on an error."""
@@ -220,21 +258,35 @@ class Rune:
 
     # Internals.
 
+    def _add(self, session: "Session") -> "Session":
+        """Takes in a session that was just opened, with what was said of it before."""
+        with self._lock:
+            session._unheard.extend(self._early.pop(session.id, ()))
+            self._sessions[session.id] = session
+        return session
+
     def _send_request(self, method: str, params: Dict[str, Any]) -> "queue.Queue[Dict[str, Any]]":
         if self._closed:
             raise RuneError("this Rune process is closed")
         identifier = next(self._ids)
         replies: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        line = _encoded({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
         with self._lock:
+            if self._ended is not None:
+                raise RuneError(self._ended, _ENDED)
             self._pending[identifier] = replies
-        self._write({"jsonrpc": "2.0", "id": identifier, "method": method, "params": params})
+        try:
+            self._write(line)
+        except RuneError:
+            with self._lock:
+                self._pending.pop(identifier, None)
+            raise
         return replies
 
     def _notify(self, method: str, params: Dict[str, Any]) -> None:
-        self._write({"jsonrpc": "2.0", "method": method, "params": params})
+        self._write(_encoded({"jsonrpc": "2.0", "method": method, "params": params}))
 
-    def _write(self, frame: Dict[str, Any]) -> None:
-        line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    def _write(self, line: str) -> None:
         with self._write_lock:
             stdin = self._process.stdin
             if stdin is None:
@@ -258,8 +310,10 @@ class Rune:
                 continue
             self._dispatch(frame)
         # The process ended: every waiter gets an error instead of hanging.
-        ended = {"error": {"code": -32000, "message": "rune exited: " + self.stderr.strip()}}
+        said = self._last_words()
+        ended = {"error": {"code": _ENDED, "message": said}}
         with self._lock:
+            self._ended = said
             waiting = list(self._pending.values())
             self._pending.clear()
             sessions = list(self._sessions.values())
@@ -267,6 +321,17 @@ class Rune:
             replies.put(ended)
         for session in sessions:
             session._events.put(("ended", ended))
+
+    def _last_words(self) -> str:
+        """How the program ended, with what it wrote to its standard error."""
+        try:
+            status: Optional[int] = self._process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            status = None
+        self._errors.join(timeout=5)
+        said = "rune exited" + ("" if status is None else f" with status {status}")
+        written = self.stderr.strip()
+        return f"{said}: {written}" if written else said
 
     def _dispatch(self, frame: Dict[str, Any]) -> None:
         method = frame.get("method")
@@ -279,27 +344,49 @@ class Rune:
             return
         params = frame.get("params") or {}
         if "id" in frame:
-            self._workers.submit(self._answer, frame["id"], method, params)
+            cancelled = threading.Event()
+            with self._lock:
+                self._asked[frame["id"]] = cancelled
+            self._workers.submit(self._answer, frame["id"], method, params, cancelled)
+            return
+        if method == "$/cancel_request":
+            with self._lock:
+                withdrawn = self._asked.get(params.get("requestId"))
+            if withdrawn is not None:
+                withdrawn.set()
             return
         if method == "session/update":
-            session = self._session(params.get("sessionId"))
+            identifier = params.get("sessionId")
+            if not isinstance(identifier, str):
+                return
+            update = params.get("update") or {}
+            event = Event(_KINDS.get(update.get("sessionUpdate", ""), "other"), update)
+            with self._lock:
+                session = self._sessions.get(identifier)
+                if session is None and event.kind == "notice":
+                    self._early.setdefault(identifier, deque(maxlen=_KEPT_NOTICES)).append(event)
             if session is not None:
-                update = params.get("update") or {}
-                kind = _KINDS.get(update.get("sessionUpdate", ""), "other")
-                session._events.put(("event", Event(kind, update)))
+                session._hear(event)
 
-    def _answer(self, identifier: Any, method: str, params: Dict[str, Any]) -> None:
+    def _answer(
+        self, identifier: Any, method: str, params: Dict[str, Any], cancelled: threading.Event
+    ) -> None:
+        _CALL.event = cancelled
         try:
             result = self._handle(method, params)
-            reply: Dict[str, Any] = {"jsonrpc": "2.0", "id": identifier, "result": result}
-        except Exception as error:  # noqa: BLE001 - the server is always answered
-            reply = {
-                "jsonrpc": "2.0",
-                "id": identifier,
-                "error": {"code": -32603, "message": str(error) or type(error).__name__},
-            }
+            line = _encoded({"jsonrpc": "2.0", "id": identifier, "result": result})
+        except _TooLarge as error:
+            failure = _failure(f"the tool returned too much: {error}; ask it for less")
+            line = _encoded({"jsonrpc": "2.0", "id": identifier, "result": failure})
+        except BaseException as error:  # noqa: BLE001 - the server is always answered
+            said = {"code": -32603, "message": str(error) or type(error).__name__}
+            line = _encoded({"jsonrpc": "2.0", "id": identifier, "error": said})
+        finally:
+            _CALL.event = None
+            with self._lock:
+                self._asked.pop(identifier, None)
         try:
-            self._write(reply)
+            self._write(line)
         except RuneError:
             pass
 
@@ -336,8 +423,13 @@ class _Turn:
         self._sent = False
         self._ended = False
         self._answered = threading.Event()
-        session._events = self.events
-        session._running = self
+        #: Whether the program took all the turn had to say, up to its result.
+        self.heard = False
+        with session._hearing:
+            while session._unheard:
+                self.events.put(("event", session._unheard.popleft()))
+            session._events = self.events
+            session._running = self
 
     def send(self, text: str) -> None:
         replies = self._session._rune._send_request(
@@ -366,8 +458,16 @@ class _Turn:
                     pass  # The process ended, which answers the prompt too.
                 self._answered.wait()
         finally:
-            self._session._running = None
-            self._session._turn.release()
+            session = self._session
+            with session._hearing:
+                session._running = None
+                # What came behind the result is for the next turn. The rest of a turn
+                # that was left is of no use to it.
+                while self.heard and not self.events.empty():
+                    kind, payload = self.events.get_nowait()
+                    if kind == "event" and payload.kind == "notice":
+                        session._unheard.append(payload)
+            session._turn.release()
 
 
 class Session:
@@ -387,6 +487,18 @@ class Session:
         self._events: "queue.Queue[Any]" = queue.Queue()
         self._turn = threading.Lock()
         self._running: Optional[_Turn] = None
+        # Held where a turn begins or ends, so that no notice falls between two.
+        self._hearing = threading.Lock()
+        # Notices that came while no turn ran.
+        self._unheard: Deque[Event] = deque(maxlen=_KEPT_NOTICES)
+
+    def _hear(self, event: Event) -> None:
+        """Hands an event to the running turn, or keeps a notice for the next one."""
+        with self._hearing:
+            if self._running is not None:
+                self._events.put(("event", event))
+            elif event.kind == "notice":
+                self._unheard.append(event)
 
     def prompt(self, text: str, on_event: Optional[Callable[[Event], None]] = None) -> TurnResult:
         """Sends a prompt and waits for the turn to end, returning its result."""
@@ -406,7 +518,8 @@ class Session:
         """Sends a prompt and yields each ``Event`` as it happens, then the ``TurnResult``.
 
         Leaving the loop before the result stops the turn, and so does another prompt
-        from the thread that left it.
+        from the thread that left it. A ``notice`` that came while no turn ran, such as
+        one about the opening of the session, is the first thing the next turn yields.
         """
         left = self._running
         if left is not None and left.thread == threading.get_ident():
@@ -423,14 +536,21 @@ class Session:
                     collected.append(payload)
                     yield payload
                     continue
+                if kind == "failed":
+                    raise payload
                 reply = payload
+                turn.heard = True
                 break
             outcome = _result_of(reply)
             text_parts = [event.text for event in collected if event.kind == "text"]
+            proof = (outcome.get("_meta") or {}).get("rune") or {}
             yield TurnResult(
                 stop_reason=str(outcome.get("stopReason", "")),
                 text="".join(text_parts),
                 events=collected,
+                usage=outcome.get("usage"),
+                verification=proof.get("verification"),
+                verification_facts=proof.get("verification_facts"),
             )
         finally:
             turn.end()
@@ -450,10 +570,8 @@ class Session:
     def fork(self) -> "Session":
         """A new session that starts from a copy of this conversation."""
         result = self._rune.request("_rune/session/fork", {"sessionId": self.id})
-        forked = Session(self._rune, result["sessionId"], list(self._tools.values()), self._approve)
-        with self._rune._lock:
-            self._rune._sessions[forked.id] = forked
-        return forked
+        tools = list(self._tools.values())
+        return self._rune._add(Session(self._rune, result["sessionId"], tools, self._approve))
 
     def set_mode(self, mode: str) -> None:
         """Switches the permission mode: ``ask``, ``auto``, ``full_access`` or ``plan``."""
@@ -479,7 +597,11 @@ class Session:
             title=str(call.get("title", "")),
             arguments=call.get("rawInput") or {},
         )
-        answer: Approval = False if self._approve is None else self._approve(request)
+        try:
+            answer: Approval = False if self._approve is None else self._approve(request)
+        except BaseException as error:  # noqa: BLE001 - raised where the prompt was sent
+            self._events.put(("failed", error))
+            return {"outcome": {"outcome": "cancelled"}}
         option = {
             True: "allow_once",
             "once": "allow_once",
@@ -488,6 +610,25 @@ class Session:
             "reject": "reject_once",
         }.get(answer, "reject_once")
         return {"outcome": {"outcome": "selected", "optionId": option}}
+
+
+class _TooLarge(RuneError):
+    """A message Rune would not read."""
+
+
+def _encoded(frame: Dict[str, Any]) -> str:
+    """The line a message is sent as. One that Rune would not read is refused here."""
+    line = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+    try:
+        size = len(line.encode("utf-8"))
+    except UnicodeEncodeError:
+        # Half a character, such as a file name read with `surrogateescape` has. It
+        # can be written as an escape, which Rune reads as the replacement character.
+        line = json.dumps(frame, separators=(",", ":"))
+        size = len(line)
+    if size > _MAX_MESSAGE:
+        raise _TooLarge(f"the message holds {size} bytes, and Rune takes at most {_MAX_MESSAGE}")
+    return line
 
 
 def _result_of(reply: Dict[str, Any]) -> Any:

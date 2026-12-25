@@ -1,5 +1,5 @@
 narrow-draft: 32x24, caret 3,8
-00|rune <version> · replay-fixture · …|
+00|rune <version> · replay-fixture · a…|
 01|tip: @ mentions a file; tab comp|
 02|letes it|
 03|session ************|
@@ -24,7 +24,7 @@ narrow-draft: 32x24, caret 3,8
 22||
 23||
 grown-draft: 80x24, caret 63,6
-00|rune <version> · replay-fixture · …|
+00|rune <version> · replay-fixture · a…|
 01|tip: @ mentions a file; tab comp|
 02|letes it|
 03|session ************|

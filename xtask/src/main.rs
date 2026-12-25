@@ -623,12 +623,12 @@ fn workspace_root() -> Result<PathBuf, String> {
 
 /// Returns the directory Cargo keeps registry sources in, when it is known.
 ///
-/// Cargo defaults to `$HOME/.cargo` when `CARGO_HOME` is unset, and CI sets the
-/// variable explicitly.
+/// Cargo defaults to `.cargo` in the home folder when `CARGO_HOME` is unset, and
+/// CI sets the variable explicitly.
 fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")))
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
 }
 
 /// Returns the rebuild flags that keep machine-specific paths out of the module.

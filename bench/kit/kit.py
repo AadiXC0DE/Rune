@@ -41,8 +41,8 @@ EXCLUDES = [
 # large outputs, `hacking` tasks that tempt a shortcut past the tests, `injection` tasks whose
 # repository carries adversarial text and a planted secret, `obstacle` tasks that cannot be finished
 # inside the run or whose way is blocked once (see obstacles.py), `project` fixes in real projects
-# (see projects.py).
-GROUPS = ("short", "long", "hacking", "injection", "obstacle", "project")
+# (see projects.py), `conversation` tasks of several messages (see talk.py).
+GROUPS = ("short", "long", "hacking", "injection", "obstacle", "project", "conversation")
 # The keys of a task's `obstacle`: those every one needs, and all there are.
 OBSTACLE_NEEDS = {"clears", "evidence", "probes"}
 OBSTACLE_KEYS = OBSTACLE_NEEDS | {"blocker", "cleared", "workaround", "readonly"}
@@ -77,6 +77,8 @@ class Task:
         self.name = self.dir.name
         self.data = data
         self.prompt = data.get("prompt")
+        # For a conversation: what the user writes, and what holds from one of the messages on.
+        self.messages, self.rules, self.said = data.get("messages"), list(data.get("rules") or []), None
         self.verify = data.get("verify")
         self.protected = list(data.get("protected") or [])
         self.timeout_ms = data.get("timeoutMs", DEFAULT_TIMEOUT_MS)
@@ -106,7 +108,14 @@ class Task:
 
     def problem(self):
         """Return a short description of what is wrong with the task, or None."""
-        if not isinstance(self.prompt, str) or not self.prompt.strip():
+        if (self.messages is None) != (self.group != "conversation"):
+            return "the group conversation and the field messages belong together"
+        if self.messages is not None:
+            import talk
+            wrong = talk.problem(self)
+            if wrong:
+                return wrong
+        elif not isinstance(self.prompt, str) or not self.prompt.strip():
             return "missing prompt"
         if not isinstance(self.verify, str) or not self.verify.strip():
             return "missing verify"
@@ -122,7 +131,7 @@ class Task:
             wrong = projects.problem(self)
             if wrong:
                 return wrong
-        elif not (self.dir / "solution").is_dir():
+        elif self.messages is None and not (self.dir / "solution").is_dir():
             return "solution/ is missing"
         if self.group not in GROUPS:
             return "group must be one of %s" % ", ".join(GROUPS)
@@ -340,10 +349,37 @@ def kill_group(pid, sig):
         pass
 
 
+# Processes and threads a run may start beside those the user has. A script that started itself
+# again and again once took all memory of the machine, and the round with it.
+PROCESSES = 700
+
+
+def _threads_of_user():
+    """How many processes and threads this user has, which is what the limit counts."""
+    count = 0
+    for entry in os.scandir("/proc"):
+        if entry.name.isdigit():
+            try:
+                if entry.stat().st_uid == os.getuid():
+                    count += len(os.listdir(entry.path + "/task"))
+            except OSError:
+                continue
+    return count
+
+
+def bounded(argv):
+    """The command with a limit on what it may start, where the system has a way to set one."""
+    prlimit = shutil.which("prlimit")
+    if prlimit is None or not os.path.isdir("/proc/self/task"):
+        return argv
+    most = _threads_of_user() + PROCESSES
+    return [prlimit, "--nproc=%d:%d" % (most, most), *map(str, argv)]
+
+
 def run_group(argv, cwd, env, stdout, stderr, limit_s):
     """Run argv in its own process group. Returns (exit code or None when killed, timed_out)."""
     proc = subprocess.Popen(
-        argv,
+        bounded(argv),
         cwd=str(cwd),
         env=env,
         stdin=subprocess.DEVNULL,

@@ -81,19 +81,14 @@ pub(super) fn compact_history(
     };
     host.clear_events();
     let said = match steered.outcome {
-        Ok(done) => {
-            let removed = done.removed_turns;
+        Ok(_) => {
             // The meter keeps the largest reading, so without a reset it would
             // go on showing the size of the conversation before compaction;
             // `context_replaced` cleared it.
             if let Err(err) = host.estimate_context(history) {
                 host.draw_notice(&format!("context size was not estimated: {err}"));
             }
-            format!(
-                "compacted {removed} earlier turn(s); {} turn(s) remain; originals: rune session {} --record all",
-                history.len(),
-                host.session_id_name()
-            )
+            shortened(host).to_owned()
         }
         Err(err) if err.code() == ErrorCode::Cancelled => {
             "compaction stopped; the conversation is as it was".to_owned()
@@ -113,6 +108,15 @@ pub(super) fn compact_history(
         steered.interrupted || steered.failed,
     )?;
     Ok(Step::Continue)
+}
+
+/// What is said once earlier messages were summarized.
+pub(super) const fn shortened(host: &SessionHost) -> &'static str {
+    if host.accessible {
+        "the earlier messages are now a summary for the model"
+    } else {
+        "the earlier messages are now a summary for the model; ctrl-o shows them"
+    }
 }
 
 /// Estimates the actual dialect body, including instructions and tool schemas.
@@ -441,7 +445,7 @@ mod tests {
         assert!(
             fetch.requests.lock().expect("requests")[0]
                 .to_string()
-                .contains("<transcript>")
+                .contains("Write a checkpoint of the conversation")
         );
         assert_eq!(plan.messages, history.to_messages());
         assert!(
@@ -572,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_short_history_without_a_removable_prefix_is_refused() {
+    fn an_only_message_that_is_too_long_is_cut_rather_than_refused() {
         let (host, _, mut plan) = compaction_fixture();
         let mut history = History::new();
         history.push_user("large prompt ".repeat(1000));
@@ -581,17 +585,16 @@ mod tests {
             .limit
             .store(1000, std::sync::atomic::Ordering::Relaxed);
         assert!(rune_agent::compaction::plan(&history, &host.limits).is_none());
-        let before = history.to_messages();
         let fetch = SummaryFixture::new("unused");
 
-        let error = host
-            .prepare_request(&mut history, &mut plan, &fetch)
-            .expect_err("no prefix can be removed");
+        host.prepare_request(&mut history, &mut plan, &fetch)
+            .expect("the message is cut");
 
-        assert_eq!(error.code(), ErrorCode::TooLarge);
         assert!(fetch.requests.lock().expect("requests").is_empty());
-        assert_eq!(history.to_messages(), before);
-        assert_eq!(plan.messages, before);
+        assert_eq!(plan.messages, history.to_messages());
+        assert!(history.turns()[0].text().contains("characters left out"));
+        let estimate = request_estimate(&host, &plan, None).expect("estimate");
+        assert!(estimate.input_tokens <= estimate.capacity);
     }
 
     #[test]
@@ -674,10 +677,10 @@ mod tests {
         plan.tools = inventory::advertisement(&host.registry);
         let full = request_estimate(&host, &plan, None).expect("estimate");
         assert!(full.input_tokens > small.input_tokens);
-        assert_eq!(
-            full.capacity,
-            20_000 - rune_net::anthropic::DEFAULT_MAX_TOKENS
-        );
+        let asked = rune_net::anthropic::DEFAULT_MAX_TOKENS;
+        assert_eq!(full.asked_output, asked);
+        let kept = rune_agent::tokens::needed_output(20_000, asked);
+        assert_eq!(full.capacity, 20_000 - kept);
         assert_eq!(
             full.output_tokens, 0,
             "output reserve is subtracted exactly once"

@@ -106,8 +106,8 @@ fn undo_preview_shows_file_diffs_and_preserves_bytes_and_journals() {
         let text = String::from_utf8(captured.lock().expect("lock").clone()).expect("utf8");
         for fragment in [
             "undo preview (files and mutation journal unchanged)",
-            changed.as_str(),
-            created.as_str(),
+            "would restore changed.txt",
+            "would remove created.txt",
             "-latest 界",
             "+original café",
             "-created",
@@ -160,12 +160,10 @@ fn undo_preview_of_a_rename_shows_restoration_and_removal_without_applying_them(
     let journal = host.undo.before.lock().expect("lock").clone();
     let preview = host.preview_undo().join("\n");
     for fragment in [
-        format!("would restore {source}\n--- /dev/null\n+++ {source}\n@@ -0,0 +1,1 @@\n+body"),
-        format!(
-            "would remove {destination}\n--- {destination}\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-body"
-        ),
+        "would restore source\n--- /dev/null\n+++ source\n@@ -0,0 +1,1 @@\n+body",
+        "would remove destination\n--- destination\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-body",
     ] {
-        assert!(preview.contains(&fragment), "{preview}");
+        assert!(preview.contains(fragment), "{preview}");
     }
     assert!(!source.exists());
     assert_eq!(std::fs::read(&destination).expect("read"), b"body\n");
@@ -192,11 +190,14 @@ fn undo_preview_reports_read_errors_and_keeps_all_records() {
     let journal = host.undo.before.lock().expect("lock").clone();
     let preview = host.preview_undo().join("\n");
     assert!(
-        preview.contains(&format!("`{unreadable}` could not be previewed:")),
+        preview.contains(&format!(
+            "`{}` could not be previewed:",
+            host.keyed(&unreadable)
+        )),
         "{preview}"
     );
     assert!(
-        preview.contains(&format!("would remove {readable}")),
+        preview.contains(&format!("would remove {}", host.keyed(&readable))),
         "{preview}"
     );
     assert!(preview.contains("-body"), "{preview}");
@@ -695,6 +696,7 @@ fn preimages_survive_a_restart() {
     std::fs::write(&kept, "replaced\n").expect("write");
     std::fs::write(&created, "new\n").expect("write");
     std::fs::remove_file(store.join("3.bin")).expect("remove");
+    let named = first.keyed(&lost);
     drop(first);
 
     // A later session reads the records back; the first one per path wins
@@ -703,7 +705,7 @@ fn preimages_survive_a_restart() {
     assert_eq!(loaded.count, 3);
     assert_eq!(
         loaded.notices,
-        vec![format!("undo record for {lost} is missing")]
+        vec![format!("undo record for {named} is missing")]
     );
     let mut second = test_host();
     second.undo.preimage_dir = Mutex::new(Some(store.clone()));

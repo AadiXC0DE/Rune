@@ -669,10 +669,10 @@ impl SessionHost {
         out
     }
 
-    /// Returns the rows that keep a submitted message in scrollback: all of
-    /// it, under the user's rail.
+    /// Returns the rows that keep a submitted message in scrollback, under the
+    /// user's rail.
     pub(super) fn echo_rows(&self, text: &str) -> Vec<String> {
-        self.spaced(RowKind::User, &render_entries(&[Entry::user(text)], self))
+        self.entry_rows(&[Entry::user(text)])
     }
 
     /// Renders entries one by one, each spaced from what is above it.
@@ -680,9 +680,14 @@ impl SessionHost {
         entries
             .iter()
             .flat_map(|entry| {
+                let short = (entry.speaker == transcript::Speaker::User && !self.accessible)
+                    .then(|| shortened(&entry.text, self.ascii))
+                    .flatten()
+                    .map(Entry::user);
+                let shown = short.as_ref().unwrap_or(entry);
                 self.spaced(
                     RowKind::of(entry),
-                    &render_entries(std::slice::from_ref(entry), self),
+                    &render_entries(std::slice::from_ref(shown), self),
                 )
             })
             .collect()
@@ -842,6 +847,27 @@ const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16)
 /// How long a new terminal size must hold before the live region is laid out
 /// for it.
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A message of the user that is longer than anybody reads again, such as a pasted
+/// log, by its first and last lines: what was asked about it is often at the end.
+/// `None` for one that is shown whole.
+fn shortened(text: &str, ascii: bool) -> Option<String> {
+    /// Lines of a message that is shown whole.
+    const WHOLE: usize = 24;
+    const EACH_END: usize = 5;
+    let lines: Vec<&str> = text.lines().collect();
+    let left_out = lines.len().checked_sub(EACH_END.saturating_mul(2))?;
+    if lines.len() <= WHOLE {
+        return None;
+    }
+    let dots = if ascii { "..." } else { "\u{2026}" };
+    let mark = format!("[{dots} {left_out} more lines; ctrl-o shows them]");
+    let end = lines.len().saturating_sub(EACH_END);
+    let mut shown: Vec<&str> = lines.get(..EACH_END)?.to_vec();
+    shown.push(&mark);
+    shown.extend(lines.get(end..)?);
+    Some(shown.join("\n"))
+}
 
 #[cfg(test)]
 mod tests;
