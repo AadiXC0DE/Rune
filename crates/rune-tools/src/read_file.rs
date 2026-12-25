@@ -452,7 +452,7 @@ fn collect<R: BufRead>(
         let (shown, capped) = shown_line(&buffer, line.length, line_bytes);
         window.line_capped |= capped;
         bytes = bytes
-            .saturating_add(shown.len())
+            .saturating_add(weight(&shown))
             .saturating_add(NUMBER_WIDTH + 1);
         if bytes > byte_budget && !window.lines.is_empty() {
             window.byte_capped = true;
@@ -469,7 +469,7 @@ fn collect<R: BufRead>(
         let mut bytes = 0_usize;
         for (number, shown, capped) in tail.into_iter().rev().take(keep) {
             bytes = bytes
-                .saturating_add(shown.len())
+                .saturating_add(weight(&shown))
                 .saturating_add(NUMBER_WIDTH + 1);
             if bytes > byte_budget && !window.lines.is_empty() {
                 break;
@@ -480,6 +480,15 @@ fn collect<R: BufRead>(
         window.lines.reverse();
     }
     Ok(window)
+}
+
+/// What a line takes of the byte cap. The cap stands for the tokens a result may have,
+/// and a table of numbers has twice as many as prose or code of the same length.
+fn weight(line: &str) -> usize {
+    let tokens = rune_core::tokens::text_tokens(line.as_bytes()).saturating_mul(5) / 2;
+    usize::try_from(tokens)
+        .unwrap_or(usize::MAX)
+        .max(line.len())
 }
 
 /// Returns a line as shown, and whether it was cut at the line cap.
@@ -1708,6 +1717,27 @@ mod tests {
             )
             .expect_err("refused");
         assert_eq!(err.code(), ErrorCode::InvalidField);
+    }
+
+    #[test]
+    fn a_table_of_numbers_is_cut_where_its_tokens_are_too_many() {
+        let row = "2025-09-07 09:30;Oslo;01.09.2025 08.00;01.09.2025 09.30;17;1250
+";
+        let code = "    let written = the_name_of_a_function(argument, other_argument);
+";
+        let lines = |line: &str| {
+            let repo = Repo::new();
+            repo.write("data.txt", &line.repeat(1_000));
+            let context = repo.context().with_output_cap(32 * 1024);
+            let output = ReadFile::default()
+                .call(&serde_json::json!({ "path": "data.txt" }), &context)
+                .expect("reads");
+            let (_, rest) = output.text.split_once("showing lines 1 to ").expect("cut");
+            let shown = rest.split(' ').next().expect("a number");
+            shown.parse::<usize>().expect("a number") * (line.len() + 7)
+        };
+        assert!(lines(code) > 31 * 1024);
+        assert!((14 * 1024..24 * 1024).contains(&lines(row)));
     }
 
     #[test]

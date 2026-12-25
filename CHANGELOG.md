@@ -1211,6 +1211,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   work is told so.
 - What was said before a long message is summarized from the provider's cache. Both together did
   not fit, so the whole conversation was paid for once more, at every step.
+- Reading a data file whole put 20,000 tokens into the conversation, twice what a source file
+  may take, and every later request carried them. A table is cut where its tokens reach the
+  same limit, with the line to go on from.
 - With a low output ceiling, models that think within a budget had one token left for the answer.
 - A model that had only changed tests it had just written was told that it had changed existing
   ones, and one that had said which tests fail was told that a check failed. In seven real
