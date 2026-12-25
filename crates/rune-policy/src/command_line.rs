@@ -38,6 +38,7 @@ const CLOSING_KEYWORDS: &[&str] = &["}", "done", "esac", "fi"];
 const WRAPPERS: &[(&str, &[&str])] = &[
     ("builtin", &[]),
     ("command", &[]),
+    ("coproc", &[]),
     ("doas", &["-C", "-u"]),
     (
         "env",
@@ -54,6 +55,10 @@ const WRAPPERS: &[(&str, &[&str])] = &[
     ),
     ("time", &["-f", "-o", "--format", "--output"]),
 ];
+
+/// What a shell passes over at the start and the end of a command. Other blanks, such as
+/// a carriage return or a space that does not break, are part of a word.
+pub(crate) const BLANKS: [char; 3] = [' ', '\t', '\n'];
 
 /// One simple command a line runs.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -401,6 +406,14 @@ fn unwrap<'a>(mut words: &'a [String], scripts: &mut Vec<String>) -> &'a [String
             }
             index = index.saturating_add(if consumes { 2 } else { 1 });
         }
+        // A compound command can be given a name first: `coproc WORK { rm x; }`.
+        if name == "coproc"
+            && rest
+                .get(1)
+                .is_some_and(|word| LEADING_KEYWORDS.contains(&word.as_str()))
+        {
+            index = 1;
+        }
         words = rest.get(index..).unwrap_or_default();
     }
     words
@@ -520,6 +533,9 @@ struct Pending {
     needs_exact: bool,
     unread: bool,
     opens_group: bool,
+    /// How many words stood before the first `&>`. Only bash knows it: another shell
+    /// ends the command at the `&`, and what follows is one of its own.
+    before_both: Option<usize>,
 }
 
 impl Pending {
@@ -540,6 +556,7 @@ impl Pending {
             needs_exact: false,
             unread: false,
             opens_group: false,
+            before_both: None,
         }
     }
 
@@ -723,7 +740,13 @@ impl Parser {
                     pending = Pending::at(self.pos);
                 }
                 '#' if !pending.in_word => self.comment(),
-                ' ' | '\t' | '\r' => {
+                // A carriage return ends a word on Windows and is part of one elsewhere.
+                '\r' => {
+                    pending.end_word(self.pos);
+                    pending.needs_exact = true;
+                    self.advance(1);
+                }
+                ' ' | '\t' => {
                     pending.end_word(self.pos);
                     self.advance(1);
                 }
@@ -859,7 +882,10 @@ impl Parser {
         let start = pending.start.min(end);
         let written = |from: usize, to: usize| -> String {
             let text = self.chars.get(from..to).unwrap_or_default();
-            text.iter().collect::<String>().trim().to_owned()
+            text.iter()
+                .collect::<String>()
+                .trim_matches(BLANKS)
+                .to_owned()
         };
         let raw = written(start, end);
         let mut kept: Vec<String> = Vec::new();
@@ -886,6 +912,15 @@ impl Parser {
         for script in command.scripts() {
             self.nest_line(&script);
         }
+        if let Some(before) = pending.before_both
+            && before < command.words.len()
+        {
+            self.commands.push(Command {
+                words: command.words[before..].to_vec(),
+                shapes: command.shapes.get(before..).unwrap_or_default().to_vec(),
+                ..command.clone()
+            });
+        }
         let index = self.commands.len();
         self.commands.push(command);
         self.documents
@@ -905,7 +940,11 @@ impl Parser {
                 pending.shape.quoted = true;
                 self.advance(2);
             }
-            None => self.advance(1),
+            // At the end of the line it stands for itself.
+            None => {
+                pending.push('\\');
+                self.advance(1);
+            }
         }
     }
 
@@ -1022,6 +1061,9 @@ impl Parser {
             (Some('&'), Some('>'), _) => (Redirect::Output, 2),
             _ => (Redirect::Output, 1),
         };
+        if self.peek(0) == Some('&') && pending.before_both.is_none() {
+            pending.before_both = Some(pending.words.len());
+        }
         self.advance(length);
         pending.redirect = Some(redirect);
     }

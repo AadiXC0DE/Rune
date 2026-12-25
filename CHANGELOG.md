@@ -608,6 +608,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A session with one damaged line in its log is listed as `damaged`, with the command that
   helps. It was in no list, and `rune -c` said there was no session. `rune session recover`
   keeps what follows the bad line too; it dropped all of it.
+- Permission rules read a command line as the shell does in more places. A refusal that names
+  a whole command holds with a blank before it, behind `coproc`, and after `&>` where the shell
+  is not bash. Leave for one command, `cat notes`, no longer covers `cat notes > ~/.bashrc`, nor
+  one that ends in a backslash, a carriage return or a space that does not break. A test holds
+  thousands of random lines against real shells.
 - `/undo` asks before it takes away a folder you made where a file of the session was, or a
   file where a folder was. It deleted them, and with an ignored file among them it stopped
   half way and `/redo` had nothing.
