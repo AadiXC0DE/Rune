@@ -1251,6 +1251,8 @@ where Rune loses, is measured run by run: https://rune.heyaadi.com/benchmarks.ht
   folder that has it, instead of failing at the first request.
 - A prompt that waited behind a running turn was still sent, and its commands run, after the
   client had deleted the session or left. It is answered as `cancelled` without having run.
+- A signal that came while Rune waited for the next message could end the connection to an
+  editor, an MCP server or a plugin. The read is repeated.
 
 #### Windows
 

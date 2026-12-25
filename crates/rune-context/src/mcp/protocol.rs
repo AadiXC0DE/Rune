@@ -332,7 +332,12 @@ pub fn read_line<R: BufRead>(reader: &mut R, cap: usize) -> Result<Option<Vec<u8
     loop {
         let mut buffer: Vec<u8> = Vec::new();
         loop {
-            let available = reader.fill_buf().map_err(frame_io_error)?;
+            let available = match reader.fill_buf() {
+                Ok(available) => available,
+                // A signal came while it waited; nothing was read.
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(frame_io_error(err)),
+            };
             if available.is_empty() {
                 if buffer.is_empty() {
                     return Ok(None);
@@ -488,6 +493,31 @@ mod tests {
     }
     use rune_core::error::ErrorCode;
     use std::io::Cursor;
+
+    /// Input whose every other read is broken off by a signal.
+    struct Signalled(Cursor<Vec<u8>>, bool);
+
+    impl std::io::Read for Signalled {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let most = buf.len().min(4);
+            self.0.read(&mut buf[..most])
+        }
+    }
+
+    #[test]
+    fn a_read_a_signal_breaks_off_is_repeated() {
+        let input = Signalled(Cursor::new(b"{}\n{}\n".to_vec()), false);
+        let mut reader = std::io::BufReader::new(input);
+        for _ in 0..2 {
+            let frame = read_frame(&mut reader, MAX_FRAME_BYTES).expect("read");
+            assert_eq!(frame.as_deref(), Some("{}"));
+        }
+        assert_eq!(read_frame(&mut reader, MAX_FRAME_BYTES).expect("end"), None);
+    }
 
     fn frames(text: &str, cap: usize) -> Vec<Result<Option<String>>> {
         let mut reader = Cursor::new(text.as_bytes().to_vec());

@@ -717,10 +717,12 @@ impl<R: BufRead> Reader<R> {
             let mut complete = false;
             while !complete {
                 let (taken, end_of_line, at_eof) = {
-                    let available = self
-                        .input
-                        .fill_buf()
-                        .map_err(|err| FrameError::Io(err.into()))?;
+                    let available = match self.input.fill_buf() {
+                        Ok(available) => available,
+                        // A signal came while it waited; nothing was read.
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(FrameError::Io(err.into())),
+                    };
                     if available.is_empty() {
                         (0_usize, false, true)
                     } else {
@@ -816,6 +818,31 @@ mod tests {
 
     fn reader(text: &str) -> Reader<Cursor<Vec<u8>>> {
         Reader::new(Cursor::new(text.as_bytes().to_vec()))
+    }
+
+    /// Input whose every other read is broken off by a signal.
+    struct Signalled(Cursor<Vec<u8>>, bool);
+
+    impl std::io::Read for Signalled {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let most = buf.len().min(4);
+            self.0.read(&mut buf[..most])
+        }
+    }
+
+    #[test]
+    fn a_read_a_signal_breaks_off_is_repeated() {
+        let text = br#"{"jsonrpc":"2.0","method":"session/cancel"}"#;
+        let mut input = text.to_vec();
+        input.push(b'\n');
+        let source = std::io::BufReader::new(Signalled(Cursor::new(input), false));
+        let mut reader = Reader::new(source);
+        assert!(reader.read_message().expect("read").is_some());
+        assert!(reader.read_message().expect("end").is_none());
     }
 
     #[test]
