@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
+use rune_core::channel::{self, Sender};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::{SortedMap, SortedSet};
 use rune_session::event::{Boundary, RestoreDirection, SessionEvent};
@@ -317,16 +318,16 @@ impl Timeline {
         }
         let part = request.by_id && !self.starts_from(turn, &request.target);
         let first = if part { turn.saturating_add(1) } else { turn };
-        let mut turns: BTreeSet<u64> = self.not_undone(first).collect();
-        turns.extend(self.open.range(first..));
+        let mut turns: SortedSet<u64> = self.not_undone(first).collect();
+        turns.extend(self.open.iter().copied().filter(|open| *open >= first));
         turns.extend(self.late().into_iter().filter(|late| *late > turn));
         let mut steps = Vec::new();
         // How a turn left the files, or, of one that was cut off, what is next known
         // of them, which has what the user did as well.
         let left_by = |turn: u64| {
             if self.open.contains(&turn) {
-                let mut later = self.starts.range(turn.saturating_add(1)..);
-                (later.next().map(|(_, start)| start.tree.clone()), true)
+                let later = self.starts.iter().find(|(of, _)| **of > turn);
+                (later.map(|(_, start)| start.tree.clone()), true)
             } else {
                 let start = || self.before_turn(turn).map(|start| start.tree);
                 (self.ends.get(&turn).cloned().or_else(start), false)

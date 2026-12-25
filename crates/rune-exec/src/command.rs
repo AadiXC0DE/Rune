@@ -654,7 +654,7 @@ pub fn prepare_shell(
 pub(crate) fn handed(
     shell: &str,
     command: &str,
-    environment: &mut BTreeMap<String, String>,
+    environment: &mut SortedMap<String, String>,
 ) -> Vec<String> {
     let kind = ShellKind::of(shell);
     let carries = matches!(kind, ShellKind::Posix | ShellKind::Bash)
@@ -1104,7 +1104,7 @@ pub fn shell_reason(command: &str) -> Option<&'static str> {
 }
 
 /// Returns the argv a command routes to.
-fn route(command: &str, shell: &str, environment: &mut BTreeMap<String, String>) -> Vec<String> {
+fn route(command: &str, shell: &str, environment: &mut SortedMap<String, String>) -> Vec<String> {
     if requires_shell(command) {
         handed(shell, command, environment)
     } else {
@@ -2764,7 +2764,7 @@ mod tests {
         );
 
         // A plain command routes to argv, which is what runs.
-        let argv = route(&string_form, "/bin/sh", &mut BTreeMap::new());
+        let argv = route(&string_form, "/bin/sh", &mut SortedMap::new());
         assert_eq!(argv, vec!["ls".to_owned(), listing.display().to_string()]);
         let direct = Command::new(&argv[0])
             .args(&argv[1..])

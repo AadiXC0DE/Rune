@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
-use rune_core::SortedMap;
 use rune_core::config::AutoUpgrade;
 use rune_core::error::Result;
 use rune_core::id::SessionId;
