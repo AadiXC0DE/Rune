@@ -790,7 +790,14 @@ pub(super) fn draw_prompt(
         reader.column(),
         usize::from(host.width()),
     );
-    let ui = (!menu.is_empty()).then_some(UiState::Menu);
+    let ui = menu.last().map(|last| {
+        // One that ends with its keys needs no second line of them above it.
+        if last.contains(", esc ") || last.contains("esc stops ") {
+            UiState::Card
+        } else {
+            UiState::Menu
+        }
+    });
     let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, false)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;

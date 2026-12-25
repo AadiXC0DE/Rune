@@ -330,8 +330,9 @@ impl Card {
 }
 
 /// Fits rows to the terminal: nothing wraps, so nothing they say can push the
-/// prompt away.
-pub(super) fn fitted(rows: Vec<String>, width: usize) -> Vec<String> {
+/// prompt away. One that is cut says so.
+pub(super) fn fitted(rows: Vec<String>, width: usize, ascii: bool) -> Vec<String> {
+    let mark = if ascii { "..." } else { "\u{2026}" };
     rows.into_iter()
         .map(|row| {
             let cut = rune_term::width::truncate_to_width(&row, width).0.len();
@@ -340,7 +341,10 @@ pub(super) fn fitted(rows: Vec<String>, width: usize) -> Vec<String> {
             }
             let mut row = row;
             let styled = row.contains('\u{1b}');
+            let room = width.saturating_sub(rune_term::width::str_width(mark));
+            let cut = rune_term::width::truncate_to_width(&row, room).0.len();
             row.truncate(cut);
+            row.push_str(mark);
             if styled {
                 row.push_str(RESET);
             }
@@ -397,7 +401,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
             "up/down choose, enter connect, esc not now",
         ));
     }
-    fitted(rows, width)
+    fitted(rows, width, host.ascii)
 }
 
 /// What a key did at a prompt that may have the card under it.
@@ -617,7 +621,7 @@ fn draw(
         column,
         usize::from(host.width()),
     );
-    let ui = Some(UiState::Menu);
+    let ui = Some(UiState::Card);
     let painted = host.paint_in(ui, &[], None, &rows, &[], menu, caret, false)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
@@ -662,7 +666,7 @@ fn ask(
             let dim = theme.sgr(Slot::Dim, host.depth);
             menu.extend(field.note.as_ref().map(|note| styled(&dim, note)));
             menu.push(styled(&dim, "enter continue, esc back"));
-            let menu = fitted(menu, width);
+            let menu = fitted(menu, width, host.ascii);
             if field.hidden {
                 let shown = match text.chars().count() {
                     0 => String::new(),
@@ -1266,10 +1270,11 @@ mod tests {
                 format!("\u{1b}[2m{}\u{1b}[0m", "x".repeat(50)),
             ],
             20,
+            false,
         );
         assert_eq!(rows[0], "short");
         assert_eq!(rune_term::width::str_width(&rows[1]), 20);
-        assert!(rows[1].ends_with("\u{1b}[0m"));
+        assert!(rows[1].ends_with("\u{2026}\u{1b}[0m"));
     }
 
     #[test]

@@ -376,7 +376,10 @@ pub fn render_first_steps(keys: bool, mode_key: &str) -> String {
         (stop, "stop what is running now"),
         ("/undo", "take back what the last turn did to your files"),
         ("/model", "use another model, or another provider"),
-        (mode, "ask you before each change, work alone, or only plan"),
+        (
+            mode,
+            "ask you before each command, work alone, or only plan",
+        ),
         (
             "/quit",
             "leave; the conversation is kept, and `rune -c` goes on",

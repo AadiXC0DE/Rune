@@ -46,6 +46,8 @@ pub enum UiState {
     Running,
     /// A completion menu, path menu or picker is open.
     Menu,
+    /// A list or a question is open that says its keys itself.
+    Card,
     /// An approval or question picker is open.
     Approval,
     /// The transcript viewer is open.
@@ -64,6 +66,7 @@ pub const fn hints(ui: UiState) -> &'static str {
         UiState::Idle => "/ commands",
         UiState::Running => "ctrl-c interrupt   enter steer",
         UiState::Menu => "up/down select   tab complete   esc close",
+        UiState::Card => "",
         UiState::Approval => "up/down select   enter confirm   esc cancel",
         UiState::Viewer => "q close   / search   n/N next   e expand   v pager   G follow",
         UiState::Review => {
@@ -396,7 +399,9 @@ fn hint_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usize)
         _ if state.gesture_hint.is_some() => &[],
         UiState::Idle => &state.idle_hints,
         UiState::Running => &state.running_hints,
-        UiState::Menu | UiState::Approval | UiState::Viewer | UiState::Review => &[],
+        UiState::Menu | UiState::Card | UiState::Approval | UiState::Viewer | UiState::Review => {
+            &[]
+        }
     };
     for hint in extra {
         let wider = str_width(&text)

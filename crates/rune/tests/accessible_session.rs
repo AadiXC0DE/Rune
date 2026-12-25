@@ -376,7 +376,7 @@ fn an_export_holds_what_was_said_before_a_compaction_too() {
     session.write("second question\n");
     session.wait_for("Two.");
     session.write("/compact\n");
-    session.wait_for("compacted");
+    session.wait_for("now a summary for the model");
     session.write("third question\n");
     session.wait_for("Three.");
     // The prompt this sends is Rune's, and only the command was typed.
@@ -442,7 +442,11 @@ fn a_change_to_a_readme_takes_one_answer_and_no_verdict() {
         let shown = String::from_utf8_lossy(&output.stdout).into_owned();
         assert_eq!(place.provider.request_count(), requests, "{path}: {shown}");
         let checked = path == "app.py";
-        assert_eq!(shown.contains("asked for one before"), checked, "{shown}");
+        assert_eq!(
+            shown.contains("Rune asked the model for one"),
+            checked,
+            "{shown}"
+        );
         assert_eq!(shown.contains("not verified"), checked, "{shown}");
     }
 }

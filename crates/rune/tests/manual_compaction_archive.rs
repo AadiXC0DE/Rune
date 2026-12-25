@@ -211,12 +211,11 @@ base_url = \"http://{address}/v1\"\n[models.chat_completions]\nid = \"fixture-mo
     let requests = server.join().expect("server");
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout).expect("stdout");
-    assert!(
-        stdout.contains("compacted 12 earlier turn(s); 5 turn(s) remain"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("compacted 1 earlier turn(s); 5 turn(s) remain"),
+    assert_eq!(
+        stdout
+            .matches("Notice: the earlier messages are now a summary for the model\n")
+            .count(),
+        2,
         "{stdout}"
     );
     // Each checkpoint is journaled after what was there, so a resume rebuilds it.

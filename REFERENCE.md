@@ -1302,9 +1302,9 @@ The text is sent as written: a leading `/` or `!` has no meaning there. Without 
 terminal, `rune "..."` prints one answer as `rune ask` does, and what is piped in
 goes with the prompt.
 
-`rune -c` (or `rune --resume`) opens the latest session of this folder, `rune -c "..."`
-continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r` lists
-the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune -c` opens the latest session of this folder, `rune -c "..."`
+continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r`, or
+`rune --resume` without an id, lists the sessions to choose from. A session you said nothing in is in none of these, nor in
 `rune sessions`; `rune sessions prune` still removes it. In a folder without a session
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`.
@@ -3175,6 +3175,10 @@ The permission mode says what happens to an action no rule decides:
 | `ask` | runs | asks you | asks you, except for a web search |
 | `auto`, the default | runs | known reading, test and build commands run; the rest is [reviewed](#safety-review) by a model, and only what that does not clear asks you | reviewed likewise |
 | `full-access` | runs | runs | runs |
+
+No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
+same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
+`rename_file`, with `match = "*"` and `decision = "ask"`.
 
 **In `full-access` nothing is asked and no built-in rule holds.** A `deny` rule that you or
 a project wrote still refuses what it names, for every tool and in subagents, editor

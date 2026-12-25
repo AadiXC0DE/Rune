@@ -312,3 +312,85 @@ fn a_setting_typed_with_a_slash_is_not_sent() {
     }
     assert_eq!(place.provider.request_count(), 0);
 }
+
+/// Starts it where no provider is connected and nothing can be reached.
+fn unconnected(place: &Place, cols: u16, rows: u16) -> Terminal {
+    let config = place.root.path().join("config/rune/config.toml");
+    std::fs::write(config, "auto_upgrade = false\noffline = true\n").expect("config");
+    let environment: Vec<_> = place
+        .environment()
+        .into_iter()
+        .filter(|(name, _)| {
+            ![
+                "RUNE_PROVIDER",
+                "RUNE_BASE_URL",
+                "RUNE_MODEL",
+                "RUNE_API_KEY_ENV",
+            ]
+            .contains(name)
+        })
+        .collect();
+    Terminal::start(&[], &environment, &place.project(), cols, rows)
+}
+
+#[test]
+fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
+    let place = Place::new(Vec::new());
+    let mut session = unconnected(&place, 50, 30);
+    let screen = session.see("up/down choose, enter connect, esc not now");
+    assert!(!screen.contains("up/down select"), "{screen}");
+    let plan = screen
+        .lines()
+        .find(|row| row.contains("ChatGPT"))
+        .unwrap_or_else(|| panic!("no plan in:\n{screen}"));
+    assert!(plan.trim_end().ends_with('\u{2026}'), "{plan:?}");
+
+    // A list of names that Tab completes says so still.
+    let mut session = place.start(&[], 100, 30);
+    session.see("session ");
+    session.press("/mod");
+    session.see("up/down select   tab complete   esc close");
+}
+
+#[test]
+fn what_ask_mode_asks_about_is_what_the_help_says() {
+    let place = Place::new(vec![
+        Turn::call(
+            "e1",
+            "edit_file",
+            r#"{"path":"a.txt","old_string":"one","new_string":"two"}"#,
+        ),
+        Turn::text("Edited."),
+        Turn::text("Nothing to run."),
+    ]);
+    let file = place.project().join("a.txt");
+    std::fs::write(&file, "one\n").expect("file");
+    let arguments = ["--accessible", "--permission-mode", "ask"];
+    let output = place.run(&arguments, "/help\nchange it\n/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        shown.contains("ask you before each command, work alone, or only plan"),
+        "{shown}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("file"), "two\n");
+
+    // The rules the reference gives to somebody who wants to be asked.
+    let tools = ["edit_file", "write_file", "apply_patch", "rename_file"];
+    let rules = tools.map(|tool| {
+        format!(
+            "[[permission.rules]]
+tool = \"{tool}\"
+match = \"*\"
+decision = \"ask\"
+"
+        )
+    });
+    let config = place.root.path().join("config/rune/config.toml");
+    std::fs::write(config, ["auto_upgrade = false\n", &rules.concat()].concat()).expect("config");
+    for tool in tools {
+        let action = format!("{tool}:src/a.py");
+        let output = place.run(&["permissions", "--explain", &action, "--json"], "");
+        let told: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        assert_eq!(told["outcome"], "ask", "{told}");
+    }
+}

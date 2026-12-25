@@ -1404,9 +1404,17 @@ pub fn load(paths: &Paths, id: &SessionId) -> Result<(Recorder, History, Session
     let mut recorder = Recorder::on(store, &state);
     // Usage is per request, and per turn in the logs of earlier versions. It is
     // an estimate, not an exact current request count. Never sum repeated conversation input.
+    // A request made before the conversation was summarized was longer than the next.
+    let since = state.events.iter().rposition(|frame| {
+        matches!(
+            frame.event,
+            SessionEvent::Checkpoint { .. } | SessionEvent::Compaction { .. }
+        )
+    });
     let saved = state
         .events
         .iter()
+        .skip(since.unwrap_or_default())
         .filter_map(|frame| match frame.event {
             SessionEvent::UsageRecorded {
                 input_tokens,
@@ -2064,6 +2072,33 @@ mod tests {
             };
             assert_eq!(recorder.resumed_context(), expected);
         }
+    }
+
+    #[test]
+    fn the_size_of_a_summarized_conversation_is_that_of_its_requests_since() {
+        let dir = tempfile::tempdir().expect("temp");
+        let paths = paths(Utf8Path::from_path(dir.path()).expect("utf8"));
+        let key = id("sessionctx03");
+        let recorder = Recorder::create(&paths, &key).expect("created");
+        let used = |input_tokens| SessionEvent::UsageRecorded {
+            input_tokens,
+            output_tokens: 10,
+        };
+        recorder.user_message("hello").expect("user");
+        for event in [
+            used(44_000),
+            SessionEvent::Checkpoint {
+                at: 1,
+                through: 1,
+                message: "Earlier: hello.".to_owned(),
+            },
+            used(9_000),
+        ] {
+            recorder.store.append(event).expect("event");
+        }
+        drop(recorder);
+        let (recorder, _, _) = load(&paths, &key).expect("resumed");
+        assert_eq!(recorder.resumed_context(), (9_010, Some("saved usage")));
     }
 
     #[test]

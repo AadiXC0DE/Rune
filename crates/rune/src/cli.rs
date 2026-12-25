@@ -337,14 +337,13 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
                 index = index.saturating_add(1);
             }
             "--resume" => {
-                // `--resume` without a value means the latest session in the
-                // current workspace, which is what `-c` already does.
+                // Without a value it asks which, as `-r` does.
                 let next = tokens
                     .get(index.saturating_add(1))
                     .cloned()
                     .unwrap_or_default();
                 if next.is_empty() || (next.starts_with('-') && !flag_shaped_session_id(&next)) {
-                    launch.resume = Some(ResumeTarget::Latest);
+                    launch.resume = Some(ResumeTarget::Picker);
                     index = index.saturating_add(1);
                 } else {
                     launch.resume = Some(classify_resume(&next));
@@ -996,7 +995,7 @@ mod tests {
             );
         }
         let launch = parse_list(&["--resume", "--accessible"]).expect("global flag");
-        assert_eq!(launch.resume, Some(ResumeTarget::Latest));
+        assert_eq!(launch.resume, Some(ResumeTarget::Picker));
         assert!(launch.accessible);
     }
 
@@ -1272,7 +1271,7 @@ mod tests {
         );
         assert_eq!(
             parse_list(&["--resume"]).expect("parse").resume,
-            Some(ResumeTarget::Latest)
+            Some(ResumeTarget::Picker)
         );
         assert_eq!(
             parse_list(&["--resume", "last"]).expect("parse").resume,

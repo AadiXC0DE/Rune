@@ -82,7 +82,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
         "- ",
         "return a - b",
         "return a + b",
-        "[files changed with no check since; asked for one before finishing]",
+        "[no full check has passed since the change; Rune asked the model for one]",
         "+ first = 1",
         "read_file missing.py",
     ] {
@@ -119,6 +119,46 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
     morning.submit("/undo");
     morning.see("restored");
     assert!(!place.project().join("new.py").exists());
+}
+
+#[test]
+fn a_change_that_was_undone_is_said_to_be_when_the_work_is_opened_again() {
+    let git = std::process::Command::new("git").arg("--version").output();
+    if !git.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: git is not installed");
+        return;
+    }
+    let place = Place::new(vec![
+        Turn::call("e1", "edit_file", EDIT),
+        Turn::text("Fixed."),
+        Turn::text("There is nothing to run here."),
+    ]);
+    std::fs::write(place.project().join("app.py"), "return a - b\n").expect("file");
+    let mut run = std::process::Command::new("git");
+    let made = run
+        .args(["init", "-q"])
+        .current_dir(place.project())
+        .status();
+    assert!(made.expect("git init").success());
+    let lines = "fix the sum\n/undo\n/redo\n/undo\n/quit\n";
+    let arguments = ["--accessible", "--permission-mode", "full-access"];
+    let output = place.run(&arguments, lines);
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        shown.contains("restored the workspace to before turn 1"),
+        "{shown}"
+    );
+
+    let output = place.run(&["--accessible", "-c"], "/quit\n");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    let steps: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("edit_file") || line.contains("done: the files"))
+        .collect();
+    let back = "Notice: undone: the files went back to before \"fix the sum\"";
+    let forward = "Notice: redone: the files went forward to after \"fix the sum\"";
+    assert_eq!(steps.len(), 4, "{shown}");
+    assert_eq!(steps[1..], [back, forward, back], "{shown}");
 }
 
 #[test]

@@ -72,7 +72,8 @@ pub fn import(settings: &Settings, launch: &Launch) -> Result<String> {
 /// Owned by the interactive host. Dropping the last client handle stops its
 /// stdio children.
 pub struct Connection {
-    pub client: Arc<Client>,
+    /// Absent where no server may start.
+    pub client: Option<Arc<Client>>,
     pub warnings: Vec<String>,
     /// Every server considered, for the `/mcp` panel.
     pub servers: Vec<Configured>,
@@ -85,8 +86,8 @@ pub struct Configured {
     pub name: String,
     /// `user` or `project`.
     pub source: &'static str,
-    /// `disabled` or `failed: {error}`; `None` while the client holds the
-    /// server.
+    /// `disabled`, `failed: {error}` or that it waits for an approval; `None` while
+    /// the client holds the server.
     pub state: Option<String>,
 }
 
@@ -241,6 +242,8 @@ pub fn connect_interactive(
     let secrets = RefCell::new(Vec::new());
     let mut configs = Vec::new();
     let mut servers = Vec::new();
+    // What the project brings and nobody has looked at.
+    let mut waiting: Vec<String> = Vec::new();
     let client = Arc::new(Client::new(&settings.limits));
     // The first listing may be the first thing ever saved, and a folder made on the
     // way to another is not private, so the session would refuse it.
@@ -255,11 +258,21 @@ pub fn connect_interactive(
                 decision(trust, approvals, &workspace, &name, &entry) != Decision::Approved
             })
         {
-            if let Some((trust, approvals)) = &trust
-                && workspace_approves(trust, &workspace, &name)
-            {
-                warnings.push(changed_warning(approvals, &workspace, &name));
+            let mut state = WAITS;
+            if let Some((trust, approvals)) = &trust {
+                if workspace_approves(trust, &workspace, &name) {
+                    warnings.push(changed_warning(approvals, &workspace, &name));
+                } else if trust.decision(&workspace) == Some(WorkspaceTrust::Rejected) {
+                    state = "rejected with the project";
+                } else {
+                    waiting.push(name.clone());
+                }
             }
+            servers.push(Configured {
+                name,
+                source,
+                state: Some(state.to_owned()),
+            });
             continue;
         }
         if !matches!(transport, "stdio" | "http" | "sse")
@@ -296,8 +309,23 @@ pub fn connect_interactive(
         }
         servers.push(configured);
     }
+    if !waiting.is_empty() {
+        warnings.push(format!(
+            "MCP servers in .mcp.json are not approved and were not started: {}; review them \
+             with rune projects status, then run rune projects approve",
+            waiting.join(", ")
+        ));
+    }
     if configs.is_empty() && warnings.is_empty() && servers.is_empty() {
         return Ok(None);
+    }
+    if configs.is_empty() && servers.iter().all(|server| server.source == "project") {
+        // None may start, so the model is offered no way to look for their tools.
+        return Ok(Some(Connection {
+            client: None,
+            warnings,
+            servers,
+        }));
     }
     let secrets = secrets.into_inner();
     let collected = Arc::new(Warnings {
@@ -334,11 +362,14 @@ pub fn connect_interactive(
         }));
     }
     Ok(Some(Connection {
-        client,
+        client: Some(client),
         warnings,
         servers,
     }))
 }
+
+/// The state of a server of the project that nobody has approved as it is now.
+const WAITS: &str = "waiting for your approval: rune projects approve";
 
 /// Sends a stored login's token to an HTTP server.
 fn attach_login(client: &Client, name: &str, config: &ServerConfig, paths: &Paths) {

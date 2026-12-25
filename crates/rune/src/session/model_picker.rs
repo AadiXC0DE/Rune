@@ -776,7 +776,7 @@ fn menu(
     let keys = if room >= 4 { rows.pop() } else { None };
     rows.extend(notes.iter().map(|note| styled(&dim, note)));
     rows.extend(keys);
-    fitted(rows, width)
+    fitted(rows, width, host.ascii)
 }
 
 /// The effort line under the list.

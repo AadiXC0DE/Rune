@@ -562,15 +562,9 @@ impl Host for SessionHost {
                 "replaced {results} old tool results with receipts, about {} tokens freed",
                 footer::format_tokens(*tokens_freed)
             )),
-            Event::ContextCompacted {
-                removed_turns,
-                remaining_turns,
-                settled,
-                ..
-            } => self.draw_notice(&format!(
-                "compacted {removed_turns} earlier turn(s); {remaining_turns} turn(s) remain{}",
-                if *settled { " at a settled point" } else { "" }
-            )),
+            Event::ContextCompacted { .. } => {
+                self.draw_notice(super::compaction::shortened(self));
+            }
             Event::SteeringApplied { count, .. } => self.steering_applied(*count),
             // The result ends with a note saying what ran.
             Event::CallRepaired { .. } | Event::ToolRewritten { .. } => {}

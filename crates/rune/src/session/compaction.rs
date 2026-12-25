@@ -81,19 +81,14 @@ pub(super) fn compact_history(
     };
     host.clear_events();
     let said = match steered.outcome {
-        Ok(done) => {
-            let removed = done.removed_turns;
+        Ok(_) => {
             // The meter keeps the largest reading, so without a reset it would
             // go on showing the size of the conversation before compaction;
             // `context_replaced` cleared it.
             if let Err(err) = host.estimate_context(history) {
                 host.draw_notice(&format!("context size was not estimated: {err}"));
             }
-            format!(
-                "compacted {removed} earlier turn(s); {} turn(s) remain; originals: rune session {} --record all",
-                history.len(),
-                host.session_id_name()
-            )
+            shortened(host).to_owned()
         }
         Err(err) if err.code() == ErrorCode::Cancelled => {
             "compaction stopped; the conversation is as it was".to_owned()
@@ -113,6 +108,15 @@ pub(super) fn compact_history(
         steered.interrupted || steered.failed,
     )?;
     Ok(Step::Continue)
+}
+
+/// What is said once earlier messages were summarized.
+pub(super) const fn shortened(host: &SessionHost) -> &'static str {
+    if host.accessible {
+        "the earlier messages are now a summary for the model"
+    } else {
+        "the earlier messages are now a summary for the model; ctrl-o shows them"
+    }
 }
 
 /// Estimates the actual dialect body, including instructions and tool schemas.

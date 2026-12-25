@@ -134,7 +134,7 @@ pub fn ready(
                     crate::mcp::connect_interactive(&settings, paths, workspace, late)?
             {
                 notices.extend(connection.warnings);
-                servers = Panel::new(Some(connection.client), connection.servers);
+                servers = Panel::new(connection.client, connection.servers);
             }
         }
         Start::Idle => {}

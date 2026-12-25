@@ -654,6 +654,26 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - An amount is written the same way everywhere, `$0.17`, with more digits only below a cent.
   There were four ways, one of them without the dollar sign.
 
+#### What Rune says
+
+- `/help` said that Shift-Tab can have you asked before each change. It is before each
+  command: no mode asks before an edit in the project, and the reference now has the rules
+  that do.
+- A change that `/undo` took back looked as if it still stood when the session was opened
+  again. A line says where the files went back, and forward again.
+- `/mcp` said that no servers are configured where a project brings some that wait for your
+  approval. It lists them, and the start of a session names them.
+- A turn that goes on because no check has passed says who asked whom: "no full check has
+  passed since the change; Rune asked the model for one". A failed check is no longer said
+  to have come after the last change where notes changed since.
+- The list of providers named its keys twice, and differently. At 50 columns a row that is
+  cut now ends with a mark.
+- `/compact` counted messages as turns and named a command that did not fit the line. It says
+  that the earlier messages are a summary now and which key shows them.
+- The status row of a summarized session that was opened again showed the size from before.
+- `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
+  session, which is `rune -c`. `rune help` lists the three.
+
 #### Sessions and undo
 
 - One message that was too long for the model, such as a pasted log, ended the conversation:

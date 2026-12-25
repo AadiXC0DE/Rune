@@ -91,6 +91,27 @@ impl Project {
         shown
     }
 
+    /// Types these lines into a session of plain lines.
+    fn session(&self, lines: &str) -> String {
+        let dir = self.dir.path();
+        let child = Command::new(env!("CARGO_BIN_EXE_rune"))
+            .isolated_env()
+            .env("HOME", dir)
+            .env("RUNE_HOME", dir.join("state"))
+            .env("RUNE_CONFIG", dir.join("config.toml"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .current_dir(dir.join("work"))
+            .arg("--accessible")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("rune runs");
+        let output = support::answered(child, lines);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
     /// Runs a prompt; returns what was printed and the tools the model had.
     fn ask(&self, args: &[&str]) -> (String, Vec<String>) {
         let shown = self.works(&[args, &["ask", "Go."]].concat());
@@ -297,6 +318,31 @@ fn a_project_approved_before_its_tools_were_recorded_says_so_once() {
     let (shown, tools) = project.ask(&["--agent", "open"]);
     assert!(!shown.contains("approve"), "{shown}");
     assert!(tools.contains(&"one".to_owned()), "{tools:?}");
+}
+
+#[test]
+fn a_server_that_waits_for_an_approval_is_not_denied() {
+    let project = Project::new();
+    let servers = json!({"shopdb": {"command": "shop-server"}});
+    project.write(".mcp.json", &json!({"mcpServers": servers}).to_string());
+    let waits = "shopdb  waiting for your approval: rune projects approve  0 tools  (project)";
+    let said = "MCP servers in .mcp.json are not approved and were not started: shopdb;";
+    let shown = project.session("/mcp\n/quit\n");
+    assert!(shown.contains(waits), "{shown}");
+    assert_eq!(shown.matches(said).count(), 1, "{shown}");
+    // The model is not offered a way to look for tools that are not there.
+    let (shown, tools) = project.ask(&[]);
+    assert_eq!(shown.matches(said).count(), 1, "{shown}");
+    assert!(!tools.iter().any(|tool| tool == "mcp_call"), "{tools:?}");
+
+    // Somebody who said no is not asked again.
+    project.works(&["projects", "reject"]);
+    let shown = project.session("/mcp\n/quit\n");
+    assert!(
+        shown.contains("shopdb  rejected with the project"),
+        "{shown}"
+    );
+    assert!(!shown.contains(said), "{shown}");
 }
 
 #[test]
