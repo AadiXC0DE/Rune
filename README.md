@@ -123,8 +123,9 @@ machine.
 - **Works until it is done, if you say so.** `/goal --judge make the tests pass` checks
   each result against the goal and goes on while something is missing, at most 20 times;
   `rune ask --goal "..." --judge` does it in a script.
-- **Keeps long sessions going.** Sessions are saved and resumable, compact
-  themselves near the context limit, and in a git repository every turn can be undone.
+- **Keeps long sessions going.** Sessions are saved and resumable. Near the model's limit
+  they are shortened, keeping what changed and what you asked, and a pasted file longer than
+  that is read in parts. In a git repository every turn can be undone.
 - **Extends.** MCP servers, skills, hooks, custom commands and subagents.
 
 ## Use it from other programs
