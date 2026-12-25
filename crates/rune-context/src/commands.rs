@@ -102,7 +102,9 @@ impl Command {
     ///
     /// `$ARGUMENTS` becomes every argument joined by a space. `$1` through `$9`
     /// become the positional arguments, and a trailing `:default` in the
-    /// placeholder supplies a value when that position is absent. `{{name}}`
+    /// placeholder supplies a value when that position is absent. An amount such
+    /// as `$20` or `$5.50` is no placeholder, and `\$` is a dollar sign whatever
+    /// follows it. `{{name}}`
     /// becomes the value of a `name=value` argument, or the default in
     /// `{{name:default}}`; such arguments are not positional and are left out
     /// of `$ARGUMENTS`. The body is read once, so a value is never expanded
@@ -124,9 +126,16 @@ impl Command {
         let mut out = String::with_capacity(self.body.len().saturating_add(joined.len()));
 
         let mut rest = self.body.as_str();
-        while let Some(index) = rest.find(['$', '{']) {
+        while let Some(index) = rest.find(['$', '{', '\\']) {
             out.push_str(&rest[..index]);
             rest = &rest[index..];
+
+            if let Some(after) = rest.strip_prefix('\\') {
+                let dollar = after.strip_prefix('$');
+                out.push(if dollar.is_some() { '$' } else { '\\' });
+                rest = dollar.unwrap_or(after);
+                continue;
+            }
 
             if rest.starts_with('{') {
                 if let Some((name, default, length)) = parse_named(rest) {
@@ -165,7 +174,9 @@ impl Command {
             let mut chars = rest.chars();
             chars.next();
             match chars.next() {
-                Some(digit) if digit.is_ascii_digit() && digit != '0' => {
+                Some(digit)
+                    if digit.is_ascii_digit() && digit != '0' && !goes_on(chars.as_str()) =>
+                {
                     let position = usize::try_from(digit.to_digit(10).unwrap_or(0))
                         .unwrap_or(1)
                         .saturating_sub(1);
@@ -217,6 +228,14 @@ impl Command {
         }
         Ok(out)
     }
+}
+
+/// Whether `rest`, what follows a digit, goes on with the number: `$20`, `$5.50`
+/// and `$1,000` are amounts and not the second, fifth and first argument.
+fn goes_on(rest: &str) -> bool {
+    rest.strip_prefix(['.', ','])
+        .unwrap_or(rest)
+        .starts_with(|next: char| next.is_ascii_digit())
 }
 
 /// Reads a `{{name}}` or `{{name:default}}` placeholder at the start of
@@ -846,6 +865,25 @@ mod tests {
             .expand(&[])
             .expect("expanded");
         assert_eq!(expanded, "$0 is the program");
+    }
+
+    #[test]
+    fn an_amount_is_no_placeholder_and_a_backslash_makes_a_dollar_sign() {
+        for (body, wanted) in [
+            ("Budget is $20 for $ARGUMENTS", "Budget is $20 for a b"),
+            ("Costs $5.50 or $1,000.", "Costs $5.50 or $1,000."),
+            ("$1. Then $2, and $2.", "a. Then b, and b."),
+            (
+                r"\$1 of \$ARGUMENTS for \$5, $1",
+                "$1 of $ARGUMENTS for $5, a",
+            ),
+            (r"C:\dir\$x \n \\ \", r"C:\dir$x \n \\ \"),
+        ] {
+            let expanded = command("pay", body)
+                .expand(&["a".to_owned(), "b".to_owned()])
+                .expect("expanded");
+            assert_eq!(expanded, wanted, "{body}");
+        }
     }
 
     #[test]

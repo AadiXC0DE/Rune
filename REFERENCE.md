@@ -2257,7 +2257,8 @@ Arguments follow shell quoting, so `/fix "two words" three` passes two arguments
 In the body, `$ARGUMENTS` is every argument, `$1` to `$9` one each (`$1:main`
 gives a default), and `{{name}}` the value of a `name=value` argument
 (`{{name:main}}` gives a default); `name=value` arguments are not counted as
-positional. A command without an `argument-hint` gets one from its named
+positional. An amount, such as `$20` or `$5.50`, stays as it is, and `\$` is a dollar sign
+whatever follows it: `\$5`. A command without an `argument-hint` gets one from its named
 placeholders, such as `issue=<value> [branch=<value>]`.
 Files in `.claude/commands` load too. Of the frontmatter, `description`,
 `argument-hint` and `model` are honoured; `model` applies to the one turn the
