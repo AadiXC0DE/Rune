@@ -1168,8 +1168,9 @@ fn a_file_made_a_moment_ago_is_found_by_its_mention() {
     console.write(b"@made_by").expect("type");
     expect_screen(&mut console, "> notes/made_by_the_turn.md");
     console.write(b"\x15").expect("clear");
-    // One made in another window is in no list yet.
-    std::fs::write(fixture.path("later.txt"), "x").expect("file");
-    console.write(b"@later").expect("type");
-    expect_screen(&mut console, "> later.txt");
+    // One made in another window is in no list yet. The random name of a session, whose
+    // files lie here too, once had the letters of a plainer one in it.
+    std::fs::write(fixture.path("qqqqqq.txt"), "x").expect("file");
+    console.write(b"@qqqqqq").expect("type");
+    expect_screen(&mut console, "> qqqqqq.txt");
 }
