@@ -848,6 +848,39 @@ pub fn ask_for_models(
     })
 }
 
+/// The address with the `/v1` that most servers want at its end, for one that has no
+/// path of its own.
+fn with_version(base_url: &str) -> Option<String> {
+    let base_url = base_url.trim_end_matches('/');
+    let (_, place) = base_url.split_once("://")?;
+    (!place.contains('/')).then(|| format!("{base_url}/v1"))
+}
+
+/// [`ask_for_models`], which asks once more at `/v1` where an address without a path
+/// gives no list. `settings` keep the address that answered.
+pub fn find_models(
+    settings: &mut Settings,
+    credential: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Answer> {
+    let answer = ask_for_models(settings, credential, timeout)?;
+    let longer = settings.base_url.as_deref().and_then(with_version);
+    let (Answer::Unlisted(err), Some(longer)) = (&answer, longer) else {
+        return Ok(answer);
+    };
+    let typed = settings.base_url.replace(longer);
+    let there = ask_for_models(settings, credential, timeout)?;
+    if matches!(there, Answer::Listed(_) | Answer::Refused(_)) {
+        return Ok(there);
+    }
+    settings.base_url = typed;
+    let why = format!(
+        "{}; most servers want /v1 at the end of their address",
+        err.message()
+    );
+    Ok(Answer::Unlisted(RuneError::new(err.code(), why)))
+}
+
 /// Returns the first listed model that can call tools.
 ///
 /// A model the listing or the published catalog says cannot is passed over, and

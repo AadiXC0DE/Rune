@@ -170,14 +170,14 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         begin = len(transcript)
         os.write(master, b"\r")
         wait_for(child, master, transcript, "\x1b[?25h", begin)
-        walk(child, master, transcript, "chat_completions")
+        walk(child, master, transcript, "your own server")
         os.write(master, b"\r")
         wait_for(child, master, transcript, "address of the service, as in https://host/v1")
         url = f"http://127.0.0.1:{port}/v1"
         os.write(master, url.encode())
         wait_for(child, master, transcript, url)
         os.write(master, b"\r")
-        wait_for(child, master, transcript, "paste your API key for chat_completions")
+        wait_for(child, master, transcript, "paste your API key for your own server")
         begin = len(transcript)
         os.write(master, b"fixture-key")
         wait_for(child, master, transcript, "(hidden, 11 characters)", begin)
@@ -190,7 +190,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         try:
             wait_for(child, master, transcript, "session ")
             begin = choose_own_service(child, master, transcript, server.server_port)
-            wait_for(child, master, transcript, "choose a model from chat_completions", begin)
+            wait_for(child, master, transcript, "choose a model from your own server", begin)
             assert b"fixture-key" not in transcript, "the key was drawn"
             os.write(master, b"\r")
             wait_for(child, master, transcript, "this session uses first-fixture", begin)
@@ -251,7 +251,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         before = config_file.read_text()
         try:
             begin = choose_own_service(child, master, transcript, port)
-            wait_for(child, master, transcript, "chat_completions did not list its models", begin)
+            wait_for(child, master, transcript, "your own server did not list its models", begin)
             wait_for(child, master, transcript, "up/down choose, enter connect", begin)
             begin = len(transcript)
             os.write(master, b"\x1b")

@@ -1315,6 +1315,9 @@ struct AskHost<'a> {
     jsonl: bool,
     /// Whether somebody at a terminal is told what each call did.
     tells_calls: bool,
+    /// Whether what was not allowed is named on standard error. The JSON result and the
+    /// records of a stream hold it themselves.
+    names_refusals: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
     /// The model's context window, which decides when the run compacts; zero when unknown.
@@ -2290,7 +2293,7 @@ impl Host for AskHost<'_> {
             &event,
             Event::ToolDenied { reason, .. } if !reason.starts_with("not run: ")
         );
-        if self.tells_calls || refused && !self.jsonl {
+        if self.tells_calls || refused && self.names_refusals {
             self.tell_call(&event);
         }
         if let Event::ToolFinished { call, elapsed, .. } = &event {
@@ -3037,6 +3040,7 @@ pub fn run(
         tells_calls: !options.jsonl
             && !options.json
             && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        names_refusals: !options.jsonl && !options.json,
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),

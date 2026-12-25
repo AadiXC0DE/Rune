@@ -766,20 +766,15 @@ pub fn render_choices() -> String {
 }
 
 /// Renders the providers most people have, each with the number it is chosen
-/// by. The number is the position in the whole table, so it means the same
-/// provider in the short list, the full one and on the command line.
+/// by. They are numbered as they are shown, so an answer is a number of this list.
 #[must_use]
 pub fn render_common() -> String {
     use std::fmt::Write as _;
 
     let width = common().map(|entry| entry.name.len()).max().unwrap_or(0);
     let mut out = String::new();
-    for entry in common() {
-        let number = KNOWN_PROVIDERS
-            .iter()
-            .position(|known| known.name == entry.name)
-            .unwrap_or_default()
-            .saturating_add(1);
+    for (position, entry) in common().enumerate() {
+        let number = position.saturating_add(1);
         let _ = writeln!(
             out,
             "{number:>3}. {:<width$}  {}",
@@ -794,20 +789,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_short_list_names_real_entries_by_their_own_numbers() {
+    fn the_short_list_names_real_entries_and_counts_them() {
         assert_eq!(common().count(), COMMON_PROVIDERS.len());
         let rendered = render_common();
-        for entry in common() {
-            let number = KNOWN_PROVIDERS
-                .iter()
-                .position(|known| known.name == entry.name)
-                .expect("listed")
-                + 1;
-            assert!(
-                rendered.contains(&format!("{number}. {}", entry.name)),
-                "{rendered}"
-            );
-            assert!(render_choices().contains(&format!("{number}. {}", entry.name)));
+        assert_eq!(rendered.lines().count(), COMMON_PROVIDERS.len());
+        for ((at, row), entry) in rendered.lines().enumerate().zip(common()) {
+            let begins = format!("{:>3}. {}", at + 1, entry.name);
+            assert!(row.starts_with(&begins), "{rendered}");
         }
     }
 

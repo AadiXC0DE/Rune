@@ -27,11 +27,11 @@ pub(super) fn ask(
 ) -> Result<Asked> {
     let mut signed_in = false;
     loop {
-        let (paths, asked) = (config.paths.clone(), target.clone());
+        let (paths, mut asked) = (config.paths.clone(), target.clone());
         let doing = [format!("asking {} for its models...", target.provider)];
         let answer = meanwhile(host, reader, out, &doing, move || {
             let token = account::token(&paths, asked.provider.as_str())?;
-            ask_provider(&asked, &paths, Some(&token))
+            ask_provider(&mut asked, &paths, Some(&token))
         })?;
         let refused = match answer {
             None => return Ok(Err(None)),

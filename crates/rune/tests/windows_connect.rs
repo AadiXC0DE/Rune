@@ -312,7 +312,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
                 !screen.contains("every other provider")
             })
             .unwrap_or_else(|message| panic!("{message}"));
-        take_row(&mut console, "chat_completions");
+        take_row(&mut console, "your own server");
         expect(&mut console, "address of the service");
         submit(&mut console, &format!("localhost:{}", service.port));
         expect(
@@ -327,7 +327,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             console.write(b"y").expect("yes");
         } else {
             console.write(b"n").expect("no");
-            let screen = expect(&mut console, "paste your API key for chat_completions");
+            let screen = expect(&mut console, "paste your API key for your own server");
             assert!(!screen.contains("works too"), "{screen}");
             give_key(&mut console, GOOD_KEY);
         }
@@ -402,7 +402,7 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
             !screen.contains("every other provider")
         })
         .unwrap_or_else(|message| panic!("{message}"));
-    take_row(&mut console, "chat_completions");
+    take_row(&mut console, "your own server");
     expect(&mut console, "address of the service");
     submit(&mut console, &service.url());
     expect(&mut console, "paste your API key");
@@ -469,4 +469,90 @@ fn a_host_that_cannot_be_reached_is_named_while_it_is_tried_again() {
     assert!(!screen.contains("provider error"), "{screen}");
     console.write(b"\x1b").expect("escape");
     expect(&mut console, "interrupted");
+}
+
+/// A server that lists its models only under `/v1`, for anybody.
+fn open_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut head = String::new();
+            while reader.read_line(&mut head).is_ok_and(|read| read > 0)
+                && !head.ends_with("\r\n\r\n")
+            {}
+            let asked = head.lines().next().unwrap_or_default().to_owned();
+            let (status, body) = if asked.starts_with("GET /v1/models ") {
+                (200, r#"{"data":[{"id":"house-model"}]}"#)
+            } else {
+                (404, "404 page not found")
+            };
+            kept.lock().expect("seen").push(asked);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} Fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (port, seen)
+}
+
+#[test]
+fn a_server_of_ones_own_is_connected_without_v1_and_without_a_key() {
+    let (port, seen) = open_server();
+    let home = Home::new("");
+    let mut console = home.spawn(&[], &[]);
+    expect(&mut console, "connect a model provider to start");
+    // Its name in the list is typed instead of looked for.
+    submit(&mut console, "your own server");
+    let screen = expect(&mut console, "> your own server");
+    assert!(!screen.contains("your message is kept"), "{screen}");
+    enter(&mut console);
+    expect(&mut console, "address of the service");
+    submit(&mut console, &format!("http://127.0.0.1:{port}"));
+    expect(&mut console, "enter alone if the server needs none");
+    enter(&mut console);
+    expect(
+        &mut console,
+        "connected your own server; this session uses house-model",
+    );
+    submit(&mut console, "/quit");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
+    let address = format!("base_url = \"http://127.0.0.1:{port}/v1\"");
+    assert!(home.config().contains(&address), "{}", home.config());
+    let seen = seen.lock().expect("seen").clone();
+    assert!(seen[0].starts_with("GET /models "), "{seen:?}");
+    assert!(seen[1].starts_with("GET /v1/models "), "{seen:?}");
+}
+
+#[test]
+fn the_name_of_a_provider_marks_its_row_and_is_no_message() {
+    let home = Home::new("offline = true\n");
+    let mut console = home.spawn(&[], &[]);
+    expect(&mut console, "connect a model provider to start");
+    // One of the first rows, and one that is further down.
+    for name in ["openrouter", "mistral"] {
+        submit(&mut console, name);
+        let screen = expect(&mut console, &format!("> {name} "));
+        assert!(!screen.contains("your message is kept"), "{screen}");
+    }
+}
+
+#[test]
+fn a_list_of_providers_is_numbered_as_it_is_shown() {
+    let home = Home::new("offline = true\n");
+    let mut console = home.spawn(&["connect"], &[]);
+    let screen = expect(&mut console, "provider:");
+    let numbers: Vec<&str> = screen
+        .lines()
+        .filter_map(|row| row.trim_start().split_once(". "))
+        .map(|(number, _)| number)
+        .collect();
+    assert_eq!(numbers, ["1", "2", "3", "4", "5", "6", "7"], "{screen}");
+    console.write(b"6\r").expect("answer");
+    expect(&mut console, "Paste your API key for deepseek");
 }

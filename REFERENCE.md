@@ -598,6 +598,13 @@ address (100.64.0.0/10). These requests skip any proxy and follow no redirect. W
 you can, prefer HTTPS or a tunnel to this machine, such as
 `ssh -L 11434:127.0.0.1:11434 homeserver`, which needs no exception.
 
+### A server of your own
+
+`your own server`, the first row behind `more`, and `rune connect chat_completions` connect
+any OpenAI-compatible service by its address. Where an address without a path gives no list
+of models, Rune asks at `/v1` too and keeps the one that answers. For a server that needs no
+key, press Enter alone where the key is asked for.
+
 ### A local server without a key
 
 For a local server that needs no credential, explicitly set `anonymous = true`
@@ -2273,8 +2280,8 @@ was spent.
 At a terminal, standard error shows one line for each tool call when it ends, in the words
 of `--accessible`: `Tool: done read_file app.py - 12 lines`. There are none in a pipe or with
 `--json` or `--jsonl`, and standard output holds the answer alone. A call that was not
-allowed is named there in a pipe and with `--json` too, as `Notice: refused shell git push:
-...`, since the answer may not mention it. The exit status stays 0 when the model finished.
+allowed is named there in a pipe too, as `Notice: refused shell git push: ...`, since the
+answer may not mention it; the JSON result and the records hold it themselves. The exit status stays 0 when the model finished.
 
 ### Going on after an interruption
 

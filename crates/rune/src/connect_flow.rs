@@ -193,6 +193,8 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
     println!("     {MORE:<10}  every other provider, and the address of your own");
     println!();
 
+    // A number is one of the list that was shown last.
+    let mut short = true;
     loop {
         let answer = answers.line("provider: ")?;
         return match (answer.as_deref(), ready.first()) {
@@ -202,7 +204,15 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
                 println!();
                 println!("{}", providers::render_choices());
                 println!();
+                short = false;
                 continue;
+            }
+            (Some(answer), _) if short && answer.parse::<usize>().is_ok() => {
+                let at = answer.parse::<usize>().unwrap_or_default();
+                match at.checked_sub(1).and_then(|at| providers::common().nth(at)) {
+                    Some(entry) => Ok(Picked::Provider(entry)),
+                    None => Err(unknown_provider(answer)),
+                }
             }
             (Some(answer), _) if token_kind(answer).is_some() => {
                 println!();
@@ -219,6 +229,30 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
             },
         };
     }
+}
+
+/// How a provider is called in a sentence. The one for any other service has the name
+/// of a protocol, which nobody chose.
+#[must_use]
+pub fn spoken(name: &str) -> &str {
+    if name == OWN_SERVER {
+        "your own server"
+    } else {
+        name
+    }
+}
+
+/// The provider for a service that has no entry of its own.
+pub const OWN_SERVER: &str = "chat_completions";
+
+/// What stands for the key of a server that needs none and is not on this machine: it
+/// is sent, and nobody looks at it.
+const NO_KEY: &str = "none";
+
+/// Whether a server may need no key, so that an empty answer is one.
+#[must_use]
+pub fn may_need_no_key(name: &str) -> bool {
+    providers::lookup(name).is_some_and(|entry| entry.base_url.is_none())
 }
 
 /// The error for a name that is neither a preset nor a configured provider.
@@ -337,9 +371,15 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
     if let Some(variable) = variable {
         println!("To read it from ${variable} instead, export it and run this again.");
     }
+    if may_need_no_key(name) {
+        println!("Press Enter alone if the server needs none.");
+    }
     println!();
 
     let value = answers.secret(&format!("{label}: "))?;
+    if value.is_empty() && may_need_no_key(name) {
+        return Ok(NO_KEY.to_owned());
+    }
     if value.is_empty() {
         // An empty answer is only an answer when a variable can supply the
         // credential; otherwise there is nothing to store and the caller is
@@ -385,6 +425,12 @@ pub enum KeyFrom {
 }
 
 impl Key {
+    /// What a server that needs no key is tried with.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::given(NO_KEY.to_owned())
+    }
+
     /// A key the user gave just now.
     #[must_use]
     pub const fn given(value: String) -> Self {
@@ -821,7 +867,7 @@ pub fn establish(
     mut answers: Option<&mut dyn Answers>,
 ) -> Result<Connected> {
     let Place {
-        base_url,
+        mut base_url,
         typed,
         key_env,
     } = place;
@@ -859,12 +905,15 @@ pub fn establish(
         } else if target.offline && !rune_net::transport::is_loopback_url(&base_url) {
             None
         } else {
-            Some(provider_setup::ask_for_models(
-                &target,
+            Some(provider_setup::find_models(
+                &mut target,
                 key.as_ref().map(|key| key.value.as_str()),
                 LISTING_WAIT,
             )?)
         };
+        if let Some(answered) = &target.base_url {
+            base_url.clone_from(answered);
+        }
         let Some(Answer::Refused(err)) = &answer else {
             break answer;
         };
@@ -1115,6 +1164,7 @@ pub fn choose_model(
 ) -> Choice {
     let name = target.provider.as_str();
     let default = provider_setup::default_model(name).map(str::to_owned);
+    let name = spoken(name);
     // `models.default` is the user's own choice for whatever has none of its
     // own, but only an endpoint that lists it can serve it.
     let any = target

@@ -258,7 +258,7 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
             !screen.contains("every other provider")
         })
         .unwrap_or_else(|message| panic!("{message}"));
-    take_row(&mut console, "chat_completions");
+    take_row(&mut console, "your own server");
     expect_screen(&mut console, "address of the service");
     submit(&mut console, &fixture.provider.base_url());
     expect_screen(&mut console, "paste your API key");

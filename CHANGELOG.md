@@ -674,6 +674,16 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
   session, which is `rune -c`. `rune help` lists the three.
 
+#### Connecting a server of your own
+
+- An address without a path, `http://host:8080`, ended in a bare 404. Rune asks at `/v1` as
+  well and takes the address that answers.
+- A server that needs no key can be connected: Enter alone, where the key is asked for.
+- The row for any other service is called `your own server` and is the first behind `more`.
+- The name of a provider, typed where the list is open, marks its row. It was kept as a
+  message and sent to the model later.
+- `rune connect` numbers its list from 1 to 7.
+
 #### Secrets and private files
 
 - A `deny` rule for a file and every tool (`tool = "*"`, `match = ".env"`) kept `read_file`

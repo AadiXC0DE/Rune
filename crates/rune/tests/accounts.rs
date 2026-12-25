@@ -693,7 +693,7 @@ fn what_each_account_used_is_told_apart() {
             && accounts.contains("anthropic@work: 2 requests"),
         "{shown}"
     );
-    assert!(accounts.contains("cost 0.006000"), "{shown}");
+    assert!(accounts.contains("cost $0.0060"), "{shown}");
     let report: Value = serde_json::from_str(&home.works(&["usage", "--json"])).expect("a report");
     assert_eq!(report["by_account"]["anthropic@work"]["requests"], 2);
     assert_eq!(

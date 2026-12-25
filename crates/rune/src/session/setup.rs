@@ -288,8 +288,11 @@ impl Card {
     fn list(ready: &[Ready], all: bool) -> (Vec<Row>, Picker) {
         let mut entries: Vec<&'static KnownProvider> =
             ready.iter().map(|found| found.entry).collect();
-        let everything = providers::KNOWN_PROVIDERS
-            .iter()
+        // Behind the last row somebody looks for their own server more than for any
+        // provider that is not among the common ones.
+        let everything = providers::lookup(connect_flow::OWN_SERVER)
+            .into_iter()
+            .chain(providers::KNOWN_PROVIDERS)
             .filter(|entry| all && entry.implemented);
         for entry in providers::common().chain(everything) {
             if !entries.iter().any(|shown| shown.name == entry.name) {
@@ -298,7 +301,7 @@ impl Card {
         }
         let width = entries
             .iter()
-            .map(|entry| entry.name.len())
+            .map(|entry| connect_flow::spoken(entry.name).len())
             .max()
             .unwrap_or_default();
         let mut rows: Vec<Row> = Vec::new();
@@ -310,7 +313,8 @@ impl Card {
                 (Some(found), None) => found.because.clone(),
                 (None, _) => entry.summary.to_owned(),
             };
-            items.push(format!("{:<width$}  {what}", entry.name));
+            let name = connect_flow::spoken(entry.name);
+            items.push(format!("{name:<width$}  {what}"));
             rows.push(Row::Provider(entry));
         }
         if !all {
@@ -324,15 +328,43 @@ impl Card {
         (rows, picker)
     }
 
+    /// Highlights the provider a typed line names, and says whether it names one.
+    fn mark_named(&mut self, line: &str) -> bool {
+        let wanted = match line {
+            "more" => {
+                self.show_all();
+                return true;
+            }
+            "your own server" => connect_flow::OWN_SERVER,
+            line => line,
+        };
+        let Some(entry) = providers::lookup(wanted).filter(|_| !wanted.contains('@')) else {
+            return false;
+        };
+        let place = |rows: &[Row]| {
+            rows.iter()
+                .position(|row| matches!(row, Row::Provider(shown) if shown.name == entry.name))
+        };
+        if place(&self.rows).is_none() {
+            self.show_all();
+        }
+        place(&self.rows).is_some_and(|at| self.picker.to(at) || self.picker.cursor() == at)
+    }
+
+    /// Opens the rest of the list, on the row that stands where the mark was.
+    fn show_all(&mut self) {
+        let at = self.picker.cursor();
+        (self.rows, self.picker) = Self::list(&self.ready, true);
+        self.picker.to(at);
+    }
+
     /// Takes the highlighted row: the provider it names, or `None` after it
     /// opened the rest of the list.
     fn choose(&mut self) -> Option<&'static KnownProvider> {
         match self.rows.get(self.picker.cursor()).copied()? {
             Row::Provider(entry) => Some(entry),
             Row::More => {
-                let at = self.picker.cursor();
-                (self.rows, self.picker) = Self::list(&self.ready, true);
-                self.picker.to(at);
+                self.show_all();
                 None
             }
         }
@@ -448,6 +480,17 @@ pub(super) fn card_key(
     }
     if menu {
         return CardKey::Unused;
+    }
+    // The name of a provider is no message: it is what the list asks for.
+    if key == KeyAction::Submit
+        && !host.setup.is_holding()
+        && lock_value(&host.setup.card)
+            .as_mut()
+            .is_some_and(|card| card.mark_named(reader.line().trim()))
+    {
+        reader.clear();
+        host.clear_draft();
+        return CardKey::Used;
     }
     let chosen = {
         let mut card = lock_value(&host.setup.card);
@@ -825,15 +868,16 @@ pub(super) fn connect(
     };
     *lock_value(&host.setup.card) = None;
     let name = entry.name;
+    let said = connect_flow::spoken(name);
     let given = host.setup.take_key(entry);
-    let Some((target, typed)) = target_for(host, reader, out, config, entry)? else {
+    let Some((mut target, typed)) = target_for(host, reader, out, config, entry)? else {
         return Ok(After::Card(None));
     };
     let first = match given {
         Some(key) => Some(key),
         None => first_key(reader, host, out, config, &target, typed)?,
     };
-    let asked = ask_until_answered(reader, host, out, config, entry, &target, first)?;
+    let asked = ask_until_answered(reader, host, out, config, entry, &mut target, first)?;
     let (key, answer) = match asked {
         Ok(found) => found,
         Err(problem) => return Ok(After::Card(problem)),
@@ -842,13 +886,13 @@ pub(super) fn connect(
     let choice = connect_flow::choose_model(&config.paths, &target, wanted, answer.as_ref());
     let (model, note) = match choice {
         Choice::Model { id, note } => (id, note),
-        Choice::Ask(ids) => match ask_model(host, reader, out, name, &ids)? {
+        Choice::Ask(ids) => match ask_model(host, reader, out, said, &ids)? {
             Some(id) => (id, None),
             None => return Ok(After::Card(None)),
         },
         Choice::Unknown(why) if matches!(answer, Some(Answer::Unlisted(_))) => {
             let field = Field {
-                title: format!("id of the model to use on {name}"),
+                title: format!("id of the model to use on {said}"),
                 note: None,
                 hidden: false,
                 check: &|value| {
@@ -883,7 +927,7 @@ pub(super) fn connect(
                 .hint()
                 .map(|hint| format!("; {hint}"))
                 .unwrap_or_default();
-            let why = format!("{name} was not saved: {}{hint}", err.message());
+            let why = format!("{said} was not saved: {}{hint}", err.message());
             return Ok(After::Card(Some(why)));
         }
     };
@@ -895,9 +939,9 @@ pub(super) fn connect(
         _ => None,
     };
     let mut lines = vec![if answer.is_some() {
-        format!("connected {name}; this session uses {model}, and /model changes it")
+        format!("connected {said}; this session uses {model}, and /model changes it")
     } else {
-        format!("saved {name} without checking it (offline); this session uses {model}")
+        format!("saved {said} without checking it (offline); this session uses {model}")
     }];
     lines.extend(note);
     lines.extend(used);
@@ -949,10 +993,10 @@ fn ask_until_answered(
     out: &LiveSink,
     config: &Standing,
     entry: &KnownProvider,
-    target: &Settings,
+    target: &mut Settings,
     first: Option<Key>,
 ) -> Result<Asked> {
-    let name = entry.name;
+    let name = connect_flow::spoken(entry.name);
     if crate::chatgpt::signs_in(name) {
         return plan_sign_in::ask(reader, host, out, config, target);
     }
@@ -980,7 +1024,9 @@ fn ask_until_answered(
                     entry.credential_label()
                 ),
             };
-            match ask_key(host, reader, out, title, offer, refused.take())? {
+            let without = connect_flow::may_need_no_key(entry.name);
+            match ask_key(host, reader, out, title, offer, without, refused.take())? {
+                Some(value) if value.is_empty() => Some(Key::none()),
                 Some(value) => Some(Key::given(value)),
                 None => return Ok(Err(None)),
             }
@@ -988,12 +1034,18 @@ fn ask_until_answered(
         if target.offline && !local {
             return Ok(Ok((key, None)));
         }
-        let (asked, paths) = (target.clone(), config.paths.clone());
+        let (mut asked, paths) = (target.clone(), config.paths.clone());
         let value = key.as_ref().map(|key| key.value.clone());
         let doing = [format!("asking {name} for its models...")];
         let answer = meanwhile(host, reader, out, &doing, move || {
-            ask_provider(&asked, &paths, value.as_deref())
+            let answer = ask_provider(&mut asked, &paths, value.as_deref());
+            (answer, asked.base_url)
         })?;
+        let answer = answer.map(|(answer, address)| {
+            // Where it answered may be longer than what was typed.
+            target.base_url = address;
+            answer
+        });
         match answer {
             None => return Ok(Err(None)),
             Some(Err(err)) => return Ok(Err(Some(err.message().to_owned()))),
@@ -1001,7 +1053,7 @@ fn ask_until_answered(
                 let why = connect_flow::refused_words(name, key.as_ref(), &err);
                 let Some(key) = key else {
                     return Ok(Err(Some(format!(
-                        "{why}; choose chat_completions to connect its address with a key"
+                        "{why}; choose your own server to connect its address with a key"
                     ))));
                 };
                 instead_of = key.variable().map(str::to_owned).or(instead_of);
@@ -1012,24 +1064,27 @@ fn ask_until_answered(
     }
 }
 
-/// Asks for a key without showing it. `variable` is one that could hold it.
+/// Asks for a key without showing it. `variable` is one that could hold it, and
+/// `without` says that there may be none, which an empty answer means then.
 fn ask_key(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     out: &LiveSink,
     title: String,
     variable: Option<&str>,
+    without: bool,
     problem: Option<String>,
 ) -> Result<Option<String>> {
     let field = Field {
         title,
         note: Some(match variable {
+            _ if without => "enter alone if the server needs none".to_owned(),
             Some(variable) => format!("kept privately on this machine; {variable} works too"),
             None => "kept privately on this machine".to_owned(),
         }),
         hidden: true,
         check: &|value| {
-            if value.is_empty() {
+            if value.is_empty() && !without {
                 Err("paste the key, or press esc to go back".to_owned())
             } else {
                 Ok(value.to_owned())
@@ -1042,11 +1097,11 @@ fn ask_key(
 /// Asks a provider for its models, then fetches the published sizes and prices
 /// when none are cached, so the first turn knows them.
 pub(super) fn ask_provider(
-    settings: &Settings,
+    settings: &mut Settings,
     paths: &Paths,
     key: Option<&str>,
 ) -> Result<Answer> {
-    let mut answer = provider_setup::ask_for_models(settings, key, connect_flow::LISTING_WAIT)?;
+    let mut answer = provider_setup::find_models(settings, key, connect_flow::LISTING_WAIT)?;
     if let Answer::Listed(catalog) = &mut answer {
         provider_setup::prime_catalog(settings, paths, CATALOG_WAIT);
         provider_setup::enrich_from_cache(settings, paths, &mut catalog.models);
