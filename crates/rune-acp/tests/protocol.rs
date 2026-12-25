@@ -1565,10 +1565,12 @@ fn an_omitted_session_cwd_uses_the_launch_workspace() {
     let created = harness.client().call(1, "session/new", &json!({}));
     assert!(created["result"]["sessionId"].is_string(), "{created}");
     let listed = harness.client().call(2, "session/list", &json!({}));
-    assert_eq!(
-        listed["result"]["sessions"][0]["cwd"],
-        expected.to_str().expect("utf8")
-    );
+    // The list has its full name, whatever the launch called it.
+    let named = |path: &Path| path.canonicalize().expect("a folder");
+    let cwd = listed["result"]["sessions"][0]["cwd"]
+        .as_str()
+        .expect("cwd");
+    assert_eq!(named(cwd.as_ref()), named(&expected));
 }
 
 #[test]

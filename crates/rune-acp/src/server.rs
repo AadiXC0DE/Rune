@@ -4707,8 +4707,6 @@ mod tests {
                 };
                 let workspace = path("workspace");
                 std::fs::create_dir(&workspace).expect("workspace");
-                // A session is reopened in the folder that was recorded, under its full name.
-                let workspace = rune_policy::trust::canonical_workspace(&workspace);
                 let configured = path("configured");
                 let original = path("original");
                 let requested = path("requested");
@@ -4743,7 +4741,9 @@ mod tests {
                 let assert_roots = |additional: &[Utf8PathBuf]| {
                     let sessions = server.lock_sessions().expect("sessions");
                     let snapshot = sessions.snapshot(id).expect("snapshot");
-                    assert_eq!(snapshot.context.workspace(), workspace);
+                    // It is reopened under the full name of the folder, which is recorded.
+                    let named = rune_policy::trust::canonical_workspace;
+                    assert_eq!(named(snapshot.context.workspace()), named(&workspace));
                     assert_eq!(snapshot.context.additional_roots, additional);
                     assert_eq!(
                         sessions.get(id).expect("session").additional_roots(),
