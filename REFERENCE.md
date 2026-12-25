@@ -2031,6 +2031,12 @@ named, in `failed` with `--json`, the others still go, and the exit status is 1.
 removed by itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
 `rune session recover <id>` saves what can be read of a damaged one as a new session.
 
+A session with a line in its log that cannot be read is listed as `damaged`, with that
+command, and is not opened; `rune -c` does not go on with an older one in its place. The new
+session has what comes after the bad line too, where that still makes a conversation: else
+it goes on from your next message, and at the least it has all that was before. The damaged
+one is left as it is, and `rune session delete` removes it.
+
 `rune session <last|id> --search "symbol"` searches the saved conversation,
 including original records removed from model context by compaction. It matches
 case-insensitive literal fragments in user and assistant messages, saved streaming

@@ -803,6 +803,23 @@ pub fn salvage_log_limited(path: &Utf8Path, limit: u64) -> Result<LogSalvage> {
     Ok(salvage_bytes(&bytes))
 }
 
+/// The frames of a damaged log that can be read, each with the bytes of its line. What
+/// follows a line that cannot is among them, as far as it goes on from there.
+pub(crate) fn readable(path: &Utf8Path) -> Result<Vec<(EventFrame, u64)>> {
+    let bytes = read_log_bytes(path, MAX_LOG_BYTES)?.unwrap_or_default();
+    let mut frames: Vec<(EventFrame, u64)> = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if let Some(text) = line.strip_suffix(b"\n")
+            && text.len() <= MAX_FRAME_BYTES
+            && let Ok(frame) = decode_line(text)
+            && frames.last().is_none_or(|(last, _)| last.seq < frame.seq)
+        {
+            frames.push((frame, line.len() as u64));
+        }
+    }
+    Ok(frames)
+}
+
 /// Rejects an append that would push the log past [`MAX_LOG_BYTES`].
 ///
 /// `current` is the size of the file and `additional` the encoded size of the
@@ -1001,7 +1018,7 @@ fn decode_line(line: &[u8]) -> Result<EventFrame> {
         let at = err.valid_up_to();
         RuneError::invariant(
             "frame_encoding",
-            format!("event frame at byte {at} is not valid UTF-8"),
+            format!("an event frame is not valid UTF-8 at its byte {at}"),
         )
         .with_observed(format!("byte {at}"))
     })?;

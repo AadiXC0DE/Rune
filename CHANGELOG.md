@@ -600,6 +600,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   once, with the lines the model has not seen, and so is one over a file of which it read
   only a part. When a file tool does replace your version, Rune keeps it first and prints
   how to get it back. After an earlier change in the same turn nothing had it.
+- A session with one damaged line in its log is listed as `damaged`, with the command that
+  helps. It was in no list, and `rune -c` said there was no session. `rune session recover`
+  keeps what follows the bad line too; it dropped all of it.
 - Several `/undo` in a row, `/rewind` and `rune session restore` leave your own files alone.
   The second `/undo` deleted files you had made between two turns, without asking, and
   `rune session restore` did so with exit code 0. A file only you touched stays, and one you

@@ -22,7 +22,9 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{SessionEvent, now_millis};
-use crate::store::{HOLDER_FILE, LOCK_FILE, LockHolder, Metadata, read_metadata};
+use crate::store::{
+    HOLDER_FILE, LOCK_FILE, LockHolder, Metadata, damaged_metadata, read_metadata, recover_hint,
+};
 
 /// Size every record is padded to, so one write replaces the whole of the last.
 const RECORD_BYTES: usize = 1024;
@@ -65,6 +67,8 @@ pub enum State {
     Done,
     /// Nothing was asked of it yet.
     New,
+    /// Its log cannot be read, and the note says what helps.
+    Damaged,
 }
 
 impl State {
@@ -78,6 +82,7 @@ impl State {
             Self::Stopped => "stopped",
             Self::Done => "done",
             Self::New => "new",
+            Self::Damaged => "damaged",
         }
     }
 
@@ -477,7 +482,19 @@ impl Glance {
 pub fn look(dir: &Utf8Path) -> Result<(Metadata, Glance, Status)> {
     let mut glance = Glance::at(dir);
     loop {
-        let log = read_metadata(dir)?;
+        let log = match read_metadata(dir) {
+            Err(error) if error.code() == ErrorCode::CorruptRecord => {
+                let log = damaged_metadata(dir)?;
+                let status = Status {
+                    state: State::Damaged,
+                    note: Some(recover_hint(&log.id)),
+                    since_ms: Some(log.last_ms),
+                    until_ms: None,
+                };
+                return Ok((log, glance, status));
+            }
+            read => read?,
+        };
         let status = glance.status(&log);
         if status.state == State::Stopped {
             let again = Glance::at(dir);

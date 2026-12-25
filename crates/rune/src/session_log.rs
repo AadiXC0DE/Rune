@@ -16,7 +16,7 @@ use rune_core::paths::Paths;
 pub use rune_session::conversation::{INTERRUPTED_CALL, journal_event};
 use rune_session::conversation::{history_from_events, usage_event};
 use rune_session::event::{Choice, SessionEvent, for_each_session, last_written, read_messages};
-use rune_session::live::{Glance, Status, look};
+use rune_session::live::{Glance, State, Status, look};
 use rune_session::store::{Metadata, SessionState, SessionStore, load_read_only, saved_metadata};
 use rune_session::tree::{Node, Tree};
 
@@ -147,6 +147,12 @@ impl Summary {
     pub fn read(dir: &Utf8Path) -> Option<Self> {
         let (log, glance, status) = look(dir).ok()?;
         Some(summarize(log, dir.to_owned(), glance, status))
+    }
+
+    /// Whether its log cannot be read, so that it cannot be opened.
+    #[must_use]
+    pub fn is_damaged(&self) -> bool {
+        self.status.state == State::Damaged
     }
 
     /// Returns the last activity in milliseconds since the epoch.
@@ -1039,9 +1045,11 @@ fn list_matching(
     });
     out.extend(under_way.into_iter().flatten());
 
-    // An unreadable or absent timestamp sorts last rather than first, so a
-    // damaged session never displaces a usable one.
-    rune_core::sort::by_key(&mut out, |row| std::cmp::Reverse(row.updated_at_ms));
+    // An absent timestamp sorts last rather than first, and a damaged session after
+    // the one it was recovered into, which is as old.
+    rune_core::sort::by_key(&mut out, |row| {
+        (std::cmp::Reverse(row.updated_at_ms), row.is_damaged())
+    });
     out
 }
 
@@ -1304,7 +1312,7 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
     first
         .into_iter()
         .next()
-        .filter(|row| row.first_prompt.is_some())
+        .filter(|row| row.first_prompt.is_some() && !row.is_damaged())
         .or_else(|| {
             let rows = list_scoped(paths, Some(workspace));
             rows.into_iter().find(|row| row.first_prompt.is_some())
@@ -1551,7 +1559,15 @@ pub fn resolve_target(
                     RuneError::new(ErrorCode::NotFound, NONE_HERE)
                         .with_hint("`rune sessions --all` lists those of every folder")
                 })
-                .and_then(|row| row.id.parse())
+                .and_then(|row| {
+                    // Going on with an older one would be another conversation.
+                    if row.is_damaged() {
+                        let message = format!("the last session here, {}, is damaged", row.id);
+                        return Err(RuneError::new(ErrorCode::CorruptRecord, message)
+                            .with_hint(row.status.note.unwrap_or_default()));
+                    }
+                    row.id.parse()
+                })
         }
     }
 }
@@ -2761,7 +2777,7 @@ mod tests {
         let rows = list_scoped(&paths, Some(here));
         assert_eq!(rows.len(), 6);
         assert_eq!(rows[0].id, last);
-        assert_eq!(rows[0].status.state, rune_session::live::State::Done);
+        assert_eq!(rows[0].status.state, State::Done);
         assert_eq!(latest_in(&paths, here).expect("one").id, last);
         assert_eq!(crate::resume_picker::rows(&paths, None).len(), 12);
         assert_eq!(logs_read() - before, 0, "logs read to list");

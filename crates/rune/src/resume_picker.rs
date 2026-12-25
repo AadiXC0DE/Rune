@@ -198,7 +198,7 @@ pub fn row_text(row: &ResumeRow, everywhere: bool, now_ms: u64, width: usize) ->
 #[must_use]
 pub fn value_label(summary: &Summary) -> String {
     let state = summary.status.state;
-    let doing = if state.is_live() || state == State::Failed {
+    let doing = if state.is_live() || matches!(state, State::Failed | State::Damaged) {
         format!("  {}", state.label())
     } else {
         String::new()

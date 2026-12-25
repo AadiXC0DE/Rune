@@ -28,7 +28,8 @@ use rune_policy::decision::Layer;
 use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
 use rune_session::event::{Choice, SessionEvent, for_each_session};
-use rune_session::store::{SessionStore, load_read_only, read_metadata};
+use rune_session::live::{State, look};
+use rune_session::store::{SessionStore, load_read_only};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
@@ -652,9 +653,9 @@ impl Sessions {
             .flatten()
             .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
             .collect();
-        let logs = for_each_session(&dirs, |dir| read_metadata(dir).ok());
+        let logs = for_each_session(&dirs, |dir| look(dir).ok());
         let mut out: Vec<SessionSummary> = Vec::new();
-        for log in logs.into_iter().flatten() {
+        for (log, _, status) in logs.into_iter().flatten() {
             // Older editor sessions hold the folder as the client wrote it. A
             // child belongs to its parent's turn and is no conversation.
             if log.parent.is_some()
@@ -664,10 +665,18 @@ impl Sessions {
             {
                 continue;
             }
+            let title = if status.state == State::Damaged {
+                Some(format!(
+                    "{} (damaged)",
+                    log.title.as_deref().unwrap_or("Untitled")
+                ))
+            } else {
+                log.title
+            };
             out.push(SessionSummary {
                 id: log.id.to_string(),
                 cwd: workspace.to_string(),
-                title: log.title,
+                title,
                 updated_at: (log.events > 0)
                     .then(|| format_timestamp(log.last_ms))
                     .flatten(),

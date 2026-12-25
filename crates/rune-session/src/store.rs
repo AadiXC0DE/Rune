@@ -703,9 +703,31 @@ fn follow_whole(dir: &Utf8Path, each: &mut dyn FnMut(EventFrame)) -> Result<(Met
     let (end, torn) = event::follow_log(&dir.join(EVENTS_FILE), &mut |frame| {
         metadata.add(&frame);
         each(frame);
+    })
+    .map_err(|error| match error.code() {
+        ErrorCode::CorruptRecord => {
+            let hint = recover_hint(&metadata.id);
+            error.with_hint(hint)
+        }
+        _ => error,
     })?;
     metadata.log_bytes = end;
     Ok((metadata, torn))
+}
+
+/// What helps with a session whose log is damaged.
+#[must_use]
+pub fn recover_hint(id: &SessionId) -> String {
+    format!("`rune session recover {id}` saves what can be read as a new session")
+}
+
+/// What the readable part of a damaged log tells of its session, for a list.
+pub(crate) fn damaged_metadata(dir: &Utf8Path) -> Result<Metadata> {
+    let mut metadata = Metadata::new(id_from_dir(dir)?);
+    for (frame, _) in event::readable(&dir.join(EVENTS_FILE))? {
+        metadata.add(&frame);
+    }
+    Ok(metadata)
 }
 
 /// Tells what a session's log adds up to, from `session.json` where it can.
@@ -931,7 +953,9 @@ pub fn delete(paths: &Paths, id: &SessionId) -> Result<()> {
         return Ok(());
     }
     // Only a session that had a turn has children.
-    let had_turns = read_metadata(&dir).is_ok_and(|metadata| metadata.turns > 0);
+    let had_turns = read_metadata(&dir)
+        .or_else(|_| damaged_metadata(&dir))
+        .is_ok_and(|metadata| metadata.turns > 0);
     remove(&dir, id)?;
     if !had_turns {
         return Ok(());

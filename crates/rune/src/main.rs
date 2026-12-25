@@ -1923,6 +1923,7 @@ fn run_session_recover(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
                 report.dropped_frames, report.dropped_bytes
             );
         }
+        println!("session {id} is as it was; `rune session delete {id}` removes it");
     }
     Ok(ExitCode::from(EXIT_OK))
 }
@@ -3269,11 +3270,12 @@ fn run_session_delete(paths: &Paths, launch: &Launch, output: &OutputFlags) -> R
             RuneError::new(ErrorCode::NotFound, format!("there is no session {id}"))
                 .with_hint("`rune sessions --all` lists every saved session")
         })?;
-    // A session that is still open somewhere is refused.
-    drop(rune_session::store::SessionStore::open_with_deadline(
-        &summary.dir,
-        0,
-    )?);
+    // A session that is still open somewhere is refused. A damaged one opens no more,
+    // and is not in use then either.
+    match rune_session::store::SessionStore::open_with_deadline(&summary.dir, 0) {
+        Err(err) if err.code() != ErrorCode::CorruptRecord => return Err(err),
+        opened => drop(opened),
+    }
     let dry_run = launch.has_flag("--dry-run");
     let bytes = remove_session(paths, &summary, dry_run)?;
     if output.json {

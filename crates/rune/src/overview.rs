@@ -34,7 +34,7 @@ pub const fn rank(state: State) -> u8 {
     match state {
         State::Waiting => 0,
         State::Working | State::WaitingForLimit => 1,
-        State::Failed | State::Stopped | State::Done | State::New => 2,
+        State::Failed | State::Stopped | State::Done | State::New | State::Damaged => 2,
     }
 }
 
