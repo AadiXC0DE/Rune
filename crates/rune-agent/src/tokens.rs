@@ -242,7 +242,7 @@ pub fn text_tokens(text: &[u8]) -> u64 {
     tokens.max(estimate_tokens(text.len() as u64))
 }
 
-/// Tokens an answer is given room for at least.
+/// Tokens an answer is given room for at least, unless that is a quarter of the window.
 const LEAST_OUTPUT: u64 = 4_096;
 
 /// The part of the output a request asks for that has to be kept free: what an answer
@@ -250,7 +250,7 @@ const LEAST_OUTPUT: u64 = 4_096;
 /// had no place in a window of 100,000.
 #[must_use]
 pub fn needed_output(window: u64, asked: u64) -> u64 {
-    asked.min((window / 16).max(LEAST_OUTPUT))
+    asked.min((window / 16).max(LEAST_OUTPUT.min(window / 4)))
 }
 
 /// The usable input capacity for a model.

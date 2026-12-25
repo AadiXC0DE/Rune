@@ -107,6 +107,25 @@ impl Turn {
         self.parts.is_empty()
     }
 
+    /// Estimates the tokens of this turn's content, with the envelopes
+    /// [`Self::byte_len`] counts.
+    #[must_use]
+    pub fn tokens(&self) -> u64 {
+        let long = self.parts.iter().filter_map(|part| match part {
+            ContentPart::Text { text } | ContentPart::Reasoning { text } => Some(text),
+            ContentPart::ToolCall { arguments, .. } => Some(arguments),
+            ContentPart::ToolResult { content, .. } => Some(content),
+            ContentPart::Image { .. } => None,
+        });
+        let bytes = u64::try_from(self.byte_len()).unwrap_or(u64::MAX);
+        // What the texts take beyond four bytes a token.
+        let more = long.map(|text| {
+            let flat = crate::tokens::estimate_tokens(text.len() as u64);
+            crate::tokens::text_tokens(text.as_bytes()).saturating_sub(flat)
+        });
+        more.fold(crate::tokens::estimate_tokens(bytes), u64::saturating_add)
+    }
+
     /// Estimates the byte size of this turn's content.
     ///
     /// Calls and results also count the envelope each one adds to a request
@@ -1007,8 +1026,7 @@ impl History {
                 .enumerate()
                 .rev()
                 .find_map(|(index, turn)| {
-                    let bytes = u64::try_from(turn.byte_len()).unwrap_or(u64::MAX);
-                    sum = sum.saturating_add(crate::tokens::estimate_tokens(bytes));
+                    sum = sum.saturating_add(turn.tokens());
                     (sum >= keep_tokens).then_some(index)
                 })?
         };
@@ -1019,27 +1037,47 @@ impl History {
                 .rev()
                 .filter(|turn| turn.seq > 1)
         };
+        // A first message that alone is longer than the tail, such as a summary with a
+        // pasted text in it, does not keep the rest from having one.
+        let after = || {
+            let mut after = self.turns.iter().skip(reached.saturating_add(1));
+            after.find(|turn| turn.role == Role::Assistant)
+        };
         reach()
             .find(|turn| turn.role == Role::User)
             .or_else(|| reach().find(|turn| turn.role == Role::Assistant))
+            .or_else(after)
             .map(|turn| turn.seq)
     }
 
-    /// The user's messages of more than `bytes`, each with its turn. Without those that
-    /// have images or more than one text.
-    pub(crate) fn messages_over(&self, bytes: usize) -> Vec<(u64, String)> {
-        let long = self.turns.iter().filter(|turn| turn.role == Role::User);
-        let long = long.filter_map(|turn| match turn.parts.as_slice() {
-            [ContentPart::Text { text }] if text.len() > bytes => Some((turn.seq, text.clone())),
-            _ => None,
-        });
-        long.collect()
+    /// The texts of the turns from `first` on that can be cut and stored: what the user
+    /// sent and what tools answered.
+    pub(crate) fn long_texts(&self, first: usize) -> Vec<(TextPlace, &str)> {
+        let mut texts = Vec::new();
+        for (turn_at, turn) in self.turns.iter().enumerate().skip(first) {
+            for (part_at, part) in turn.parts.iter().enumerate() {
+                match part {
+                    ContentPart::Text { text } if turn.role == Role::User => {
+                        texts.push((TextPlace::Message(turn_at, part_at), text.as_str()));
+                    }
+                    ContentPart::ToolResult { id, content, .. } => {
+                        texts.push((TextPlace::Result(id.to_string()), content.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        texts
     }
 
-    /// Puts another text in the place of one of [`Self::messages_over`].
-    pub(crate) fn replace_message(&mut self, seq: u64, message: String) {
-        if let Some(turn) = self.turns.iter_mut().find(|turn| turn.seq == seq) {
-            turn.parts = vec![ContentPart::Text { text: message }];
+    /// Puts another text in the place of a part of a message.
+    pub(crate) fn replace_text(&mut self, turn: usize, part: usize, content: String) {
+        let part = self
+            .turns
+            .get_mut(turn)
+            .and_then(|turn| turn.parts.get_mut(part));
+        if let Some(ContentPart::Text { text }) = part {
+            *text = content;
             self.clear_anchor();
         }
     }
@@ -1177,6 +1215,7 @@ impl JournalQueue {
                 JournalEntry::Note { at, .. }
                 | JournalEntry::Checkpoint { at, .. }
                 | JournalEntry::ResultReplaced { at, .. }
+                | JournalEntry::MessageCut { at, .. }
                 | JournalEntry::ReasoningDropped { at }
                 | JournalEntry::Effort { at, .. } => *at,
                 // It names its call, and is no matter of a place.
@@ -1203,12 +1242,26 @@ impl JournalQueue {
                 } => {
                     history.replace_result(&call_id, content);
                 }
+                JournalEntry::MessageCut {
+                    turn,
+                    part,
+                    content,
+                    ..
+                } => history.replace_text(turn, part, content),
                 JournalEntry::ReasoningDropped { .. } => history.forget_reasoning(),
                 JournalEntry::Effort { effort, .. } => history.mark_effort(effort),
                 JournalEntry::Repaired { .. } => {}
             }
         }
     }
+}
+
+/// Where a text stands that can be cut.
+pub(crate) enum TextPlace {
+    /// A part of a message of the user, by turn and part.
+    Message(usize, usize),
+    /// The result of the call with this identifier.
+    Result(String),
 }
 
 /// Replaces the name and arguments of the call `id` among these parts, and says whether

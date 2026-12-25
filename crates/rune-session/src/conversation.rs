@@ -11,6 +11,16 @@ use rune_net::message::ContentPart;
 
 use crate::event::{EventFrame, SessionEvent};
 
+/// Begins the place of a message that was cut, where the identifier of a call stands
+/// else. No provider's identifier has a colon at its end.
+const MESSAGE_PLACE: &str = "message:";
+
+/// The turn and the part a cut message was written for.
+fn message_place(written: &str) -> Option<(usize, usize)> {
+    let (turn, part) = written.strip_prefix(MESSAGE_PLACE)?.split_once(':')?;
+    Some((turn.parse().ok()?, part.parse().ok()?))
+}
+
 /// Encodes a history change for the journal.
 #[must_use]
 pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
@@ -48,12 +58,22 @@ pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
             call_id,
             content,
         },
-        // Written as the replacement of no result, which versions that do not know
-        // of it read and pass over.
+        // These two are written as the replacement of a result there is none of, which
+        // versions that do not know of them read and pass over.
         JournalEntry::ReasoningDropped { at } => SessionEvent::ResultReplaced {
             at,
             call_id: String::new(),
             content: String::new(),
+        },
+        JournalEntry::MessageCut {
+            at,
+            turn,
+            part,
+            content,
+        } => SessionEvent::ResultReplaced {
+            at,
+            call_id: format!("{MESSAGE_PLACE}{turn}:{part}"),
+            content,
         },
         JournalEntry::Effort { at, effort } => SessionEvent::EffortSet { at, effort },
         JournalEntry::Repaired { repair, arguments } => SessionEvent::ToolCallRepaired {
@@ -101,10 +121,18 @@ pub fn journal_entry(event: &SessionEvent) -> Option<JournalEntry> {
             at,
             call_id,
             content,
-        } => Some(JournalEntry::ResultReplaced {
-            at,
-            call_id,
-            content,
+        } => Some(match message_place(&call_id) {
+            Some((turn, part)) => JournalEntry::MessageCut {
+                at,
+                turn,
+                part,
+                content,
+            },
+            None => JournalEntry::ResultReplaced {
+                at,
+                call_id,
+                content,
+            },
         }),
         SessionEvent::EffortSet { at, effort } => Some(JournalEntry::Effort { at, effort }),
         _ => None,

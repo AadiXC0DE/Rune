@@ -572,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_short_history_without_a_removable_prefix_is_refused() {
+    fn an_only_message_that_is_too_long_is_cut_rather_than_refused() {
         let (host, _, mut plan) = compaction_fixture();
         let mut history = History::new();
         history.push_user("large prompt ".repeat(1000));
@@ -581,17 +581,16 @@ mod tests {
             .limit
             .store(1000, std::sync::atomic::Ordering::Relaxed);
         assert!(rune_agent::compaction::plan(&history, &host.limits).is_none());
-        let before = history.to_messages();
         let fetch = SummaryFixture::new("unused");
 
-        let error = host
-            .prepare_request(&mut history, &mut plan, &fetch)
-            .expect_err("no prefix can be removed");
+        host.prepare_request(&mut history, &mut plan, &fetch)
+            .expect("the message is cut");
 
-        assert_eq!(error.code(), ErrorCode::TooLarge);
         assert!(fetch.requests.lock().expect("requests").is_empty());
-        assert_eq!(history.to_messages(), before);
-        assert_eq!(plan.messages, before);
+        assert_eq!(plan.messages, history.to_messages());
+        assert!(history.turns()[0].text().contains("characters left out"));
+        let estimate = request_estimate(&host, &plan, None).expect("estimate");
+        assert!(estimate.input_tokens <= estimate.capacity);
     }
 
     #[test]

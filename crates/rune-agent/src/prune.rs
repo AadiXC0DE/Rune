@@ -9,7 +9,6 @@ use rune_net::message::{ContentPart, Role};
 use rune_tools::result_store::{Handle, Store};
 
 use crate::history::{History, Turn};
-use crate::tokens::estimate_tokens;
 use crate::turn::{Host, JournalEntry};
 
 /// Newest history kept whole by the prune stage, in estimated tokens.
@@ -167,8 +166,7 @@ fn candidates(history: &History, protected: u64) -> Vec<Candidate> {
 fn protected_boundary(turns: &[Turn], protected: u64) -> usize {
     let mut sum: u64 = 0;
     for (index, turn) in turns.iter().enumerate().rev() {
-        let bytes = u64::try_from(turn.byte_len()).unwrap_or(u64::MAX);
-        sum = sum.saturating_add(estimate_tokens(bytes));
+        sum = sum.saturating_add(turn.tokens());
         if sum >= protected {
             return index;
         }
@@ -436,7 +434,7 @@ pub fn unload_skills(history: &mut History, host: &dyn Host) -> usize {
 }
 
 /// Replaces one result's content and journals the replacement.
-fn replace(history: &mut History, host: &dyn Host, id: &str, content: String) -> bool {
+pub(crate) fn replace(history: &mut History, host: &dyn Host, id: &str, content: String) -> bool {
     let at = u64::try_from(history.len()).unwrap_or(u64::MAX);
     if !history.replace_result(id, content.clone()) {
         return false;
@@ -759,7 +757,7 @@ mod tests {
         let boundary = protected_boundary(history.turns(), PROTECTED_TOKENS);
         let protected_tokens = history.turns()[boundary..]
             .iter()
-            .map(|turn| estimate_tokens(u64::try_from(turn.byte_len()).expect("bytes")))
+            .map(Turn::tokens)
             .fold(0_u64, u64::saturating_add);
         assert!(protected_tokens >= PROTECTED_TOKENS);
 

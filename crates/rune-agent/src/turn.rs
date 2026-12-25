@@ -981,6 +981,17 @@ pub enum JournalEntry {
         /// The result's new content.
         content: String,
     },
+    /// A message of the user was cut, because all of it did not fit.
+    MessageCut {
+        /// Position, as above.
+        at: u64,
+        /// The turn it stands in, counted from none before it.
+        turn: usize,
+        /// The part of the turn.
+        part: usize,
+        /// What the conversation has of it from here on.
+        content: String,
+    },
     /// The provider no longer took back the reasoning of the answers so far, and it
     /// was dropped.
     ReasoningDropped {
