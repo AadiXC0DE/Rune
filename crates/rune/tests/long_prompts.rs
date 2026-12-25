@@ -379,13 +379,18 @@ fn the_prices_in_the_binary_know_long_prompts() {
     );
 }
 
-/// A message no request can carry is left out, so the conversation goes on: in the
-/// terminal, and in a headless run that takes it up.
+/// A message the provider refuses as too long, also what is left of it when it is cut,
+/// is left out, so the conversation goes on: in the terminal, and in a headless run
+/// that takes it up.
 #[test]
 fn a_message_too_long_for_the_model_does_not_end_the_conversation() {
     let home = Home::new(
         RouteServer::start(|asked| {
-            if asked.path.ends_with("/chat/completions") {
+            if asked.body.contains("a line of the log") {
+                let error = json!({"code": "context_length_exceeded",
+                    "message": "Your input exceeds the context window of this model."});
+                Reply::error(400, &json!({ "error": error }))
+            } else if asked.path.ends_with("/chat/completions") {
                 Reply::chat(&["fine"], &short())
             } else {
                 Reply::missing()
@@ -401,7 +406,7 @@ forget the log
 /quit
 "
     ));
-    assert!(shown.contains("it was left out"), "{shown}");
+    assert!(shown.contains("the message was left out"), "{shown}");
     let output = home
         .command("mistral", "m", &["ask", "--resume", "last", "opened again"])
         .output()
@@ -412,6 +417,7 @@ forget the log
         .iter()
         .filter(|asked| asked.path == "/v1/chat/completions")
         .map(|asked| asked.body.as_str())
+        .filter(|body| !body.contains("a line of the log"))
         .collect();
     assert_eq!(chats.len(), 3, "{shown}");
     for (body, text) in chats
@@ -419,6 +425,5 @@ forget the log
         .zip(["remember seven", "forget the log", "opened again"])
     {
         assert!(body.contains("remember seven") && body.contains(text));
-        assert!(!body.contains("a line of the log"), "the paste was sent");
     }
 }

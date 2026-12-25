@@ -35,7 +35,7 @@ use rune_tools::contract::{Activity, ExecutionContext, ToolOutput};
 use rune_tools::hosts::HostAnswer;
 use rune_tools::{Registry, Tool};
 
-use crate::history::History;
+use crate::history::{History, Turn};
 use crate::limit::LimitWait;
 use crate::repair::{self, Resolved};
 use crate::retry::{self, Decision, RetryPolicy, RetryState};
@@ -1568,13 +1568,23 @@ const PROMPT_FITS: &str = "prompt_fits";
 /// Takes a message that no request could carry out of the conversation. It would be
 /// part of every later request, and none of them could be sent either. A log says the
 /// same by a turn that failed with this code before anything was answered.
-fn leave_out(history: &mut History, asked: &crate::history::Turn, err: RuneError) -> RuneError {
+fn leave_out(history: &mut History, asked: &Turn, err: RuneError) -> RuneError {
     // Notes may have joined it, and corrections of the user may follow.
-    let Some(at) = history
-        .turns()
-        .iter()
-        .rposition(|turn| turn.is_message() && turn.parts.starts_with(&asked.parts))
-    else {
+    let turns = history.turns();
+    let whole = |turn: &Turn| turn.is_message() && turn.parts.starts_with(&asked.parts);
+    // It may have been cut before it was refused. Then it is the first that nobody has
+    // answered, after a summary where there is one.
+    let cut = || {
+        let answered = turns
+            .iter()
+            .rposition(|turn| turn.role == rune_net::message::Role::Assistant);
+        let first = answered.map_or(0, |at| at.saturating_add(1));
+        let summary = |turn: &Turn| crate::compaction::is_checkpoint(&turn.text());
+        let mut open = turns.iter().enumerate().skip(first);
+        open.find(|(_, turn)| turn.is_message() && !summary(turn))
+            .map(|(at, _)| at)
+    };
+    let Some(at) = turns.iter().rposition(whole).or_else(cut) else {
         return err;
     };
     history.truncate_to(at);
@@ -5330,9 +5340,9 @@ fn assistant_parts(outcome: &StreamOutcome) -> (Vec<ContentPart>, Vec<PreparedCa
 /// What the provider wants back travels with who wrote it: without that a
 /// conversation read from its log would send it to any other provider.
 #[must_use]
-pub fn answer_turn(outcome: &StreamOutcome) -> (crate::history::Turn, Vec<PreparedCall>) {
+pub fn answer_turn(outcome: &StreamOutcome) -> (Turn, Vec<PreparedCall>) {
     let (parts, calls) = assistant_parts(outcome);
-    let mut answer = crate::history::Turn::assistant(0, parts);
+    let mut answer = Turn::assistant(0, parts);
     answer.replay.clone_from(&outcome.replay);
     answer.origin.clone_from(&outcome.origin);
     (answer, calls)

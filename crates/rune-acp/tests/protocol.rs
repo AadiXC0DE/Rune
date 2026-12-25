@@ -3205,11 +3205,24 @@ fn what_is_sent_for_a_session_that_opens_waits_for_it() {
     assert!(client.errors.is_empty(), "{:?}", client.errors);
 }
 
+/// How often a request is refused as too long before Rune gives up on it.
+const REFUSALS: usize = 2;
+
 #[test]
 fn a_prompt_too_long_for_the_model_does_not_end_the_conversation() {
-    let answers = ["one", "two", "three", "four"].map(text_without_usage);
+    let mut answers = vec![text_without_usage("one")];
+    // Refused as it is, and each time it was cut further.
+    answers.extend((0..REFUSALS).map(|_| {
+        Script::Status {
+            code: 400,
+            body: json!({"error": {"code": "context_length_exceeded",
+            "message": "Your input exceeds the context window of this model."}})
+            .to_string(),
+        }
+    }));
+    answers.extend(["two", "three", "four"].map(text_without_usage));
     let mut harness = Harness::start_windowed(
-        answers.into(),
+        answers,
         PermissionMode::Ask,
         BudgetSet::new(),
         Vec::new(),
@@ -3236,7 +3249,7 @@ fn a_prompt_too_long_for_the_model_does_not_end_the_conversation() {
     assert_eq!(refused["error"]["data"]["code"], "too_large", "{refused}");
     let said = refused["error"]["message"].as_str().expect("a message");
     assert!(said.contains("left out"), "{said}");
-    assert_eq!(harness.mock.request_count(), 1);
+    assert_eq!(harness.mock.request_count(), 1 + REFUSALS);
     goes_on(&mut harness, 5, &session, "forget the log");
 
     // A copy, and the session once it was closed and opened again.

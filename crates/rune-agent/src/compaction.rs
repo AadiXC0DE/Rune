@@ -1566,7 +1566,7 @@ const RECENT_RESULT_CHARS: usize = 2000;
 const RECENT_ARGUMENT_CHARS: usize = 300;
 
 /// Returns true for text that opens a summary installed by compaction.
-fn is_checkpoint(text: &str) -> bool {
+pub(crate) fn is_checkpoint(text: &str) -> bool {
     text.starts_with("<conversation-checkpoint>")
 }
 
