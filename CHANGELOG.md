@@ -1077,6 +1077,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   there and was reported as done, so a file written that way was cut off.
 - A script of many lines was held up before it ran: 1,600 lines for a minute. It is judged
   at once.
+- `./src/*.ts`, a list such as `*.ts,*.tsx`, a full path and a folder such as `src/` find
+  files in `glob_files` and in the `include` of `grep_files`. They found nothing, as if the
+  project had no such file. A search whose filter lets no file through says so.
 - Reading a named pipe or a device hung a session until it was killed.
 - A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
 - With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.

@@ -2427,6 +2427,13 @@ resource limits, cancellation, a 30-second deadline, and bounded output. Optiona
 `max_bytes` lowers the host output budget; incomplete output has a truncation
 marker. Missing rustfmt returns an explicit checker startup error.
 
+`glob_files` and the `include` of `grep_files` take a glob that counts from the folder
+searched. `*` stays within one folder, `**` goes through any number of them, and a pattern
+without a `/`, such as `*.rs` or `tests`, holds at any depth. `./src/*.ts` is `src/*.ts`,
+and a full path below that folder works too. Commas separate several patterns, as in
+`*.ts,*.tsx`, and a folder, `src/`, means every file in it. When no file name passes
+`include`, the result says that nothing was searched.
+
 `edit_file`, `write_file` and `apply_patch` check what they wrote and add one line to
 their result when a file has a syntax error it did not have before, with the line and
 the parser that found it. Nothing is added otherwise, nor for a file that already

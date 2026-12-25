@@ -15,7 +15,7 @@ use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::workspace::{
-    FileLimits, MAX_MATCH_LINE_BYTES, Walker, bool_arg, compile_glob_as, default_root, display_in,
+    FileLimits, MAX_MATCH_LINE_BYTES, Walker, bool_arg, compile_glob, default_root, display_in,
     join_capped, read_line_bounded_observed, resolve, roots, string_arg, summarize, truncate_line,
     usize_arg, walk_notes,
 };
@@ -89,7 +89,7 @@ impl GrepFiles {
         validate_closed_arguments(arguments, &self.input_schema())?;
         let query = parse(self, arguments, context)?;
         let include = match query.include.as_deref() {
-            Some(pattern) => Some(compile_glob_as("include", pattern)?),
+            Some(pattern) => Some(compile_glob("include", pattern, &query.root)?),
             None => None,
         };
 
@@ -99,6 +99,7 @@ impl GrepFiles {
             Walker::new(&query.root, self.limits.walk_files)?.without_private(context.workspace());
         let mut report = Report::default();
         let mut scanned = 0_usize;
+        let mut searched = 0_usize;
         let files = std::iter::from_fn(|| {
             for entry in walker.by_ref() {
                 if scanned.is_multiple_of(CANCEL_CHECK_INTERVAL)
@@ -111,6 +112,7 @@ impl GrepFiles {
                     .as_ref()
                     .is_none_or(|include| include.is_match(&entry.relative))
                 {
+                    searched = searched.saturating_add(1);
                     return Some(Ok(Candidate {
                         display: display_in(&normalised, &entry.path),
                         path: entry.path,
@@ -126,7 +128,7 @@ impl GrepFiles {
             page_full: AtomicBool::new(false),
         };
         search.run(files, threads, &mut report)?;
-        report.scanned = scanned;
+        report.searched = searched;
 
         context.check_cancelled()?;
         Ok(ToolOutput::success(render(
@@ -610,8 +612,8 @@ struct Report {
     binary: Vec<String>,
     /// Files that could not be read, with the reason.
     unreadable: Vec<(String, String)>,
-    /// Files visited, whether or not they matched.
-    scanned: usize,
+    /// Files the `include` filter let through, whether or not they matched.
+    searched: usize,
 }
 
 /// Why a file was not searched.
@@ -1086,12 +1088,20 @@ fn render(query: &Query, label: &str, report: &Report, walker: &Walker, cap: usi
         }
     }
 
-    let summary = format!(
-        "[{} matching lines in {} files, searched {} files under `{label}`]",
-        report.matches, report.files, report.scanned
-    );
-    footer.push_str(&summary);
-    footer.push('\n');
+    // Without this a filter that lets nothing through reads like a search that
+    // looked and found nothing.
+    let _ = match &query.include {
+        Some(include) if report.searched == 0 => writeln!(
+            footer,
+            "[nothing was searched: no file under `{label}` has a name that matches include \
+             `{include}`]"
+        ),
+        _ => writeln!(
+            footer,
+            "[{} matching lines in {} files, searched {} files under `{label}`]",
+            report.matches, report.files, report.searched
+        ),
+    };
 
     let listed = match query.mode {
         Mode::Count => 0,
@@ -2412,6 +2422,37 @@ mod tests {
             by_suffix.text.contains("src/nested/deep/mod.rs"),
             "{}",
             by_suffix.text
+        );
+    }
+
+    #[test]
+    fn a_filter_that_lets_no_file_through_is_told_from_a_search_without_a_match() {
+        let repo = Repo::new();
+        let said = |pattern: &str, include: &str| {
+            GrepFiles::default()
+                .call(
+                    &serde_json::json!({ "pattern": pattern, "include": include }),
+                    &repo.context(),
+                )
+                .expect("call")
+                .text
+        };
+        let full = format!("{}/src/*.rs", repo.path());
+        for include in ["./src/*.rs", "src", "src/", "*.rs,*.none", &full] {
+            let text = said("needle", include);
+            assert!(text.contains("src/main.rs"), "{include}: {text}");
+        }
+        let text = said("needle", "*.none");
+        assert!(
+            text.contains("nothing was searched") && text.contains("`*.none`"),
+            "{text}"
+        );
+        assert!(!text.contains("0 matching lines"), "{text}");
+        // One file is looked at, and the rest are not counted as searched.
+        let text = said("nowhere to be found", "src/main.rs");
+        assert!(
+            text.contains("[0 matching lines in 0 files, searched 1 files"),
+            "{text}"
         );
     }
 
