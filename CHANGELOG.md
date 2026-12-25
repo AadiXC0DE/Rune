@@ -543,6 +543,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   charged, that is the cost.
 - `--fast` was shown at the ordinary price. It has its own, twice that for most models,
   unless OpenAI answered in the ordinary tier, as it can under load.
+- An answer that Z.ai or DeepSeek broke off was taken for a finished one, with half a
+  sentence and exit code 0. It is asked for again, and one Z.ai stopped as sensitive is
+  reported as refused.
 
 #### Costs and limits
 

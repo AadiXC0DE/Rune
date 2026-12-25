@@ -1840,10 +1840,12 @@ impl<'a> StreamState<'a> {
                 continue;
             }
             let before = self.outcome.events.len();
-            self.reducer
-                .apply(Some(&event.data), &mut self.outcome.events)
-                .map_err(NetError::from)?;
+            let applied = self
+                .reducer
+                .apply(Some(&event.data), &mut self.outcome.events);
+            // Told first: a frame that breaks the answer off can say what it cost.
             report_new(&self.outcome.events, before, &mut *self.observe);
+            applied.map_err(NetError::from)?;
         }
         Ok(())
     }

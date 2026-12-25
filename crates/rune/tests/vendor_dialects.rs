@@ -194,3 +194,44 @@ fn fast_mode_costs_what_the_tier_of_the_answer_costs() {
     // Under load it falls back to the ordinary tier and its price.
     assert_eq!(cost("default", &["--fast"]), "0.003000");
 }
+
+#[test]
+fn an_answer_the_vendor_broke_off_is_asked_for_again() {
+    for (provider, model, reason) in [
+        ("zai", "glm-5.3", "network_error"),
+        ("deepseek", "deepseek-flash", "insufficient_system_resource"),
+        ("deepseek", "deepseek-flash", "aborted"),
+    ] {
+        let broken = std::sync::atomic::AtomicBool::new(false);
+        let server = RouteServer::start(move |asked| {
+            let usage = json!({"prompt_tokens":1000,"completion_tokens":10,"total_tokens":1010});
+            if asked.method == "GET" {
+                return Reply::missing();
+            }
+            if broken.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return chat(&[json!({"content":"All three steps."})], "stop", &usage);
+            }
+            chat(&[json!({"content":"The first st"})], reason, &usage)
+        });
+        let result = Home::new().ask(&server, provider, model, &[]);
+        assert_eq!(result["output"], "All three steps.", "{reason}: {result}");
+        assert_eq!(posts(&server).len(), 2, "{reason}");
+        // What the broken one cost is not forgotten.
+        assert_eq!(result["usage"]["input_tokens"], 2_000, "{reason}: {result}");
+    }
+}
+
+#[test]
+fn an_answer_stopped_as_sensitive_is_no_finished_one() {
+    let server = RouteServer::start(|asked| match asked.method.as_str() {
+        "GET" => Reply::missing(),
+        _ => chat(
+            &[json!({"content":"The first st"})],
+            "sensitive",
+            &json!({"prompt_tokens":1000,"completion_tokens":10,"total_tokens":1010}),
+        ),
+    });
+    let result = Home::new().ask(&server, "zai", "glm-5.3", &[]);
+    assert_ne!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["stop_reason"], "content_filter", "{result}");
+}

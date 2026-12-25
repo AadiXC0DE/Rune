@@ -998,6 +998,17 @@ impl Reducer {
                     "the provider broke off its answer without a reason",
                 ));
             }
+            // Z.ai and DeepSeek name what broke it off, which passes.
+            if matches!(
+                reason,
+                "network_error" | "insufficient_system_resource" | "aborted"
+            ) {
+                let error = serde_json::json!({
+                    "type": "stream_error",
+                    "message": format!("the provider broke off its answer: {reason}"),
+                });
+                return Err(stream_failure(&error, reason));
+            }
             self.finish_reason = Some(map_finish_reason(reason));
             self.saw_terminal = true;
         }
@@ -1654,7 +1665,7 @@ fn map_finish_reason(raw: &str) -> FinishReason {
         "length" | "model_length" | "max_tokens" | "model_context_window_exceeded" => {
             FinishReason::MaxTokens
         }
-        "content_filter" => FinishReason::ContentFilter,
+        "content_filter" | "sensitive" => FinishReason::ContentFilter,
         _ => FinishReason::Stop,
     }
 }
@@ -2769,6 +2780,24 @@ mod tests {
             assert!(error.message().contains(said), "{error}");
             assert_eq!(error.code(), ErrorCode::RequestRejected);
         }
+    }
+
+    #[test]
+    fn a_named_break_is_asked_again_and_no_answer() {
+        for reason in ["network_error", "insufficient_system_resource", "aborted"] {
+            let frame = format!(
+                r#"{{"choices":[{{"index":0,"delta":{{"content":"par"}},"finish_reason":"{reason}"}}]}}"#
+            );
+            let error = Reducer::new()
+                .apply(Some(&frame), &mut Vec::new())
+                .expect_err("not a complete answer");
+            assert!(error.message().contains(reason), "{error}");
+            assert_eq!(
+                crate::error::NetError::from(error).kind(),
+                crate::FailureKind::ProviderError
+            );
+        }
+        assert_eq!(map_finish_reason("sensitive"), FinishReason::ContentFilter);
     }
 
     #[test]
