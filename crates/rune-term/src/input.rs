@@ -66,6 +66,8 @@ struct Burst {
     /// Whether the last key was an Enter that came too soon after a paste to be told
     /// from it, and too late to be surely of it.
     doubtful: bool,
+    /// Whether the last key was an Enter, which a line feed right behind it completes.
+    returned: bool,
 }
 
 impl Burst {
@@ -1253,6 +1255,23 @@ impl KeyReader {
         if !self.burst_enabled {
             return self.apply(key);
         }
+        let close = queued
+            || self
+                .burst
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) <= BURST_GAP);
+        let enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
+        let returned = std::mem::replace(&mut self.burst.returned, enter);
+        let key = if self.is_line_feed(&key, close) {
+            if returned && close {
+                // The two are one line break.
+                self.burst.last = Some(now);
+                return KeyAction::Ignored;
+            }
+            KeyEvent::from(KeyCode::Char('\n'))
+        } else {
+            key
+        };
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1266,11 +1285,6 @@ impl KeyReader {
             self.burst.last = None;
             return self.apply(key);
         }
-        let close = queued
-            || self
-                .burst
-                .last
-                .is_some_and(|last| now.saturating_duration_since(last) <= BURST_GAP);
         if close && self.burst.run > 0 {
             self.burst.run = self.burst.run.saturating_add(1);
         } else {
@@ -1306,6 +1320,18 @@ impl KeyReader {
             }
             _ => self.apply(key),
         }
+    }
+
+    /// Whether a key is a line feed. A Windows console hands one over as Ctrl with
+    /// Enter, so it is not told from those two keys: a line break either way, but in a
+    /// menu, unless it is `close` behind another key or the user gave the two a meaning.
+    fn is_line_feed(&self, key: &KeyEvent, close: bool) -> bool {
+        cfg!(windows)
+            && key.code == KeyCode::Enter
+            && key.modifiers == KeyModifiers::CONTROL
+            && (close
+                || !matches!(self.context, Context::Menu | Context::Approval)
+                    && !self.keymap.names(self.context, key))
     }
 
     /// Ends a burst of pasted keys, which is then what a bracketed paste of the
@@ -3263,6 +3289,46 @@ mod tests {
             reader.apply_at(key(KeyCode::Enter), at(400)),
             KeyAction::Submit
         );
+    }
+
+    /// A Windows console hands a line feed over as Ctrl with Enter.
+    #[cfg(windows)]
+    #[test]
+    fn a_line_feed_is_a_line_break() {
+        let feed = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for ending in [&[feed][..], &[key(KeyCode::Enter), feed]] {
+            let mut reader = reader();
+            reader.burst_enabled = true;
+            reader.set_context(Context::Editor);
+            let mut ms = 0;
+            for letter in "one two three".chars() {
+                if letter == ' ' {
+                    for key in ending {
+                        assert_eq!(reader.apply_at(*key, at(ms)), KeyAction::Ignored);
+                        ms += 1;
+                    }
+                } else {
+                    reader.apply_at(key(KeyCode::Char(letter)), at(ms));
+                    ms += 1;
+                }
+            }
+            assert_eq!(reader.line(), "one\ntwo\nthree");
+            // Alone it is what Ctrl-J is, and does nothing to the Enter after it.
+            assert_eq!(reader.apply_at(feed, at(1_000)), KeyAction::Ignored);
+            assert_eq!(reader.line(), "one\ntwo\nthree\n");
+            let enter = reader.apply_at(key(KeyCode::Enter), at(2_000));
+            assert_eq!(enter, KeyAction::Submit);
+        }
+        // Somebody can give the two keys a meaning of their own.
+        let mut keys = rune_core::SortedMap::new();
+        keys.insert("submit".to_owned(), vec!["ctrl+enter".to_owned()]);
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        reader.set_context(Context::Editor);
+        reader.set_keymap(Keymap::with_overrides(&keys).expect("keys"));
+        assert_eq!(reader.apply_at(feed, at(0)), KeyAction::Submit);
     }
 
     #[test]

@@ -448,6 +448,31 @@ fn a_large_paste_becomes_a_chip() {
     assert_eq!(fixture.provider.request_count(), 0, "the paste was sent");
 }
 
+/// Some terminals leave the line ends of a paste as they are.
+#[test]
+fn a_paste_with_line_feeds_is_one_message() {
+    for ending in ["\r\n", "\n"] {
+        let fixture = Fixture::new(vec![Turn::text("PASTE_READ")]);
+        let mut console = fixture.spawn(&[], 100, 24);
+        expect_screen(&mut console, "session ");
+        let line = |n: usize| format!("pasted line {n} ends");
+        let text = (1..=40).map(line).collect::<Vec<_>>().join(ending);
+        console.write(text.as_bytes()).expect("paste");
+        let screen = expect_screen(&mut console, "[pasted #1:");
+        assert!(screen.contains("40 lines"), "{screen}");
+        std::thread::sleep(Duration::from_millis(300));
+        console.write(b"\r").expect("send");
+        expect_screen(&mut console, "PASTE_READ");
+        assert_eq!(fixture.provider.request_count(), 1);
+        let sent = &fixture.provider.requests()[0].body;
+        assert!(
+            sent.contains(&format!("{}\\n{}", line(1), line(2))),
+            "{sent}"
+        );
+        assert!(sent.contains(&line(40)), "{sent}");
+    }
+}
+
 /// The console hands a paste over key by key, and to draw the prompt after each
 /// one took half a minute for a page of a log.
 #[test]

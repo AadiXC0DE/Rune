@@ -1482,7 +1482,8 @@ Line-input sessions report their input mode instead of composer shortcuts.
 ### Writing a prompt
 
 In the default interactive composer, Shift-Enter, Ctrl-J or Alt-Enter inserts a newline at
-the caret; Enter submits the whole prompt. Not every terminal reports Shift-Enter:
+the caret; Enter submits the whole prompt. On Windows Ctrl-Enter inserts one too, since the
+console does not tell it from Ctrl-J. Not every terminal reports Shift-Enter:
 `/terminal-setup` configures yours, or says how. Draft newlines appear on separate rows and reach
 the provider as newline characters. Left and Right move across line breaks;
 the terminal caret follows the line being edited. Long lines scroll horizontally

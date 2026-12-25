@@ -649,6 +649,16 @@ impl Keymap {
         }
     }
 
+    /// Whether exactly this key, with its modifiers, has an action in a context.
+    #[must_use]
+    pub fn names(&self, context: Context, key: &KeyEvent) -> bool {
+        let key = Key::from_event(key);
+        [Some(context), context.fallback()]
+            .into_iter()
+            .flatten()
+            .any(|context| self.map.contains_key(&(context, key)))
+    }
+
     /// Returns the action a key means in a context, if any.
     #[must_use]
     pub fn action(&self, context: Context, key: &KeyEvent) -> Option<&'static str> {

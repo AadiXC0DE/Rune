@@ -1254,6 +1254,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A paste of 200 lines took 22 seconds and more, during which the lines ran over the screen,
   and could end up in several pieces. It takes about two now and is one. The path of an
   image that is pasted or dropped becomes an attachment, as on other systems.
+- A paste whose lines end with a line feed, as some terminals send it, was sent line by
+  line, each as a message. It is one paste now, and Ctrl-J makes a line break where it sent
+  the message. So does Ctrl-Enter, which the console does not tell from it.
 - The list of keys that `?` opens stays until a key is pressed. It closed when the `?` key
   was let go.
 - Characters that need AltGr can be typed: `@`, `{`, `[`, `\`, `|`, `~` and the euro sign on
