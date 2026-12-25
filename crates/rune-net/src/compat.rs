@@ -142,6 +142,8 @@ named_enum! {
         ReasoningDetails => "reasoning_details",
         /// In the field it arrived in.
         AsObserved => "as_observed",
+        /// As a thinking part at the head of the content.
+        ContentParts => "content_parts",
     }
 }
 
@@ -733,6 +735,12 @@ fn mistral(compat: &mut EndpointCompat) {
     compat.thinking_format = ThinkingFormat::None;
 }
 
+/// What Mistral's own address takes, whichever model it serves.
+fn mistral_api(compat: &mut EndpointCompat) {
+    mistral(compat);
+    compat.reasoning_replay = ReasoningReplay::ContentParts;
+}
+
 fn claude(compat: &mut EndpointCompat) {
     compat.tool_call_id = CallIdShape::ClaudeSafe;
 }
@@ -822,7 +830,8 @@ const ENDPOINT_RULES: &[EndpointRule] = &[
     on(Key::Host("dashscope-intl.aliyuncs.com"), qwen),
     on(Key::Preset("llamacpp"), chat_template),
     on(Key::Family(Family::Mistral), mistral),
-    on(Key::Host("api.mistral.ai"), mistral),
+    on(Key::Preset("mistral"), mistral_api),
+    on(Key::Host("api.mistral.ai"), mistral_api),
     on(Key::Family(Family::Claude), claude),
 ];
 

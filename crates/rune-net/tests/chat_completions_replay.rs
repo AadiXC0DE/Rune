@@ -379,3 +379,32 @@ fn openrouter_replays_details_unchanged() {
     );
     assert_eq!(expected[0]["index"], 0, "{body}");
 }
+
+#[test]
+fn mistral_gets_its_thinking_back_at_the_head_of_the_content() {
+    let recorded = include_str!("fixtures/chat_completions/mistral_two_step/response-1.txt");
+    let outcome = stream(recorded);
+    assert_eq!(outcome.reasoning(), "Read the file. Then answer.");
+    assert_eq!(outcome.text(), "Reading it.");
+    let thinking = serde_json::json!({
+        "type": "thinking",
+        "thinking": [{ "type": "text", "text": "Read the file. Then answer." }],
+        "signature": "c2lnbmVk",
+    });
+    // A turn of calls alone has the thinking and nothing else.
+    let body = second_request(&outcome, "mistral", "mistral-large-latest", "D681PevKs");
+    assert_eq!(
+        body["messages"][2]["content"],
+        serde_json::json!([thinking]),
+        "{body}"
+    );
+    let body = next_request(&outcome, ReasoningReplay::AsObserved);
+    assert_eq!(
+        body["messages"][1]["content"],
+        serde_json::json!([thinking, { "type": "text", "text": "Reading it." }]),
+        "{body}"
+    );
+    // Another server was never sent a list, and one that is not Mistral's gets none.
+    let body = next_request(&outcome, ReasoningReplay::None);
+    assert_eq!(body["messages"][1]["content"], "Reading it.", "{body}");
+}

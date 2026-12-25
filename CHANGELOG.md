@@ -533,6 +533,12 @@ background, and secrets Rune recognizes are masked before a model sees them.
   prefix, by name or header, by their shape (32 hexadecimal digits included),
   and the configured credentials themselves are still redacted.
 
+#### What providers send and are sent
+
+- On Mistral the first piece of every answer was lost, and an answer of one word was lost
+  whole, because models that think send the start of an answer inside a list. It is read,
+  the thinking is shown, and it goes back with the conversation as Mistral asks.
+
 #### Costs and limits
 
 - `/effort` in a conversation with a recent Claude model no longer pays for all of it again.

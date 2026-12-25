@@ -434,6 +434,9 @@ struct StoredReasoning {
     /// The `reasoning_details` entries, verbatim.
     #[serde(default)]
     details: Vec<serde_json::Value>,
+    /// The signature of a thinking part.
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 /// Returns the reasoning stored with a message.
@@ -460,9 +463,8 @@ fn reasoning_of(message: &Message) -> Option<StoredReasoning> {
         })
         .collect();
     (!text.is_empty()).then_some(StoredReasoning {
-        field: None,
         text,
-        details: Vec::new(),
+        ..StoredReasoning::default()
     })
 }
 
@@ -479,6 +481,12 @@ fn encode_reasoning(
     }
     let stored = reasoning_of(message).unwrap_or_default();
     let observed = stored.field.as_deref();
+    if compat.reasoning_replay == ReasoningReplay::ContentParts
+        || (compat.reasoning_replay == ReasoningReplay::AsObserved && observed == Some(CONTENT))
+    {
+        put_thinking_first(value, stored);
+        return;
+    }
     let merged = plan.traits.family == Family::Kimi
         && compat.reasoning_replay != ReasoningReplay::ReasoningDetails
         && !stored.details.is_empty();
@@ -516,6 +524,30 @@ fn encode_reasoning(
     if compat.reasoning_always && plan.has_tools() && !value.contains_key(text_field) {
         value.insert(text_field.to_owned(), serde_json::json!(stored.text));
     }
+}
+
+/// Rewrites the content as a list of parts that begins with the thinking.
+fn put_thinking_first(
+    value: &mut serde_json::Map<String, serde_json::Value>,
+    stored: StoredReasoning,
+) {
+    if stored.text.is_empty() {
+        return;
+    }
+    let text = |text: &str| serde_json::json!({ "type": "text", "text": text });
+    let mut thinking = serde_json::json!({ "type": "thinking", "thinking": [text(&stored.text)] });
+    if let Some(signature) = stored.signature {
+        thinking["signature"] = serde_json::json!(signature);
+    }
+    let mut parts = vec![thinking];
+    parts.extend(
+        value
+            .get(CONTENT)
+            .and_then(serde_json::Value::as_str)
+            .filter(|answer| !answer.is_empty())
+            .map(text),
+    );
+    value.insert(CONTENT.to_owned(), serde_json::Value::Array(parts));
 }
 
 /// Joins streamed `reasoning_details` fragments into whole entries.
@@ -766,6 +798,10 @@ fn insert_deepseek_thinking(body: &mut serde_json::Map<String, serde_json::Value
 /// The text fields reasoning arrives in, in the order they are read.
 const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
 
+/// The field of the answer, in which Mistral sends its thinking too, as parts of
+/// a list.
+const CONTENT: &str = "content";
+
 /// Accumulates one tool call across streamed deltas.
 #[derive(Debug, Default)]
 struct PartialCall {
@@ -802,6 +838,8 @@ pub struct Reducer {
     /// Every `reasoning_details` entry, verbatim, because some endpoints need
     /// them sent back exactly.
     reasoning_details: Vec<serde_json::Value>,
+    /// The signature of the thinking, where it has one.
+    signature: Option<String>,
     /// The field reasoning first arrived in.
     observed_field: Option<&'static str>,
     /// Takes thinking out of the content, when the endpoint may leave it there.
@@ -836,6 +874,7 @@ impl Reducer {
             event_count: 0,
             reasoning: String::new(),
             reasoning_details: Vec::new(),
+            signature: None,
             observed_field: None,
             splitter: None,
             billed_cost: false,
@@ -1049,26 +1088,16 @@ impl Reducer {
             }
         }
 
-        if let Some(content) = delta
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            self.content.push_str(content);
-            if self.content.len() > self.limits.max_content_bytes {
-                return Err(RuneError::too_large(
-                    "stream.content",
-                    self.content.len(),
-                    self.limits.max_content_bytes,
-                ));
+        match delta.get(CONTENT) {
+            Some(serde_json::Value::String(text)) => self.push_content(text, out)?,
+            // While it thinks, and once more with the first piece of its answer,
+            // Mistral sends a list of parts.
+            Some(serde_json::Value::Array(parts)) => {
+                for part in parts {
+                    self.push_part(part, out)?;
+                }
             }
-            let pieces = match &mut self.splitter {
-                Some(splitter) => splitter.push(content),
-                None => vec![Piece::Answer(content.to_owned())],
-            };
-            for piece in pieces {
-                self.push_piece(piece, out)?;
-            }
+            _ => {}
         }
 
         if let Some(calls) = delta
@@ -1083,6 +1112,63 @@ impl Reducer {
         }
 
         Ok(())
+    }
+
+    /// Records and emits one piece of the content.
+    fn push_content(
+        &mut self,
+        text: &str,
+        out: &mut Vec<crate::stream::ProviderEvent>,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.content.push_str(text);
+        if self.content.len() > self.limits.max_content_bytes {
+            return Err(RuneError::too_large(
+                "stream.content",
+                self.content.len(),
+                self.limits.max_content_bytes,
+            ));
+        }
+        let pieces = match &mut self.splitter {
+            Some(splitter) => splitter.push(text),
+            None => vec![Piece::Answer(text.to_owned())],
+        };
+        for piece in pieces {
+            self.push_piece(piece, out)?;
+        }
+        Ok(())
+    }
+
+    /// Reads one part of a content that is a list. A part that is neither text
+    /// nor thinking has nothing to show.
+    fn push_part(
+        &mut self,
+        part: &serde_json::Value,
+        out: &mut Vec<crate::stream::ProviderEvent>,
+    ) -> Result<()> {
+        let text = |part: &serde_json::Value| part["text"].as_str().map(str::to_owned);
+        match part["type"].as_str() {
+            Some("text") => self.push_content(&text(part).unwrap_or_default(), out),
+            Some("thinking") => {
+                self.observed_field.get_or_insert(CONTENT);
+                if let Some(signature) = part["signature"].as_str().filter(|it| !it.is_empty()) {
+                    self.signature = Some(signature.to_owned());
+                }
+                let thought: String = part["thinking"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(text)
+                    .collect();
+                if thought.is_empty() {
+                    return Ok(());
+                }
+                self.push_reasoning(&thought, out)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Records and emits one reasoning delta.
@@ -1416,6 +1502,9 @@ impl StreamReducer for Reducer {
                     "details".to_owned(),
                     serde_json::Value::Array(self.reasoning_details.clone()),
                 );
+            }
+            if let Some(signature) = &self.signature {
+                reasoning.insert("signature".to_owned(), serde_json::json!(signature));
             }
             replay.insert("reasoning".to_owned(), serde_json::Value::Object(reasoning));
         }
