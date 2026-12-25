@@ -328,14 +328,28 @@ fn shared_prefix_request(
     host: &dyn Host,
     limits: &BudgetSet,
 ) -> Result<Option<RequestPlan>> {
-    if let Some(whole) = prefix_request(history, host, limits)? {
+    let turns = history
+        .turns()
+        .iter()
+        .skip(history.len().saturating_sub(unanswered(history)));
+    let unread = turns.fold(0_u64, |sum, turn| sum.saturating_add(turn.tokens()));
+    // Nobody has read a long message just sent, and it stays as it is. In the summary
+    // request it would be paid for once more, at the full price.
+    if unread < LONG_UNREAD_TOKENS
+        && let Some(whole) = prefix_request(history, host, limits)?
+    {
         return Ok(Some(whole));
     }
-    match history.before_unsent() {
-        Some(mut sent) => prefix_request(&mut sent, host, limits),
-        None => Ok(None),
+    if let Some(mut sent) = history.before_unsent()
+        && let Some(sent) = prefix_request(&mut sent, host, limits)?
+    {
+        return Ok(Some(sent));
     }
+    prefix_request(history, host, limits)
 }
+
+/// Tokens from which a message just sent is left out of the request for a summary.
+const LONG_UNREAD_TOKENS: u64 = 4_000;
 
 fn prefix_request(
     history: &mut History,
@@ -413,6 +427,8 @@ struct Detail {
     results: Results,
     argument_chars: Option<usize>,
     text_only: bool,
+    /// Whether the messages of the user are marked, so that the next summary finds them.
+    marked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -427,21 +443,25 @@ const STANDALONE_LEVELS: [Detail; 4] = [
         results: Results::Whole,
         argument_chars: None,
         text_only: false,
+        marked: false,
     },
     Detail {
         results: Results::Clipped(CLIPPED_RESULT_CHARS),
         argument_chars: None,
         text_only: false,
+        marked: false,
     },
     Detail {
         results: Results::Removed,
         argument_chars: Some(RECENT_ARGUMENT_CHARS),
         text_only: false,
+        marked: false,
     },
     Detail {
         results: Results::Removed,
         argument_chars: None,
         text_only: true,
+        marked: false,
     },
 ];
 
@@ -1582,29 +1602,50 @@ pub fn starts_with_checkpoint(history: &History) -> bool {
         .is_some_and(|turn| turn.role == Role::User && is_checkpoint(&turn.text()))
 }
 
-/// Returns the user messages a summary at the front of the history carries.
+/// Opens each message of the user in the recent context.
+const MARKED_USER: &str = "user:\n";
+
+/// Returns the user messages a summary at the front of the history has: those it carries,
+/// then those among the recent turns it holds as text. Without the second the request a
+/// long turn works on was gone with the next summary of that turn.
 fn checkpoint_messages(text: &str) -> Vec<String> {
     const OPEN: &str = "\n<user-messages>\n";
-    const ENTRY_OPEN: &str = "<message>\n";
-    const ENTRY_CLOSE: &str = "\n</message>\n";
-    let Some(start) = text.rfind(OPEN) else {
-        return Vec::new();
+    const RECENT: &str = "\n<recent-context>\n";
+    let (before, recent) = match text.rfind(RECENT) {
+        Some(at) => text.split_at(at),
+        None => (text, ""),
     };
-    let (_, body) = text.split_at(start);
-    let body = body.strip_prefix(OPEN).unwrap_or(body);
-    let body = body
-        .split_once("</user-messages>")
-        .map_or(body, |(inside, _)| inside);
     let mut messages = Vec::new();
+    if let Some(at) = before.rfind(OPEN) {
+        let body = before
+            .get(at.saturating_add(OPEN.len())..)
+            .unwrap_or_default();
+        let body = body
+            .split_once("</user-messages>")
+            .map_or(body, |(inside, _)| inside);
+        take_entries(body, "", &mut messages);
+    }
+    let mut asked = Vec::new();
+    take_entries(recent, MARKED_USER, &mut asked);
+    let asked = asked
+        .iter()
+        .filter(|text| !text.starts_with("<harness_check>"));
+    let asked = asked.map(|text| strip_harness_blocks(text));
+    messages.extend(asked.filter(|text| !text.is_empty()));
+    messages
+}
+
+/// Adds the text of each `<message>` of `body` that follows `before`.
+fn take_entries(body: &str, before: &str, messages: &mut Vec<String>) {
+    let open = format!("{before}<message>\n");
     let mut rest = body;
-    while let Some((_, after)) = rest.split_once(ENTRY_OPEN) {
-        let Some((message, next)) = after.split_once(ENTRY_CLOSE) else {
+    while let Some((_, after)) = rest.split_once(&open) {
+        let Some((message, next)) = after.split_once("\n</message>\n") else {
             break;
         };
         messages.push(message.to_owned());
         rest = next;
     }
-    messages
 }
 
 /// Removes a leading plan mode note and every context update from a user
@@ -1817,6 +1858,7 @@ pub fn render_recent_context(turns: &[Turn]) -> String {
             results: Results::Clipped(RECENT_RESULT_CHARS),
             argument_chars: Some(RECENT_ARGUMENT_CHARS),
             text_only: false,
+            marked: true,
         },
     )
     .concat()
@@ -1829,6 +1871,9 @@ fn transcript_items(turns: &[Turn], detail: Detail) -> Vec<String> {
         let mut tool = "";
         for part in &turn.parts {
             let item = match part {
+                ContentPart::Text { text } if detail.marked && turn.role == Role::User => {
+                    Some(format!("{MARKED_USER}{}", carried_entry(text)))
+                }
                 ContentPart::Text { text } => Some(format!("{}: {text}\n", turn.role.as_str())),
                 ContentPart::ToolCall { .. }
                 | ContentPart::ToolResult { .. }
@@ -3674,6 +3719,73 @@ data: [DONE]
         assert!(summaries > 40, "{summaries}");
     }
 
+    /// The first summary of a turn has the request as recent text, and the second has only
+    /// what the first wrote.
+    #[test]
+    fn a_long_turn_keeps_its_request_through_every_summary() {
+        let signed = || Some(r#"[{"type":"thinking","thinking":"a","signature":"s"}]"#.to_owned());
+        let mut host = SummaryHost::new();
+        host.anthropic = true;
+        host.window = Some(40_000);
+        let asked = "Find duplicates first, then more than one hour between two readings.";
+        let mut history = bulky_history(6, 2048, 2048);
+        history.push_user(asked);
+        let mut summaries = 0;
+        for step in 0..40 {
+            let id = format!("s{step}");
+            history.push_assistant_with_replay(vec![call(&id)], signed(), None);
+            let ContentPart::ToolResult { id, name, .. } = result(&id) else {
+                panic!("a result");
+            };
+            let content = table(6_000);
+            let is_error = false;
+            history.push_tool_results(vec![ContentPart::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+            }]);
+            let mut request = request_for(&host, &history);
+            let fetch = SummaryFetch::default();
+            let window = Window(40_000);
+            auto_compact(&mut history, &mut request, &host, &fetch, window).expect("room was made");
+            summaries += fetch.requests();
+            assert!(
+                history
+                    .turns()
+                    .iter()
+                    .any(|turn| turn.text().contains(asked)),
+                "lost at step {step}"
+            );
+        }
+        assert!(summaries > 5, "{summaries}");
+    }
+
+    /// The provider has the conversation in its cache and not the message.
+    #[test]
+    fn a_long_message_just_sent_is_not_paid_for_in_the_summary() {
+        let mut host = SummaryHost::new();
+        host.window = Some(200_000);
+        let mut history = bulky_history(4, 2048, 2048);
+        history.push_user(table(20_000));
+        let asked = shared_prefix_request(&mut history, &host, &host.limits());
+        let asked = asked.expect("request").expect("fits");
+        let texts: Vec<String> = asked.messages.iter().map(Message::text).collect();
+        assert!(texts.iter().any(|text| text.contains("question 3")));
+        assert!(!texts.iter().any(|text| text.contains("NV-07AE2D")));
+        history.push_assistant(vec![ContentPart::Text {
+            text: "Yes.".to_owned(),
+        }]);
+        let asked = shared_prefix_request(&mut history, &host, &host.limits());
+        let asked = asked.expect("request").expect("fits");
+        assert!(
+            asked
+                .messages
+                .iter()
+                .any(|message| message.text().contains("NV-07AE2D"))
+        );
+    }
+
     /// What was signed cannot follow a summary, and is written into it. A message just
     /// sent was not, and as history the model did not answer it.
     #[test]
@@ -4151,7 +4263,7 @@ data: [DONE]
 
         let rendered = render_recent_context(history.turns());
         let expected = format!(
-            "user: fix the test\n\
+            "user:\n<message>\nfix the test\n</message>\n\
              assistant: Looking.\n\
              call read_file {{\"path\":\"{}...\n\
              call run {{\"command\":\"cargo test\"}}\n\
@@ -4194,7 +4306,8 @@ data: [DONE]
         let text = user_text(&history);
         assert!(text.ends_with(
             "<user-messages>\n<message>\nfirst question\n</message>\n</user-messages>\n\
-             <recent-context>\nuser: second question\nassistant: second answer\n</recent-context>\n\
+             <recent-context>\nuser:\n<message>\nsecond question\n</message>\n\
+             assistant: second answer\n</recent-context>\n\
              </conversation-checkpoint>"
         ));
     }

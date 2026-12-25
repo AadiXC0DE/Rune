@@ -1284,6 +1284,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   Claude, GPT and Gemini models: it stood in the summary as history, and the model went on with
   the work before it. It is a message of its own now, and a model that was in the middle of its
   work is told so.
+- In a long turn with Claude, GPT and Gemini models the second summary lost the request the
+  model was working on, and whatever else you had sent in the turns before it that were kept as
+  text. The model went on from its own notes and guessed the rest.
+- A summary due when you send a long message no longer pays for that message as well.
 - After a summary the model could have forgotten a rule of two lines, because a pasted file
   before or after it took the space for your own messages. Short ones are kept first, and each
   long one with its beginning, its end and the place of the rest.
