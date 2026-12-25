@@ -12,11 +12,12 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use crate::command::{Exit, apply_limits, own_group, resource_limits};
 use crate::network::Gate;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune_core::SortedMap;
+use rune_core::channel;
 
 /// Bytes read from a pipe in one call.
 const CHUNK_BYTES: usize = 8 * 1024;
@@ -813,7 +814,7 @@ impl Process {
                 }
             }
         };
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = channel::unbounded();
         let inner = Arc::clone(&self.inner);
         let bytes = bytes.to_vec();
         let spawned = std::thread::Builder::new()
@@ -836,7 +837,7 @@ impl Process {
         }
         match receiver.recv_timeout(limit) {
             Ok(written) => written,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            Err(channel::RecvTimeoutError::Timeout) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "the process did not read its input within {} ms; the rest is written as \
@@ -844,7 +845,7 @@ impl Process {
                     limit.as_millis()
                 ),
             )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(channel::RecvTimeoutError::Disconnected) => {
                 Err(io::Error::other("the input writer stopped"))
             }
         }

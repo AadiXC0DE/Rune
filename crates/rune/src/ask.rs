@@ -1216,7 +1216,7 @@ pub fn read_piped_input() -> Result<Option<String>> {
     if std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    let (started, first) = std::sync::mpsc::channel();
+    let (started, first) = rune_core::channel::unbounded();
     let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut input = std::io::stdin().lock();
         let mut buffer = vec![0; 1];
@@ -3416,7 +3416,7 @@ impl rune_net::fetch::Fetch for CancellableFetch {
         if self.cancellation.is_cancelled() {
             return Err(cancelled());
         }
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let (sender, receiver) = rune_core::channel::bounded(1);
         let inner = std::sync::Arc::clone(&self.inner);
         std::thread::Builder::new()
             .name("rune-ask-request".to_owned())
@@ -3427,12 +3427,12 @@ impl rune_net::fetch::Fetch for CancellableFetch {
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(response) => return response,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(rune_core::channel::RecvTimeoutError::Timeout) => {
                     if self.cancellation.is_cancelled() {
                         return Err(cancelled());
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(rune_core::channel::RecvTimeoutError::Disconnected) => {
                     return Err(NetError::new(
                         FailureKind::Network,
                         "the request thread ended without a response",

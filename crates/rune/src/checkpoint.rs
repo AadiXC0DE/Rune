@@ -4,7 +4,6 @@
 //! The snapshots themselves live in a private git directory per workspace,
 //! [`Shadow`], shared with embedders through `rune-session`.
 
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -977,7 +976,7 @@ impl Checkpoints {
             }),
             ready: Condvar::new(),
         });
-        let (sender, receiver) = mpsc::channel::<Option<Job>>();
+        let (sender, receiver) = channel::unbounded::<Option<Job>>();
         let worker_shared = Arc::clone(&shared);
         let shadow = Arc::new(Mutex::new(shadow));
         let worker_shadow = Arc::clone(&shadow);

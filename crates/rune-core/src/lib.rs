@@ -11,6 +11,7 @@
 
 pub mod agent_profile;
 pub mod budget;
+pub mod channel;
 pub mod config;
 pub mod encoding;
 pub mod error;

@@ -7,10 +7,10 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::channel::{Receiver, Sender, unbounded};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
@@ -277,11 +277,11 @@ impl Search<'_> {
         let ahead = threads.saturating_mul(READ_AHEAD);
         // Declared outside the scope, which waits for the threads: they borrow
         // the receiver and stop once the sender is gone.
-        let (jobs, waiting) = channel::<(usize, Candidate)>();
+        let (jobs, waiting) = unbounded::<(usize, Candidate)>();
         let waiting = Mutex::new(waiting);
         std::thread::scope(|scope| {
             let jobs = jobs;
-            let (done, results) = channel::<(usize, Candidate, Ahead)>();
+            let (done, results) = unbounded::<(usize, Candidate, Ahead)>();
             let mut running = 0_usize;
             // Files handed out and not in the report yet, the first one in front.
             let mut held: VecDeque<Option<(Candidate, Ahead)>> = VecDeque::new();

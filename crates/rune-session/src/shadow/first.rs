@@ -19,9 +19,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 
 use camino::Utf8Path;
+use rune_core::channel;
 use rune_core::error::Result;
 use rune_core::git_index::{self, Entry, Repository};
 use rune_core::paths;
@@ -417,7 +417,7 @@ impl Shadow {
             .min(READERS);
         self.fed(IMPORT, None, &|process| {
             let next = &AtomicUsize::new(0);
-            let (sender, batches) = mpsc::sync_channel::<Vec<u8>>(threads);
+            let (sender, batches) = channel::bounded::<Vec<u8>>(threads);
             std::thread::scope(|scope| {
                 for _ in 0..threads {
                     let sender = sender.clone();
@@ -435,7 +435,7 @@ impl Shadow {
     }
 
     /// Reads files, each taken by one thread, into the form `fast-import` takes.
-    fn read_blobs(&self, files: &[String], next: &AtomicUsize, sender: &mpsc::SyncSender<Vec<u8>>) {
+    fn read_blobs(&self, files: &[String], next: &AtomicUsize, sender: &channel::Sender<Vec<u8>>) {
         let mut batch = Vec::new();
         while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
             let path = self.workspace.join(file);

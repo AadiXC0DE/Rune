@@ -326,12 +326,13 @@ pub(super) fn choose_task(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, mpsc};
+    use std::sync::Mutex;
 
     use rune_agent::history::History;
     use rune_agent::steering::{Cancellation, SteeringQueue};
     use rune_agent::turn::StopReason;
     use rune_core::budget::BudgetSet;
+    use rune_core::channel;
     use rune_core::config::PermissionMode;
     use rune_net::transport::Endpoint;
     use rune_policy::approval::ApprovalOutcome;
@@ -652,7 +653,7 @@ mod tests {
             Cancellation::new(),
             Arc::new(SteeringQueue::new(1)),
         );
-        let (requests, pending) = mpsc::channel();
+        let (requests, pending) = channel::unbounded();
         *host.approvals.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let asked = scope.spawn(|| {
@@ -694,7 +695,7 @@ mod tests {
         });
         assert_eq!(shared.rows()[0].state, AgentState::Running);
         // The parent's own approvals carry no label.
-        let (requests, pending) = mpsc::channel();
+        let (requests, pending) = channel::unbounded();
         *host.approvals.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let asked =

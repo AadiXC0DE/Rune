@@ -1608,7 +1608,7 @@ fn feed(
     state: &mut StreamState<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> NetResult<()> {
-    use std::sync::mpsc::RecvTimeoutError;
+    use rune_core::channel::RecvTimeoutError;
 
     let chunks = interrupt::StreamReader::spawn(body).map_err(NetError::from)?;
 

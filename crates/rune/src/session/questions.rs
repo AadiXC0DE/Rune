@@ -1,8 +1,9 @@
 //! Questions a tool asks the user, by menu or by number.
 
-use std::sync::{Mutex, mpsc};
+use std::sync::Mutex;
 
 use rune_agent::steering::Cancellation;
+use rune_core::channel;
 use rune_core::error::Result;
 use rune_term::input::KeyAction;
 use rune_term::shell::InputSource;
@@ -20,12 +21,12 @@ use super::{SessionHost, lock_value};
 #[derive(Debug)]
 pub(super) struct QuestionRequest {
     pub(super) questions: Vec<Question>,
-    pub(super) answer: mpsc::SyncSender<Result<Answer>>,
+    pub(super) answer: channel::Sender<Result<Answer>>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct TerminalQuestions {
-    pub(super) requests: Mutex<Option<mpsc::Sender<QuestionRequest>>>,
+    pub(super) requests: Mutex<Option<channel::Sender<QuestionRequest>>>,
     pub(super) cancellation: Cancellation,
 }
 
@@ -34,7 +35,7 @@ impl Answerer for TerminalQuestions {
         let Some(requests) = self.requests.lock().ok().and_then(|slot| slot.clone()) else {
             return Unavailable.ask(questions, context);
         };
-        let (answer, response) = mpsc::sync_channel(1);
+        let (answer, response) = channel::bounded(1);
         if requests
             .send(QuestionRequest {
                 questions: questions.to_vec(),
@@ -53,8 +54,8 @@ impl Answerer for TerminalQuestions {
                     context.check_cancelled()?;
                     return answer;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(channel::RecvTimeoutError::Timeout) => {}
+                Err(channel::RecvTimeoutError::Disconnected) => {
                     return Unavailable.ask(questions, context);
                 }
             }
@@ -278,7 +279,7 @@ mod tests {
                 .code(),
             ErrorCode::InputRequired
         );
-        let (requests, pending) = mpsc::channel();
+        let (requests, pending) = channel::unbounded();
         *answerer.requests.lock().expect("lock") = Some(requests);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| answerer.ask(&questions, &context));
@@ -308,7 +309,7 @@ mod tests {
             let answerer = TerminalQuestions::default();
             let context = ExecutionContext::new(Utf8PathBuf::from("/tmp"));
             let questions = [fixture_question()];
-            let (requests, pending) = mpsc::channel();
+            let (requests, pending) = channel::unbounded();
             *answerer.requests.lock().expect("lock") = Some(requests);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| answerer.ask(&questions, &context));

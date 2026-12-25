@@ -11,17 +11,18 @@
 use std::io;
 use std::process::{Child, Command};
 use std::sync::OnceLock;
-use std::sync::mpsc;
+
+use rune_core::channel;
 
 /// One spawn, run on the keeper thread.
 type Job = Box<dyn FnOnce() + Send>;
 
 /// The keeper's queue, or `None` when its thread could not be started.
-static KEEPER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+static KEEPER: OnceLock<Option<channel::Sender<Job>>> = OnceLock::new();
 
 /// Starts the keeper thread and returns its queue.
-fn start() -> Option<mpsc::Sender<Job>> {
-    let (sender, receiver) = mpsc::channel::<Job>();
+fn start() -> Option<channel::Sender<Job>> {
+    let (sender, receiver) = channel::unbounded::<Job>();
     std::thread::Builder::new()
         .name("rune-exec-keeper".to_owned())
         .spawn(move || {
@@ -47,7 +48,7 @@ pub fn spawn(mut command: Command) -> io::Result<Child> {
     let Some(sender) = KEEPER.get_or_init(start).as_ref() else {
         return command.spawn();
     };
-    let (reply, answer) = mpsc::sync_channel(1);
+    let (reply, answer) = channel::bounded(1);
     let job: Job = Box::new(move || {
         let spawned = command.spawn();
         drop(command);

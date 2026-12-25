@@ -9,8 +9,9 @@
 //! moves the session there through [`super::reconnect`].
 
 use std::fmt::Write as _;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
+use rune_core::channel;
 use rune_core::config::{Effort, Settings, provider_key};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
@@ -471,7 +472,7 @@ pub(super) fn choose(
     let mut models = Models::known(host, config);
     models.elsewhere = elsewhere;
     models.wait = wait;
-    let (send, answers) = mpsc::channel();
+    let (send, answers) = channel::unbounded();
     for (at, source) in models.sources.iter_mut().enumerate() {
         if source.state != State::Asked {
             continue;
@@ -558,7 +559,7 @@ fn pick(
     out: &LiveSink,
     config: &Standing,
     models: &mut Models,
-    answers: &mpsc::Receiver<(usize, Result<rune_net::catalog::Catalog>)>,
+    answers: &channel::Receiver<(usize, Result<rune_net::catalog::Catalog>)>,
 ) -> Result<Option<Chosen>> {
     let marker = rune_term::shell::prompt();
     let mut level = Level {

@@ -20,7 +20,6 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +30,7 @@ use rune_agent::steering::{Cancellation, SteeringQueue};
 use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
 use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
+use rune_core::channel::RecvTimeoutError;
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
@@ -474,7 +474,7 @@ pub struct Server<W: Write + Send + 'static> {
     client: OnceLock<Abilities>,
     sessions: Mutex<Sessions>,
     /// Requests this server issued, by identifier, awaiting a client answer.
-    pending: Mutex<SortedMap<i64, std::sync::mpsc::Sender<Response>>>,
+    pending: Mutex<SortedMap<i64, rune_core::channel::Sender<Response>>>,
     next_request: AtomicI64,
     log: Mutex<Option<std::fs::File>>,
     active: Mutex<Turns>,
@@ -993,7 +993,7 @@ impl<W: Write + Send + 'static> Server<W> {
     ) -> ClientAnswer {
         let started = Instant::now();
         let id = self.next_request.fetch_add(1, Ordering::SeqCst);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = rune_core::channel::unbounded();
         if let Ok(mut guard) = self.pending.lock() {
             guard.insert(id, sender);
         }

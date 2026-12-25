@@ -5,10 +5,11 @@
 //! question the turn has is answered here.
 
 use std::io::Write as _;
-use std::sync::{Mutex, mpsc};
+use std::sync::Mutex;
 
 use rune_agent::history::History;
 use rune_agent::turn;
+use rune_core::channel;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_policy::approval::ApprovalOutcome;
 use rune_term::input::KeyAction;
@@ -201,13 +202,13 @@ pub(super) fn run_accessible<T: Send>(
     host.cancellation.reset();
     host.fresh_turn_context();
     host.clear_finished_agents();
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     *host
         .approvals
         .requests
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(requests);
-    let (questions, pending_questions) = mpsc::channel();
+    let (questions, pending_questions) = channel::unbounded();
     *host
         .questions
         .requests
@@ -366,11 +367,11 @@ pub(super) fn run_steerable<T: Send>(
     let mut submitted: Vec<String> = Vec::new();
     let mut lanes: Vec<Lane> = Vec::new();
 
-    let (requests, pending) = mpsc::channel();
+    let (requests, pending) = channel::unbounded();
     if let Ok(mut slot) = host.approvals.requests.lock() {
         *slot = Some(requests);
     }
-    let (questions, pending_questions) = mpsc::channel();
+    let (questions, pending_questions) = channel::unbounded();
     if let Ok(mut slot) = host.questions.requests.lock() {
         *slot = Some(questions);
     }

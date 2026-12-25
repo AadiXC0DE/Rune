@@ -43,7 +43,6 @@ use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +51,7 @@ use serde_json::{Value, json};
 
 use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
+use rune_core::channel::{Receiver, RecvTimeoutError, Sender};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::mcp::cache;
@@ -2426,7 +2426,7 @@ impl Session {
             return self.request(method, Some(params), patience.limit);
         };
         // A server that floods the call with reports waits for them to be taken.
-        let (sender, events) = std::sync::mpsc::sync_channel(REPORTS_HELD);
+        let (sender, events) = rune_core::channel::bounded(REPORTS_HELD);
         let (asked, params) = (method.to_owned(), params.clone());
         let limit = patience.limit.saturating_add(MARGIN);
         let mut clock = Clock::start(patience);
@@ -2736,7 +2736,7 @@ impl StdioSession {
         if let Some(stderr) = child.stderr.take() {
             drain(stderr, stderr_tail.clone());
         }
-        let (sender, frames) = std::sync::mpsc::channel();
+        let (sender, frames) = rune_core::channel::unbounded();
         std::thread::spawn(move || read_frames(stdout, &sender));
         Ok(Self {
             server: server.to_owned(),
@@ -2989,7 +2989,7 @@ impl StdioSession {
                 "the mcp input pipe is closed",
             ));
         };
-        let (sender, written) = std::sync::mpsc::sync_channel(1);
+        let (sender, written) = rune_core::channel::bounded(1);
         std::thread::Builder::new()
             .name("rune-mcp-write".to_owned())
             .spawn(move || {
