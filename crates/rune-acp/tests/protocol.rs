@@ -744,7 +744,23 @@ fn a_long_prompt_turn_compacts() {
         Dialect::ChatCompletions,
         Some(WINDOW),
     );
-    let session = harness.open_session();
+    // A client that shows that a summary is written, which can take a while.
+    harness.client().call(
+        1,
+        "initialize",
+        &json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {"session": {"compaction": {}}},
+        }),
+    );
+    let cwd = harness.root.path().join("workspace");
+    let opened = harness
+        .client()
+        .call(2, "session/new", &json!({"cwd": cwd, "mcpServers": []}));
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
     let padding = "first question padding ".repeat(300);
     for (id, prompt_text) in [(3, padding.as_str()), (4, "second question")] {
         let response = harness
@@ -762,6 +778,16 @@ fn a_long_prompt_turn_compacts() {
     );
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     assert_eq!(harness.mock.request_count(), 4);
+    let told: Vec<Value> = harness
+        .client()
+        .updates("compaction_update")
+        .iter()
+        .map(|frame| frame["params"]["update"].clone())
+        .collect();
+    assert_eq!(told.len(), 2, "{told:#?}");
+    assert_eq!(told[0]["status"], "in_progress");
+    assert_eq!(told[1]["status"], "completed");
+    assert_eq!(told[0]["compactionId"], told[1]["compactionId"]);
     let body = harness
         .mock
         .last_body()

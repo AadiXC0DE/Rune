@@ -1355,6 +1355,22 @@ pub fn usage_update(session: &str, used: u64, size: u64, cost: Option<u64>) -> N
     )
 }
 
+/// Builds the update that says how a summary of the conversation stands.
+#[must_use]
+pub fn compaction_update(session: &str, id: &str, status: &str) -> Notification {
+    Notification::new(
+        "session/update",
+        json!({
+            "sessionId": session,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": id,
+                "status": status,
+            },
+        }),
+    )
+}
+
 /// Builds the updates that replay a stored conversation.
 ///
 /// The sequence is the conversation itself: what the user said, what the model

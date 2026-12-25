@@ -2196,6 +2196,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         thought: Mutex::default(),
         proposed: Mutex::default(),
         changing: Mutex::default(),
+        compacting: Mutex::default(),
         reported: AtomicBool::new(false),
         announced: Mutex::default(),
         deciding: Mutex::default(),
@@ -2707,6 +2708,8 @@ struct TurnHost<W: Write + Send + 'static> {
     /// The diffs of the changes that run now, by call: what they replace is gone
     /// once they have run.
     changing: Mutex<SortedMap<String, Vec<Value>>>,
+    /// The summary being written, as the client knows it.
+    compacting: Mutex<Option<String>>,
     /// Whether the client was told how full the window is at the end of this turn.
     reported: AtomicBool,
     /// The calls of this turn the client was told of, and whether each still runs as
@@ -3066,6 +3069,77 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         {
             changing.insert(call.id.clone(), diffs);
         }
+    }
+
+    /// Makes room for a request where the conversation no longer fits, and gives it the
+    /// session's images.
+    fn fit_request(
+        &self,
+        history: &mut History,
+        plan: &mut RequestPlan,
+        client: &dyn rune_net::fetch::Fetch,
+    ) -> Result<()> {
+        // Before compacting, whose summary request costs money too.
+        self.check_spending()?;
+        // Image bytes are supplied first so the size estimate counts them.
+        self.images.hydrate(plan);
+        let served = self
+            .setup
+            .models
+            .as_ref()
+            .and_then(|models| models.served_window(self, client, plan));
+        if let Some(served) = &served {
+            self.context_window.store(served.tokens, Ordering::Relaxed);
+        }
+        let window = served.as_ref().map_or_else(
+            || rune_agent::compaction::Window(self.window()),
+            rune_agent::compaction::ServedWindow::to_fit,
+        );
+        let earlier = self.earlier.lock().map_or(None, |mut slot| slot.take());
+        if let Some(earlier) = earlier {
+            rune_agent::earlier::make_room(history, plan, self, client, window, &earlier)?;
+            self.images.hydrate(plan);
+        }
+        if rune_agent::compaction::auto_compact(history, plan, self, client, window)
+            .map_err(|err| match &served {
+                Some(served) => served.explain(err),
+                None => err,
+            })?
+            .is_some()
+        {
+            // The request was rebuilt from the compacted history.
+            self.images.hydrate(plan);
+        }
+        Ok(())
+    }
+
+    /// Tells a client that shows it how the summary of the conversation stands.
+    fn tell_compaction(&self, id: &str, status: &str) {
+        if self.server.abilities().compaction {
+            self.server
+                .send(&Message::Notification(crate::session::compaction_update(
+                    &self.session,
+                    id,
+                    status,
+                )));
+        }
+    }
+
+    /// Ends the summary that is being written, when there is one.
+    fn end_compaction(&self, status: &str) {
+        let id = self.compacting.lock().map_or(None, |mut slot| slot.take());
+        if let Some(id) = id {
+            self.tell_compaction(&id, status);
+        }
+    }
+
+    /// The same for one that came to nothing.
+    fn abandon_compaction(&self) {
+        self.end_compaction(if self.cancellation.is_cancelled() {
+            "cancelled"
+        } else {
+            "failed"
+        });
     }
 
     fn has_ended(&self, call: &str) {
@@ -3454,38 +3528,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         plan: &mut RequestPlan,
         client: &dyn rune_net::fetch::Fetch,
     ) -> Result<()> {
-        // Before compacting, whose summary request costs money too.
-        self.check_spending()?;
-        // Image bytes are supplied first so the size estimate counts them.
-        self.images.hydrate(plan);
-        let served = self
-            .setup
-            .models
-            .as_ref()
-            .and_then(|models| models.served_window(self, client, plan));
-        if let Some(served) = &served {
-            self.context_window.store(served.tokens, Ordering::Relaxed);
-        }
-        let window = served.as_ref().map_or_else(
-            || rune_agent::compaction::Window(self.window()),
-            rune_agent::compaction::ServedWindow::to_fit,
-        );
-        let earlier = self.earlier.lock().map_or(None, |mut slot| slot.take());
-        if let Some(earlier) = earlier {
-            rune_agent::earlier::make_room(history, plan, self, client, window, &earlier)?;
-            self.images.hydrate(plan);
-        }
-        if rune_agent::compaction::auto_compact(history, plan, self, client, window)
-            .map_err(|err| match &served {
-                Some(served) => served.explain(err),
-                None => err,
-            })?
-            .is_some()
-        {
-            // The request was rebuilt from the compacted history.
-            self.images.hydrate(plan);
-        }
-        Ok(())
+        let prepared = self.fit_request(history, plan, client);
+        self.abandon_compaction();
+        prepared
     }
 
     fn compact_now(
@@ -3495,7 +3540,9 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         reason: turn::CompactReason,
     ) -> Result<bool> {
         let turn::CompactReason::Overflow { target_tokens, .. } = reason;
-        rune_agent::compaction::compact_now(history, self, client, target_tokens)
+        let compacted = rune_agent::compaction::compact_now(history, self, client, target_tokens);
+        self.abandon_compaction();
+        compacted
     }
 
     fn dialect(&self) -> &dyn Provider {
@@ -3664,6 +3711,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             extras.context_replaced();
         }
         self.count_summary(&report.usage, by);
+        self.end_compaction("completed");
     }
 
     fn compaction_abandoned(&self, usage: &Usage, by: Option<&Earlier>) {
@@ -3751,6 +3799,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
     }
 
     fn pre_compact(&self, automatic: bool) {
+        let count = self.server.next_request.fetch_add(1, Ordering::SeqCst);
+        let id = format!("compaction-{}-{count}", self.saved_turn());
+        self.tell_compaction(&id, "in_progress");
+        if let Ok(mut slot) = self.compacting.lock() {
+            *slot = Some(id);
+        }
         if let Some(extras) = &self.setup.extras {
             extras.pre_compact(&self.scope(), automatic);
         }

@@ -265,6 +265,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editors and libraries
 
+- While a long conversation is summarized, an editor that can show it (`session.compaction`)
+  is told so with `compaction_update`. It showed nothing for as long as that took.
 - An editor can rename a session (`session/set_title`), an open one as well as a saved one,
   and `rune sessions` shows that name. It can withdraw a prompt with `$/cancel_request`,
   also one that still waits, and closing a session twice is no error.

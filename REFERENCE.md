@@ -3592,7 +3592,8 @@ in the terminal; `notification` hooks run when a request waits for approval and 
 a turn ends, and a prompt that a hook blocks ends with the stop reason `refusal`. So
 does one the provider refuses on policy grounds, after a message that says so and names
 the category if the provider did.
-A client that knows notices (`session.notices`) gets what is no part of the answer as
+A client that can show a summary being written (`session.compaction`) is told when one
+begins and how it ended. A client that knows notices (`session.notices`) gets what is no part of the answer as
 `notice` updates. For any other, notices during a turn arrive as `agent_thought_chunk`,
 and what the session has to say when it opens, such as project rules that are not
 approved, as a first message. The first prompt names the session, which the client is
