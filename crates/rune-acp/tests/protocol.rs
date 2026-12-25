@@ -1470,6 +1470,11 @@ fn connections_list_only_sessions_with_their_stored_workspace() {
                 workspace: workspace.to_string(),
             })
             .expect("record workspace");
+        store
+            .append(SessionEvent::UserMessage {
+                text: "work".to_owned(),
+            })
+            .expect("record a message");
         id
     });
     let legacy = SessionId::generate();

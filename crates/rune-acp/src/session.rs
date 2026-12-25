@@ -639,7 +639,8 @@ impl Sessions {
     /// Lists the sessions stored for `workspace`, whichever host ran them.
     ///
     /// Sessions without a recorded workspace are omitted because their scope
-    /// cannot be determined from storage.
+    /// cannot be determined from storage, and those in which nothing was said,
+    /// unless something has them open.
     ///
     /// Looks at all stored sessions to determine recency, then limits the returned
     /// summaries to the configured listing bound.
@@ -655,7 +656,12 @@ impl Sessions {
             .collect();
         let logs = for_each_session(&dirs, |dir| look(dir).ok());
         let mut out: Vec<SessionSummary> = Vec::new();
-        for (log, _, status) in logs.into_iter().flatten() {
+        for (log, glance, status) in logs.into_iter().flatten() {
+            // Opened and left again without a word, there is nothing to go back to.
+            // One that is open may get its first message any moment.
+            if log.first_prompt.is_none() && !glance.open && status.state != State::Damaged {
+                continue;
+            }
             // Older editor sessions hold the folder as the client wrote it. A
             // child belongs to its parent's turn and is no conversation.
             if log.parent.is_some()
@@ -2366,8 +2372,8 @@ mod tests {
                     EventFrame::new(
                         EventSeq(2),
                         timestamp,
-                        SessionEvent::TitleSet {
-                            title: format!("activity {timestamp}"),
+                        SessionEvent::UserMessage {
+                            text: format!("activity {timestamp}"),
                         },
                     ),
                 ];
@@ -2407,12 +2413,18 @@ mod tests {
             &limits,
             Vec::new(),
         );
+        let say_and_close = |sessions: &mut Sessions, id: &str| {
+            let text = "work".to_owned();
+            let said = SessionEvent::UserMessage { text };
+            sessions.record(id, said).expect("a message");
+            sessions.close(id).expect("close session");
+        };
         let foreign = sessions
             .create_in(utf8_path(&root, "workspace-b"), Vec::new())
             .expect("foreign session");
-        sessions.close(&foreign).expect("close foreign session");
+        say_and_close(&mut sessions, &foreign);
         let id = sessions.create(Vec::new()).expect("matching session");
-        sessions.close(&id).expect("close matching session");
+        say_and_close(&mut sessions, &id);
         let listed = sessions.list();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, id);

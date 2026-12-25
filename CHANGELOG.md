@@ -914,6 +914,7 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- An editor opened and closed without a word leaves no untitled session in its list any more.
 - After connecting a provider in the terminal an editor opens, the thread goes on. The
   connection the editor kept went on refusing every session until the editor was restarted.
 - What Rune has to say beside the answer, such as project rules that are not approved,

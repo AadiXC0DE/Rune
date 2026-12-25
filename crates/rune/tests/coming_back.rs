@@ -1,11 +1,16 @@
 //! Leaving a session and coming back to it: which one is opened, and that it
 //! looks as it did.
 
-#![allow(clippy::expect_used, clippy::panic)]
+#![allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+#[path = "support/editor.rs"]
+mod editor;
 mod support;
 
+use editor::Editor;
 use rune_testkit::scripted::Turn;
+use serde_json::json;
+use support::CommandExt as _;
 use support::terminal::{Place, Terminal};
 
 const EDIT: &str = r#"{"path":"app.py","old_string":"return a - b","new_string":"return a + b"}"#;
@@ -158,6 +163,37 @@ fn a_session_nobody_said_anything_in_is_in_no_list() {
     // They are still there for who removes them.
     let removed = looked(&["sessions", "prune", "--older-than", "0", "--dry-run"], "");
     assert!(removed.lines().count() >= 4, "{removed}");
+}
+
+#[test]
+fn an_editor_lists_no_session_that_was_opened_and_left_without_a_word() {
+    let place = Place::new(vec![Turn::text("Hello.")]);
+    let project = place.project();
+    let editor = || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rune"));
+        command
+            .isolated_env()
+            .envs(place.environment())
+            .current_dir(&project)
+            .arg("acp");
+        Editor::over(command)
+    };
+    let titles = |editor: &mut Editor, id: u64| {
+        let listed = editor.call(id, "session/list", &json!({"cwd": project}));
+        let sessions = listed["sessions"].as_array().expect("sessions").clone();
+        let titles = sessions.iter().map(|session| session["title"].clone());
+        titles.collect::<Vec<_>>()
+    };
+    let mut first = editor();
+    for _ in 0..2 {
+        first.open(&project);
+    }
+    let said = first.open(&project);
+    first.say(5, &said, "hi there");
+    // Those that are open may still be used.
+    assert_eq!(titles(&mut first, 6).len(), 3);
+    drop(first);
+    assert_eq!(titles(&mut editor(), 7), [json!("hi there")]);
 }
 
 #[test]
