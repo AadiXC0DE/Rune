@@ -1,4 +1,4 @@
-//! `?` shows the keys and `/help` opens in the viewer, through the real
+//! `?` and `/help` open in the viewer, through the real
 //! binary and a PTY.
 
 #![cfg(unix)]
@@ -7,7 +7,7 @@
 mod support;
 
 #[test]
-fn the_key_overlay_closes_on_any_key_and_help_opens_in_the_viewer() {
+fn the_list_of_keys_and_the_help_open_in_the_viewer() {
     let output = std::process::Command::new("python3")
         .args([
             "-c",

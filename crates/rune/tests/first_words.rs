@@ -394,3 +394,63 @@ decision = \"ask\"
         assert_eq!(told["outcome"], "ask", "{told}");
     }
 }
+
+#[test]
+fn every_key_can_be_reached_on_a_small_screen() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 80, 24);
+    session.see("/ commands");
+    session.press("?");
+    let screen = session.see("first of all");
+    let stop = screen
+        .lines()
+        .find(|row| row.contains("stop the running turn; with text, press twice"))
+        .unwrap_or_else(|| panic!("no way to stop in:\n{screen}"));
+    assert!(stop.trim_start().starts_with("esc "), "{stop:?}");
+    assert!(!screen.contains('\u{2026}'), "{screen}");
+    // End.
+    session.press("\u{1b}[F");
+    session.see("open the whole transcript in a pager");
+    session.press("q");
+    session.until("the prompt", |screen| {
+        screen.contains("/ commands") && !screen.contains("in a pager")
+    });
+}
+
+#[test]
+fn a_model_with_no_room_for_rune_is_said_to_have_none() {
+    let refusal = r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 9120 tokens.","code":"context_length_exceeded"}}"#;
+    let refused = || Turn::http_error(400, refusal);
+    let place = Place::new((0..8).map(|_| refused()).collect());
+    let mut session = place.start(&[], 60, 30);
+    session.see("/ commands");
+    session.submit("hello");
+    let screen = session.see("choose another with");
+    let said = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    let advice = "the window of scripted is too small for Rune's own instructions and tools; \
+                  give the server a larger one, or choose another with /model";
+    // No word is broken at the edge.
+    assert!(said.contains(advice), "{screen}");
+    for never in ["/compact", "start a new session"] {
+        assert!(!said.contains(never), "{never} in:\n{screen}");
+    }
+}
+
+#[test]
+fn a_long_message_is_shown_by_its_ends() {
+    let place = Place::new(vec![Turn::text("It is a log.")]);
+    let log: Vec<String> = (0..60)
+        .map(|line| format!("line {line} of a log"))
+        .collect();
+    let asked = format!("{}\nwhat is this?", log.join("\n"));
+    let output = place.run(&["ask", &asked], "");
+    assert!(output.status.success(), "{output:?}");
+    let mut session = place.start(&["-c"], 100, 50);
+    let screen = session.see("It is a log.");
+    assert!(
+        screen.contains(" more lines; ctrl-o shows them]"),
+        "{screen}"
+    );
+    assert!(!screen.contains("line 30 of a log"), "{screen}");
+    assert!(screen.contains("what is this?"), "{screen}");
+}

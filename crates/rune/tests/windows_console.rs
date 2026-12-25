@@ -487,20 +487,20 @@ fn a_dropped_image_file_is_attached() {
 
 /// A Windows console tells of a key that is let go, which is no key.
 #[test]
-fn the_list_of_keys_stays_until_a_key_is_pressed() {
+fn the_list_of_keys_stays_until_it_is_closed() {
     let fixture = Fixture::new(Vec::new());
     let mut console = fixture.spawn(&[], 100, 40);
     expect_screen(&mut console, "session ");
     // The console's own form of a key: down, and then up.
     console.write(b"\x1b[191;53;63;1;16;1_").expect("down");
-    expect_screen(&mut console, "type ? after other text to insert it");
+    expect_screen(&mut console, "every key; /help has the commands");
     console.write(b"\x1b[191;53;63;0;16;1_").expect("up");
     std::thread::sleep(Duration::from_millis(700));
-    let screen = expect_screen(&mut console, "type ? after other text to insert it");
+    let screen = expect_screen(&mut console, "every key; /help has the commands");
     assert!(!screen.contains("> ?"), "{screen}");
-    console.write(b"x").expect("any key");
+    console.write(b"q").expect("close");
     let gone = Instant::now();
-    while console.screen().contains("type ? after other text") {
+    while console.screen().contains("every key; /help") {
         assert!(gone.elapsed() < Duration::from_secs(10), "still open");
         std::thread::sleep(Duration::from_millis(50));
     }

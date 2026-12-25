@@ -63,6 +63,9 @@ struct Burst {
     active_until: Option<Instant>,
     /// Where the text of the paste before began and ended, and when.
     ended: Option<(usize, usize, Instant)>,
+    /// Whether the last key was an Enter that came too soon after a paste to be told
+    /// from it, and too late to be surely of it.
+    doubtful: bool,
 }
 
 impl Burst {
@@ -667,6 +670,13 @@ impl KeyReader {
     #[must_use]
     pub fn line(&self) -> &str {
         self.composer.text()
+    }
+
+    /// Whether the last key was an Enter that a person may have pressed, and that was
+    /// taken for the end of a line of the paste before it.
+    #[must_use]
+    pub const fn took_enter_for_paste(&self) -> bool {
+        self.burst.doubtful
     }
 
     /// Returns the line with every paste chip replaced by its text, which
@@ -1277,6 +1287,7 @@ impl KeyReader {
             };
         }
         self.burst.last = Some(now);
+        self.burst.doubtful = false;
         if self.burst.active() {
             self.burst.active_until = now.checked_add(BURST_ENTER_GRACE);
         }
@@ -1285,6 +1296,7 @@ impl KeyReader {
         let pasting = went_on || self.burst.active_until.is_some_and(|until| now <= until);
         match key.code {
             KeyCode::Enter if pasting => {
+                self.burst.doubtful = !close;
                 self.composer.insert("\n");
                 KeyAction::Ignored
             }
@@ -3251,6 +3263,26 @@ mod tests {
             reader.apply_at(key(KeyCode::Enter), at(400)),
             KeyAction::Submit
         );
+    }
+
+    #[test]
+    fn an_enter_soon_after_a_paste_is_told_from_one_of_it() {
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, letter) in ['a', 'b', 'c', 'd'].into_iter().enumerate() {
+            let ms = u64::try_from(ms).expect("few");
+            reader.apply_at(key(KeyCode::Char(letter)), at(ms));
+        }
+        // Right behind the others it is a line of the paste.
+        reader.apply_at(key(KeyCode::Enter), at(5));
+        assert!(!reader.took_enter_for_paste());
+        reader.apply_at(key(KeyCode::Char('e')), at(6));
+        reader.apply_at(key(KeyCode::Enter), at(80));
+        assert!(reader.took_enter_for_paste());
+        reader.apply_at(key(KeyCode::Char('f')), at(500));
+        assert!(!reader.took_enter_for_paste());
     }
 
     #[test]

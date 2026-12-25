@@ -987,6 +987,10 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                 .find(|line| line.starts_with('[') && line.ends_with(']'))
                 .map(|state| {
                     let state = &state[1..state.len().saturating_sub(1)];
+                    // The rest of it is for the model, which has to name the command.
+                    if state.starts_with("still running after ") {
+                        return "running in the background".to_owned();
+                    }
                     state
                         .strip_prefix("exited with status ")
                         .map_or_else(|| shorten(state, 48, ascii), |code| format!("exit {code}"))

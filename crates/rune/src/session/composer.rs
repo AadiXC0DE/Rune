@@ -27,7 +27,7 @@ use super::models::{cycle_effort, cycle_model};
 use super::permissions::cycle_mode;
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
-use super::text::{RESET, styled};
+use super::text::styled;
 use super::turn_report::{Recovery, retry_on_enter};
 use super::turns::Queued;
 use super::viewer::{TranscriptScreen, view_transcript};
@@ -356,7 +356,7 @@ pub(super) fn await_submission(
             continue;
         }
         if key == KeyAction::Help {
-            show_key_overlay(reader, host, out)?;
+            show_keys(reader, host)?;
             continue;
         }
         if key == KeyAction::PasteImage {
@@ -393,6 +393,11 @@ pub(super) fn await_submission(
                 .checked_add(std::time::Duration::from_secs(2))
                 .map(|until| (line, until));
             continue;
+        }
+        if reader.took_enter_for_paste() {
+            flash = std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(3))
+                .map(|until| (ENTER_WAS_PASTE.to_owned(), until));
         }
         match setup::card_key(host, reader, key, !rows.is_empty()) {
             setup::CardKey::Unused => {}
@@ -571,39 +576,14 @@ pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std
     }
 }
 
-/// Draws the key overlay under the prompt until any key, which is ignored.
-fn show_key_overlay(
-    reader: &mut rune_term::input::KeyReader,
-    host: &SessionHost,
-    out: &LiveSink,
-) -> Result<()> {
-    let opened = reader.typed_at();
-    reader.with_temporary_line(|overlay| {
-        loop {
-            let theme = host.theme();
-            let accent = theme.sgr(Slot::Accent, host.depth);
-            let dim = theme.sgr(Slot::Dim, host.depth);
-            let reset = if accent.is_empty() { "" } else { RESET };
-            let mut rows = rune_term::keys::help_rows(
-                overlay.keymap(),
-                usize::from(host.width()),
-                &accent,
-                reset,
-            );
-            let room = host.menu_room().max(1);
-            if rows.len() >= room {
-                rows.truncate(room.saturating_sub(1));
-                rows.push(styled(&dim, "... resize or press any key"));
-            } else {
-                rows.push(styled(&dim, "type ? after other text to insert it"));
-            }
-            draw_prompt(overlay, host, out, &rows, &prompt_marker(host), None)?;
-            // A new window size or a change of focus wakes it as well.
-            if next_key(overlay, host).is_some() && overlay.typed_at() != opened {
-                return Ok(());
-            }
-        }
-    })
+/// Said where Enter came so soon after a paste that it became a line of it.
+const ENTER_WAS_PASTE: &str = "that enter came with the paste; enter again sends";
+
+/// Opens the list of keys in the viewer, where all of it can be reached and searched.
+fn show_keys(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {
+    let text = rune_term::keys::help_text(reader.keymap());
+    let page = transcript::Entry::page(format!("every key; /help has the commands\n\n{text}"));
+    super::viewer::view_text(reader, host, vec![page])
 }
 
 /// What a key pressed at the idle prompt leads to.
@@ -792,7 +772,8 @@ pub(super) fn draw_prompt(
     );
     let ui = menu.last().map(|last| {
         // One that ends with its keys needs no second line of them above it.
-        if last.contains(", esc ") || last.contains("esc stops ") {
+        let own = [", esc ", "esc stops ", "up/down choose"];
+        if own.iter().any(|keys| last.contains(keys)) {
             UiState::Card
         } else {
             UiState::Menu

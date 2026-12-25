@@ -354,7 +354,7 @@ const HELP_COLUMN: usize = 24;
 
 /// One row of the help text: what to type, then what it does. A long left part
 /// has its description on the next row, at the same column.
-fn help_row(left: &str, summary: &str) -> String {
+pub(crate) fn help_row(left: &str, summary: &str) -> String {
     if left.len().saturating_add(2) > HELP_COLUMN {
         format!("{left}\n{:HELP_COLUMN$}{summary}", "")
     } else {

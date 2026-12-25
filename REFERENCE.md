@@ -1557,7 +1557,7 @@ with the keys.
 
 ### Keys
 
-`?` on an empty prompt shows every key, and `rune keys` lists them with the name of the
+`?` on an empty prompt lists every key, and `rune keys` lists them with the name of the
 action each belongs to. Those used most:
 
 | Key | What it does |

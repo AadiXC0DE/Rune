@@ -2,7 +2,7 @@ model-open: 80x24, caret 2,5
 00|rune <version> · replay-model-01 · auto · <workspace>|
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
-03|up/down select   tab complete   esc close|
+03||
 04|replay-model-01 | auto | ctx ###k|
 05|>|
 06|models from chat_completions (prices per million tokens)|

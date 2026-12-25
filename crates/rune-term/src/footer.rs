@@ -413,7 +413,8 @@ fn hint_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usize)
         text.push_str(HINT_GAP);
         text.push_str(hint);
     }
-    let mut row = paint(theme, Slot::Dim, depth, flag::DIM);
+    // The grey is quiet enough: with the attribute as well it is hard to read.
+    let mut row = paint(theme, Slot::Dim, depth, 0);
     row.push_str(&text);
     row.push_str(&reset(theme));
     row
@@ -1059,6 +1060,19 @@ mod tests {
         assert_eq!(hint_of(&state, 100), "ctrl-c interrupt   enter steer");
         state.ui = UiState::Idle;
         assert_eq!(hint_of(&state, 12), "/ commands");
+    }
+
+    #[test]
+    fn the_line_that_teaches_the_keys_is_grey_and_not_dimmed_as_well() {
+        let depth = ColorDepth::TrueColor;
+        for theme in [Theme::dark(), Theme::light()] {
+            let row = hint_row(&state(), &theme, depth, 80);
+            assert!(
+                row.starts_with(&paint(&theme, Slot::Dim, depth, 0)),
+                "{row:?}"
+            );
+            assert!(!row.starts_with(&paint(&theme, Slot::Dim, depth, flag::DIM)));
+        }
     }
 
     #[test]

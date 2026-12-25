@@ -76,16 +76,15 @@ with tempfile.TemporaryDirectory(prefix="rune-help-overlay-") as directory:
         wait_for("/ commands")
         start = len(transcript)
         os.write(master, b"?")
-        wait_for("editing", start)
-        wait_for("during a turn", start)
+        wait_for("\x1b[?1049h", start)
+        wait_for("first of all", start)
         settle()
-        # Any key closes the overlay and is not typed.
         start = len(transcript)
-        os.write(master, b"x")
+        os.write(master, b"q")
+        wait_for("\x1b[?1049l", start)
         wait_for("/ commands", start)
         settle()
-        assert b"> x" not in transcript[start:], transcript[start:].decode(errors="replace")
-        # The overlay is gone and the draft is still empty.
+        # The page is gone and the draft is still empty.
         start = len(transcript)
         os.write(master, b"/help\r")
         wait_for("\x1b[?1049h", start)

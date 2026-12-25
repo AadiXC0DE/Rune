@@ -30,6 +30,19 @@ fn a_subagent_is_known_by_what_it_was_asked_to_do() {
 }
 
 #[test]
+fn a_command_that_goes_on_is_said_to_and_nothing_for_the_model() {
+    let output = ToolOutput::success(
+        "$ serve\n[still running after 1.5 s as session shell-66771234 (process tree 7). Do not \
+         run the command again.]",
+    );
+    let line = call_line("shell", "serve", &output, std::time::Duration::from_secs(2));
+    assert_eq!(
+        line,
+        "Tool: done shell serve - running in the background, 2.0s"
+    );
+}
+
+#[test]
 fn the_spinner_has_ten_frames_at_eight_per_second() {
     use std::time::Duration;
     assert_eq!(TICK_INTERVAL, Duration::from_millis(125));

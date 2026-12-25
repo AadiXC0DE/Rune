@@ -674,6 +674,22 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
   session, which is `rune -c`. `rune help` lists the three.
 
+#### The screen
+
+- `?` lists every key in the viewer, one to a row and those you need first at the top. It
+  was cut at every size, and showed a few letters of its second column at 80.
+- The line that teaches the keys was grey and dim at once, about 2:1. It is grey.
+- A pasted log came back as 300 lines when it was sent. A message of more than 24 lines is
+  shown by its first and last lines, and Ctrl-O shows it whole. What is typed behind a
+  pasted block is a line of its own, for the model as well.
+- When the first message does not fit, Rune says that the window of the model is too small
+  for its own instructions, and no longer to shorten a conversation of one word.
+- What helps after an error is wrapped at words.
+- The row of a command that goes on says `running in the background`. It named the command's
+  session in full and was cut twice.
+- Enter within a moment of a paste, where the console gives a paste as keys, became a line
+  of it without a word. Rune says that another Enter sends.
+
 #### Connecting a server of your own
 
 - An address without a path, `http://host:8080`, ended in a bare 404. Rune asks at `/v1` as
