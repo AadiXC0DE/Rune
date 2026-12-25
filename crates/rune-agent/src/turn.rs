@@ -987,6 +987,14 @@ pub enum JournalEntry {
         /// Position, as above.
         at: u64,
     },
+    /// A call ran in a repaired form.
+    Repaired {
+        /// What was changed.
+        repair: CallRepair,
+        /// The arguments the conversation shows from here on, under the name it ran as.
+        /// None when the call stands there as the model sent it.
+        arguments: Option<String>,
+    },
     /// Requests ask for another effort from here on.
     Effort {
         /// Position, as above.
@@ -2174,15 +2182,23 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 .is_some_and(|replay| !replay.is_empty());
         let mut recorded_names = std::collections::HashMap::new();
         for (id, resolved) in &repaired {
+            let mut shown = None;
             if signed || resolved.intercepted {
                 if let Some(from) = &resolved.renamed_from {
                     recorded_names.insert(id.as_str(), from.clone());
                 }
             } else {
-                history.rewrite_tool_call(id, &resolved.name, &resolved.arguments.to_string());
+                let arguments = resolved.arguments.to_string();
+                history.rewrite_tool_call(id, &resolved.name, &arguments);
+                shown = Some(arguments);
             }
             if !resolved.intercepted {
-                repairs.push(CallRepair::new(id, resolved));
+                let repair = CallRepair::new(id, resolved);
+                host.journal(&JournalEntry::Repaired {
+                    repair: repair.clone(),
+                    arguments: shown,
+                });
+                repairs.push(repair);
             }
         }
 

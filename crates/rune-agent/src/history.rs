@@ -650,19 +650,10 @@ impl History {
     /// The newest call with the identifier is changed; the turn's replay
     /// state is left as it is.
     pub fn rewrite_tool_call(&mut self, id: &str, name: &str, arguments: &str) {
-        let part = self.turns.iter_mut().rev().find_map(|turn| {
-            turn.parts.iter_mut().find(
-                |part| matches!(part, ContentPart::ToolCall { id: held, .. } if held.as_str() == id),
-            )
-        });
-        if let Some(ContentPart::ToolCall {
-            name: held_name,
-            arguments: held_arguments,
-            ..
-        }) = part
-        {
-            name.clone_into(held_name);
-            arguments.clone_into(held_arguments);
+        for turn in self.turns.iter_mut().rev() {
+            if rewrite_call(&mut turn.parts, id, name, arguments) {
+                break;
+            }
         }
     }
 
@@ -1188,6 +1179,8 @@ impl JournalQueue {
                 | JournalEntry::ResultReplaced { at, .. }
                 | JournalEntry::ReasoningDropped { at }
                 | JournalEntry::Effort { at, .. } => *at,
+                // It names its call, and is no matter of a place.
+                JournalEntry::Repaired { .. } => 0,
             };
             if ready > len {
                 break;
@@ -1212,9 +1205,29 @@ impl JournalQueue {
                 }
                 JournalEntry::ReasoningDropped { .. } => history.forget_reasoning(),
                 JournalEntry::Effort { effort, .. } => history.mark_effort(effort),
+                JournalEntry::Repaired { .. } => {}
             }
         }
     }
+}
+
+/// Replaces the name and arguments of the call `id` among these parts, and says whether
+/// it is there.
+pub fn rewrite_call(parts: &mut [ContentPart], id: &str, name: &str, arguments: &str) -> bool {
+    for part in parts {
+        if let ContentPart::ToolCall {
+            id: held,
+            name: held_name,
+            arguments: held_arguments,
+        } = part
+            && held.as_str() == id
+        {
+            name.clone_into(held_name);
+            arguments.clone_into(held_arguments);
+            return true;
+        }
+    }
+    false
 }
 
 impl History {

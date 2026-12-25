@@ -4,7 +4,7 @@
 //! Every host that saves or reopens a session goes through here, so a session
 //! one of them wrote reads the same in another.
 
-use rune_agent::history::{History, JournalQueue};
+use rune_agent::history::{History, JournalQueue, rewrite_call};
 use rune_agent::turn::{JournalEntry, NotePlacement};
 use rune_core::error::Result;
 use rune_net::message::ContentPart;
@@ -56,6 +56,13 @@ pub fn journal_event(entry: &JournalEntry) -> SessionEvent {
             content: String::new(),
         },
         JournalEntry::Effort { at, effort } => SessionEvent::EffortSet { at, effort },
+        JournalEntry::Repaired { repair, arguments } => SessionEvent::ToolCallRepaired {
+            call_id: repair.id,
+            from: repair.from,
+            to: repair.to,
+            repairs: repair.repairs,
+            arguments,
+        },
     }
 }
 
@@ -296,6 +303,25 @@ pub fn history_from_events(frames: &[EventFrame]) -> History {
                     });
                 }
             }
+            // What was sent from then on, and what a signature of the answers that
+            // follow stands for.
+            SessionEvent::ToolCallRepaired {
+                call_id,
+                to,
+                arguments: Some(arguments),
+                ..
+            } => {
+                rewrite_call(&mut calls, call_id, to, arguments);
+                match &mut assistant {
+                    Some(message) => {
+                        rewrite_call(&mut message.parts, call_id, to, arguments);
+                    }
+                    None if calls.is_empty() => {
+                        history.rewrite_tool_call(call_id, to, arguments);
+                    }
+                    None => {}
+                }
+            }
             SessionEvent::Typed { .. }
             | SessionEvent::AssistantDelta { .. }
             | SessionEvent::AssistantReset { .. }
@@ -350,6 +376,16 @@ fn restore_record(history: &mut History, frames: &[EventFrame]) {
                 arguments,
             } => {
                 calls.insert(call_id, (name, arguments));
+            }
+            SessionEvent::ToolCallRepaired {
+                call_id,
+                to,
+                arguments: Some(arguments),
+                ..
+            } => {
+                if let Some(call) = calls.get_mut(call_id.as_str()) {
+                    *call = (to, arguments);
+                }
             }
             SessionEvent::ToolResult {
                 call_id,

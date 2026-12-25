@@ -1155,6 +1155,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   thirds of the model's window. Room is now kept for what an answer needs, not for the longest
   one the model can give, and a table of numbers is no longer taken for a third of its tokens.
   A message longer than the window is given in part, and the model can read the rest.
+- A resumed session was paid for in full where Rune had repaired a tool call: the call came back
+  as the model had written it, not as it had been sent. Claude models refused their own signed
+  reasoning then, and it was dropped. In a conversation of ten messages this happened twice.
 - What was said before a long message is summarized from the provider's cache. Both together did
   not fit, so the whole conversation was paid for once more, at every step.
 - With a low output ceiling, models that think within a budget had one token left for the answer.

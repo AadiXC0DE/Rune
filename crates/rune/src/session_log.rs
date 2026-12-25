@@ -675,9 +675,6 @@ impl Recorder {
         if self.live.written {
             // The responses and results were written as they arrived. A
             // result that did not pass through `step_results` follows them.
-            for repair in &outcome.repairs {
-                self.append(repaired_event(repair))?;
-            }
             for call in &outcome.calls {
                 if self.live.calls.contains(&call.call.id)
                     && !self.live.answered.contains(&call.call.id)
@@ -1452,6 +1449,7 @@ fn repaired_event(repair: &rune_agent::turn::CallRepair) -> SessionEvent {
         from: repair.from.clone(),
         to: repair.to.clone(),
         repairs: repair.repairs.clone(),
+        arguments: None,
     }
 }
 

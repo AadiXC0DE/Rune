@@ -136,6 +136,10 @@ pub enum SessionEvent {
         to: String,
         /// What was changed in the arguments, as short phrases.
         repairs: Vec<String>,
+        /// The arguments the model saw from then on, under the name the call ran as.
+        /// None when it saw the call as it had sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arguments: Option<String>,
     },
     /// A tool call produced a result.
     ToolResult {
@@ -1178,6 +1182,7 @@ mod tests {
                 from: "cat".to_owned(),
                 to: "read_file".to_owned(),
                 repairs: vec!["`line_count` was a string".to_owned()],
+                arguments: Some("{\"path\":\"a.rs\"}".to_owned()),
             },
             SessionEvent::ToolResult {
                 call_id: "call_1".to_owned(),

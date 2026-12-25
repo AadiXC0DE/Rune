@@ -336,3 +336,60 @@ fn what_was_half_written_is_removed_when_the_session_goes_on() {
     assert!(shown.contains("no longer running"), "{shown}");
     assert!(!staged.exists(), "{shown}");
 }
+
+/// The provider has cached what it was sent, and what it signed stands for it. A call Rune
+/// repaired was sent as it ran, and came back as the model had written it.
+#[test]
+fn a_session_goes_on_with_what_the_provider_was_sent() {
+    let home = Home::new();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&sent);
+    let server = RouteServer::start(move |asked| {
+        if !asked.path.contains("/chat") {
+            return Reply::missing();
+        }
+        let mut seen = seen.lock().expect("requests");
+        seen.push(asked.json()["messages"].clone());
+        if seen.len() > 1 {
+            return Reply::chat(&["Done."], &json!({}));
+        }
+        let edits = json!([{"old_string": "a", "new_string": "b"}]).to_string();
+        let calls = [
+            ("edit_file", json!({"path": "a.txt", "edits": edits})),
+            ("Read", json!({"file_path": "a.txt"})),
+        ];
+        let calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                json!({"index": index, "id": format!("c{index}"), "type": "function",
+                       "function": {"name": name, "arguments": arguments.to_string()}})
+            })
+            .collect();
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls": calls}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    });
+    assert!(home.run(&server, &["ask", "go"]).status.success());
+    // As if it had been killed before the turn ended, too.
+    for ended in [true, false] {
+        if !ended {
+            home.rewrite(|frame| {
+                let kind = frame["event"]["kind"].as_str().unwrap_or_default();
+                (kind != "turn_finished").then_some(frame)
+            });
+        }
+        let asked = home.run(&server, &["ask", "--continue", "and now?"]);
+        assert!(asked.status.success(), "{asked:?}");
+        let sent = sent.lock().expect("requests");
+        let [.., before, after] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        let before = before.as_array().expect("messages");
+        let after = after.as_array().expect("messages");
+        assert_eq!(after[..before.len()], before[..]);
+        let called = |message: &Value| message["tool_calls"][1]["function"]["name"] == "read_file";
+        assert!(before.iter().any(called), "{before:?}");
+    }
+}
