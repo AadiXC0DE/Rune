@@ -2102,6 +2102,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         thought: Mutex::default(),
         proposed: Mutex::default(),
         changing: Mutex::default(),
+        reported: AtomicBool::new(false),
         announced: Mutex::default(),
         deciding: Mutex::default(),
         asking: Mutex::default(),
@@ -2225,11 +2226,12 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
     let refused = server.refusal(&session);
     let outcome = refused.clone().map_or(outcome, Err);
     let last = host.count_used();
-    // A finished turn has said this. One that was stopped or failed cost money too.
-    if outcome.is_err()
-        && let Some(last) = last
-    {
-        host.report_context(last);
+    if let Err(err) = &outcome {
+        host.end_calls(err);
+        // A turn that came to its end has said this. Any other cost money too.
+        if let Some(last) = last.filter(|_| !host.reported.load(Ordering::SeqCst)) {
+            host.report_context(last);
+        }
     }
     let used = host.spent().take_tokens();
     let answered = |id: Id, mut answer: Value| {
@@ -2604,8 +2606,11 @@ struct TurnHost<W: Write + Send + 'static> {
     /// The diffs of the changes that run now, by call: what they replace is gone
     /// once they have run.
     changing: Mutex<SortedMap<String, Vec<Value>>>,
-    /// The calls of this turn the client was told of.
-    announced: Mutex<SortedSet<String>>,
+    /// Whether the client was told how full the window is at the end of this turn.
+    reported: AtomicBool,
+    /// The calls of this turn the client was told of, and whether each still runs as
+    /// far as it knows.
+    announced: Mutex<SortedMap<String, bool>>,
     /// The call being decided, which a permission request is about.
     deciding: Mutex<Option<String>>,
     /// Held while a call is decided: what a request shows is kept above, which
@@ -2942,7 +2947,7 @@ impl<W: Write + Send + 'static> TurnHost<W> {
         let target = turn::permission_target_for(&self.setup.registry, &call.name, &arguments);
         let diffs = self.diffs(&call.name, &arguments);
         if let Ok(mut announced) = self.announced.lock() {
-            announced.insert(call.id.clone());
+            announced.insert(call.id.clone(), true);
         }
         let mut told = tool_call(
             &self.session,
@@ -2959,6 +2964,41 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             && let Ok(mut changing) = self.changing.lock()
         {
             changing.insert(call.id.clone(), diffs);
+        }
+    }
+
+    fn has_ended(&self, call: &str) {
+        if let Ok(mut announced) = self.announced.lock()
+            && let Some(runs) = announced.get_mut(call)
+        {
+            *runs = false;
+        }
+    }
+
+    /// Tells the client that the calls it still shows as running are over, with what
+    /// the turn ended on.
+    fn end_calls(&self, err: &RuneError) {
+        let open = self
+            .announced
+            .lock()
+            .map(|mut announced| std::mem::take(&mut *announced))
+            .unwrap_or_default();
+        let why = if self.cancellation.is_cancelled() || err.code() == ErrorCode::Cancelled {
+            "the user stopped this call before it finished".to_owned()
+        } else {
+            format!(
+                "the turn failed before this call finished: {}",
+                err.message()
+            )
+        };
+        for (call, _) in open.iter().filter(|(_, runs)| **runs) {
+            self.server.send(&Message::Notification(tool_call_update(
+                &self.session,
+                call,
+                "failed",
+                Vec::new(),
+                &why,
+            )));
         }
     }
 
@@ -3230,6 +3270,9 @@ impl<W: Write + Send + 'static> TurnHost<W> {
             .ask("session/request_permission", params, &self.cancellation)
         {
             Ok(answer) => answer,
+            Err(NoAnswer::None) if self.cancellation.is_cancelled() => {
+                return Err("the user stopped the turn".to_owned());
+            }
             Err(NoAnswer::None) => return Err(format!("the approval for {name} was not answered")),
             Err(NoAnswer::TimedOut(limit)) => {
                 return Err(format!(
@@ -3702,6 +3745,7 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
             }
             Event::ToolStarted { call, .. } => self.announce(&call, "in_progress"),
             Event::ToolFinished { call, output, .. } => {
+                self.has_ended(&call.id);
                 let mut content = self
                     .changing
                     .lock()
@@ -3732,13 +3776,14 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                 let known = self
                     .announced
                     .lock()
-                    .is_ok_and(|announced| announced.contains(&call.id));
+                    .is_ok_and(|announced| announced.contains_key(&call.id));
                 if !known {
                     self.announce(&call, "pending");
                 }
                 if let Ok(mut changing) = self.changing.lock() {
                     changing.remove(&call.id);
                 }
+                self.has_ended(&call.id);
                 self.server.send(&Message::Notification(tool_call_update(
                     &self.session,
                     &call.id,
@@ -3747,7 +3792,10 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
                     &reason,
                 )));
             }
-            Event::Finished { last_request, .. } => self.report_context(last_request),
+            Event::Finished { last_request, .. } => {
+                self.reported.store(true, Ordering::SeqCst);
+                self.report_context(last_request);
+            }
             Event::PlanUpdated { update } => {
                 self.server
                     .send(&Message::Notification(plan_update(&self.session, &update)));

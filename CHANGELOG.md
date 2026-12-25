@@ -1020,6 +1020,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- A call that was running when the user stopped the turn stayed "in progress" for a program
+  that does not close such calls itself. It is told as failed before the turn is answered.
+  A stopped or failed turn told the size of the context twice.
 - The editor's context meter fell to nothing after each answer of a server that sends no
   token counts, however long the conversation was. It keeps what it showed.
 - `session/list` without a folder listed the sessions of the folder `rune acp` was started

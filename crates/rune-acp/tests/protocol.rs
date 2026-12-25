@@ -3406,7 +3406,12 @@ fn a_read_only_tool_of_the_client_is_asked_each_time() {
 #[test]
 fn a_tool_of_the_client_is_told_that_the_turn_was_stopped() {
     let mut harness = Harness::start(
-        vec![Script::tool_call("c1", "deploy", "{}")],
+        vec![Script::Frames(vec![
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"deploy","arguments":"{}"}}]}}]}"#.to_owned(),
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#.to_owned(),
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#.to_owned(),
+            "[DONE]".to_owned(),
+        ])],
         PermissionMode::Ask,
     );
     harness.initialize(1);
@@ -3431,6 +3436,10 @@ fn a_tool_of_the_client_is_told_that_the_turn_was_stopped() {
     assert_eq!(withdrawn["params"]["requestId"], asked["id"]);
     let stopped = client.response(3);
     assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    // The call is over for the client too, and the window was told of once.
+    let last = client.updates("tool_call_update").pop().expect("an update");
+    assert_eq!(last["params"]["update"]["status"], "failed", "{last}");
+    assert_eq!(client.updates("usage_update").len(), 1);
 }
 
 #[test]
