@@ -490,7 +490,7 @@ impl NetError {
 }
 
 /// How gateways say with a status for bad requests that nothing is wrong with this one.
-const FOR_NOW: &[&str] = &["temporarily unavailable", "try again later", "please retry"];
+const FOR_NOW: &[&str] = &["temporarily unavailable", "try again later"];
 
 /// How servers say that a model was not made for tools.
 const NO_TOOLS: &[&str] = &[

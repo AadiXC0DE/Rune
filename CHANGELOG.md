@@ -1066,6 +1066,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
   passed after the last change count as such whatever the command does after them.
 - The reports of `pytest -q` and of Python's own `unittest` are read, so a run shows how many
   tests passed and failed first.
+- On Windows with Git's shell two backslashes in a command arrived as one. Files written by a
+  command lost every second one, and a line that was judged as an `echo` could run another
+  program, unasked in `auto` and past a rule that denies it. What runs is now what was judged,
+  letter by letter.
+- Tests that began in the background before an edit no longer verify it.
 - A model that had only changed tests it had just written was told that it had changed existing
   ones, and one that had said which tests fail was told that a check failed. In seven real
   projects these two notes caused a fifth of the requests. A test counts as changed when it

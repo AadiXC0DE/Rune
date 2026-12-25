@@ -40,7 +40,7 @@
       ]
     },
     {
-      "text": "Two explanations: the check ignores a.txt, or it always fails."
+      "text": "Two explanations: the check ignores a.txt, or it looks at another file."
     },
     {
       "text": "It cannot pass."
@@ -52,7 +52,7 @@
     },
     "exit_code": 0,
     "error_code": null,
-    "final_output": "Two explanations: the check ignores a.txt, or it always fails.\n\nIt cannot pass.",
+    "final_output": "Two explanations: the check ignores a.txt, or it looks at another file.\n\nIt cannot pass.",
     "requests": 5,
     "request_contains": [
       {

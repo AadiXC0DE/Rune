@@ -478,14 +478,10 @@ impl Process {
     ) -> io::Result<Self> {
         // The host's own shell, the one the prompt tells the model it writes
         // commands for.
-        let argv = crate::command::shell_argv(&crate::command::default_shell(), command);
-        Self::start_argv(
-            &argv,
-            cwd,
-            capture_bytes,
-            &crate::command::minimal_environment(),
-            input,
-        )
+        let mut environment = crate::command::minimal_environment();
+        let shell = crate::command::default_shell();
+        let argv = crate::command::handed(&shell, command, &mut environment);
+        Self::start_argv(&argv, cwd, capture_bytes, &environment, input)
     }
 
     /// Starts a command from an explicit argv.

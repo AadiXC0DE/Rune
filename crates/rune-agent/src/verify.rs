@@ -76,7 +76,16 @@ impl Verification {
                 Self::NotApplicable
             };
         };
-        let after = || calls.iter().enumerate().skip(start).rev();
+        // A check that was started before the change and read after it saw the files as
+        // they were.
+        let after = || {
+            calls
+                .iter()
+                .enumerate()
+                .skip(start)
+                .rev()
+                .filter(|(index, _)| began(calls, *index) >= start)
+        };
         let unseen_after = |index: usize| {
             calls
                 .iter()
@@ -275,14 +284,31 @@ fn checks_among_changes(calls: &[CallResult]) -> bool {
         })
 }
 
-/// Whether a command that changed files ran a check that saw those changes: it ended
-/// with one, or one of its checks reported passing tests after the last file changed.
+/// Whether a command that changed files ended by running a check, which then
+/// saw those changes.
+///
+/// The clock does not count here. A report that comes after the change can be one of
+/// earlier tests, shown again.
 pub(crate) fn checks_own_change(call: &CallResult) -> bool {
-    call.executed
-        && shell_command(call).is_some_and(|command| {
-            checks::ends_with_check(&command)
-                || checks::runs_check(&command) && passed_after_change(call)
-        })
+    call.executed && shell_command(call).is_some_and(|command| checks::ends_with_check(&command))
+}
+
+/// The call that started the command whose end the call at `index` read: itself, unless
+/// it read a session. A session from an earlier turn began before everything here.
+fn began(calls: &[CallResult], index: usize) -> usize {
+    let Some(session) = calls.get(index).and_then(|call| {
+        let arguments = serde_json::from_str::<serde_json::Value>(&call.call.arguments).ok()?;
+        (call.call.name == "shell" && arguments.get("action")? == "interact")
+            .then(|| arguments.get("session_id")?.as_str().map(str::to_owned))?
+    }) else {
+        return index;
+    };
+    let named = format!("as session {session} ");
+    calls
+        .iter()
+        .take(index)
+        .position(|call| call.call.name == "shell" && call.output.text.contains(&named))
+        .unwrap_or(0)
 }
 
 /// When the last file a command changed had changed for certain, and when it printed.
@@ -629,6 +655,7 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
         .enumerate()
         .skip(start)
         .rev()
+        .filter(|(index, _)| began(calls, *index) >= start)
         .find_map(|(index, call)| check_record(index, call));
     let latest_check = calls
         .iter()
@@ -636,10 +663,11 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
         .rev()
         .find_map(|(index, call)| check_record(index, call))
         .map_or(0, |record| {
+            let began = began(calls, record.index);
             // A check that ran before the rest of its command did not see
             // what that changed.
-            let covered = calls.get(record.index).is_none_or(checks_own_change);
-            record.index.saturating_add(usize::from(covered))
+            let covered = calls.get(began).is_none_or(checks_own_change);
+            began.saturating_add(usize::from(covered))
         });
     let unchecked_files = distinct(
         calls
@@ -924,6 +952,36 @@ mod tests {
         result
     }
 
+    /// Tests that began in the background before an edit say nothing of it.
+    #[test]
+    fn a_check_counts_from_where_it_began() {
+        let begun = |command: &str| {
+            let mut result = run(command, 0, None);
+            result.output.check = None;
+            result.output.text = format!(
+                "$ {command}\n[still running after 10 s as session shell-7-1 (process tree 9).]\n"
+            );
+            result
+        };
+        let ended = |command: &str| {
+            let mut result = run(command, 0, Some(0));
+            result.call.arguments =
+                serde_json::json!({"action": "interact", "session_id": "shell-7-1"}).to_string();
+            result
+        };
+        let calls = [begun("cargo test"), edit("src/a.rs"), ended("cargo test")];
+        assert_eq!(Verification::of(&calls), Verification::Unverified);
+        let summary = summarize(&calls, false);
+        assert_eq!(summary.last_check, None);
+        assert_eq!(summary.unchecked_files, ["src/a.rs"]);
+        let calls = [edit("src/a.rs"), begun("cargo test"), ended("cargo test")];
+        assert_eq!(Verification::of(&calls), Verification::Verified);
+        assert_eq!(summarize(&calls, false).unchecked_files, [""; 0]);
+        // Begun in an earlier turn.
+        let calls = [edit("src/a.rs"), ended("cargo test")];
+        assert_eq!(Verification::of(&calls), Verification::Unverified);
+    }
+
     #[test]
     fn a_command_is_a_change_by_the_files_it_changed() {
         let edit = || changing("sed -i s/a/b/ src/a.rs", 0, &["src/a.rs"], None);
@@ -1156,8 +1214,11 @@ mod tests {
         let mut ended = run("cargo test", 101, Some(1));
         ended.call.arguments =
             serde_json::json!({"action": "interact", "session_id": "s1"}).to_string();
+        let mut started = run("cargo test", 0, None);
+        started.output.check = None;
+        started.output.text = "$ cargo test\n[still running as session s1 (group 4)]\n".to_owned();
         assert_eq!(
-            Verification::of(&[edit("src/a.rs"), ended]),
+            Verification::of(&[edit("src/a.rs"), started, ended]),
             Verification::Failed
         );
     }

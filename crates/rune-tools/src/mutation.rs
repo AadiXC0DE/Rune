@@ -2002,7 +2002,23 @@ mod tests {
                 block.replace("\t\tw = 'it'\n", "\t\tif y:\n\t\t\tw = 'at'\n\tv = 'z'\n"),
             ] {
                 let (after, relaxed) = edited(&file(LF), &edit(block), &edit(&new));
-                assert_eq!(after, file(&LF.replace(block, &new)), "spelling {at}");
+                // A line that takes nobody's place keeps the plain quotes it came with:
+                // it may be code beside a comment with curly ones.
+                let expected: String = file(&LF.replace(block, &new))
+                    .split_inclusive('\n')
+                    .map(|line| {
+                        if ["new", "at\u{2019}", "z\u{2019}"]
+                            .iter()
+                            .any(|word| line.contains(word))
+                        {
+                            line.replace(['\u{201C}', '\u{201D}'], "\"")
+                                .replace(['\u{2018}', '\u{2019}'], "'")
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect();
+                assert_eq!(after, expected, "spelling {at}");
                 assert_eq!(relaxed.len(), 1, "spelling {at}");
                 // Found as it stands, the text is written as it was given.
                 let (after, relaxed) = edited(LF, block, &edit(&new));

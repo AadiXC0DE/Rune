@@ -283,17 +283,13 @@ fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
-/// Whether a line looks like a message that was written wrongly: no JSON, and
-/// begun like the output of something that writes JSON.
+/// Whether a line is a message of the protocol that was written wrongly: no JSON, and
+/// with the word every message has.
 ///
-/// A server that prints its own objects for a log is not meant: those begin with
-/// a space, a single quote or a line break after the brace.
+/// A server that prints its own objects for a log is not meant.
 #[must_use]
 pub fn is_broken_message(text: &str) -> bool {
-    let begun = text.trim_start().strip_prefix('{').is_some_and(|rest| {
-        rest.starts_with(|next: char| next == '"' || next.is_ascii_alphabetic())
-            || rest.contains("jsonrpc")
-    });
+    let begun = text.trim_start().starts_with('{') && text.contains("jsonrpc");
     begun && serde_json::from_str::<serde::de::IgnoredAny>(text).is_err()
 }
 
@@ -691,10 +687,9 @@ mod tests {
     #[test]
     fn a_broken_message_is_told_from_a_log_line() {
         for broken in [
-            "{broken",
             r#"{"jsonrpc":"2.0","id":1,"#,
             "{'jsonrpc': '2.0'}",
-            r#" {"a":NaN}"#,
+            r#" {"jsonrpc":"2.0","id":1,"result":{"a":NaN}}"#,
         ] {
             assert!(is_broken_message(broken), "{broken}");
         }
@@ -702,6 +697,8 @@ mod tests {
             "listening",
             "[info] {x}",
             "{",
+            "{deploy step 1}",
+            r#"{"a":NaN}"#,
             "{ level: 'info' }",
             "{'level': 'info'}",
             r#"{"a":1}"#,

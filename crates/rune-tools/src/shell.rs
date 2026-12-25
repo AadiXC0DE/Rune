@@ -464,12 +464,16 @@ impl Shell {
             return None;
         }
         let owner = context.owner().map(Arc::from);
-        lock(&self.state)
+        let mut state = lock(&self.state);
+        let scratch = state
             .scratch
             .entry(owner)
-            .or_insert_with(crate::scratch::Scratch::make)
-            .as_ref()
-            .map(|scratch| scratch.path().to_owned())
+            .or_insert_with(crate::scratch::Scratch::make);
+        // A command cannot start on a folder that is gone.
+        if scratch.as_ref().is_some_and(|scratch| !scratch.is_there()) {
+            *scratch = crate::scratch::Scratch::make();
+        }
+        scratch.as_ref().map(|scratch| scratch.path().to_owned())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -4576,6 +4580,38 @@ mod tests {
                 restricted,
                 "external_access={external_access}, offline={offline}"
             );
+        }
+    }
+
+    /// What runs is what was judged. Git's shell on Windows made one backslash of two, and
+    /// the second line below ran `touch`.
+    #[test]
+    fn a_command_reaches_the_shell_letter_by_letter() {
+        if !matches!(
+            rune_exec::command::shell().1,
+            rune_exec::ShellKind::Bash | rune_exec::ShellKind::Posix
+        ) {
+            return;
+        }
+        let (dir, context) = workspace();
+        std::fs::write(dir.path().join("x.txt"), "x").expect("write");
+        let tool = Shell::default();
+        for (command, printed) in [
+            (
+                r"printf '%s\n' 'a\\b' 'c\d' '\\\\e'",
+                "a\\\\b\nc\\d\n\\\\\\\\e\n",
+            ),
+            (r"echo \\\;touch pwned", "\\;touch pwned\n"),
+            (r#"echo "\\\$(touch pwned)""#, "\\$(touch pwned)\n"),
+            ("cat<x.txt';touch>pwned;'", ""),
+            ("echo'a'*?[b]{c,d}~", ""),
+            (r#"printf %s "it's" 'say "hi"'"#, "it'ssay \"hi\""),
+        ] {
+            let arguments = serde_json::json!({"action": "run", "command": command});
+            let output = tool.call(&arguments, &context).expect("runs");
+            let shown = output.text.split_once('\n').expect("the command first").1;
+            assert!(shown.starts_with(printed), "{command}: {shown}");
+            assert!(!dir.path().join("pwned").exists(), "{command}");
         }
     }
 

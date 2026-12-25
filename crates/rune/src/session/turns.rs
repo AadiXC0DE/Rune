@@ -457,7 +457,7 @@ pub(super) fn run_steerable<T: Send>(
                 // A command name runs now or waits for the turn; anything
                 // else, such as a path written with a leading slash, steers.
                 if let Some(context) = commands
-                    && let Input::Command { name, arguments } = Input::parse(text.trim())
+                    && let Input::Command { name, arguments } = super::line::typed_line(text.trim())
                 {
                     let custom = context
                         .commands
@@ -493,7 +493,7 @@ pub(super) fn run_steerable<T: Send>(
                         // itself: a /quit typed as an answer finishes would
                         // otherwise sit in the draft until a second Enter.
                         TurnCommandKind::Later if matches!(name.as_str(), "quit" | "exit") => {
-                            lock_value(&host.lanes.queued).push_back(text.into());
+                            lock_value(&host.lanes.queued).push_back("/quit".to_owned().into());
                             lanes.push(Lane::Queue);
                             reader.clear();
                             host.draw_notice_with(&turn_quit_queued(), "", 0);

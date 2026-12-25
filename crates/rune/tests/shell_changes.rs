@@ -224,15 +224,20 @@ fn a_program_tried_after_the_change_in_the_same_command_is_enough() {
     }
 }
 
-/// Tests that passed after the last file changed verify it, whatever the command does
-/// after them that changes nothing. Before it they do not.
+/// A report that comes after the last change is enough not to ask again. It is not enough
+/// to call the change verified: it can be one of earlier tests, shown again.
 #[test]
-fn tests_that_report_after_the_change_verify_it_whatever_follows() {
+fn a_report_after_the_change_spares_the_question_and_verifies_nothing() {
     let edit = "sed -i 's/a - b/a + b/' src/calc.py";
     let tests = "PATH=.:$PATH pytest";
     for (command, said) in [
-        (format!("{edit}; {tests}; ./add.sh 2 3"), "verified"),
+        (format!("{edit}; {tests}; ./add.sh 2 3"), "checked"),
         (format!("{tests}; {edit}; ./add.sh 2 3"), "unverified"),
+        (format!("{edit}; {tests}; git status --short"), "verified"),
+        (
+            format!("{tests} > t.log; sleep 0.1; {edit}; sleep 0.1; tail -1 t.log"),
+            "checked",
+        ),
         (format!("{tests}; {edit}; echo done"), "unverified"),
     ] {
         let run = Run::new().play(vec![

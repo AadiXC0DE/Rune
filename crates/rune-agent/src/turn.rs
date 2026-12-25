@@ -1800,8 +1800,14 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         // Record the assistant turn, including any replay state the provider
         // requires on the next request.
         let (answer, pending_calls) = answer_turn(&outcome);
+        // Reasoning alone, without a word or a call, is no answer either.
+        let nothing = finish == FinishReason::Stop
+            && text.trim().is_empty()
+            && pending_calls.is_empty()
+            && !outcome.interrupted;
+        let asks_again = nothing && calls.is_empty() && !last_step;
         let recorded = !answer.parts.is_empty() || !pending_calls.is_empty();
-        if recorded {
+        if recorded && !asks_again {
             // The replay value travels with the turn that produced it, because
             // a later request must send it back unchanged and must not inherit
             // it from an earlier turn.
@@ -1840,8 +1846,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
             }
             // Nothing at all came. A provider that broke off says it so too, and before
             // any work the same request sent again is an answer more often than not.
-            let nothing = !recorded && text.trim().is_empty() && finish == FinishReason::Stop;
-            if nothing && calls.is_empty() && !last_step {
+            if asks_again {
                 empty_answers = empty_answers.saturating_add(1);
                 if empty_answers <= MAX_EMPTY_ANSWERS {
                     continue;

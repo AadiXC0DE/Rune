@@ -697,7 +697,12 @@ pub(crate) fn call_line(
 ) -> String {
     /// The most columns of a command or a path in it.
     const TARGET: usize = 72;
-    let target = shorten_middle(target.lines().next().unwrap_or_default(), TARGET, true);
+    let mut lines = target.lines();
+    let mut first = lines.next().unwrap_or_default().to_owned();
+    if lines.next().is_some() {
+        first.push_str(" ...");
+    }
+    let target = shorten_middle(&first, TARGET, true);
     let row = tool_row(name, &target, output, elapsed, RowGlyphs::Words);
     format!("Tool: {}", row.plain(true))
 }

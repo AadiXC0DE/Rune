@@ -14,29 +14,50 @@ const PREFIX: &str = "rune-tmp-";
 
 /// One folder, removed when this is dropped.
 #[derive(Debug)]
-pub(crate) struct Scratch(Utf8PathBuf);
+pub(crate) struct Scratch {
+    folder: Utf8PathBuf,
+    /// Held for as long as the folder is in use. The system lets go of it when the
+    /// process ends, however that is, which tells the next one that nobody needs the
+    /// folder any more. The number of a process would not: one in a container does not
+    /// see those outside.
+    _held: std::fs::File,
+}
 
 impl Scratch {
     /// Makes a folder, or none where that fails: commands then see an empty one each.
     pub(crate) fn make() -> Option<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self::sweep(Utf8Path::new(PARENT));
-        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // The time tells apart a number that another process had before.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_micros());
-        let name = format!("{PREFIX}{}-{number}-{now:x}", std::process::id());
-        let folder = Utf8Path::new(PARENT).join(name);
-        create(&folder).ok()?;
-        let scratch = Self(folder);
-        scratch.hold_named();
-        Some(scratch)
+        // Another process may sweep it away before it is held.
+        (0..3)
+            .find_map(|_| {
+                let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The time tells apart a number that another process had before.
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_micros());
+                let name = format!("{PREFIX}{}-{number}-{now:x}", std::process::id());
+                let folder = Utf8Path::new(PARENT).join(name);
+                create(&folder).ok()?;
+                let held = std::fs::File::open(&folder).ok()?;
+                held.try_lock().ok()?;
+                let scratch = Self {
+                    folder,
+                    _held: held,
+                };
+                scratch.is_there().then_some(scratch)
+            })
+            .inspect(Self::hold_named)
+    }
+
+    /// Whether the folder still exists. Systems clean `/tmp` of what is some days old.
+    pub(crate) fn is_there(&self) -> bool {
+        self.folder.is_dir()
     }
 
     /// The folder.
     pub(crate) fn path(&self) -> &Utf8Path {
-        &self.0
+        &self.folder
     }
 
     /// Makes the folder that `TMPDIR` names when it is one in `/tmp`, which would be
@@ -48,27 +69,27 @@ impl Scratch {
                 .components()
                 .any(|part| part == camino::Utf8Component::ParentDir)
         {
-            let _ = std::fs::create_dir_all(self.0.join(inside));
+            let _ = std::fs::create_dir_all(self.folder.join(inside));
         }
     }
 
-    /// Removes the folders of processes that are gone, such as one that was killed.
+    /// Removes the folders nobody holds, such as that of a process that was killed.
     fn sweep(parent: &Utf8Path) {
         let Ok(entries) = std::fs::read_dir(parent) else {
             return;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let owner = name
+            let ours = entry
+                .file_name()
                 .to_str()
-                .and_then(|name| name.strip_prefix(PREFIX)?.split('-').next())
-                .and_then(|owner| owner.parse::<u32>().ok());
-            if let Some(owner) = owner
-                && !std::path::Path::new(&format!("/proc/{owner}")).exists()
+                .is_some_and(|name| name.starts_with(PREFIX));
+            // Another user's cannot be opened, let alone removed.
+            if ours
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && let Ok(folder) = std::fs::File::open(entry.path())
+                && folder.try_lock().is_ok()
             {
-                // Another user's cannot be opened, let alone removed.
-                let _ = std::fs::remove_dir_all(entry.path());
+                remove(&entry.path());
             }
         }
     }
@@ -76,7 +97,30 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        remove(self.folder.as_std_path());
+    }
+}
+
+/// Removes a folder with everything in it, also what was made read-only, as caches of
+/// packages are.
+fn remove(folder: &std::path::Path) {
+    if std::fs::remove_dir_all(folder).is_err() {
+        open_up(folder);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// Lets the owner write in a folder and those below it. Links are not followed.
+fn open_up(folder: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+    }
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            open_up(&entry.path());
+        }
     }
 }
 
@@ -104,17 +148,25 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         let parent = tempfile::tempdir().expect("tempdir");
         let parent = Utf8Path::from_path(parent.path()).expect("utf8");
-        // No process has the largest number there can be.
-        let dead = parent.join(format!("{PREFIX}4294967295-0-1"));
-        let alive = parent.join(format!("{PREFIX}{}-0-1", std::process::id()));
-        let other = parent.join(format!("{PREFIX}notes"));
+        let dead = parent.join(format!("{PREFIX}1-0-1"));
+        let alive = parent.join(format!("{PREFIX}2-0-1"));
+        let other = parent.join("rune-notes");
         for folder in [&dead, &alive, &other] {
-            std::fs::create_dir(folder).expect("create");
-            std::fs::write(folder.join("file"), "x").expect("write");
+            std::fs::create_dir_all(folder.join("cache")).expect("create");
+            std::fs::write(folder.join("cache/file"), "x").expect("write");
+            let read_only = std::fs::Permissions::from_mode(0o500);
+            std::fs::set_permissions(folder.join("cache"), read_only).expect("mode");
         }
+        let held = std::fs::File::open(&alive).expect("open");
+        held.lock().expect("held");
         Scratch::sweep(parent);
         assert!(!dead.exists());
         assert!(alive.exists() && other.exists());
+        for folder in [&alive, &other] {
+            remove(folder.as_std_path());
+        }
+        std::fs::remove_dir_all(&path).expect("cleaned by the system");
+        assert!(!scratch.is_there());
         drop(scratch);
         assert!(!path.exists());
     }

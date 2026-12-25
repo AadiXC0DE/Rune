@@ -601,8 +601,10 @@ pub fn prepare(
         )
         .with_hint("a shell resolved through PATH is not the program that was reviewed"));
     }
+    let mut environment = environment;
+    let argv = route(command, shell, &mut environment);
     Ok(PreparedCommand {
-        argv: route(command, shell),
+        argv,
         cwd: workspace.to_owned(),
         environment,
         limits: resource_limits(),
@@ -638,19 +640,39 @@ pub fn prepare_shell(
         .with_hint("a shell resolved through PATH is not the program that was reviewed"));
     }
     let mut environment = environment;
-    let carried = match ShellKind::of(shell) {
-        ShellKind::Posix | ShellKind::Bash if command.len() > LONGEST_ARGUMENT => {
-            Some(carry(command, &mut environment))
-        }
-        _ => None,
-    };
+    let argv = handed(shell, command, &mut environment);
     Ok(PreparedCommand {
-        argv: shell_argv(shell, carried.as_deref().unwrap_or(command)),
+        argv,
         cwd: workspace.to_owned(),
         environment,
         limits: resource_limits(),
         reviewed: command.to_owned(),
     })
+}
+
+/// The argv that has a shell run a command, and what its environment needs for that.
+pub(crate) fn handed(
+    shell: &str,
+    command: &str,
+    environment: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    let kind = ShellKind::of(shell);
+    let carries = matches!(kind, ShellKind::Posix | ShellKind::Bash)
+        && (command.len() > LONGEST_ARGUMENT || cfg!(windows) && is_read_otherwise(command));
+    if carries {
+        shell_argv(shell, &carry(command, environment))
+    } else {
+        shell_argv(shell, command)
+    }
+}
+
+/// Whether Git's shell on Windows may take an argument for another one than was given.
+///
+/// It splits its command line by rules of its own: of two backslashes it leaves one, and
+/// an argument without a blank loses its quotes and has its patterns filled in. A line
+/// that was judged as an `echo` could so run another program.
+fn is_read_otherwise(command: &str) -> bool {
+    command.contains(['\\', '"', '\'', '*', '?', '[', '{', '~', '@'])
 }
 
 /// Bytes of a command that are handed over as an argument at most.
@@ -1079,9 +1101,9 @@ pub fn shell_reason(command: &str) -> Option<&'static str> {
 }
 
 /// Returns the argv a command routes to.
-fn route(command: &str, shell: &str) -> Vec<String> {
+fn route(command: &str, shell: &str, environment: &mut BTreeMap<String, String>) -> Vec<String> {
     if requires_shell(command) {
-        shell_argv(shell, command)
+        handed(shell, command, environment)
     } else {
         command.split_whitespace().map(str::to_owned).collect()
     }
@@ -1904,11 +1926,20 @@ mod tests {
             "echo a # comment",
         ] {
             let prepared = prepare(command, dir.as_path(), None, environment()).expect("prepare");
+            let mut around = environment();
             assert_eq!(
                 prepared.argv,
-                shell_argv(&default_shell(), command),
+                handed(&default_shell(), command, &mut around),
                 "`{command}` did not route through the shell"
             );
+            // As an argument, or whole in the environment.
+            let carried = prepared.environment.get("RUNE_COMMAND_0");
+            assert!(
+                prepared.argv.last().is_some_and(|last| last == command)
+                    || carried.is_some_and(|carried| carried == command),
+                "{command}"
+            );
+            assert_eq!(prepared.environment, around);
             assert_eq!(prepared.reviewed, command);
         }
     }
@@ -2730,7 +2761,7 @@ mod tests {
         );
 
         // A plain command routes to argv, which is what runs.
-        let argv = route(&string_form, "/bin/sh");
+        let argv = route(&string_form, "/bin/sh", &mut BTreeMap::new());
         assert_eq!(argv, vec!["ls".to_owned(), listing.display().to_string()]);
         let direct = Command::new(&argv[0])
             .args(&argv[1..])

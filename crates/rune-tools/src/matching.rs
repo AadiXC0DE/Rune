@@ -390,7 +390,14 @@ impl Spelling {
             let kind = PLAIN.iter().position(|known| *known == plain);
             line.push(match kind {
                 Some(kind) if given != plain && self.plain[kind] => plain,
-                Some(kind @ (0 | 1)) if given == plain => {
+                // Only in a line that takes the place of one that had them. A line that
+                // is new may be code beside a comment, where they are a mistake.
+                Some(kind @ (0 | 1))
+                    if given == plain
+                        && file
+                            .iter()
+                            .any(|held| *held != plain && fold(*held) == plain) =>
+                {
                     self.curly[kind][place(&text, at)].unwrap_or(given)
                 }
                 _ => given,
@@ -1138,6 +1145,13 @@ mod tests {
                 "f(\"it's\")",
                 "f(\"it's\", 'x', \"y\")",
                 "f(\"it\u{2019}s\", 'x', \"y\")",
+            ),
+            // A comment with curly quotes says nothing about the code after it.
+            (
+                "# the \u{201C}old\u{201D} way",
+                "# the \"old\" way",
+                "# the \"old\" way\nx = \"a\"",
+                "# the \u{201C}old\u{201D} way\nx = \"a\"",
             ),
             // A dash the new text brings is not one that was levelled.
             ("a \u{2013} b", "a - b", "a - b --all", "a \u{2013} b --all"),

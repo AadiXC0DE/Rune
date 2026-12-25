@@ -373,11 +373,14 @@ pub fn idle_rules(settings: &Settings, workspace: &Utf8Path, others: &[&str]) ->
             .copied()
     };
     let servers = crate::mcp::server_prefixes(workspace, settings);
-    let known = |name: &str| {
+    let known = |rule: &ConfiguredRule| {
+        let name = rule.tool.as_str();
         name == "*"
-            || shipped()
-                .chain(others.iter().copied())
-                .any(|tool| rune_policy::rules::same_tool(name, tool))
+            || shipped().chain(others.iter().copied()).any(|tool| {
+                name == tool
+                    || rule.decision != RuleDecision::Allow
+                        && rune_policy::rules::same_tool(name, tool)
+            })
             || !name.contains('*')
                 && servers.iter().any(|server| {
                     name.get(..server.len())
@@ -396,7 +399,7 @@ pub fn idle_rules(settings: &Settings, workspace: &Utf8Path, others: &[&str]) ->
                 .map(|rule| (rule, project_file(settings))),
         );
     let mut lines: Vec<String> = rules
-        .filter(|(rule, _)| !known(&rule.tool))
+        .filter(|(rule, _)| !known(rule))
         .map(|(rule, file)| {
             let meant = rune_core::config::suggest(&rule.tool.to_lowercase(), shipped())
                 .map_or_else(String::new, |tool| format!("; did you mean `{tool}`?"));
