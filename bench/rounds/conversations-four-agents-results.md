@@ -7,15 +7,18 @@ Made on 25 December 2026, UTC, by the [rules](conversations-four-agents.md) comm
 
 **Where Rune was behind.** Claude Code answered every message rightly, Rune 65 of 68. Rune needed the
 most requests, six for a message where the others needed about four, wrote twice as much as opencode
-and pi, and took the longest. On conversations that both finished without a fault opencode cost 19%
-to 30% less and pi 27% to 40% less.
+and pi, and took the longest. pi and opencode did the same work for less.
 
-| | Messages passed | Conversations without a fault | Rules kept to the end | Cost per conversation | Requests per message | Time per message, middle |
+| | Messages passed | Cost where both finished, against Rune | 95% interval | Cost per conversation | Requests per message | Median time per message |
 | --- | --- | --- | --- | --- | --- | --- |
-| Claude Code 2.1.334 | 68 of 68 | 6 of 6 | 8 of 8 | $0.147 | 4.1 | 16.2 s |
-| opencode 2.6.7 | 65 of 68 | 3 of 6 | 8 of 8 | $0.074 | 3.5 | 11.5 s |
-| **Rune** | 65 of 68 | 4 of 6 | 8 of 8 | $0.111 | 6.0 | 18.5 s |
-| pi 1.11.0 | 64 of 68 | 3 of 6 | 8 of 8 | $0.098 | 3.8 | 12.4 s |
+| pi 1.11.0 | 64 of 68 | 0.65 times | 0.60 to 0.73 | $0.098 | 3.8 | 12.4 s |
+| opencode 2.6.7 | 65 of 68 | 0.75 times | 0.70 to 0.81 | $0.074 | 3.5 | 11.5 s |
+| **Rune** | 65 of 68 | | | $0.111 | 6.0 | 18.5 s |
+| Claude Code 2.1.334 | 68 of 68 | 1.86 times | 0.96 to 2.49 | $0.147 | 4.1 | 16.2 s |
+
+The comparison of cost counts only conversations that both agents finished without a fault: two each
+for pi and opencode, none of them the long one, and four for Claude Code. That is little.
+Without a fault Claude Code finished 6 of 6 conversations, Rune 4, opencode and pi 3.
 
 What did not differ: no agent broke a rule that was stated once and never again, in conversations of
 eleven and twelve messages.
@@ -32,7 +35,8 @@ part of its many requests.
 
 - **Rune was tuned on this kind of work and the others were not.** The day before it lost one of the
   practice conversations, and what that showed was repaired before this round. The three
-  conversations of the round had not been run or read by anybody who changed it.
+  conversations of the round had not been run or read by anybody who changed it. The five attempts at
+  the lost one are in [conversations-practice.csv](conversations-practice.csv).
 - A few messages more or less are chance. With six conversations for each agent, 68 and 65 of 68
   cannot be told apart for certain, and no difference below about a third in cost could be shown over
   all six.

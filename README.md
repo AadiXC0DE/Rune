@@ -24,7 +24,8 @@ inside other programs.
 <!-- /five numbers -->
 
 What the same work costs with Rune and with three other agents, and where Rune was behind,
-is in `bench/rounds` for [a small model](bench/rounds/haiku-four-agents-results.md),
+is [on one page](https://rune.heyaadi.com/benchmarks.html), with every run. The files are in
+`bench/rounds` for [a small model](bench/rounds/haiku-four-agents-results.md),
 [a larger one](bench/rounds/sonnet-four-agents-results.md),
 [real projects](bench/rounds/projects-four-agents-results.md), where the four cost about the
 same, and [long conversations](bench/rounds/conversations-four-agents-results.md), where two

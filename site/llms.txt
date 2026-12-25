@@ -12,6 +12,7 @@ available. The landing page includes a WebAssembly demo of the harness.
 - [Demo](https://rune.heyaadi.com/#demo): Run the harness in the page.
 - [Features](https://rune.heyaadi.com/#why): Build budgets, sandboxing, permissions, and supported hosts.
 - [Install](https://rune.heyaadi.com/#start): Install and connect a provider.
+- [Benchmarks](https://rune.heyaadi.com/benchmarks.html): Rune beside three other agents, every run, and where Rune loses.
 
 ## Repository documentation
 

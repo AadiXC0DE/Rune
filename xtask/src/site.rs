@@ -973,7 +973,10 @@ fn sitemap(pages: &[Page]) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
-    let _ = writeln!(out, "  <url>\n    <loc>{SITE_URL}/</loc>\n  </url>");
+    // Written by hand, beside the generated ones.
+    for page in ["", "benchmarks.html"] {
+        let _ = writeln!(out, "  <url>\n    <loc>{SITE_URL}/{page}</loc>\n  </url>");
+    }
     for page in pages {
         let _ = writeln!(
             out,
