@@ -24,7 +24,7 @@ model-open: 80x24, caret 2,5
 22||
 23||
 model-shrunk: 32x8, caret 2,3
-00|rune <version> · replay-model-01 ·|
+00|rune <version> · replay-model-01 · a|
 01|up/down select   tab complete|
 02|replay-model-01 | auto|
 03|>|
@@ -33,7 +33,7 @@ model-shrunk: 32x8, caret 2,3
 06|  1-2 of 16|
 07||
 model-down: 32x8, caret 2,3
-00|rune <version> · replay-model-01 ·|
+00|rune <version> · replay-model-01 · a|
 01|up/down select   tab complete|
 02|replay-model-01 | auto|
 03|>|
@@ -42,7 +42,7 @@ model-down: 32x8, caret 2,3
 06|  1-2 of 16|
 07||
 model-closed: 32x8, caret 2,3
-00|rune <version> · replay-model-01 ·|
+00|rune <version> · replay-model-01 · a|
 01|/ commands   @ files|
 02|replay-model-01 | auto|
 03|>|
@@ -51,7 +51,7 @@ model-closed: 32x8, caret 2,3
 06||
 07||
 closed-grown: 80x24, caret 2,3
-00|rune <version> · replay-model-01 ·|
+00|rune <version> · replay-model-01 · a|
 01|/ commands   @ files   shift-tab mode   ctrl-j newline|
 02|replay-model-01 | auto | ctx ###k|
 03|>|

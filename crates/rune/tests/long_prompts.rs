@@ -321,7 +321,9 @@ fn a_summary_is_priced_by_the_size_of_each_request_it_took() {
                 let path = json!({"path": format!("f{done}.txt")});
                 call(done, "read_file", &path, &little)
             }),
-            "[models.mistral]\nid = 'm'\ncontext_window = 20000\n",
+            // Clearing old results alone does not come below this.
+            "[models.mistral]\nid = 'm'\ncontext_window = 20000\n\
+             [limits]\ncompaction_trigger_percent = 40\n",
         );
         for index in 0..6 {
             home.write(
