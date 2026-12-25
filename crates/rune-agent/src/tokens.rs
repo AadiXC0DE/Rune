@@ -56,7 +56,10 @@ const JUDGED_BYTES: u64 = 16 * 1024;
 impl Anchor {
     /// What `tokens` that were estimated are likely to be counted as: where the provider
     /// counted more than was estimated it will again.
-    fn as_counted(&self, tokens: u64) -> u64 {
+    pub(crate) fn as_counted(&self, tokens: u64) -> u64 {
+        if !self.is_plausible() {
+            return tokens;
+        }
         let known = self.measure.text_tokens.max(1);
         let counted = self.input_tokens.clamp(known, known.saturating_mul(2));
         let scaled = u128::from(tokens).saturating_mul(u128::from(counted));

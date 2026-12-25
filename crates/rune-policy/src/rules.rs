@@ -665,7 +665,7 @@ impl RuleSet {
         commands
             .iter()
             .flat_map(Command::named_files)
-            .map(|file| rules.evaluate_target("read_file", file, Outcome::Allow, workspace))
+            .map(|file| rules.evaluate_target("read_file", &file, Outcome::Allow, workspace))
             .find(|decision| decision.outcome == Outcome::Deny)
     }
 

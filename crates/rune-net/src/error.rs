@@ -581,6 +581,7 @@ const OVERFLOW_PATTERNS: &[&str] = &[
     r"too large for the model'?s configured input limit",
     r"exceeded this model context window limit",
     r"exceeds the context window",
+    r"input length and `?max_tokens`? exceed context limit",
     r"exceeds (?:the )?(?:model'?s )?maximum context length",
     r"input token count.*exceeds the maximum",
     r"number of input tokens exceeds maximum length",

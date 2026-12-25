@@ -1362,6 +1362,12 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A conversation no longer ends with "the retained conversation does not fit the context
   window" when what was just pasted, read and answered is more than the window holds. The
   longest texts are cut to a fair share and stored, and the model can read the rest.
+- With a window of 8,000 to 10,000 tokens a summary was made of nearly nothing, or refused, and
+  the session stopped. A quarter of the window is for the summary there, and the rest for what it
+  is made from. Where a provider counts more than Rune, the summary is sized by its count.
+- A message with a line such as `</message>` in it, as in pasted XML, lost what stood after that
+  line at the second summary.
+- A server that calls its stream of events a page is read all the same.
 - A resumed session was paid for in full where Rune had repaired a tool call: the call came back
   as the model had written it, not as it had been sent. Claude models refused their own signed
   reasoning then, and it was dropped. In a conversation of ten messages this happened twice.

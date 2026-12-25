@@ -1025,23 +1025,15 @@ fn stream_once(
         }
         return Err(error);
     }
-    if response
-        .content_type
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("text/html")
-    {
-        let address = host_of(
-            endpoint
-                .base_url
-                .split_once("://")
-                .map_or(endpoint.base_url.as_str(), |(_, rest)| rest),
-        );
-        return Err(a_web_page(address, response.body));
-    }
-
-    read_stream_started(
-        response.body,
+    // Some servers call every answer that, a stream of events too.
+    let kind = response.content_type.trim_start().to_ascii_lowercase();
+    let head = kind.starts_with("text/html").then(Head::default);
+    let body = match &head {
+        Some(head) => head.of(response.body),
+        None => response.body,
+    };
+    let read = read_stream_started(
+        body,
         provider,
         Some(plan),
         timeouts,
@@ -1049,7 +1041,13 @@ fn stream_once(
         cancel,
         observe,
         trace,
-    )
+    );
+    if let Some(page) = head.and_then(|head| head.page()) {
+        let base = endpoint.base_url.as_str();
+        let address = host_of(base.split_once("://").map_or(base, |(_, rest)| rest));
+        return Err(a_web_page(address, Box::new(std::io::Cursor::new(page))));
+    }
+    read
 }
 
 /// Sends a request that `cancel` can interrupt while its answer is awaited.
@@ -1932,6 +1930,44 @@ fn tell_calls_apart(events: &mut [ProviderEvent]) {
             ProviderEvent::ToolCallEnd { id, .. } if ends => Some(id),
             _ => None,
         }));
+    }
+}
+
+/// The beginning of a body, kept while it is read.
+#[derive(Clone, Default)]
+struct Head(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Head {
+    /// Most bytes that are kept.
+    const MOST: usize = 64 * 1024;
+
+    /// The body, which leaves its beginning here as it is read.
+    fn of(&self, body: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
+        struct Kept(Box<dyn Read + Send>, Head);
+        impl Read for Kept {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.0.read(buffer)?;
+                let mut held = self
+                    .1
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let room = Head::MOST.saturating_sub(held.len()).min(count);
+                held.extend_from_slice(buffer.get(..room).unwrap_or_default());
+                Ok(count)
+            }
+        }
+        Box::new(Kept(body, self.clone()))
+    }
+
+    /// What was read, when it begins as a page does.
+    fn page(&self) -> Option<Vec<u8>> {
+        let held = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = held.iter().find(|byte| !byte.is_ascii_whitespace());
+        (first == Some(&b'<')).then(|| held.clone())
     }
 }
 

@@ -168,6 +168,21 @@ fn two_calls_under_one_identifier_do_not_end_a_session() {
     assert!(!last.to_string().contains("interrupted"), "{last}");
 }
 
+/// Flask, for one, calls a stream that, when nothing else is said.
+#[test]
+fn a_stream_that_is_called_a_page_is_read() {
+    let home = Home::new();
+    let server = RouteServer::start(|_| {
+        Reply::chat(&["Hello."], &json!({})).with_header("content-type", "text/html; charset=utf-8")
+    });
+    let output = home.run(&server, &["ask", "hi"]);
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success() && said.contains("Hello."),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn a_web_page_in_place_of_an_answer_is_named_at_once() {
     let home = Home::new();

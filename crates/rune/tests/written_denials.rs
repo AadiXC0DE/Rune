@@ -260,10 +260,19 @@ fn a_file_that_is_denied_to_every_tool_is_in_no_search_and_no_command() {
         ("shell", json!({"command": "cat .env"})),
         ("shell", json!({"command": "cat < ./.env"})),
         ("shell", json!({"command": "cat --from=.env"})),
+        ("shell", json!({"command": "git show HEAD:.env"})),
+        ("shell", json!({"command": "cat \"$PWD/.env\""})),
+        ("shell", json!({"command": "cat {.env,}"})),
+        ("shell", json!({"command": "cat ${NONE:-.env}"})),
         ("grep_files", json!({"pattern": "needle"})),
         ("glob_files", json!({"pattern": "**/*"})),
         ("shell", json!({"command": "cat .env.example"})),
         ("git_diff", json!({})),
+        // It says something about the file and does not read it.
+        (
+            "shell",
+            json!({"command": "git commit --allow-empty -qm .env"}),
+        ),
     ];
     let mut turns: Vec<Turn> = calls
         .iter()
@@ -278,10 +287,11 @@ fn a_file_that_is_denied_to_every_tool_is_in_no_search_and_no_command() {
     for result in &results {
         assert!(!result.contains("needle-kept"), "{result}");
     }
-    for refused in &results[..4] {
+    let (refused, results) = results.split_at(8);
+    for refused in refused {
         assert!(refused.contains("refused by policy"), "{refused}");
     }
-    let search = &results[4];
+    let search = &results[0];
     for part in [
         "needle-plain",
         "needle-shown",
@@ -290,14 +300,15 @@ fn a_file_that_is_denied_to_every_tool_is_in_no_search_and_no_command() {
     ] {
         assert!(search.contains(part), "{search}");
     }
-    assert!(results[5].contains(".env.example"), "{}", results[5]);
-    assert!(!results[5].contains(".env\\n"), "{}", results[5]);
-    assert!(results[6].contains("needle-shown"), "{}", results[6]);
-    assert!(results[7].contains("plain.txt"), "{}", results[7]);
-    assert!(!results[7].contains("a/.env"), "{}", results[7]);
+    assert!(results[1].contains(".env.example"), "{}", results[1]);
+    assert!(!results[1].contains(".env\\n"), "{}", results[1]);
+    assert!(results[2].contains("needle-shown"), "{}", results[2]);
+    assert!(!results[4].contains("refused by policy"), "{}", results[4]);
+    assert!(results[3].contains("plain.txt"), "{}", results[3]);
+    assert!(!results[3].contains("a/.env"), "{}", results[3]);
     assert!(
-        results[7].contains("1 private file was left out"),
+        results[3].contains("1 private file was left out"),
         "{}",
-        results[7]
+        results[3]
     );
 }
