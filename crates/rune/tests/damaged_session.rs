@@ -130,3 +130,45 @@ fn a_damaged_session_is_listed_with_what_helps_and_goes_on_afterwards() {
     assert!(output.status.success(), "{output:?}");
     assert!(!said(&home.run(&["sessions"])).contains("damaged"));
 }
+
+/// The first line names the folder, and another may have said that the session is in
+/// `ask` or what a turn did to the files.
+#[test]
+fn what_a_lost_line_may_have_said_is_taken_at_its_strictest() {
+    let home = Home::new();
+    let output = home.run(&["--permission-mode", "auto", "ask", "FIRST words"]);
+    assert!(output.status.success(), "{output:?}");
+    let log = home.logs().remove(0);
+    let id = log.parent().and_then(Path::file_name).expect("id");
+    let id = id.to_str().expect("text").to_owned();
+    let text = std::fs::read(&log).expect("log");
+    let mut lines: Vec<&[u8]> = text.split_inclusive(|byte| *byte == b'\n').collect();
+    lines[0] = b"{broken\n";
+    std::fs::write(&log, lines.concat()).expect("damage");
+    let _ = std::fs::remove_file(log.with_file_name("session.json"));
+
+    let listed = said(&home.run(&["sessions"]));
+    assert!(
+        listed.contains(&id) && listed.contains("damaged"),
+        "{listed}"
+    );
+    let output = home.run(&["session", "recover", &id]);
+    assert!(output.status.success(), "{output:?}");
+    let told = said(&output);
+    assert!(told.contains("its folder was lost"), "{told}");
+    assert!(told.contains("goes on in the mode `ask`"), "{told}");
+    let saved = home.logs().into_iter().find(|other| *other != log);
+    let saved = std::fs::read_to_string(saved.expect("recovered")).expect("log");
+    assert!(!saved.contains("workspace_checkpoint"), "{saved}");
+    let mode = saved.lines().rev().find(|line| line.contains("model_set"));
+    assert!(
+        mode.is_some_and(|line| line.contains("\"mode\":\"ask\"")),
+        "{saved}"
+    );
+    // It is the one to go on with here.
+    let output = home.run(&["ask", "--continue", "SECOND words"]);
+    assert!(output.status.success(), "{output:?}");
+    let asked = home.server.asked();
+    let sent = &asked.last().expect("a request").body;
+    assert!(sent.contains("FIRST words"), "{sent}");
+}

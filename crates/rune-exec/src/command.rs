@@ -669,10 +669,11 @@ pub(crate) fn handed(
 /// Whether Git's shell on Windows may take an argument for another one than was given.
 ///
 /// It splits its command line by rules of its own: of two backslashes it leaves one, and
-/// an argument without a blank loses its quotes and has its patterns filled in. A line
-/// that was judged as an `echo` could so run another program.
+/// an argument without a blank loses its quotes, has its patterns filled in and ends at
+/// a line break. A line that was judged as an `echo` could so run another program.
 fn is_read_otherwise(command: &str) -> bool {
     command.contains(['\\', '"', '\'', '*', '?', '[', '{', '~', '@'])
+        || command.contains(|letter: char| letter.is_control())
 }
 
 /// Bytes of a command that are handed over as an argument at most.

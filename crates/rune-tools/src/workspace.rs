@@ -155,6 +155,18 @@ pub fn resolve(context: &ExecutionContext, raw: &str) -> Result<ResolvedPath> {
         }
         Err(err) => return Err(err.with_observed(raw)),
     };
+    // What is written in the place of a file has the name it was written under. Under a
+    // short name of Windows, `ALPHAF~1.TXT`, the file would lose its own.
+    let path = match (path.file_name(), real.file_name()) {
+        (Some(named), Some(called))
+            if cfg!(windows)
+                && named.contains('~')
+                && std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_symlink()) =>
+        {
+            path.with_file_name(called)
+        }
+        _ => path,
+    };
     let inside = permitted.iter().any(|root| {
         // A root that cannot be resolved is compared as spelled, which can
         // only narrow what it admits.
@@ -1238,6 +1250,22 @@ mod tests {
             "{found:?}"
         );
         assert!(!found.contains(&"secret-link.txt".to_owned()), "{found:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_of_a_file_is_resolved_to_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Utf8Path::from_path(dir.path()).expect("utf8");
+        std::fs::write(root.join("Alpha File.txt"), "x").expect("file");
+        let context = ExecutionContext::new(root.to_owned());
+        // A volume may keep no short names; then there is nothing to resolve.
+        if root.join("ALPHAF~1.TXT").exists() {
+            let resolved = resolve(&context, "ALPHAF~1.TXT").expect("resolves").path;
+            assert_eq!(resolved.file_name(), Some("Alpha File.txt"));
+        }
+        let new = resolve(&context, "new~1.txt").expect("resolves").path;
+        assert_eq!(new.file_name(), Some("new~1.txt"));
     }
 
     #[test]

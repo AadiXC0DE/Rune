@@ -2943,7 +2943,8 @@ pub fn run(
                 settings.effort
             },
             provider: Some(rune_core::config::provider_key(&settings.provider)),
-            mode: Some(settings.permission_mode.as_str().to_owned()),
+            mode: crate::goes_on::is_chosen(settings)
+                .then(|| settings.permission_mode.as_str().to_owned()),
             planning: options.planning,
         };
         let log = match resumed {
@@ -3290,7 +3291,7 @@ pub fn run(
             }
             if let Some(checkpoints) = host.checkpoints() {
                 let hooks = &host.settings.hooks;
-                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome.calls);
+                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome);
                 checkpoints.turn_finished(turn_number, own);
             }
             log.id.to_string()

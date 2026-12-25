@@ -226,6 +226,7 @@ pub fn configure(
             crate::permissions::rules_for(&settings, &rune_policy::rules::RuleSet::new())
         }),
         mode: settings.permission_mode,
+        mode_chosen: crate::goes_on::is_chosen(&settings),
         effort: settings.effort,
         limits: settings.limits.clone(),
         log_file: None,
@@ -746,7 +747,7 @@ impl Extras for EditorSession {
         if let Some(checkpoints) = self.checkpoints() {
             let own = outcome.ok().and_then(|outcome| {
                 let hooks = &self.settings.hooks;
-                crate::checkpoint::own_changes(&turn.host.context(), hooks, &outcome.calls)
+                crate::checkpoint::own_changes(&turn.host.context(), hooks, outcome)
             });
             checkpoints.turn_finished(turn.number, own);
         }

@@ -24,12 +24,9 @@ pub fn left_on(paths: &Paths, id: &SessionId) -> Option<Choice> {
 }
 
 /// The permission mode a session goes on in and whether it plans, and what has to be
-/// said of it. `now` is the one in force.
-pub fn mode(
-    settings: &Settings,
-    now: PermissionMode,
-    left: &Choice,
-) -> (PermissionMode, bool, &'static str) {
+/// said of it.
+pub fn mode(settings: &Settings, left: &Choice) -> (PermissionMode, bool, &'static str) {
+    let now = settings.permission_mode;
     let layer = settings.source_of("permission_mode");
     if layer == Layer::CommandLine {
         return (now, false, "");
@@ -50,6 +47,13 @@ pub fn mode(
         ""
     };
     (mode, left.planning, said)
+}
+
+/// Whether the mode was chosen for this session, by a flag, a variable, an agent
+/// profile or in it, and is not only what the settings say for every session.
+#[must_use]
+pub fn is_chosen(settings: &Settings) -> bool {
+    settings.source_of("permission_mode") > Layer::User
 }
 
 /// Puts the settings on what the saved session was left on.
@@ -79,9 +83,12 @@ pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn 
         settings.sources.record("effort", Layer::Project);
         differs = true;
     }
-    let (mode, planning, said) = mode(settings, settings.permission_mode, &left);
+    let (mode, planning, said) = mode(settings, &left);
     differs |= planning || mode != settings.permission_mode || !said.is_empty();
     settings.permission_mode = mode;
+    if left.mode.is_some() && !is_chosen(settings) {
+        settings.sources.record("permission_mode", Layer::Project);
+    }
     // Named by a flag or a variable, it is meant.
     let elsewhere = there
         .filter(|_| settings.source_of("provider") < Layer::Environment)
@@ -170,7 +177,7 @@ mod tests {
                 ..Settings::default()
             };
             settings.sources.record("permission_mode", layer);
-            let (mode, _, words) = mode(&settings, now, &left(saved));
+            let (mode, _, words) = mode(&settings, &left(saved));
             assert_eq!(
                 (mode, !words.is_empty()),
                 (expected, said),

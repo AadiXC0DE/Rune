@@ -4606,6 +4606,9 @@ mod tests {
             (r"echo \\\;touch pwned", "\\;touch pwned\n"),
             (r#"echo "\\\$(touch pwned)""#, "\\$(touch pwned)\n"),
             ("cat<x.txt';touch>pwned;'", ""),
+            // Without a blank the first line would be all that runs.
+            ("echo>/dev/null\nprintf>&1<x.txt\t%s\tb", "b"),
+            ("pwd>/dev/null\ncat<x.txt", "x"),
             ("echo'a'*?[b]{c,d}~", ""),
             (r#"printf %s "it's" 'say "hi"'"#, "it'ssay \"hi\""),
         ] {

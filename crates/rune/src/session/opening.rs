@@ -285,6 +285,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         effort_set: std::sync::atomic::AtomicBool::new(
             settings.source_of("effort") != rune_core::config::Layer::Default,
         ),
+        mode_set: std::sync::atomic::AtomicBool::new(crate::goes_on::is_chosen(&settings)),
         effort_noticed: Mutex::new(rune_core::SortedSet::new()),
         fast_mode: settings.fast_mode,
         limits: limits.clone(),

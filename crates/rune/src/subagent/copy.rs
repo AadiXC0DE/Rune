@@ -292,6 +292,7 @@ impl ChildCopy {
         );
         let why = match returned {
             Ok(Return::Done(done)) => {
+                home.after_changes(&names);
                 let mut settled = brought(&done);
                 if self.copy.has_commits() {
                     settled.note.push(' ');

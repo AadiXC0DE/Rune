@@ -49,6 +49,9 @@ pub struct SessionConfig {
     pub effort: Effort,
     /// Permission mode in force.
     pub mode: PermissionMode,
+    /// Whether the mode was chosen for the session, by a flag, a variable or the
+    /// client; otherwise it is the one every session starts in.
+    pub mode_chosen: bool,
     /// Whether the session is planning: only reads and plan updates run.
     pub planning: bool,
     /// The provider that serves the model, when the server knows several.
@@ -63,6 +66,7 @@ impl SessionConfig {
             model: model.into(),
             effort,
             mode,
+            mode_chosen: false,
             planning: false,
             provider: None,
         }
@@ -85,7 +89,7 @@ impl SessionConfig {
             model: self.model.clone(),
             effort: self.effort,
             provider: self.provider.clone(),
-            mode: Some(self.mode.as_str().to_owned()),
+            mode: self.mode_chosen.then(|| self.mode.as_str().to_owned()),
             planning: self.planning,
         })
     }
@@ -590,7 +594,14 @@ impl Sessions {
             if choice.provider.is_none() || choice.provider == config.provider {
                 config.model.clone_from(&choice.model);
             }
-            (config.mode, _) = config.mode.go_on(choice.mode.as_deref());
+            let (mode, _) = config.mode.go_on(choice.mode.as_deref());
+            // One given for this run is not loosened by what was saved.
+            config.mode = if config.mode_chosen {
+                mode.min(config.mode)
+            } else {
+                mode
+            };
+            config.mode_chosen |= choice.mode.is_some();
             config.planning = choice.planning;
         }
         let mut history = history_from_events(&state.events);
@@ -856,6 +867,7 @@ impl Sessions {
             *grants = RuleSet::new();
         }
         config.mode = mode;
+        config.mode_chosen = true;
         config.planning = false;
         session.store.append(session.model_event(&config))?;
         session.config = config;

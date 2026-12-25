@@ -287,7 +287,8 @@ impl Recorder {
     /// message being sent it is noted when it was changed since, and there is a
     /// conversation to go on with.
     pub fn chose(&mut self, choice: Choice, sending: bool) -> Result<()> {
-        let changed = self.turn > 0 && self.opened_with.as_ref() != Some(&choice);
+        let known = self.choice.as_ref().or(self.opened_with.as_ref());
+        let changed = self.turn > 0 && known != Some(&choice);
         if (sending || changed) && self.choice.as_ref() != Some(&choice) {
             self.append(SessionEvent::ModelSet(choice.clone()))?;
             self.choice = Some(choice);
@@ -1006,7 +1007,10 @@ fn list_matching(
     let row = |dir: &Utf8Path| {
         let (log, glance, status) = look(dir).ok()?;
         let live = status.state.is_live();
-        let listed = belongs(&log)
+        // One that lost the line with its folder may be of any, so also of this one.
+        let of_any =
+            || status.state == State::Damaged && log.workspace.is_none() && log.parent.is_none();
+        let listed = (belongs(&log) || of_any())
             && (which == Wanted::Every || log.first_prompt.is_some() || live)
             && query.is_none_or(|query| mentions(&log, dir, query));
         listed.then(|| summarize(log, dir.to_owned(), glance, status))
@@ -1314,8 +1318,12 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
         .next()
         .filter(|row| row.first_prompt.is_some() && !row.is_damaged())
         .or_else(|| {
-            let rows = list_scoped(paths, Some(workspace));
-            rows.into_iter().find(|row| row.first_prompt.is_some())
+            let mut rows = list_scoped(paths, Some(workspace));
+            rows.retain(|row| row.first_prompt.is_some());
+            // One whose folder is not known counts where there is no other.
+            let known = rows.iter().position(|row| row.workspace.is_some());
+            let at = known.unwrap_or_default();
+            (at < rows.len()).then(|| rows.swap_remove(at))
         })
 }
 

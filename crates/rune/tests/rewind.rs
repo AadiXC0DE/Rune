@@ -571,3 +571,293 @@ fn undo_leaves_a_file_only_the_user_saved_while_the_turn_ran() {
     assert!(stdout.contains("deleted other.txt"), "{stdout}");
     assert!(!exists(&fixture.file("other.txt")), "{stdout}");
 }
+
+/// Takes the end of the last turn out of the only log, as when Rune is killed in it.
+fn cut_off(fixture: &Fixture) {
+    let sessions = fixture.root.path().join("state/sessions");
+    let session = std::fs::read_dir(sessions).expect("sessions").next();
+    let session = session.expect("a session").expect("entry").path();
+    let log = session.join("events.jsonl");
+    let text = std::fs::read_to_string(&log).expect("log");
+    let frame = |line: &str| serde_json::from_str::<serde_json::Value>(line).expect("a frame");
+    let mut frames: Vec<serde_json::Value> = text.lines().map(frame).collect();
+    let last = |frame: &serde_json::Value| frame["event"]["kind"] == "tool_result";
+    let at = frames.iter().rposition(last).expect("a result");
+    // The model answers here within the time a snapshot takes to be noted.
+    let start = |frame: &serde_json::Value| frame["event"]["boundary"] == "start";
+    let late: Vec<_> = frames
+        .split_off(at.saturating_add(1))
+        .into_iter()
+        .filter(start)
+        .collect();
+    frames.extend(late);
+    let mut text = String::new();
+    for (mut frame, seq) in frames.into_iter().zip(1_u64..) {
+        frame["seq"] = seq.into();
+        text.push_str(&frame.to_string());
+        text.push('\n');
+    }
+    std::fs::write(&log, text).expect("log");
+    let _ = std::fs::remove_file(session.join("session.json"));
+}
+
+fn renames(from: &str, to: &str) -> Step {
+    Step::Call("rename_file", json!({"path": from, "new_path": to}))
+}
+
+#[test]
+fn what_stands_in_the_place_of_a_file_is_named_before_it_goes() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.file("lib")).expect("folder");
+    std::fs::write(fixture.file("lib/x.txt"), "x\n").expect("file");
+    let model = takes(vec![
+        renames("a.txt", "moved.txt"),
+        renames("lib/x.txt", "gone.txt"),
+        Step::Done,
+    ]);
+    fixture.session(&model.address(), &[], &["go"]);
+    let _ = std::fs::remove_dir(fixture.file("lib"));
+    std::fs::write(fixture.file("lib"), "mine\n").expect("file");
+    std::fs::create_dir(fixture.file("a.txt")).expect("folder");
+    std::fs::write(fixture.file("a.txt/today.md"), "mine\n").expect("file");
+
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo"]);
+    for named in ["A a.txt/today.md", "A lib"] {
+        assert!(stdout.contains(named), "{named}: {stdout}");
+    }
+    assert_eq!(fixture.read("lib"), "mine\n", "{stdout}");
+    assert_eq!(fixture.read("a.txt/today.md"), "mine\n", "{stdout}");
+
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo confirm"]);
+    assert_eq!(fixture.read("a.txt"), "a\n", "{stdout}");
+    assert_eq!(fixture.read("lib/x.txt"), "x\n", "{stdout}");
+    let stdout = fixture.session(&model.address(), &["-c"], &["/redo"]);
+    assert_eq!(fixture.read("lib"), "mine\n", "{stdout}");
+    assert_eq!(fixture.read("a.txt/today.md"), "mine\n", "{stdout}");
+}
+
+#[test]
+fn an_undo_that_cannot_write_a_file_changes_none() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.file(".gitignore"), "*.log\n").expect("file");
+    let model = takes(vec![
+        write("0.txt", "x\n"),
+        write("z.txt", "x\n"),
+        renames("a.txt", "moved.txt"),
+        Step::Done,
+    ]);
+    fixture.session(&model.address(), &[], &["go"]);
+    // No snapshot has it, so nothing but this says that the folder is in use.
+    std::fs::create_dir(fixture.file("a.txt")).expect("folder");
+    std::fs::write(fixture.file("a.txt/x.log"), "mine\n").expect("file");
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo", "/redo"]);
+    assert!(
+        stdout.contains("a.txt could not be put back: there is a folder in its place"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("no file was changed"), "{stdout}");
+    assert!(stdout.contains("nothing to redo"), "{stdout}");
+    for name in ["0.txt", "z.txt", "moved.txt", "a.txt/x.log"] {
+        assert!(exists(&fixture.file(name)), "{name}: {stdout}");
+    }
+    let entries = std::fs::read_dir(fixture.file(".")).expect("folder");
+    let left = entries.filter(|entry| {
+        let name = entry.as_ref().expect("entry").file_name();
+        name.to_string_lossy().contains("rune-restore")
+    });
+    assert_eq!(left.count(), 0);
+
+    std::fs::remove_dir_all(fixture.file("a.txt")).expect("remove");
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo"]);
+    assert_eq!(fixture.read("a.txt"), "a\n", "{stdout}");
+    assert!(!exists(&fixture.file("0.txt")), "{stdout}");
+}
+
+#[test]
+fn a_turn_that_was_cut_off_goes_back_once_and_comes_again() {
+    let there = |fixture: &Fixture| {
+        let made = ["1.txt", "2.txt", "3.txt"].iter();
+        let there = made.filter(|name| exists(&fixture.file(name)));
+        there.map(|name| &name[..1]).collect::<String>()
+    };
+    let fixture = Fixture::new();
+    let steps = ["1.txt", "2.txt", "3.txt"].map(|name| [write(name, "x\n"), Step::Done]);
+    let model = takes(steps.into_iter().flatten().collect());
+    fixture.session(&model.address(), &[], &["one", "two", "three"]);
+    cut_off(&fixture);
+    let goes = |line: &str, left: &str| {
+        let stdout = fixture.session(&model.address(), &["-c"], &[line]);
+        assert_eq!(there(&fixture), left, "{line}: {stdout}");
+        stdout
+    };
+    let stdout = goes("/undo", "123");
+    assert!(stdout.contains("as well as in it"), "{stdout}");
+    goes("/undo confirm", "1");
+    goes("/undo", "");
+    goes("/redo", "1");
+    goes("/redo", "123");
+
+    // The only turn.
+    let fixture = Fixture::new();
+    let model = takes(vec![write("1.txt", "x\n"), Step::Done]);
+    fixture.session(&model.address(), &[], &["one"]);
+    cut_off(&fixture);
+    let lines = ["/undo", "/undo confirm", "/redo"];
+    for (line, left) in lines.iter().zip(["1", "", "1"]) {
+        let stdout = fixture.session(&model.address(), &["-c"], &[line]);
+        assert_eq!(there(&fixture), left, "{line}: {stdout}");
+    }
+}
+
+#[test]
+fn what_the_user_adds_after_the_model_in_the_same_turn_is_asked_about() {
+    let fixture = Fixture::new();
+    let mut steps = adds("model");
+    let read = json!({"path": "a.txt"});
+    let saved = Step::Saved(fixture.file("a.txt"), "a\nmodel\nmine\n", "read_file", read);
+    steps.insert(1, saved);
+    steps.insert(0, write("other.txt", "x\n"));
+    let model = takes(steps);
+    let stdout = fixture.session(&model.address(), &[], &["go", "/undo"]);
+    assert!(
+        stdout.contains("as well as in it:\nNotice: M a.txt"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("M other.txt") && !stdout.contains("A other.txt"));
+    assert_eq!(fixture.read("a.txt"), "a\nmodel\nmine\n", "{stdout}");
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo confirm", "/redo"]);
+    assert_eq!(fixture.read("a.txt"), "a\nmodel\nmine\n", "{stdout}");
+}
+
+#[test]
+fn a_file_named_another_way_goes_back_too() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.file("src")).expect("folder");
+    std::fs::write(fixture.file("src/b.txt"), "a\n").expect("file");
+    #[cfg(unix)]
+    let named = {
+        std::os::unix::fs::symlink("src", fixture.file("current")).expect("link");
+        "current/b.txt".to_owned()
+    };
+    #[cfg(not(unix))]
+    let named = {
+        let path = fixture.file("src").canonicalize().expect("folder");
+        let path = path.to_string_lossy().to_uppercase();
+        format!("{}\\b.txt", path.trim_start_matches(r"\\?\"))
+    };
+    let edit = json!({"path": named, "old_string": "a", "new_string": "b"});
+    let model = takes(vec![
+        write("other.txt", "x\n"),
+        Step::Call("edit_file", edit),
+        Step::Done,
+    ]);
+    let stdout = fixture.session(&model.address(), &[], &["go"]);
+    assert_eq!(fixture.read("src/b.txt"), "b\n", "{stdout}");
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo"]);
+    assert_eq!(fixture.read("src/b.txt"), "a\n", "{stdout}");
+    assert!(!exists(&fixture.file("other.txt")), "{stdout}");
+}
+
+#[test]
+fn a_checkpoint_says_what_is_not_as_in_it() {
+    let fixture = Fixture::new();
+    let mut steps = vec![write("1.txt", "x\n"), Step::Done];
+    steps.extend([write("2.txt", "x\n"), Step::Done]);
+    let model = takes(steps);
+    fixture.session(&model.address(), &[], &["one", "two"]);
+    let sessions = fixture.root.path().join("state/sessions");
+    let session = std::fs::read_dir(sessions).expect("sessions").next();
+    let log = session
+        .expect("one")
+        .expect("entry")
+        .path()
+        .join("events.jsonl");
+    let text = std::fs::read_to_string(log).expect("log");
+    let mut ends = text
+        .lines()
+        .filter(|line| line.contains("\"boundary\":\"end\""));
+    let last: serde_json::Value =
+        serde_json::from_str(ends.next_back().expect("one")).expect("json");
+    let commit = last["event"]["commit"].as_str().expect("commit")[..10].to_owned();
+    let restore = |arguments: [&str; 2]| {
+        let output = fixture.saved(&[&["session", "restore", "last"], &arguments[..]].concat());
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    restore(["--turn", "1"]);
+    let said = restore(["--checkpoint", &commit]);
+    assert!(said.contains("not as in it"), "{said}");
+    assert!(said.contains("D 1.txt"), "{said}");
+}
+
+#[test]
+fn without_a_repository_undo_asks_in_a_session_opened_again() {
+    let opened = |own: bool, undo: &str| {
+        let fixture = Fixture::without_repository();
+        let mut steps = adds("model");
+        steps.insert(0, write("new.txt", "x\n"));
+        let model = takes(steps);
+        fixture.session(&model.address(), &[], &["go"]);
+        if own {
+            std::fs::write(fixture.file("a.txt"), "a day of work\n").expect("file");
+        }
+        let stdout = fixture.session(&model.address(), &["-c"], &[undo]);
+        (
+            fixture.read("a.txt"),
+            exists(&fixture.file("new.txt")),
+            stdout,
+        )
+    };
+    let (text, there, stdout) = opened(true, "/undo");
+    assert!(
+        stdout.contains("as well as in it:\nNotice: M a.txt"),
+        "{stdout}"
+    );
+    assert!(text == "a day of work\n" && there, "{stdout}");
+    for (own, undo) in [(true, "/undo confirm"), (false, "/undo")] {
+        let (text, there, stdout) = opened(own, undo);
+        assert!(text == "a\n" && !there, "{stdout}");
+    }
+}
+
+#[test]
+fn without_a_repository_a_renamed_file_changed_since_is_asked_about() {
+    let fixture = Fixture::without_repository();
+    let model = takes(vec![renames("a.txt", "z.txt"), Step::Done]);
+    let lines = ["go", "!echo mine >> z.txt", "/undo"];
+    let stdout = fixture.session(&model.address(), &[], &lines);
+    assert!(
+        stdout.contains("as well as in it:\nNotice: M z.txt"),
+        "{stdout}"
+    );
+    assert!(fixture.read("z.txt").contains("mine"), "{stdout}");
+    // The record of a rename outlasts the program too.
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo confirm"]);
+    assert_eq!(fixture.read("a.txt"), "a\n", "{stdout}");
+    assert!(!exists(&fixture.file("z.txt")), "{stdout}");
+}
+
+#[test]
+fn without_a_repository_what_went_back_once_does_not_go_back_again() {
+    let fixture = Fixture::without_repository();
+    let read = Step::Call("read_file", json!({"path": "a.txt"}));
+    let edit = json!({"path": "a.txt", "old_string": "mine", "new_string": "model"});
+    let model = takes(vec![
+        read,
+        write("a.txt", "b\n"),
+        write("new.txt", "x\n"),
+        Step::Saved(fixture.file("a.txt"), "b\nmine\n", "edit_file", edit),
+        Step::Done,
+    ]);
+    let stdout = fixture.session(&model.address(), &[], &["go", "/undo"]);
+    assert_eq!(fixture.read("a.txt"), "b\nmine\n", "{stdout}");
+    assert!(!exists(&fixture.file("new.txt")), "{stdout}");
+    std::fs::write(fixture.file("new.txt"), "typed after the undo\n").expect("file");
+    let stdout = fixture.session(&model.address(), &["-c"], &["/undo"]);
+    assert_eq!(fixture.read("a.txt"), "a\n", "{stdout}");
+    assert_eq!(
+        fixture.read("new.txt"),
+        "typed after the undo\n",
+        "{stdout}"
+    );
+}

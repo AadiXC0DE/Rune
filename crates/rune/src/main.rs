@@ -1903,6 +1903,17 @@ fn run_session_recover(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
         std::path::Path::new(source.as_str()),
         std::path::Path::new(destination.as_str()),
     )?;
+    // The line that named its folder can be the one that is lost.
+    let folder = if rune_session::read_metadata(&destination)?
+        .workspace
+        .is_none()
+    {
+        let here = current_workspace()?;
+        session_log::Recorder::open(paths, &destination_id)?.set_workspace(&here)?;
+        Some(here)
+    } else {
+        None
+    };
 
     if output.json {
         let value = serde_json::json!({
@@ -1921,6 +1932,14 @@ fn run_session_recover(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
             println!(
                 "dropped {} frame(s), {} byte(s)",
                 report.dropped_frames, report.dropped_bytes
+            );
+        }
+        if let Some(folder) = folder {
+            println!("its folder was lost; it is now one of {folder}");
+        }
+        if report.defect.is_some() {
+            println!(
+                "it goes on in the mode `ask`, and /undo takes back only what it changes from now on"
             );
         }
         println!("session {id} is as it was; `rune session delete {id}` removes it");
@@ -2398,6 +2417,17 @@ fn run_session_restore(
         }
         if refused {
             println!("run this command again with --force to restore anyway");
+        } else if request.by_id
+            && !dry_run
+            && let Some(now) = timeline.current()
+        {
+            let apart = shadow.diff(&request.target, now)?;
+            if !apart.is_empty() {
+                println!("not as in it, as you changed them or an earlier step took them back:");
+            }
+            for change in &apart {
+                println!("{}", change.line());
+            }
         }
     }
     Ok(ExitCode::from(if refused { EXIT_FAILURE } else { EXIT_OK }))

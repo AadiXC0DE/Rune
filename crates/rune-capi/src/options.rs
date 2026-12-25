@@ -164,6 +164,7 @@ const fn leaves_out(config: &ServerConfig) {
         instructions: _,
         instruction_loader: _,
         mode: _,
+        mode_chosen: _,
         effort: _,
         limits: _,
         log_file: _,

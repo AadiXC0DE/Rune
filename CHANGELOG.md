@@ -608,6 +608,32 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - A session with one damaged line in its log is listed as `damaged`, with the command that
   helps. It was in no list, and `rune -c` said there was no session. `rune session recover`
   keeps what follows the bad line too; it dropped all of it.
+- `/undo` asks before it takes away a folder you made where a file of the session was, or a
+  file where a folder was. It deleted them, and with an ignored file among them it stopped
+  half way and `/redo` had nothing.
+- A file that cannot be put back, for one because another program has it open, is named, and
+  no other file is changed either. The undo stopped in the middle, without a name.
+- After a crash the second `/undo` no longer brings the work of the later turn back, and
+  `/redo` brings back a turn that was cut off, as was promised.
+- What you add to a file after the model changed it, while the turn still runs, is asked about
+  before `/undo` takes it away.
+- A file the model reached through a link, a short name or another spelling of the project's
+  path goes back with the others. It was left as it was, without a word.
+- Without a git repository `/undo` asks in a session opened again, too, before it replaces or
+  removes what you wrote since, and so it does with a renamed file. Both were gone for good.
+  What went back once does not go back again after a restart, and a rename can be undone after
+  one.
+- A permission mode belongs to a session only if it was chosen for it, by a flag, a variable or
+  `/permissions`. A `permission_mode = "ask"` set later holds for older sessions as well, and in
+  editors a stricter mode given for a run is not loosened by the session. `/permissions` and
+  `/plan` are kept at once and not with the next message.
+- A recovered session goes on in `ask`, and `/undo` in it takes back only what it changes from
+  then on: the lost line may have said something of either. A session that lost the line with
+  its folder is listed, and recovered into the folder you are in.
+- On Windows with Git's shell every line of a command without a blank runs. Only the first did,
+  and the command counted as done.
+- A file in UTF-16 that the model has read whole counts as read, and can be written.
+- `rune session restore --checkpoint` names the files that are not as in the checkpoint.
 - Several `/undo` in a row, `/rewind` and `rune session restore` leave your own files alone.
   The second `/undo` deleted files you had made between two turns, without asking, and
   `rune session restore` did so with exit code 0. A file only you touched stays, and one you

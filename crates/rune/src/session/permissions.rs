@@ -87,6 +87,7 @@ impl Conversation<'_> {
         let leave = argument.as_deref() == Some("off");
         host.planning
             .store(!leave, std::sync::atomic::Ordering::Relaxed);
+        host.keep_choice();
         if leave {
             note("plan mode is off; changes and commands may run again".to_owned());
         } else {
@@ -174,6 +175,8 @@ pub(super) fn set_permissions(host: &SessionHost, requested: Option<&str>) -> St
         .mode
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    host.mode_set
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let name = match mode {
         PermissionMode::Ask => "ask",
         PermissionMode::Auto => "auto",
@@ -355,6 +358,7 @@ pub(super) fn cycle_mode(host: &SessionHost) -> String {
     }
     host.planning
         .store(plan, std::sync::atomic::Ordering::Relaxed);
+    host.keep_choice();
     if plan && !planning {
         host.queue_update("Plan mode is on: only reads and plan updates run.".to_owned());
     } else if planning && !plan {

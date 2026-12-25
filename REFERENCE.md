@@ -1302,16 +1302,19 @@ the sessions to choose from. A session you said nothing in is in none of these, 
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`.
 
-A saved session goes on as it was left: with its provider, model, effort and permission
-mode, plan mode included. A flag of this run comes first, and a variable such as
-`RUNE_MODEL`; the settings come after the session's own values. One line says what it goes
-on with where that is not what the settings say. Full access is not taken over and has to
-be given again. A session left in `ask` or in plan mode stays there whatever the settings
-or `RUNE_PERMISSION_MODE` say, and only `--permission-mode`, `/permissions` or `/plan off`
+A saved session goes on as it was left: with its provider, model and effort, in plan mode
+if it was, and in the permission mode that was chosen for it, by a flag, a variable or
+`/permissions`. A mode nobody chose for it is that of the settings, as they are when it is
+opened again. A flag of this run comes first, and a variable such as `RUNE_MODEL`; the
+settings come after the session's own values. One line says what it goes on with where that
+is not what the settings say. Full access is not taken over and has to be given again. A
+session put in `ask` or in plan mode stays there whatever the settings or
+`RUNE_PERMISSION_MODE` say, and only `--permission-mode`, `/permissions` or `/plan off`
 change that. A model that is no longer in its provider's list is named. All of this holds
-for `rune ask --resume` and `--continue`, for `/resume` and in editors too, where the flags
-of `rune acp` count as settings. `rune ask` only reads in a session left in plan mode. A
-session of an earlier version goes on with the settings.
+for `rune ask --resume` and `--continue`, for `/resume` and in editors too, where a mode
+given to `rune acp` by a flag or a variable is the most a saved session goes on with.
+`rune ask` only reads in a session left in plan mode. A session of an earlier version goes
+on with the settings.
 
 ### Reviews
 
@@ -2029,7 +2032,9 @@ removes one session, and `rune sessions prune --older-than <days>` the old ones,
 `--keep <n>` spares the newest; `--dry-run` only lists them. One that cannot be removed is
 named, in `failed` with `--json`, the others still go, and the exit status is 1. Nothing is
 removed by itself. `rune session migrate <id>` brings a log of an earlier version up to date, and
-`rune session recover <id>` saves what can be read of a damaged one as a new session.
+`rune session recover <id>` saves what can be read of a damaged one as a new session. It
+goes on in the mode `ask`, and `/undo` in it takes back only what it changes from then on:
+a lost line may have said something of either.
 
 A session with a line in its log that cannot be read is listed as `damaged`, with that
 command, and is not opened; `rune -c` does not go on with an older one in its place. The new

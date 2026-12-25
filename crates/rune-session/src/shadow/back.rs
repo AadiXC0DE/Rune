@@ -3,7 +3,7 @@
 //! A snapshot has the whole project, so putting one back would also take away what
 //! the user did since. What a session changed is told by the snapshots around it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rune_core::error::Result;
 
@@ -41,6 +41,12 @@ pub struct Back {
     pub tree: String,
     /// The files both a step and somebody else changed, with what they did to them.
     pub both: Vec<FileChange>,
+}
+
+/// The folders a file of a tree is in, the nearest first.
+fn folders_of(path: &str) -> impl Iterator<Item = &str> {
+    path.rmatch_indices('/')
+        .filter_map(|(at, _)| path.get(..at))
 }
 
 impl Shadow {
@@ -180,7 +186,17 @@ impl Shadow {
                 both: Vec::new(),
             });
         }
-        let listed = self.list(now, &paths)?;
+        // A file may stand now where a file that comes back needs a folder.
+        let mut asked = paths.clone();
+        for file in planned.iter().flat_map(|(files, ..)| files) {
+            if file.after.is_some() {
+                asked.extend(folders_of(&file.path).filter(|folder| {
+                    std::fs::symlink_metadata(self.workspace.join(folder))
+                        .is_ok_and(|meta| !meta.is_dir())
+                }));
+            }
+        }
+        let listed = self.list(now, &asked)?;
         let held: Vec<(&str, Entry)> = stored(&listed)
             .map(|(path, stored)| {
                 let entry = Entry {
@@ -190,6 +206,7 @@ impl Shadow {
                 (path, entry)
             })
             .collect();
+        let there: Vec<&str> = held.iter().map(|(path, _)| *path).collect();
         let held: HashMap<&str, Option<&Entry>> = held
             .iter()
             .map(|(path, entry)| (*path, Some(entry)))
@@ -214,6 +231,17 @@ impl Shadow {
                     both.entry(path).or_insert(earlier.as_ref());
                 }
                 becomes.insert(path, file.after.as_ref());
+            }
+        }
+        // What is in the way of a file and goes with no step is somebody else's: a file
+        // where a folder has to be, or one in a folder where the file has to be.
+        let back = || becomes.iter().filter(|(_, entry)| entry.is_some());
+        let coming: HashSet<&str> = back().map(|(path, _)| *path).collect();
+        let above: HashSet<&str> = back().flat_map(|(path, _)| folders_of(path)).collect();
+        for path in there {
+            let goes = matches!(becomes.get(path), Some(None));
+            if !goes && (above.contains(path) || folders_of(path).any(|at| coming.contains(at))) {
+                both.entry(path).or_insert(None);
             }
         }
         let tree = self.with_files(now, &becomes)?;

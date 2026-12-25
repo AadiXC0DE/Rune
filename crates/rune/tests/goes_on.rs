@@ -129,6 +129,12 @@ impl Home {
         answers.filter(|it| it.json()["tools"].is_null()).count()
     }
 
+    fn id(&self) -> String {
+        let log = self.log();
+        let id = log.parent().and_then(Path::file_name).expect("id");
+        id.to_str().expect("text").to_owned()
+    }
+
     /// The log of the only session.
     fn log(&self) -> PathBuf {
         let sessions = self.root.path().join("state/sessions");
@@ -267,9 +273,71 @@ fn going_over_to_a_session_takes_up_what_it_was_left_on() {
     assert_eq!(home.sent(), on("m-small", "low"));
 }
 
+/// The settings are what counts for a session nobody chose a mode for, and a flag of
+/// this run is not loosened by one that was.
+#[test]
+fn a_mode_nobody_chose_is_that_of_the_settings() {
+    let home = Home::new();
+    home.run(&["ask", "one"]);
+    let settings = home.root.path().join("config/rune/config.toml");
+    let text = std::fs::read_to_string(&settings).expect("settings");
+    let stricter = format!("permission_mode = \"ask\"\n{text}");
+    std::fs::write(&settings, &stricter).expect("settings");
+    let output = home.run(&["ask", "--continue", "make it"]);
+    assert!(!home.made().exists(), "{output:?}");
+    assert_eq!(home.reviewed(), 0, "{output:?}");
+
+    // Chosen in it, it holds, but not against a flag.
+    home.session(&["-c"], &["/permissions auto", "two"]);
+    let id = home.id();
+    let mode = |flags: &[&str]| {
+        let (editor, opened) = loaded_with(&home, &id, flags);
+        editor.kill();
+        opened["modes"]["currentModeId"].clone()
+    };
+    assert_eq!(mode(&[]), "auto");
+    assert_eq!(mode(&["--permission-mode", "ask"]), "ask");
+}
+
+/// Rune is killed with the window it is in.
+#[test]
+fn a_stricter_mode_is_kept_before_the_next_message() {
+    let home = Home::new();
+    let mut child = home
+        .command(&["--accessible"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("CLI");
+    let mut input = child.stdin.take().expect("stdin");
+    writeln!(input, "one\n/permissions ask\n/plan").expect("lines");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let kept = || {
+        let sessions = home.root.path().join("state/sessions");
+        let found = std::fs::read_dir(sessions)
+            .ok()
+            .and_then(|mut all| all.next());
+        let log = found.and_then(|entry| {
+            std::fs::read_to_string(entry.ok()?.path().join("events.jsonl")).ok()
+        });
+        log.is_some_and(|log| log.contains("\"mode\":\"ask\",\"planning\":true"))
+    };
+    while !kept() {
+        assert!(std::time::Instant::now() < until, "not kept");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().expect("kill");
+    child.wait().expect("ended");
+}
+
 /// Opens the session in an editor.
 fn loaded(home: &Home, id: &str) -> (Editor, Value) {
-    let mut command = home.command(&["acp"]);
+    loaded_with(home, id, &[])
+}
+
+fn loaded_with(home: &Home, id: &str, flags: &[&str]) -> (Editor, Value) {
+    let mut command = home.command(&[flags, &["acp"]].concat());
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut editor = Editor::over(command);
     let folder: &Path = &home.root.path().join("work");

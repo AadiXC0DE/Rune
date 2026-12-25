@@ -657,13 +657,8 @@ impl Host for SessionHost {
             };
             let output = self.registry.call(name, arguments, &context)?;
             if !output.is_error {
-                let mut undo = self
-                    .undo
-                    .before
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                undo.entry(source).or_insert(before);
-                undo.entry(destination).or_insert(None);
+                self.remember_as(self.keyed(&source), before);
+                self.remember_as(self.keyed(&destination), None);
             }
             return Ok(output);
         }
@@ -906,6 +901,12 @@ impl crate::subagent::Home for SessionHost {
         for file in files {
             self.remember(Utf8Path::new(file));
             self.touch(file);
+        }
+    }
+
+    fn after_changes(&self, files: &[String]) {
+        if self.undo.checkpoints.is_none() {
+            self.note_left_of(files);
         }
     }
 }

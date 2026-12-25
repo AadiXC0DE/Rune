@@ -736,7 +736,13 @@ fn summary_regardless_of_prune(
     ceiling: u64,
     keep: u64,
 ) -> Result<bool> {
-    let summary = estimate.input_tokens.saturating_add(SUMMARY_OUTPUT_TOKENS);
+    let asking = checkpoint_instruction(starts_with_checkpoint(history)).len() as u64;
+    // Twice, as it is only estimated, and the message around it takes some too.
+    let asking = crate::tokens::estimate_tokens(asking).saturating_mul(2);
+    let summary = estimate
+        .input_tokens
+        .saturating_add(asking)
+        .saturating_add(SUMMARY_OUTPUT_TOKENS);
     if summary > window.0 {
         return Ok(false);
     }
@@ -2522,15 +2528,17 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
     #[derive(Default)]
     struct SummaryFetch {
         requests: std::sync::atomic::AtomicUsize,
+        last: std::sync::Mutex<String>,
     }
 
     impl Fetch for SummaryFetch {
         fn send(
             &self,
-            _request: rune_net::fetch::FetchRequest,
+            request: rune_net::fetch::FetchRequest,
         ) -> rune_net::error::NetResult<rune_net::fetch::FetchResponse> {
             self.requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *self.last.lock().expect("last") = String::from_utf8(request.body).expect("text");
             let chunk = serde_json::json!({
                 "choices": [{
                     "delta": {"content": CHECKPOINT_REPLY},
@@ -3000,22 +3008,30 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
 
     #[test]
     fn a_request_without_room_for_a_long_answer_is_summarized_from_the_cache() {
-        let host = SummaryHost::new();
-        let fetch = SummaryFetch::default();
-        let mut history = bulky_history(24, 2048, 8192);
-        let window = Window(input_tokens(&host, &history) + 20_000);
-        let mut request = request_for(&host, &history);
-        request.max_output_tokens = Some(32_000);
-        assert!(crate::prune::reclaimable_bytes(&history, &host) > 0);
+        // The least room in which a summary is asked for from the whole conversation,
+        // and a little less, in which old results go first.
+        for (room, whole) in [(20_000, true), (9_600, true), (8_300, false)] {
+            let mut host = SummaryHost::new();
+            let fetch = SummaryFetch::default();
+            let mut history = bulky_history(24, 2048, 8192);
+            let window = Window(input_tokens(&host, &history) + room);
+            host.window = Some(window.0);
+            let mut request = request_for(&host, &history);
+            request.max_output_tokens = Some(32_000);
+            assert!(crate::prune::reclaimable_bytes(&history, &host) > 0);
 
-        let done = auto_compact(&mut history, &mut request, &host, &fetch, window)
-            .expect("compaction")
-            .expect("compacted");
+            let done = auto_compact(&mut history, &mut request, &host, &fetch, window)
+                .expect("compaction")
+                .expect("compacted");
 
-        assert_eq!(done.report.kind, CompactionKind::Checkpoint);
-        assert_eq!(done.report.pruned_results, 0);
-        assert!(pruned_events(&host).is_empty());
-        assert_eq!(fetch.requests(), 1);
+            assert_eq!(done.report.kind, CompactionKind::Checkpoint);
+            assert_eq!(done.report.pruned_results == 0, whole, "{room}");
+            assert_eq!(fetch.requests(), 1);
+            // The conversation as it was sent before, not a transcript of it.
+            let sent = fetch.last.lock().expect("last").clone();
+            assert!(!sent.contains(STANDALONE_PREFIX), "{room}");
+            assert!(sent.contains(&"r".repeat(2048)), "{room}");
+        }
     }
 
     fn user_text(history: &History) -> String {

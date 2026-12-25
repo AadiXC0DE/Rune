@@ -1102,6 +1102,14 @@ pub struct TurnOutcome {
     pub judge: Option<JudgeReport>,
 }
 
+/// What a turn that ends now has shown.
+fn checks_of(calls: &[CallResult], stall_noted: bool, history: &History) -> CheckSummary {
+    CheckSummary {
+        changed_after: history.views.changed_after(),
+        ..verify::summarize(calls, stall_noted)
+    }
+}
+
 /// What the goal judge did during a turn.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct JudgeReport {
@@ -1618,7 +1626,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -1667,7 +1675,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -2094,7 +2102,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,
@@ -2311,7 +2319,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                 last_request,
                 steps,
                 verification: Verification::of(&calls),
-                checks: verify::summarize(&calls, stall_noted),
+                checks: checks_of(&calls, stall_noted, history),
                 calls,
                 repaired_calls: u32::try_from(repairs.len()).unwrap_or(u32::MAX),
                 repairs,

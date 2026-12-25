@@ -208,6 +208,9 @@ struct SessionHost {
     /// Whether the user chose the effort, in the settings or with `/effort`;
     /// otherwise the model's default applies.
     effort_set: std::sync::atomic::AtomicBool,
+    /// Whether the permission mode was chosen for this session, by a flag or in it;
+    /// otherwise it is that of the settings, whatever they say when it is opened again.
+    mode_set: std::sync::atomic::AtomicBool,
     /// The model and requested level pairs whose clamping was already told.
     effort_noticed: Mutex<rune_core::SortedSet<(String, &'static str)>>,
     fast_mode: bool,

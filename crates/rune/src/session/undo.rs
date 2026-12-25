@@ -31,7 +31,8 @@ pub(super) struct Undo {
     /// it again. `/undo` goes back to that first, and then to `before`.
     pub(super) theirs: Mutex<SortedMap<Utf8PathBuf, Option<Vec<u8>>>>,
     /// What each of those files held after the last change of a tool, by its hash.
-    /// One that holds something else now is asked about before it goes back.
+    /// One that holds something else now is asked about before it goes back, and so is
+    /// one of an earlier run of which that is not known.
     pub(super) left: Mutex<Vec<(Utf8PathBuf, Option<u64>)>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
@@ -62,6 +63,7 @@ impl Undo {
         Self {
             before: Mutex::new(loaded.undo),
             theirs: Mutex::new(loaded.theirs),
+            left: Mutex::new(loaded.left),
             checkpoints,
             notices,
             preimage_dir: Mutex::new(preimage_dir),
@@ -78,20 +80,42 @@ impl SessionHost {
     /// to the state it was in before the session touched it rather than to some
     /// intermediate state that only makes sense in the middle of a chain.
     pub(super) fn remember(&self, path: &Utf8Path) {
-        let mut undo = self
-            .undo
-            .before
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if undo.contains_key(path) {
+        let path = self.keyed(path);
+        if lock_value(&self.undo.before).contains_key(&path) {
             return;
         }
         // A file that is absent or unreadable is recorded as absent, so undoing
         // a creation removes the file and an unreadable file is not silently
         // reported as restored.
-        let before = std::fs::read(path).ok();
-        self.save_preimage(path, before.as_deref(), false);
-        undo.insert(path.to_owned(), before);
+        let before = std::fs::read(&path).ok();
+        self.remember_as(path, before);
+    }
+
+    /// Keeps `before` as what the file held before the session changed it, unless
+    /// something is kept of it already. `path` is [`Self::keyed`].
+    pub(super) fn remember_as(&self, path: Utf8PathBuf, before: Option<Vec<u8>>) {
+        let mut undo = lock_value(&self.undo.before);
+        if undo.contains_key(&path) {
+            return;
+        }
+        self.save_preimage(&path, before.as_deref(), false);
+        if self.undo.checkpoints.is_none() {
+            self.leave(path.clone());
+        }
+        undo.insert(path, before);
+    }
+
+    /// The one name a file has in these records, however a call spells it: from the
+    /// workspace on, or as given for one elsewhere.
+    pub(super) fn keyed(&self, path: &Utf8Path) -> Utf8PathBuf {
+        use crate::checkpoint::spelled;
+        let workspace = spelled(self.context.workspace());
+        let named = rune_tools::resolve(&self.context, path.as_str())
+            .map_or_else(|_| path.to_owned(), |resolved| resolved.path);
+        spelled(&named).strip_prefix(&workspace).map_or_else(
+            |_| path.to_owned(),
+            |inside| inside.as_str().replace('\\', "/").into(),
+        )
     }
 
     /// Keeps a file somebody else changed while the turn ran, before a tool
@@ -111,12 +135,12 @@ impl SessionHost {
             return;
         }
         // The first time a file is changed it is remembered as it is anyway.
-        let key = Utf8Path::new(raw);
-        if lock_value(&self.undo.before).contains_key(key)
+        let key = self.keyed(Utf8Path::new(raw));
+        if lock_value(&self.undo.before).contains_key(&key)
             && let Ok(bytes) = std::fs::read(path)
         {
-            self.save_preimage(key, Some(&bytes), true);
-            lock_value(&self.undo.theirs).insert(key.to_owned(), Some(bytes));
+            self.save_preimage(&key, Some(&bytes), true);
+            lock_value(&self.undo.theirs).insert(key, Some(bytes));
         }
     }
 
@@ -126,30 +150,44 @@ impl SessionHost {
             return;
         }
         let arguments = serde_json::from_str(&result.call.arguments).unwrap_or_default();
-        let before = lock_value(&self.undo.before);
-        for path in rune_agent::verify::paths_in(&result.call.name, &arguments) {
-            let path = Utf8PathBuf::from(path);
-            if before.contains_key(&path) {
-                self.leave(path);
+        self.note_left_of(&rune_agent::verify::paths_in(&result.call.name, &arguments));
+    }
+
+    /// Notes what these files hold now, as what the session left them with.
+    pub(super) fn note_left_of(&self, files: &[String]) {
+        for path in files {
+            let path = self.keyed(Utf8Path::new(path));
+            if lock_value(&self.undo.before).contains_key(&path) {
+                let left = self.leave(path.clone());
+                self.save_record(&PreimageRecord {
+                    left: Some(left.map_or_else(String::new, |left| left.to_string())),
+                    ..PreimageRecord::of(&path)
+                });
             }
         }
     }
 
-    /// Notes what a file holds now, as what a tool left it with.
-    fn leave(&self, path: Utf8PathBuf) {
+    /// Notes what a file holds now, as what a tool left it with, and returns it.
+    fn leave(&self, path: Utf8PathBuf) -> Option<u64> {
         let now = hash_of(&path);
         let mut left = lock_value(&self.undo.left);
         left.retain(|(known, _)| *known != path);
         left.push((path, now));
+        now
     }
 
     /// The files undo would replace although they changed after a tool had changed
-    /// them, as far as this run knows.
+    /// them, or may have.
     fn changed_since(&self) -> Vec<String> {
         let before = lock_value(&self.undo.before);
-        lock_value(&self.undo.left)
+        let left = lock_value(&self.undo.left);
+        before
             .iter()
-            .filter(|(path, left)| before.contains_key(path) && *left != hash_of(path))
+            .filter(|(path, before)| {
+                let now = std::fs::read(path).ok();
+                let left = left.iter().find(|(known, _)| known == *path);
+                now != **before && left.is_none_or(|(_, left)| *left != hash(now.as_deref()))
+            })
             .map(|(path, _)| format!("M {path}"))
             .collect()
     }
@@ -168,6 +206,19 @@ impl SessionHost {
                     err.message()
                 ));
             }
+        }
+    }
+
+    /// Adds a line to the undo records on disk, in a session that keeps them there.
+    fn save_record(&self, record: &PreimageRecord) {
+        if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref()
+            && let Err(err) = append_record(dir, record)
+        {
+            self.checkpoint_notice(format!(
+                "the undo record for {} was not saved: {}",
+                record.path,
+                err.message()
+            ));
         }
     }
 
@@ -296,9 +347,8 @@ impl SessionHost {
 
     /// Puts every changed file back and forgets the record.
     ///
-    /// Returns one line per file, describing what was done, or a failure
-    /// naming the file that could not be restored. Files are restored before
-    /// the record is cleared, so a failure leaves the rest still undoable.
+    /// Returns one line per file, describing what was done or why it could not
+    /// be. A file that could not be restored stays undoable.
     fn undo(&self) -> Result<Vec<String>> {
         let mut undo = self
             .undo
@@ -310,46 +360,62 @@ impl SessionHost {
         let mut theirs = lock_value(&self.undo.theirs);
         for (path, before) in undo.iter() {
             if let Some(Some(bytes)) = theirs.get(path) {
-                std::fs::write(path, bytes)?;
+                if let Err(err) = std::fs::write(path, bytes) {
+                    report.push(format!("`{path}` could not be restored: {err}"));
+                    continue;
+                }
                 theirs.remove(path);
-                self.leave(path.clone());
+                let left = self.leave(path.clone());
+                self.save_record(&PreimageRecord {
+                    theirs: true,
+                    spent: true,
+                    ..PreimageRecord::of(path)
+                });
+                self.save_record(&PreimageRecord {
+                    left: Some(left.map_or_else(String::new, |left| left.to_string())),
+                    ..PreimageRecord::of(path)
+                });
                 report.push(format!(
                     "restored {path} as it was saved outside this session; /undo again goes \
                      back to before this session changed it"
                 ));
                 continue;
             }
-            match before {
-                Some(bytes) => {
-                    std::fs::write(path, bytes).map_err(|err| {
-                        RuneError::new(
-                            ErrorCode::Internal,
-                            format!("`{path}` could not be restored: {err}"),
-                        )
-                    })?;
-                    report.push(format!("restored {path}"));
-                }
-                None => {
-                    // A file that did not exist before is removed, which is what
-                    // undoing its creation means.
-                    match std::fs::remove_file(path) {
-                        Ok(()) => report.push(format!("removed {path}")),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            report.push(format!("{path} was already gone"));
-                        }
-                        Err(err) => {
-                            return Err(RuneError::new(
-                                ErrorCode::Internal,
-                                format!("`{path}` could not be removed: {err}"),
-                            ));
-                        }
+            let line = match before {
+                Some(bytes) => std::fs::write(path, bytes).map(|()| format!("restored {path}")),
+                // A file that did not exist before is removed, which is what
+                // undoing its creation means.
+                None => match std::fs::remove_file(path) {
+                    Ok(()) => Ok(format!("removed {path}")),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(format!("{path} was already gone"))
                     }
+                    Err(err) => Err(err),
+                },
+            };
+            match line {
+                Ok(line) => {
+                    report.push(line);
+                    done.push(path.clone());
+                }
+                Err(err) => {
+                    let verb = if before.is_some() {
+                        "restored"
+                    } else {
+                        "removed"
+                    };
+                    report.push(format!("`{path}` could not be {verb}: {err}"));
                 }
             }
-            done.push(path.clone());
         }
         for path in done {
             undo.remove(&path);
+            if !undo.is_empty() {
+                self.save_record(&PreimageRecord {
+                    spent: true,
+                    ..PreimageRecord::of(&path)
+                });
+            }
         }
         self.index_files();
         // Everything recorded was put back, so the saved pre-images are spent.
@@ -472,10 +538,16 @@ pub(super) fn report_undo(
 
 /// A hash of what a file holds, `None` for one that is not there.
 fn hash_of(path: &Utf8Path) -> Option<u64> {
-    use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::hash::DefaultHasher::new();
-    std::fs::read(path).ok()?.hash(&mut hasher);
-    Some(hasher.finish())
+    hash(std::fs::read(path).ok().as_deref())
+}
+
+/// The same for what was read of it. It is kept on disk, so another build of Rune has
+/// to come to the same.
+fn hash(content: Option<&[u8]>) -> Option<u64> {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(content?);
+    let first = digest.first_chunk::<8>()?;
+    Some(u64::from_le_bytes(*first))
 }
 
 /// The refusal for a restore whose turn has no checkpoint.
@@ -612,6 +684,8 @@ pub(super) struct LoadedPreimages {
     pub(super) undo: SortedMap<Utf8PathBuf, Option<Vec<u8>>>,
     /// What somebody else made of one later, the last of them.
     pub(super) theirs: SortedMap<Utf8PathBuf, Option<Vec<u8>>>,
+    /// What the session left each with, by its hash, as far as it is known.
+    pub(super) left: Vec<(Utf8PathBuf, Option<u64>)>,
     /// Records found, so new ones are numbered after them.
     pub(super) count: usize,
     /// One line for each record whose bytes are missing.
@@ -626,6 +700,25 @@ struct PreimageRecord {
     /// Whether it is what somebody else made of a file the session had changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     theirs: bool,
+    /// The hash of what a tool left the file with, empty for one that was gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<String>,
+    /// Whether what was kept of the file before has been put back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    spent: bool,
+}
+
+impl PreimageRecord {
+    /// A record of a file with nothing to say yet.
+    fn of(path: &Utf8Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            file: None,
+            theirs: false,
+            left: None,
+            spent: false,
+        }
+    }
 }
 
 /// Saves the pre-image of `path` as record `number` in `dir`.
@@ -642,12 +735,19 @@ fn persist_preimage(
         rune_core::paths::write_private_bytes(&dir.join(&name), bytes)?;
         file = Some(name);
     }
-    let line = serde_json::to_string(&PreimageRecord {
-        path: path.to_owned(),
-        file,
-        theirs,
-    })
-    .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
+    append_record(
+        dir,
+        &PreimageRecord {
+            file,
+            theirs,
+            ..PreimageRecord::of(path)
+        },
+    )
+}
+
+fn append_record(dir: &Utf8Path, record: &PreimageRecord) -> Result<()> {
+    let line = serde_json::to_string(record)
+        .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
     let index = dir.join("index.jsonl");
     let mut text = std::fs::read_to_string(&index).unwrap_or_default();
     text.push_str(&line);
@@ -667,6 +767,18 @@ pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
             continue;
         };
         loaded.count = loaded.count.saturating_add(1);
+        if record.spent {
+            loaded.theirs.remove(&record.path);
+            if !record.theirs {
+                loaded.undo.remove(&record.path);
+            }
+            continue;
+        }
+        if let Some(left) = record.left {
+            loaded.left.retain(|(known, _)| *known != record.path);
+            loaded.left.push((record.path, left.parse().ok()));
+            continue;
+        }
         if !record.theirs && loaded.undo.contains_key(&record.path) {
             continue;
         }

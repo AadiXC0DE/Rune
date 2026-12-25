@@ -204,6 +204,9 @@ pub struct ServerConfig {
     pub rules: RuleSource,
     /// Permission mode used unless a session overrides it.
     pub mode: PermissionMode,
+    /// Whether a flag or a variable of this run gave it. A saved session then does not
+    /// go on in a looser one.
+    pub mode_chosen: bool,
     /// Reasoning effort requested.
     pub effort: Effort,
     /// Limits in force.
@@ -308,6 +311,7 @@ impl ServerConfig {
             registry,
             rules: Arc::new(|_| RuleSet::new()),
             mode: PermissionMode::default(),
+            mode_chosen: false,
             effort: Effort::default(),
             limits,
             log_file: None,
@@ -348,10 +352,11 @@ impl ServerConfig {
         self
     }
 
-    /// Sets the permission mode.
+    /// Sets the permission mode, the loosest a saved session then goes on in.
     #[must_use]
     pub const fn with_mode(mut self, mode: PermissionMode) -> Self {
         self.mode = mode;
+        self.mode_chosen = true;
         self
     }
 
@@ -507,7 +512,8 @@ impl<W: Write + Send + 'static> Server<W> {
             .limits
             .get_usize(LimitName::SteeringQueueDepth)
             .max(1);
-        let defaults = SessionConfig::new(config.model.clone(), config.effort, config.mode);
+        let mut defaults = SessionConfig::new(config.model.clone(), config.effort, config.mode);
+        defaults.mode_chosen = config.mode_chosen;
         let sessions = Sessions::new(
             config.paths.clone(),
             config.workspace.clone(),
@@ -2125,6 +2131,7 @@ impl Setup {
     fn defaults(&self) -> Defaults {
         let mut config = SessionConfig::new(self.model.clone(), self.effort, self.mode);
         config.provider.clone_from(&self.provider);
+        config.mode_chosen = self.mode_chosen;
         Defaults {
             config,
             roots: self.additional_roots.clone(),

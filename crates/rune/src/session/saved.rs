@@ -52,6 +52,7 @@ impl SessionHost {
         }
         *lock_value(&self.undo.before) = loaded.undo;
         *lock_value(&self.undo.theirs) = loaded.theirs;
+        *lock_value(&self.undo.left) = loaded.left;
         self.undo
             .preimage_count
             .store(loaded.count, std::sync::atomic::Ordering::SeqCst);

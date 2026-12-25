@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::channel::{self, Sender};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::{SortedMap, SortedSet};
@@ -214,7 +214,12 @@ impl Timeline {
             } => {
                 let left = left.as_ref().unwrap_or(target);
                 match direction {
-                    RestoreDirection::Undo => self.took_back(vec![*turn], saved, left),
+                    RestoreDirection::Undo => {
+                        let mut turns = self.close_from(*turn, saved);
+                        turns.insert(0, *turn);
+                        turns.dedup();
+                        self.took_back(turns, saved, left);
+                    }
                     RestoreDirection::Redo => {
                         self.undone.remove(turn);
                         for turn in self.redo.pop().map(|step| step.turns).unwrap_or_default() {
@@ -224,9 +229,9 @@ impl Timeline {
                     // Going back to before a turn takes back every turn from it
                     // on.
                     RestoreDirection::Turn if self.starts_from(*turn, target) => {
+                        self.close_from(*turn, saved);
                         let turns = self.not_undone(*turn).collect();
                         self.took_back(turns, saved, left);
-                        self.open.retain(|open| open < turn);
                     }
                     // A checkpoint in the middle of one takes back a part, which is
                     // no step of its own here: the turn now ends there.
@@ -271,6 +276,40 @@ impl Timeline {
         self.outside
             .iter()
             .filter_map(move |(of, outside)| of_turn((*of, outside)))
+    }
+
+    /// Takes the turns from `turn` on that were cut off as ended, and returns them:
+    /// each with the files as the next turn found them or, after the last, as they were
+    /// `saved` before a step back.
+    fn close_from(&mut self, turn: u64, saved: &str) -> Vec<u64> {
+        let cut: Vec<u64> = self
+            .open
+            .iter()
+            .copied()
+            .filter(|open| *open >= turn)
+            .collect();
+        self.open.retain(|open| *open < turn);
+        let mut closed = Vec::new();
+        for turn in cut {
+            let Some(start) = self.before_turn(turn) else {
+                continue;
+            };
+            let next = self.starts.iter().find(|(of, _)| **of > turn);
+            let end = next
+                .map_or(saved, |(_, next)| next.tree.as_str())
+                .to_owned();
+            if end == start.tree {
+                continue;
+            }
+            self.starts.insert(turn, start);
+            self.ends.insert(turn, end);
+            if !self.changed.contains(&turn) {
+                self.changed.push(turn);
+                self.changed.sort_unstable();
+            }
+            closed.push(turn);
+        }
+        closed
     }
 
     /// Notes a step back over `turns`, if there were any.
@@ -381,17 +420,20 @@ impl Timeline {
         self.changed.contains(&turn)
     }
 
-    /// Turn and start tree of the newest turn that changed files and is not undone.
+    /// Turn and start tree of the newest turn that changed files and is not undone. When
+    /// there is none, of the newest that was cut off, which may have changed some.
     pub fn undo_target(&self) -> Option<(u64, String)> {
-        self.changed
+        let changed = self
+            .changed
             .iter()
             .rev()
             .find(|turn| !self.undone.contains(turn))
-            .and_then(|turn| {
-                self.starts
-                    .get(turn)
-                    .map(|start| (*turn, start.tree.clone()))
-            })
+            .and_then(|turn| Some((*turn, self.starts.get(turn)?.tree.clone())));
+        changed.or_else(|| {
+            let turn = *self.open.iter().next_back()?;
+            let start = self.before_turn(turn).filter(|start| start.complete)?;
+            Some((turn, start.tree))
+        })
     }
 
     /// Last turn and saved commit of the newest step back not yet redone.
@@ -683,7 +725,15 @@ struct Job {
     turn: u64,
     boundary: Boundary,
     /// At the end of a turn, the files it changed, where its calls tell.
-    own: Option<Vec<String>>,
+    own: Option<Own>,
+}
+
+/// The files a turn changed, relative to the workspace and in lower case.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Own {
+    files: Vec<String>,
+    /// Those somebody else changed after it.
+    mixed: Vec<String>,
 }
 
 /// Most files told apart as somebody else's at the end of a turn. More of them come
@@ -707,46 +757,70 @@ pub fn changes_of(
         }
         _ => return None,
     }
-    // As the file is spelled on disk, which is how a snapshot has it.
-    let spelled = |path: &Utf8Path| path.canonicalize_utf8().unwrap_or_else(|_| path.to_owned());
     let workspace = spelled(context.workspace());
     let files = rune_agent::verify::paths_in(name, arguments)
         .iter()
         // One that cannot be resolved is refused, and one outside is in no snapshot.
-        .filter_map(|raw| {
-            let path = rune_tools::resolve(context, raw).ok()?.path;
-            let path = spelled(&path);
-            let relative = path
-                .strip_prefix(&workspace)
-                .or_else(|_| path.strip_prefix(context.workspace()));
-            Some(relative.ok()?.as_str().replace('\\', "/"))
-        })
+        .filter_map(|raw| in_project(context, &workspace, raw).filter(|file| !file.is_empty()))
         .collect();
     Some(files)
 }
 
-/// The files the calls of a turn changed, relative to the workspace and in lower
-/// case. `None` when that is not known: after commands, with `hooks` that may change
-/// any file, and while something runs in the background.
+/// A path as it is spelled on disk, which is how a snapshot has it. What is not there
+/// keeps its name in the folder it was in.
+pub fn spelled(path: &Utf8Path) -> Utf8PathBuf {
+    if let Ok(real) = path.canonicalize_utf8() {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) if !folder.as_str().is_empty() => spelled(folder).join(name),
+        _ => path.to_owned(),
+    }
+}
+
+/// A file a call names, relative to the workspace: `None` when it cannot be placed, and
+/// nothing when it is outside. `workspace` is [`spelled`].
+fn in_project(
+    context: &rune_tools::contract::ExecutionContext,
+    workspace: &Utf8Path,
+    raw: &str,
+) -> Option<String> {
+    let named = rune_tools::resolve(context, raw).ok()?.path;
+    let path = spelled(&named);
+    let relative = path
+        .strip_prefix(workspace)
+        // A link that leads out is itself in the project.
+        .or_else(|_| named.strip_prefix(context.workspace()));
+    let relative = relative.map_or("", |path| path.as_str());
+    Some(relative.replace('\\', "/"))
+}
+
+/// The files the calls of a turn changed. `None` when that is not known: after
+/// commands, with `hooks` that may change any file, and while something runs in the
+/// background.
 pub fn own_changes(
     context: &rune_tools::contract::ExecutionContext,
     hooks: &[rune_core::config::Hook],
-    calls: &[rune_agent::turn::CallResult],
-) -> Option<Vec<String>> {
+    outcome: &rune_agent::turn::TurnOutcome,
+) -> Option<Own> {
     if !hooks.is_empty() || rune_tools::shell::background().0 > 0 {
         return None;
     }
-    rune_agent::verify::changed_by_name(calls)?
-        .iter()
-        .map(|raw| {
-            let path = rune_tools::resolve(context, raw).ok()?.path;
-            // One outside the project is in no snapshot.
-            Some(path.strip_prefix(context.workspace()).map_or_else(
-                |_| String::new(),
-                |path| path.as_str().replace('\\', "/").to_lowercase(),
-            ))
-        })
-        .collect()
+    let workspace = spelled(context.workspace());
+    // One outside the project is in no snapshot.
+    let named = |raw: &str| {
+        let file = in_project(context, &workspace, raw)?;
+        Some(file.to_lowercase())
+    };
+    let files = rune_agent::verify::changed_by_name(&outcome.calls)?;
+    let after = &outcome.checks.changed_after;
+    Some(Own {
+        files: files.iter().map(|raw| named(raw)).collect::<Option<_>>()?,
+        mixed: after
+            .iter()
+            .filter_map(|path| named(path.as_str()))
+            .collect(),
+    })
 }
 
 /// What the worker publishes to the threads that wait on it.
@@ -1420,7 +1494,7 @@ impl Checkpoints {
 
     /// Queues the end snapshot of `turn`. `own` has the files its calls changed, where
     /// they tell: any other that is not as it was is somebody else's.
-    pub fn turn_finished(&self, turn: u64, own: Option<Vec<String>>) {
+    pub fn turn_finished(&self, turn: u64, own: Option<Own>) {
         self.send(turn, Boundary::End, own);
     }
 
@@ -1430,7 +1504,7 @@ impl Checkpoints {
         self.shared.lock().latest.clone()
     }
 
-    fn send(&self, turn: u64, boundary: Boundary, own: Option<Vec<String>>) {
+    fn send(&self, turn: u64, boundary: Boundary, own: Option<Own>) {
         self.queue(Some(Job {
             turn,
             boundary,
@@ -1500,7 +1574,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
     if complete && previous.as_deref() == Some(tree.as_str()) {
         return Ok(());
     }
-    let mut outside = Vec::new();
+    let (mut outside, mut mixed) = (Vec::new(), Vec::new());
     if let Some(own) = &job.own
         && job.boundary == Boundary::End
         && let Some(start) = shared.lock().timeline.start_of(job.turn)
@@ -1511,7 +1585,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
             .flatten()
             .map(|file| file.path)
             .collect();
-        let others = |path: &&String| !own.contains(&path.to_lowercase());
+        let others = |path: &&String| !own.files.contains(&path.to_lowercase());
         let count = changed.iter().filter(others).count();
         if count > 0 && count == changed.len() {
             // The turn changed nothing, and what there is counts as done after it.
@@ -1520,6 +1594,8 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         if count <= MOST_OUTSIDE {
             outside.extend(changed.iter().filter(others).cloned());
         }
+        let both = |path: &&String| own.mixed.contains(&path.to_lowercase());
+        mixed.extend(changed.iter().filter(both).cloned());
     }
     let side = match job.boundary {
         Boundary::Start => "start",
@@ -1527,6 +1603,20 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
     };
     let message = format!("turn {} {side}", job.turn);
     let snapshot = shadow.commit(session, &message, tree, skipped)?;
+    if !mixed.is_empty() {
+        // Told by a checkpoint of their own, with the same files.
+        let both = CheckpointRecord {
+            turn: job.turn,
+            boundary: job.boundary,
+            snapshot: snapshot.clone(),
+            complete,
+            before: Some("the end of the turn".to_owned()),
+            outside: mixed,
+            mixed: true,
+        };
+        record(both.event())?;
+        shared.lock().timeline.apply(&both.event());
+    }
     let checkpoint = CheckpointRecord {
         turn: job.turn,
         boundary: job.boundary,
@@ -1547,7 +1637,6 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camino::{Utf8Path, Utf8PathBuf};
     use rune_core::paths::Paths;
 
     /// A temporary git repository and a state root outside it.

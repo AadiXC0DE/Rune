@@ -93,6 +93,9 @@ pub trait Home: Sync {
     /// `existing` those that are there now and would be lost.
     fn before_changes(&self, _by: &str, _existing: &[String], _files: &[String]) {}
 
+    /// Called when those files are changed.
+    fn after_changes(&self, _files: &[String]) {}
+
     /// Shows what came of a child that worked in the background, as the model
     /// is told of it.
     fn child_returned(&self, host: &dyn Host, name: &str, output: &ToolOutput) {
