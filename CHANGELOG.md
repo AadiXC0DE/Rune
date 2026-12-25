@@ -1016,6 +1016,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- While one session opened, no other of the same connection heard a stop, an answer to a
+  permission or a prompt: for half a minute when an MCP server did not answer, and up to
+  two seconds when another process had the session open. Opening, closing and deleting no
+  longer hold up anything but the session they are for.
 - An editor that opened a conversation which was deleted, or is on another computer, got an
   empty one and heard nothing. It worked in the folder `rune acp` was started in, not in
   the project. `session/load` and `session/resume` now answer with the error -32002 and a

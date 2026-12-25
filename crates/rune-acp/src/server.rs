@@ -1,9 +1,11 @@
 //! The dispatch loop.
 //!
 //! One connection, one reader, one writer. Requests are answered on the reading
-//! thread except for a prompt turn, which runs on its own thread so the
-//! connection stays live while the model streams. That is what lets a second
-//! prompt be admitted and queued instead of refused.
+//! thread except for those that can take long, which have a thread of their own so
+//! the connection stays live: a prompt turn, while the model streams, and what opens
+//! or ends a session, while a server starts or another process holds it. That is what
+//! lets a second prompt be admitted and queued instead of refused, and a stop be heard
+//! whatever another session does.
 //!
 //! Two invariants hold the design together:
 //!
@@ -62,10 +64,10 @@ use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, R
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
-    At, Defaults, HostTool, LeftToPlan, SessionConfig, Sessions, available_commands_update,
-    config_option_update, config_options, content_chunk, current_mode_update, kind_for_name,
-    message_chunk, modes, notice, plan_update, split_model, text_block, title_update, tool_call,
-    tool_call_update, tool_title, usage_update,
+    At, Defaults, HostTool, LeftToPlan, Opening, SessionConfig, Sessions,
+    available_commands_update, config_option_update, config_options, content_chunk,
+    current_mode_update, kind_for_name, message_chunk, modes, notice, plan_update, split_model,
+    text_block, title_update, tool_call, tool_call_update, tool_title, usage_update,
 };
 
 /// Protocol version this server speaks.
@@ -425,6 +427,37 @@ struct Queued {
 /// The turns running, by session. One without an entry is idle.
 type Turns = SortedMap<String, Active>;
 
+/// The requests that open or end a session. They can wait for a server that starts,
+/// for another process or for a snapshot.
+const LIFECYCLE: [&str; 6] = [
+    "session/new",
+    "session/load",
+    "session/resume",
+    "session/close",
+    "session/delete",
+    "_rune/session/fork",
+];
+
+/// The sessions being opened or ended, each on a thread of its own.
+#[derive(Default)]
+struct Changing {
+    /// How many there are, a new session included, which has no name yet.
+    count: usize,
+    /// What the client sent for each of them meanwhile. It is carried out afterwards,
+    /// in the order it came in.
+    held: SortedMap<String, VecDeque<Message>>,
+}
+
+/// The session a message is for, when it names one.
+fn session_of(message: &Message) -> Option<&str> {
+    let params = match message {
+        Message::Request(request) => &request.params,
+        Message::Notification(notification) => &notification.params,
+        Message::Response(_) => return None,
+    };
+    params.get("sessionId")?.as_str()
+}
+
 /// The state of the one turn a session may be running.
 #[derive(Default)]
 struct Active {
@@ -484,6 +517,10 @@ pub struct Server<W: Write + Send + 'static> {
     log: Mutex<Option<std::fs::File>>,
     active: Mutex<Turns>,
     settled: Condvar,
+    /// The sessions being opened or ended.
+    changing: Mutex<Changing>,
+    /// The client is gone: what is opened from now on is ended again.
+    ended: AtomicBool,
     /// Cap on prompts admitted while a turn runs.
     queue_depth: usize,
 }
@@ -533,6 +570,8 @@ impl<W: Write + Send + 'static> Server<W> {
             log: Mutex::new(log),
             active: Mutex::default(),
             settled: Condvar::new(),
+            changing: Mutex::default(),
+            ended: AtomicBool::new(false),
             queue_depth,
         })
     }
@@ -686,6 +725,69 @@ impl<W: Write + Send + 'static> Server<W> {
         if self.output_failed.load(Ordering::SeqCst) {
             return;
         }
+        let session = session_of(&message).map(str::to_owned);
+        let slow = matches!(&message, Message::Request(request)
+            if LIFECYCLE.contains(&request.method.as_str()));
+        {
+            let mut changing = self.lock_changing();
+            if let Some(session) = &session
+                && let Some(held) = changing.held.get_mut(session)
+            {
+                held.push_back(message);
+                return;
+            }
+            if slow {
+                changing.count = changing.count.saturating_add(1);
+                if let Some(session) = &session {
+                    changing.held.insert(session.clone(), VecDeque::new());
+                }
+            }
+        }
+        if slow {
+            let server = Arc::clone(self);
+            std::thread::spawn(move || {
+                server.carry_out(message);
+                server.changed(session.as_deref());
+            });
+        } else {
+            self.carry_out(message);
+        }
+    }
+
+    fn lock_changing(&self) -> std::sync::MutexGuard<'_, Changing> {
+        self.changing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Goes on with what the client sent for a session while it was opened or ended.
+    fn changed(self: &Arc<Self>, session: Option<&str>) {
+        while let Some(session) = session {
+            let next = {
+                let mut changing = self.lock_changing();
+                let next = changing.held.get_mut(session).and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    changing.held.remove(session);
+                }
+                next
+            };
+            match next {
+                None => break,
+                Some(Message::Request(request)) if self.ended.load(Ordering::SeqCst) => {
+                    self.fail(Some(request.id), RpcError::internal("the connection ended"));
+                }
+                Some(message) => self.carry_out(message),
+            }
+        }
+        if self.ended.load(Ordering::SeqCst) {
+            self.end_setups();
+        }
+        let mut changing = self.lock_changing();
+        changing.count = changing.count.saturating_sub(1);
+    }
+
+    /// Does what one message asks for.
+    fn carry_out(self: &Arc<Self>, message: Message) {
         match message {
             Message::Response(response) => self.resolve(response),
             Message::Notification(notification) => {
@@ -880,15 +982,35 @@ impl<W: Write + Send + 'static> Server<W> {
         let setup = self.stored_setup(&id, workspace, provider.as_deref())?;
         let host_tools = host_tools(&setup, params, mcp.as_deref())?;
         self.end_setup_elsewhere(&id, &setup)?;
+        // Another process may be about to let go of it, which is waited for, and not
+        // with the sessions locked. One that is open here is taken over below.
+        let dir = {
+            let sessions = self.lock_sessions()?;
+            match sessions.get(&id) {
+                Ok(_) => None,
+                Err(_) => Some(
+                    sessions
+                        .dir_of(&id)
+                        .map_err(|err| RpcError::from_rune(&err))?,
+                ),
+            }
+        };
+        let log = dir
+            .map(|dir| rune_session::store::SessionStore::open_and_read(&dir))
+            .transpose()
+            .map_err(|err| RpcError::from_rune(&err))?;
         let updates = {
             let mut sessions = self.lock_sessions()?;
             let defaults = setup.defaults();
+            let opening = Opening {
+                roots,
+                folder: folder.map(|folder| &**folder),
+                log,
+            };
             let opened = if replay {
-                sessions.load_from(&defaults, &id, roots, folder.map(|folder| &**folder))
+                sessions.load_from(&defaults, &id, opening)
             } else {
-                sessions
-                    .open(&defaults, &id, roots, folder.map(|folder| &**folder))
-                    .map(|()| Vec::new())
+                sessions.open(&defaults, &id, opening).map(|()| Vec::new())
             };
             let updates = opened.map_err(|err| RpcError::from_rune(&err))?;
             sessions
@@ -1685,6 +1807,7 @@ impl<W: Write + Send + 'static> Server<W> {
 
     /// Stops every running turn and waits briefly for them to finish reporting.
     fn shutdown(&self) {
+        self.ended.store(true, Ordering::SeqCst);
         let Ok(mut turns) = self.active.lock() else {
             return;
         };
@@ -1700,6 +1823,15 @@ impl<W: Write + Send + 'static> Server<W> {
             }
         }
         drop(turns);
+        // One that takes longer ends what it opened by itself.
+        while self.lock_changing().count > 0 && !expired(deadline) {
+            std::thread::sleep(POLL);
+        }
+        self.end_setups();
+    }
+
+    /// Ends what every open session keeps running.
+    fn end_setups(&self) {
         let setups = self
             .setups
             .lock()

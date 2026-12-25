@@ -3071,3 +3071,91 @@ fn a_session_works_in_the_folder_it_is_opened_with() {
     }
     assert!(!old.exists(), "the old folder was made again");
 }
+
+/// A server for tools that takes every connection and never says a word.
+fn mute_server() -> (TcpListener, Value) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let address = listener.local_addr().expect("address");
+    let url = format!("http://{address}/mcp");
+    let server = json!({"type": "http", "name": "mute", "url": url, "headers": []});
+    (listener, server)
+}
+
+#[test]
+fn a_session_that_opens_slowly_holds_up_no_other() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("c1", "shell", r#"{"command":"echo hi"}"#),
+            Script::text("after"),
+        ],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    harness.client().approval = Approval::Ignore;
+    harness
+        .client()
+        .request(3, "session/prompt", &prompt(&session, "go"));
+    harness.client().await_permission_request();
+
+    // Another session waits for a server that does not answer.
+    let (mute, server) = mute_server();
+    let cwd = harness.root.path().join("workspace");
+    let client = harness.client();
+    client.request(
+        4,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [server]}),
+    );
+    // One that is open elsewhere is waited for too.
+    let paths = paths_for(harness.root.path());
+    let held = rune_core::id::SessionId::generate();
+    let store = rune_session::store::SessionStore::create(&paths, &held).expect("a session");
+    let client = harness.client();
+    let elsewhere = json!({"sessionId": held.as_str(), "cwd": cwd, "mcpServers": []});
+    client.request(5, "session/resume", &elsewhere);
+
+    client.notify("session/cancel", &json!({"sessionId": session}));
+    let stopped = client.response(3);
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    let answered = client.call(6, "session/prompt", &prompt(&session, "go on"));
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    assert!(!client.order.contains(&4), "it waited for the slow session");
+    assert!(!client.order.contains(&5), "it waited for the held session");
+
+    let refused = client.response(5);
+    let said = refused["error"]["message"].as_str().expect("a message");
+    assert!(said.contains("open elsewhere"), "{said}");
+    drop(store);
+    // The server goes away, and the request that waited for it is answered.
+    drop(mute);
+    let failed = client.response(4);
+    assert!(failed["error"].is_object(), "{failed}");
+}
+
+#[test]
+fn what_is_sent_for_a_session_that_opens_waits_for_it() {
+    let mut harness = Harness::start(
+        vec![Script::text("one"), Script::text("two")],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    let cwd = harness.root.path().join("workspace");
+    let named = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+    let client = harness.client();
+    client.call(3, "session/prompt", &prompt(&session, "go"));
+    // Without waiting for any answer.
+    client.request(4, "session/close", &named);
+    client.request(5, "session/load", &named);
+    client.request(
+        6,
+        "session/set_mode",
+        &json!({"sessionId": session, "modeId": "plan"}),
+    );
+    client.request(7, "session/prompt", &prompt(&session, "go on"));
+    client.request(8, "_rune/session/state", &named);
+    let answered = client.response(7);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let state = client.response(8);
+    assert_eq!(state["result"]["mode"], "plan", "{state}");
+    assert!(client.errors.is_empty(), "{:?}", client.errors);
+}

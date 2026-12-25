@@ -29,7 +29,7 @@ use rune_policy::rules::{Rule, RuleSet};
 use rune_session::conversation::history_from_events;
 use rune_session::event::{Choice, SessionEvent, for_each_session};
 use rune_session::live::{State, look};
-use rune_session::store::{SessionStore, load_read_only};
+use rune_session::store::{SessionState, SessionStore, load_read_only};
 use rune_tools::contract::ExecutionContext;
 use serde_json::{Value, json};
 
@@ -321,6 +321,17 @@ pub(crate) struct Defaults {
     pub(crate) workspace: Utf8PathBuf,
 }
 
+/// What a saved session is opened with.
+#[derive(Debug, Default)]
+pub(crate) struct Opening<'a> {
+    /// Directories the client named besides the configured ones.
+    pub(crate) roots: Vec<Utf8PathBuf>,
+    /// Where it works from now on; without one, in the folder it was recorded in.
+    pub(crate) folder: Option<&'a Utf8Path>,
+    /// Its log, when that was opened already.
+    pub(crate) log: Option<(SessionStore, SessionState)>,
+}
+
 /// Whether two names are those of one folder.
 ///
 /// A folder has several names: a link to it, a mapped drive, the short form of a
@@ -507,7 +518,12 @@ impl Sessions {
         let destination = SessionId::generate();
         rune_session::fork::fork_at_rest(&self.paths, &source, &destination, last)?;
         let name = destination.to_string();
-        self.open(defaults, &name, roots, Some(&defaults.workspace))?;
+        let opening = Opening {
+            roots,
+            folder: Some(&defaults.workspace),
+            log: None,
+        };
+        self.open(defaults, &name, opening)?;
         if let Some(forked) = self.entries.get_mut(&name) {
             forked.host_tools = host_tools;
             forked.mcp = mcp;
@@ -533,7 +549,11 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<Vec<Notification>> {
-        self.load_from(&self.defaults.clone(), id, additional_roots, None)
+        let opening = Opening {
+            roots: additional_roots,
+            ..Opening::default()
+        };
+        self.load_from(&self.defaults.clone(), id, opening)
     }
 
     /// Loads a saved session over `defaults`.
@@ -541,10 +561,9 @@ impl Sessions {
         &mut self,
         defaults: &Defaults,
         id: &str,
-        additional_roots: Vec<Utf8PathBuf>,
-        folder: Option<&Utf8Path>,
+        opening: Opening<'_>,
     ) -> Result<Vec<Notification>> {
-        self.open(defaults, id, additional_roots, folder)?;
+        self.open(defaults, id, opening)?;
         let session = self.get(id)?;
         // As it was seen: what the loop, a hook or a file told the model beside
         // the user's words is not shown as theirs.
@@ -573,7 +592,7 @@ impl Sessions {
     }
 
     /// The directory of a saved session, when there is one.
-    fn dir_of(&self, id: &str) -> Result<Utf8PathBuf> {
+    pub(crate) fn dir_of(&self, id: &str) -> Result<Utf8PathBuf> {
         let dir = self.paths.session_dir(&id.parse()?);
         if dir.join(rune_session::store::EVENTS_FILE).exists() {
             Ok(dir)
@@ -593,29 +612,34 @@ impl Sessions {
         id: &str,
         additional_roots: Vec<Utf8PathBuf>,
     ) -> Result<()> {
-        self.open(&self.defaults.clone(), id, additional_roots, None)
+        let opening = Opening {
+            roots: additional_roots,
+            ..Opening::default()
+        };
+        self.open(&self.defaults.clone(), id, opening)
     }
 
     /// Opens a stored session, replacing any entry already held for it.
     ///
     /// The previous entry holds the writer lock for the same directory, so it is
-    /// dropped before the store is opened again. The session works in `folder` from
-    /// now on, or without one in the folder it was recorded in.
+    /// dropped before the store is opened again.
     pub(crate) fn open(
         &mut self,
         defaults: &Defaults,
         id: &str,
-        additional_roots: Vec<Utf8PathBuf>,
-        folder: Option<&Utf8Path>,
+        opening: Opening<'_>,
     ) -> Result<()> {
         let key: SessionId = id.parse()?;
         let dir = self.dir_of(id)?;
-        let additional_roots = effective_roots(defaults, additional_roots);
+        let Opening { roots, folder, log } = opening;
+        let additional_roots = effective_roots(defaults, roots);
         // What it has cost here still counts against the limit.
         let held = self.entries.remove(key.as_str());
         let spent = held.map(|held| held.spent).unwrap_or_default();
-        let store = SessionStore::open(&dir)?;
-        let state = store.read()?;
+        let (store, state) = match log {
+            Some(log) => log,
+            None => SessionStore::open_and_read(&dir)?,
+        };
         let mut config = defaults.config.clone();
         if let Some(choice) = last_choice(&state.events) {
             config.effort = choice.effort;
