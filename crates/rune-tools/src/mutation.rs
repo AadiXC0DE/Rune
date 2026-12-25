@@ -1134,6 +1134,17 @@ fn stage_name(directory: &Utf8Path) -> Utf8PathBuf {
     directory.join(name)
 }
 
+/// Removes what a process that is gone had staged in a folder and never put in its
+/// place. `git add -A` would take it along.
+pub fn clear_staged(directory: &Utf8Path, process: u32) {
+    let left = format!("{STAGE_PREFIX}{process:x}-");
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&left) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Returns this process's identifier, or zero where there are no processes.
 ///
 /// WebAssembly has no process to name and the standard library panics when
@@ -2637,6 +2648,20 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::TooLarge);
         assert_eq!(std::fs::read(&path).expect("read"), b"seed\n");
         assert!(staging_files(&dir).is_empty());
+    }
+
+    #[test]
+    fn what_a_dead_process_staged_is_removed_and_nothing_else() {
+        let dir = dir();
+        let mine = stage_name(&file_in(&dir, ""));
+        let theirs = file_in(&dir, ".rune-stage-ac4-18f476739302f320-0");
+        let other = file_in(&dir, ".rune-stage-ac41-18f476739302f320-0");
+        for file in [&mine, &theirs, &other] {
+            std::fs::write(file, "x").expect("seed");
+        }
+        clear_staged(&file_in(&dir, ""), 0xac4);
+        assert!(!theirs.exists());
+        assert!(mine.exists() && other.exists());
     }
 
     #[test]

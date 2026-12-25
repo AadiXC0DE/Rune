@@ -124,6 +124,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     history.freeze_pins();
     let results_notice = attach_results(&mut history, &config.paths, &recorder.id());
     let takeover_notice = recorder.takeover_notice();
+    recorder.clear_half_written(&config.workspace);
 
     // Opened once. A history that failed to load is not fatal: recall is a
     // convenience, and losing it must not cost the session.

@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
+use rune_session::HOLDER_FILE;
 use rune_testkit::routes::{Reply, RouteServer};
 use serde_json::{Value, json};
 
@@ -301,4 +302,37 @@ fn a_long_turn_is_written_down_on_the_way() {
         });
         assert_eq!(counts.sum::<u64>(), seen.len() as u64);
     }
+}
+
+/// Rune was killed while it wrote a file.
+#[test]
+fn what_was_half_written_is_removed_when_the_session_goes_on() {
+    let home = Home::new();
+    let server = maker(&[("c", "made.txt")]);
+    home.session(&server, &[], &["go"]);
+    let session = home.stored();
+    home.rewrite(|frame| {
+        let kind = frame["event"]["kind"].as_str().unwrap_or_default();
+        let kept = matches!(
+            kind,
+            "workspace_set" | "model_set" | "user_message" | "turn_started" | "assistant_content"
+        );
+        (kept || kind == "tool_call").then_some(frame)
+    });
+    // The record of a process that is gone.
+    let mut gone = Command::new(env!("CARGO_BIN_EXE_rune"));
+    let mut gone = gone
+        .arg("--version")
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("CLI");
+    let pid = gone.id();
+    gone.wait().expect("ended");
+    let holder = json!({"pid": pid, "since_ms": 1}).to_string();
+    std::fs::write(session.join(HOLDER_FILE), holder).expect("holder");
+    let staged = home.file(&format!(".rune-stage-{pid:x}-18f476739302f320-0"));
+    std::fs::write(&staged, "half").expect("staged");
+    let shown = home.session(&server, &["-c"], &["/cost"]);
+    assert!(shown.contains("no longer running"), "{shown}");
+    assert!(!staged.exists(), "{shown}");
 }

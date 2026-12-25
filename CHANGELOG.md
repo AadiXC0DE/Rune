@@ -625,6 +625,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
   that cannot be read is left out of the report, which says so, and does not end the recording.
 - A web page in place of an answer, as a hotel network sends it, is named at once with its
   title. It was asked for ten times and then called an incomplete stream.
+- A `.rune-stage-` file that stayed in the project when Rune was killed while it wrote is
+  removed when the session goes on.
 - `rune -c` goes on with a recovered session, whatever the damaged one did last.
 - Permission rules read a command line as the shell does in more places. A refusal that names
   a whole command holds with a blank before it, behind `coproc`, and after `&>` where the shell

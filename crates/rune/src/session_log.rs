@@ -803,6 +803,31 @@ impl Recorder {
         })
     }
 
+    /// Removes what the process that left the session open had half written into the
+    /// project `workspace`: beside the files of a call that has no result.
+    pub fn clear_half_written(&self, workspace: &Utf8Path) {
+        let Some(holder) = self.store.took_over() else {
+            return;
+        };
+        let events = self.store.read().map(|state| state.events);
+        for frame in events.unwrap_or_default().iter().rev() {
+            match &frame.event {
+                SessionEvent::ToolResult { .. } | SessionEvent::UserMessage { .. } => return,
+                SessionEvent::ToolCall {
+                    name, arguments, ..
+                } => {
+                    let arguments = serde_json::from_str(arguments).unwrap_or_default();
+                    for file in rune_agent::verify::paths_in(name, &arguments) {
+                        if let Some(folder) = workspace.join(file).parent() {
+                            rune_tools::mutation::clear_staged(folder, holder.pid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Writes the session's event log as JSON lines, as `rune session export`
     /// does.
     ///
