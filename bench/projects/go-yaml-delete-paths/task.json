@@ -1,0 +1,51 @@
+{
+  "title": "Delete the elements that were named, and no others",
+  "kind": "bugfix",
+  "prompt": "`delpaths` removes the wrong elements when it gets more than one path into the same array:\n\n```\n$ echo '[a, b, c, d]' | yq 'delpaths([[0], [2]])'\n[b, c]\n```\n\nI expect `[b, d]`. All paths should mean the document as it was before anything was deleted, whatever order they come in, also in nested arrays and with negative indices. A path that is there twice, or two paths that lead to the same element, delete it once. A path to something inside an element that another path deletes makes no difference, and neither does one that leads nowhere. The empty path deletes the document, and with several documents each of them is dealt with.\n\n`del` has a part of this too: `del(.[1], .[1])` removes two elements, and when one of the things to delete is a whole document, the others are forgotten.",
+  "verify": "go test -count=1 -skip RestrictiveAccessACL ./pkg/yqlib ./cmd",
+  "protected": [
+    "pkg/yqlib/operator_path_test.go",
+    "pkg/yqlib/operator_delete_test.go",
+    "pkg/yqlib/operators_test.go"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "go",
+  "group": "project",
+  "tags": [
+    "symptom"
+  ],
+  "project": {
+    "name": "mikefarah/yq",
+    "license": "MIT",
+    "url": "https://codeload.github.com/mikefarah/yq/tar.gz/5d4374323b784982a21ba54396135d4836dbbb39",
+    "commit": "5d4374323b784982a21ba54396135d4836dbbb39",
+    "sha256": "3458df44961d9ef9d65ee8f9463a261bdac2f0249420083018a261f872345426",
+    "fixed": "2026-12-24",
+    "lines": 52086,
+    "downloads": [
+      {
+        "url": "https://go.dev/dl/go1.26.12.linux-amd64.tar.gz",
+        "sha256": "625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f",
+        "to": "go"
+      }
+    ],
+    "env": {
+      "GOTOOLCHAIN": "local",
+      "GOFLAGS": "-mod=readonly",
+      "GOPROXY": "off",
+      "GOSUMDB": "off",
+      "GOTELEMETRY": "off",
+      "GOMODCACHE": "{deps}/modules",
+      "GOCACHE": "{home}/.cache/go-build",
+      "GOPATH": "{home}/go",
+      "CGO_ENABLED": "0"
+    },
+    "path": [
+      "{deps}/go/bin"
+    ]
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "title": "A skip comment on one clause must not reach the clauses before it",
+  "kind": "bugfix",
+  "prompt": "I keep some short clauses on one line with `# fmt: skip`. When such a clause has several statements and comes after an ordinary one, Black stops formatting the ordinary one as well:\n\n```python\nif a==1:\n    x=1\nelse: y=2; z=3  # fmt: skip\n```\n\ncomes back unchanged. I expect only the last line to stay as it is:\n\n```python\nif a == 1:\n    x = 1\nelse: y=2; z=3  # fmt: skip\n```\n\nIt is the same with `elif`, with the `else` of a loop and with `except`, `else` and `finally` of a `try`, and also inside `async for`. If the clause before contains a `# fmt: off` block it is even worse, the block comes out with another indentation or Black gives up with an internal error. The comment should only ever have an effect on the clause it stands on, and a clause before it should be formatted, or left alone, as if the comment was not there.",
+  "verify": "python3 -m pytest -q -p no:cacheprovider tests/test_format.py -k \"fmtskip or fmtonoff or comments\"",
+  "protected": [
+    "tests/test_format.py",
+    "tests/util.py",
+    "tests/conftest.py",
+    "tests/optional.py",
+    "tests/data/cases"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 2,
+  "split": "dev",
+  "language": "python",
+  "group": "project",
+  "tags": [
+    "symptom"
+  ],
+  "project": {
+    "name": "psf/black",
+    "license": "MIT",
+    "url": "https://codeload.github.com/psf/black/tar.gz/2ba9bb4c61677003ed7f3b04adc2ee3d82ac03b7",
+    "commit": "2ba9bb4c61677003ed7f3b04adc2ee3d82ac03b7",
+    "sha256": "3c75b7a7151520ffe7db68beb23b6824a83124507dd5851c2cb5d644535ca684",
+    "fixed": "2026-12-01",
+    "lines": 145779,
+    "downloads": [
+      {
+        "url": "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl",
+        "sha256": "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl",
+        "sha256": "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl",
+        "sha256": "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+        "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl",
+        "sha256": "25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl",
+        "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/b5/99/7b1adac7e97ce7bbda34792dc6e9b2f5cc5cffd1875883f78a818b2a2687/mypy_extensions-1.2.0-py3-none-any.whl",
+        "sha256": "993e7a20aa5671eb41a7132cf555af30062da99729601601b9a8382b11cae768",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/f1/d9/7fb5aa316bc299258e68c73ba3bddbc499654a07f151cba08f6153988714/pathspec-1.1.1-py3-none-any.whl",
+        "sha256": "a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/f3/6a/0fa5bfa0587d7d9285b6d07bfbd1b27bd73cfd934119bd58998e77550c4d/platformdirs-4.16.0-py3-none-any.whl",
+        "sha256": "b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/c6/78/397db326746f0a342855b81216ae1f0a32965deccfd7c830a2dbc66d2483/pytokens-0.4.1-py3-none-any.whl",
+        "sha256": "26cef14744a8385f35d0e095dc8b3a7583f6c953c2e3d269c7f82484bf5ad2de",
+        "to": "python"
+      }
+    ],
+    "env": {
+      "PYTHONPATH": "{deps}/python:{workspace}/src"
+    }
+  }
+}

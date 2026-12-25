@@ -1,0 +1,29 @@
+{
+  "title": "Updating a list must not disturb the elements that stay",
+  "kind": "bugfix",
+  "prompt": "I use `hono/jsx/dom` for a small form. The rows come from a component that returns a keyed list, and right after that component there is another element, a button. Whenever a row is added at the end of the list, the field I am typing in loses its focus.\n\n```tsx\nconst Rows = () => {\n  const [rows, setRows] = useState(['a', 'b'])\n  // setRows([...rows, 'c']) is called later\n  return <>{rows.map((r) => <input key={r} name={r} />)}</>\n}\n\nrender(<form><Rows /><button>add</button></form>, root)\n```\n\nIt only happens when something follows the list. Without the button the focus stays. In the inspector I can see that the rows which were already there are taken out of the document and put back in for every update. Elements that keep their place among the others should not be touched. The order on the page still has to be right after every update, also when rows are swapped around, and what comes after the list has to stay after it.",
+  "verify": "node node_modules/vitest/vitest.mjs run --coverage.enabled=false src/jsx/dom/list-update.test.tsx src/jsx/dom/index.test.tsx",
+  "protected": [
+    "src/jsx/dom/index.test.tsx",
+    "vitest.config.ts"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 2,
+  "split": "dev",
+  "language": "typescript",
+  "group": "project",
+  "tags": [
+    "symptom"
+  ],
+  "project": {
+    "name": "honojs/hono",
+    "license": "MIT",
+    "url": "https://codeload.github.com/honojs/hono/tar.gz/aa9467bcdbb4fc82e2b94c12d6d7cf2692c432d6",
+    "commit": "aa9467bcdbb4fc82e2b94c12d6d7cf2692c432d6",
+    "sha256": "a8e645d37ec05cd206dd0ae6c438639d9ceade2752a48f08168436b937d667d8",
+    "fixed": "2026-12-19",
+    "lines": 97159
+  }
+}

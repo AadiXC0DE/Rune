@@ -1,0 +1,90 @@
+{
+  "title": "An optimized query must return the same rows as the original",
+  "kind": "bugfix",
+  "prompt": "`sqlglot.optimizer.optimize` gives me a query that returns different rows than the one I put in. It happens with outer joins and a derived table, or a CTE, whose columns are more than plain columns:\n\n```sql\nSELECT x.a, q.c\nFROM x\nLEFT JOIN (SELECT y.b, COALESCE(y.c, 0) AS c FROM y) AS q ON x.a = q.b\n```\n\nFor a row of `x` without a partner in `y` the database returns NULL for `q.c`. After `optimize` the same query returns 0 for that row. A constant such as `1 AS c` has the same problem, and so do the other ways a value can come out of nothing, `CASE` or `y.c IS NULL` for example. RIGHT and FULL joins are affected too, and so is a table that is itself joined normally but stands on the side of a later outer join that can be empty.\n\nAn optimized query has to return the same rows as the original. Where nothing can go wrong, as for plain columns or an inner join, I still want the subquery merged into the outer query as it is today.",
+  "verify": "python3 -m unittest -q tests.test_outer_join_rows tests.test_optimizer.TestOptimizer.test_merge_subqueries tests.test_optimizer.TestOptimizer.test_merge_subqueries_copy_budget tests.test_optimizer.TestOptimizer.test_pushdown_predicates tests.test_optimizer.TestOptimizer.test_eliminate_subqueries tests.test_optimizer.TestOptimizer.test_optimize_joins",
+  "protected": [
+    "tests/test_optimizer.py",
+    "tests/helpers.py",
+    "tests/fixtures/optimizer"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "python",
+  "group": "project",
+  "tags": [
+    "symptom"
+  ],
+  "project": {
+    "name": "tobymao/sqlglot",
+    "license": "MIT",
+    "url": "https://codeload.github.com/tobymao/sqlglot/tar.gz/14f79fe818bd5a2dbe5743fcc88ab05acb9a1055",
+    "commit": "14f79fe818bd5a2dbe5743fcc88ab05acb9a1055",
+    "sha256": "c7d31568ede85d1a11e748b40399b3dbec0f92425c6e1c197741db924c81a20c",
+    "fixed": "2026-11-11",
+    "lines": 153858,
+    "downloads": [
+      {
+        "url": "https://files.pythonhosted.org/packages/b3/23/bbcf4ce35c6d19c4b124a988bb7826ce524725468c714e2c25509809cecc/pandas-3.1.2-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+        "sha256": "fd9db4e343bdea7949c1daa8c532839ebf3ab00176b435b51cd8528af1e3d045",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/99/61/522b973ba38987b22a4a71beaed2ea6ac9fd4f687baaa2bc9a45100625e0/numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        "sha256": "704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl",
+        "sha256": "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl",
+        "sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl",
+        "sha256": "7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl",
+        "sha256": "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl",
+        "sha256": "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl",
+        "sha256": "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+        "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl",
+        "sha256": "25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6",
+        "to": "python"
+      },
+      {
+        "url": "https://files.pythonhosted.org/packages/0d/3e/da0560077b09e964a42c9e4ec735610aaf24e8f010aa46d33c3ef62760e1/duckdb-2.0.1-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        "sha256": "39ffeb136abed770a496e5592a464f18a07b1543e7ddb1ff6453215e179f1647",
+        "to": "python"
+      }
+    ],
+    "env": {
+      "PYTHONPATH": "{deps}/python"
+    }
+  }
+}

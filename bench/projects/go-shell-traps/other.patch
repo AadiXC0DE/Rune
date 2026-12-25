@@ -1,0 +1,97 @@
+diff --git a/interp/api.go b/interp/api.go
+index 69a34ef..945a886 100644
+--- a/interp/api.go
++++ b/interp/api.go
+@@ -147,6 +147,12 @@ type Runner struct {
+ 	inSource     bool
+ 	handlingTrap bool // whether we're currently in a trap callback
+ 
++	// While handlingTrap is set: the status from before the trap, how deep
++	// in calls it was run, and whether an error ended it.
++	beforeTrap exitStatus
++	trapDepth  int
++	trapFailed bool
++
+ 	// callDepth counts the nested function calls and sourced files,
+ 	// and evalDepth the nested eval calls,
+ 	// to stop infinite recursion before it overflows the Go stack.
+diff --git a/interp/builtin.go b/interp/builtin.go
+index cf051ad..beece64 100644
+--- a/interp/builtin.go
++++ b/interp/builtin.go
+@@ -258,6 +258,9 @@ dispatch:
+ 		switch len(args) {
+ 		case 0:
+ 			exit = r.lastExit
++			if r.handlingTrap && (name == "exit" || r.callDepth == r.trapDepth) {
++				exit = r.beforeTrap
++			}
+ 		case 1:
+ 			n, err := strconv.Atoi(args[0])
+ 			if err != nil {
+@@ -785,6 +788,9 @@ dispatch:
+ 		switch len(args) {
+ 		case 0:
+ 			exit = r.lastExit
++			if r.handlingTrap && (name == "exit" || r.callDepth == r.trapDepth) {
++				exit = r.beforeTrap
++			}
+ 		case 1:
+ 			n, err := strconv.Atoi(args[0])
+ 			if err != nil {
+diff --git a/interp/runner.go b/interp/runner.go
+index 7ce3d15..e546184 100644
+--- a/interp/runner.go
++++ b/interp/runner.go
+@@ -245,6 +245,7 @@ func (r *Runner) expandErr(err error) {
+ 		// Like in Bash, ${x?} and nounset exit a non-interactive shell.
+ 		r.exit.code = 1
+ 		r.exit.exiting = true
++		r.trapFailed = r.handlingTrap
+ 	case fatal, errors.Is(err, errReadOnly):
+ 		// Others abandon the current commands, including an expansion
+ 		// which assigns to a read-only variable, like ${i=3} or $((i=3)).
+@@ -400,8 +401,7 @@ func (r *Runner) loopVarErr(err error) {
+ }
+ 
+ func (r *Runner) stop(ctx context.Context) bool {
+-	// Some traps trigger on exit, so we do want those to run.
+-	if r.exit.discarding || !r.handlingTrap && (r.exit.returning || r.exit.exiting) {
++	if r.exit.discarding || r.exit.returning || r.exit.exiting {
+ 		return true
+ 	}
+ 	for cw := r.cmdSubst; cw != nil; cw = cw.parent {
+@@ -695,7 +695,7 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
+ 		//   conditions (if <cond>, while <cond>, etc)
+ 		//   part of && or || lists; excluded via isCompound above
+ 		//   preceded by !; excluded via "else" above
+-		if r.opts[optErrExit] {
++		if r.opts[optErrExit] && !r.exit.returning {
+ 			r.exit.exiting = true
+ 		}
+ 	}
+@@ -1250,9 +1250,22 @@ func (r *Runner) trapCallback(ctx context.Context, callback, name string) {
+ 		return
+ 	}
+ 	oldExit, oldLastExit := r.exit, r.lastExit
+-	r.lastExit = r.exit
++	r.beforeTrap = exitStatus{code: r.exit.code, err: r.exit.err}
++	r.trapDepth = r.callDepth
++	r.trapFailed = false
++	r.lastExit = r.beforeTrap
++	// The trap has to run although the shell may be on its way out.
++	r.exit = exitStatus{}
+ 	r.scriptStmts(ctx, file.Stmts)
+-	r.exit, r.lastExit = oldExit, oldLastExit // traps on EXIT or ERR should not modify the result
++	left := r.exit.exiting || r.exit.returning
++	switch {
++	case oldExit.fatalExit, !left:
++		// Nothing in the trap changes how the shell goes on.
++		r.exit, r.lastExit = oldExit, oldLastExit
++	case r.trapFailed:
++		r.exit, r.lastExit = oldExit, oldLastExit
++		r.exit.exiting = true
++	}
+ }
+ 
+ // pipeElem runs a pipeline element holding its end of the pipe,

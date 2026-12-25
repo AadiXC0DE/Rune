@@ -1,0 +1,118 @@
+diff --git a/lib/languages/js/source-code/source-code.js b/lib/languages/js/source-code/source-code.js
+index 019d269..b8abd26 100644
+--- a/lib/languages/js/source-code/source-code.js
++++ b/lib/languages/js/source-code/source-code.js
+@@ -309,6 +309,12 @@ class SourceCode extends TokenStore {
+ 	 */
+ 	#steps;
+ 
++	/**
++	 * What the code path analysis found out during the traversal.
++	 * @type {CodePathAnalyzer|undefined}
++	 */
++	#flow;
++
+ 	/**
+ 	 * Creates a new instance.
+ 	 * @param {string|Object} textOrConfig The source code text or config object.
+@@ -799,6 +805,32 @@ class SourceCode extends TokenStore {
+ 		return result;
+ 	}
+ 
++	/**
++	 * Tells whether execution can get to a node.
++	 * @param {ASTNode} node The node.
++	 * @returns {boolean} `true` if it can.
++	 * @throws {TypeError} If `node` is missing.
++	 */
++	isReachable(node) {
++		if (!node) {
++			throw new TypeError("Missing required argument: node.");
++		}
++		return this.#flow?.reachable.get(node) ?? true;
++	}
++
++	/**
++	 * Tells whether execution can go on after a node.
++	 * @param {ASTNode} node The node.
++	 * @returns {boolean} `true` if it can.
++	 * @throws {TypeError} If `node` is missing.
++	 */
++	isEndReachable(node) {
++		if (!node) {
++			throw new TypeError("Missing required argument: node.");
++		}
++		return this.#flow?.endReachable.get(node) ?? true;
++	}
++
+ 	/**
+ 	 * Returns the location of the given node, token, or comment.
+ 	 * @param {ASTNode|Token|Comment} nodeOrToken The node, token, or comment to get the location of.
+@@ -1199,6 +1231,7 @@ class SourceCode extends TokenStore {
+ 		 */
+ 		if (this.isESTree) {
+ 			analyzer = new CodePathAnalyzer(analyzer);
++			this.#flow = analyzer;
+ 		}
+ 
+ 		/*
+diff --git a/lib/linter/code-path-analysis/code-path-analyzer.js b/lib/linter/code-path-analysis/code-path-analyzer.js
+index 4b7ec17..93dc02b 100644
+--- a/lib/linter/code-path-analysis/code-path-analyzer.js
++++ b/lib/linter/code-path-analysis/code-path-analyzer.js
+@@ -754,6 +754,8 @@ class CodePathAnalyzer {
+ 		this.original = eventGenerator;
+ 		this.emit = eventGenerator.emit;
+ 		this.codePath = null;
++		this.reachable = new WeakMap();
++		this.endReachable = new WeakMap();
+ 		this.idGenerator = new IdGenerator("s");
+ 		this.currentNode = null;
+ 		this.onLooped = this.onLooped.bind(this);
+@@ -779,6 +781,14 @@ class CodePathAnalyzer {
+ 		 */
+ 		processCodePathToEnter(this, node);
+ 
++		// Remembered for `sourceCode.isReachable()`.
++		this.reachable.set(
++			node,
++			CodePath.getState(this.codePath).currentSegments.some(
++				segment => segment.reachable,
++			),
++		);
++
+ 		// Emits node events.
+ 		this.original.enterNode(node);
+ 
+@@ -800,6 +810,14 @@ class CodePathAnalyzer {
+ 		 */
+ 		processCodePathToExit(this, node);
+ 
++		// Remembered for `sourceCode.isEndReachable()`.
++		this.endReachable.set(
++			node,
++			CodePath.getState(this.codePath).headSegments.some(
++				segment => segment.reachable,
++			),
++		);
++
+ 		// Emits node events.
+ 		this.original.leaveNode(node);
+ 
+diff --git a/lib/types/index.d.ts b/lib/types/index.d.ts
+index 6cbbec1..235ed4f 100644
+--- a/lib/types/index.d.ts
++++ b/lib/types/index.d.ts
+@@ -350,6 +350,12 @@ export class SourceCode implements TextSourceCode<{
+ 
+ 	isGlobalReference(node: ESTree.Identifier): boolean;
+ 
++	/** Whether execution can get to the node. */
++	isReachable(node: ESTree.Node): boolean;
++
++	/** Whether execution can go on after the node. */
++	isEndReachable(node: ESTree.Node): boolean;
++
+ 	markVariableAsUsed(name: string, refNode?: ESTree.Node): boolean;
+ 
+ 	traverse(): Iterable<TraversalStep>;

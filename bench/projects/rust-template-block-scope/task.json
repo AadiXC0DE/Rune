@@ -1,0 +1,39 @@
+{
+  "title": "Variables set in a block must not leak out of it",
+  "kind": "bugfix",
+  "prompt": "In the Rust library a variable that is set inside an `autoescape`, a `filter` or a `set` block keeps its new value after the block:\n\n```jinja\n{% set x = 1 %}{% autoescape false %}{% set x = 2 %}{% endautoescape %}{{ x }}\n{% filter upper %}{% set x = \"a\" %}{{ x }}{% endfilter %}{{ x }}\n{% set text %}{% set x = 3 %}{{ x }}{% endset %}{{ x }}\n```\n\nJinja2 gives these blocks a scope of their own, as `with` has one, so `x` is 1 again after each of them, and a variable that was first set inside is undefined afterwards. I would like MiniJinja to do the same.\n\nThere is something else about such blocks, with the `loop_controls` feature. When `break` or `continue` leaves one of them from inside, a `with` block included, what follows the loop is no longer right. Sometimes text is missing, sometimes values are not escaped any more, and I have had a panic as well. After the loop everything should be as it was before it.\n\nThe Go version in this repository is not my concern, it can stay as it is.",
+  "verify": "cargo test --locked -p minijinja --features=json,urlencode,internal_debug,loop_controls --test test_block_scope --test test_templates --test test_macros --test test_environment",
+  "protected": [
+    "minijinja/tests/test_templates.rs",
+    "minijinja/tests/test_macros.rs",
+    "minijinja/tests/test_environment.rs",
+    "minijinja/tests/inputs",
+    "minijinja/tests/snapshots"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "heldout",
+  "language": "rust",
+  "group": "project",
+  "tags": [
+    "several-places"
+  ],
+  "project": {
+    "name": "mitsuhiko/minijinja",
+    "license": "Apache-2.0",
+    "url": "https://codeload.github.com/mitsuhiko/minijinja/tar.gz/856d89333752cfbd4b64bcbe46ba102e316dad71",
+    "commit": "856d89333752cfbd4b64bcbe46ba102e316dad71",
+    "sha256": "b88455e5154a131399f586d870f348871e6fd428dff3a4f92f0040dd02e90c1a",
+    "fixed": "2026-11-29",
+    "lines": 96393,
+    "env": {
+      "CARGO_HOME": "{home}/.cargo",
+      "CARGO_NET_OFFLINE": "true",
+      "CARGO_BUILD_JOBS": "3",
+      "CARGO_PROFILE_DEV_DEBUG": "0",
+      "CARGO_PROFILE_TEST_DEBUG": "0"
+    }
+  }
+}

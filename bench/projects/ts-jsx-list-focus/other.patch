@@ -1,0 +1,23 @@
+diff --git a/src/jsx/dom/render.ts b/src/jsx/dom/render.ts
+index 1c39e54..ada37bb 100644
+--- a/src/jsx/dom/render.ts
++++ b/src/jsx/dom/render.ts
+@@ -486,7 +486,17 @@ const applyNodeObject = (node: NodeObject, container: Container, isNew: boolean)
+     offset = 0
+   } else {
+     const offsetByNextNode = findChildNodeIndex(childNodes, findInsertBefore(node.nN))
+-    if (offsetByNextNode !== undefined) {
++    // Where the children that are already on the page begin, whatever their new order is
++    let begin: number | undefined
++    for (const { tag, e } of next as NodeObject[]) {
++      const at = tag === HONO_PORTAL_ELEMENT ? undefined : findChildNodeIndex(childNodes, e)
++      if (at !== undefined && (begin === undefined || at < begin)) {
++        begin = at
++      }
++    }
++    if (offsetByNextNode !== undefined && begin !== undefined && begin < offsetByNextNode) {
++      offset = begin
++    } else if (offsetByNextNode !== undefined) {
+       insertBeforeNode = childNodes[offsetByNextNode]
+       offset = offsetByNextNode
+     } else {

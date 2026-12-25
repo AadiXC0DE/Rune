@@ -1,0 +1,37 @@
+diff --git a/src/black/comments.py b/src/black/comments.py
+index f8c2959..0649440 100644
+--- a/src/black/comments.py
++++ b/src/black/comments.py
+@@ -946,17 +946,21 @@ def _get_compound_statement_header(
+         and id(compound_stmt.prev_sibling) not in covered
+     ):
+         header_leaves.append(compound_stmt.prev_sibling)
+-    for child in compound_stmt.children:
+-        if child is body_node:
+-            break
+-        if child.type == STANDALONE_COMMENT or (
+-            child.type in (syms.suite, syms.simple_stmt) and not str(child).strip()
+-        ):
+-            # An earlier one-line clause that its own `# fmt: skip` already hid,
+-            # like the `if` line before `else: a; b  # fmt: skip`, or what is left
+-            # of its body. This clause's header starts after them.
+-            header_leaves = []
+-        elif isinstance(child, Leaf):
++    # Only this clause: go back from the body to the body of the clause before.
++    clause: list[LN] = []
++    child_before = body_node.prev_sibling
++    while child_before is not None and child_before.type not in (
++        STANDALONE_COMMENT,
++        syms.suite,
++        syms.simple_stmt,
++    ):
++        clause.insert(0, child_before)
++        child_before = child_before.prev_sibling
++    if child_before is not None:
++        # The `async` belongs to the first clause.
++        header_leaves = []
++    for child in clause:
++        if isinstance(child, Leaf):
+             if child.type not in (token.NEWLINE, token.INDENT) and (
+                 id(child) not in covered
+             ):

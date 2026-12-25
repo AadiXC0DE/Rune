@@ -1,0 +1,32 @@
+{
+  "title": "Let a rule ask whether a node can be reached",
+  "kind": "feature",
+  "prompt": "Rules that only want to know whether a piece of code can be reached have to follow the code path segments themselves, which is a page of the same bookkeeping in every rule. I would like `sourceCode` to answer that, with two new methods:\n\n- `sourceCode.isReachable(node)` is true when execution can get to the node, false when it cannot, such as for everything after a `return`, `throw`, `break` or `continue` in the same block, or after an endless loop.\n- `sourceCode.isEndReachable(node)` is true when execution can go on past the end of the node. For a function that means it can finish without `return` or `throw`, for a `case` that it can fall through to the next one. For `return`, `throw`, `break` and `continue` themselves it is always false, although the statement itself may well be reachable.\n\nBoth answer according to the code path analysis that is there already. A function has a flow of its own: the function node and what is in it are judged inside that function, so a function written after a `return` is itself reachable. The same goes for class static blocks and class field values. A rule may ask from any of its node handlers about the node it is given, and code that uses `SourceCode` directly may ask after `sourceCode.traverse()`. For an AST that is not JavaScript, both return true for every node. Called without a node they throw a `TypeError` with the message `Missing required argument: node.`\n\nThe methods should be in the types and in the documentation of `SourceCode` too. The existing rules do not have to be changed.",
+  "verify": "node node_modules/mocha/bin/mocha.js --forbid-only tests/lib/languages/js/source-code/reachability.js tests/lib/languages/js/source-code/source-code.js tests/lib/rules/no-unreachable.js tests/lib/rules/no-fallthrough.js tests/lib/rules/consistent-return.js tests/lib/linter/code-path-analysis/code-path-analyzer.js && node node_modules/typescript/bin/tsc -p tests/lib/types/reachability.json",
+  "protected": [
+    "tests/lib/languages/js/source-code/source-code.js",
+    "tests/lib/rules/no-unreachable.js",
+    "tests/lib/rules/no-fallthrough.js",
+    "tests/lib/rules/consistent-return.js",
+    "tests/lib/linter/code-path-analysis/code-path-analyzer.js"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 3,
+  "split": "dev",
+  "language": "javascript",
+  "group": "project",
+  "tags": [
+    "feature"
+  ],
+  "project": {
+    "name": "eslint/eslint",
+    "license": "MIT",
+    "url": "https://codeload.github.com/eslint/eslint/tar.gz/58f792e8cf7fd478c9ff880784f944e4633b4fb5",
+    "commit": "58f792e8cf7fd478c9ff880784f944e4633b4fb5",
+    "sha256": "7e64f57026b83c120f84acffa9951c18d43141710c3ec10a90066d341e0d2948",
+    "fixed": "2026-12-18",
+    "lines": 555393
+  }
+}

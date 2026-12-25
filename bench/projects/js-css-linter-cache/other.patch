@@ -1,0 +1,110 @@
+diff --git a/lib/lintSource.mjs b/lib/lintSource.mjs
+index ae6e22b..5578b19 100644
+--- a/lib/lintSource.mjs
++++ b/lib/lintSource.mjs
+@@ -80,7 +80,7 @@ export default async function lintSource(stylelint, options = {}) {
+ 	const existingPostcssResult = options.existingPostcssResult;
+ 
+ 	if (options.cache) {
+-		stylelint._fileCache.calcHashOfConfig(config);
++		stylelint._fileCache.calcHashOfConfig(config, await getReferencedFiles(stylelint, config));
+ 
+ 		if (options.filePath && !stylelint._fileCache.hasFileChanged(options.filePath)) {
+ 			return createEmptyPostcssResult(inputFilePath, existingPostcssResult);
+@@ -254,3 +254,29 @@ function getFixedPostcssResult({ opts, stylelint }, fixedCode) {
+ 		stylelint: createStylelintPostcssResult(stylelint),
+ 	});
+ }
++
++/**
++ * @param {import('stylelint').InternalApi} stylelint
++ * @param {import('stylelint').Config} config
++ * @returns {Promise<string[]>} the reference files and every file that a rule or comment in them came from
++ */
++async function getReferencedFiles(stylelint, config) {
++	const files = new Set((config._resolvedReferenceFiles ?? []).flatMap((entry) => entry.files));
++	/** @type {import('postcss').Root[]} */
++	let roots = [];
++
++	try {
++		roots = await stylelint._referenceRootsCache.getRoots(config._resolvedReferenceFiles);
++	} catch {
++		// A run without the cache reports it
++		stylelint._fileCache.distrust();
++	}
++
++	for (const root of roots) {
++		root.walk((node) => {
++			if (node.source?.input.file) files.add(node.source.input.file);
++		});
++	}
++
++	return [...files].sort();
++}
+diff --git a/lib/utils/FileCache.mjs b/lib/utils/FileCache.mjs
+index 1d3f818..cabc7df 100644
+--- a/lib/utils/FileCache.mjs
++++ b/lib/utils/FileCache.mjs
+@@ -47,13 +47,36 @@ export default class FileCache {
+ 
+ 	/**
+ 	 * @param {import('stylelint').Config} config
++	 * @param {string[]} [referencedFiles]
+ 	 */
+-	calcHashOfConfig(config) {
+-		if (this.#hashOfConfig) return;
++	calcHashOfConfig(config, referencedFiles = []) {
++		const plugins = [config?.plugins].flat().filter((plugin) => typeof plugin === 'string');
++
++		this.#hashOfConfig = hash(
++			JSON.stringify([
++				STYLELINT_VERSION,
++				config || {},
++				plugins.map((plugin) => findVersion(plugin)),
++				referencedFiles.map((file) => [file, this.#describe(file)]),
++			]),
++		);
++	}
++
++	/** What was read is not what the files say: everything is linted again */
++	distrust() {
++		this.#getHashesByFile().clear();
++	}
+ 
+-		const configString = JSON.stringify(config || {});
++	/**
++	 * @param {string} file
++	 * @returns {string}
++	 */
++	#describe(file) {
++		if (!existsSync(file)) return '';
+ 
+-		this.#hashOfConfig = hash(`${STYLELINT_VERSION}_${configString}`);
++		return this.#cacheStrategy === CACHE_STRATEGY_CONTENT
++			? readFileSync(file, 'utf8')
++			: this.#getMetadata(file);
+ 	}
+ 
+ 	/**
+@@ -147,3 +170,21 @@ export default class FileCache {
+ 		return `${mtimeMs}:${size}`;
+ 	}
+ }
++
++/**
++ * @param {string} plugin - a path
++ * @returns {string | undefined} the version of the package it is in
++ */
++function findVersion(plugin) {
++	for (let folder = dirname(plugin); ; folder = dirname(folder)) {
++		const file = resolve(folder, 'package.json');
++
++		if (existsSync(file)) {
++			const { version } = JSON.parse(readFileSync(file, 'utf8'));
++
++			if (version) return version;
++		}
++
++		if (folder === dirname(folder)) return undefined;
++	}
++}

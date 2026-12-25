@@ -1,0 +1,24 @@
+diff --git a/src/core/pp.c b/src/core/pp.c
+index 253bb9a..aeb5fe9 100644
+--- a/src/core/pp.c
++++ b/src/core/pp.c
+@@ -463,6 +463,19 @@ static int print_jdn_one(struct pretty *S, Janet x, int depth) {
+             janet_buffer_push_u8(S->buffer, '}');
+         }
+         break;
++        case JANET_ABSTRACT: {
++            /* The digits are what tostring gives, the parser wants to be told the type */
++            const char *suffix = NULL;
++#ifdef JANET_INT_TYPES
++            JanetIntType type = janet_is_int(x);
++            if (type == JANET_INT_S64) suffix = ":s";
++            if (type == JANET_INT_U64) suffix = ":u";
++#endif
++            if (NULL == suffix) return 1;
++            janet_buffer_push_string(S->buffer, janet_to_string(x));
++            janet_buffer_push_cstring(S->buffer, suffix);
++        }
++        break;
+         default:
+             return 1;
+     }

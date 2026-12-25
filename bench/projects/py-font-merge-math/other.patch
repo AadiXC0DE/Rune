@@ -1,0 +1,49 @@
+diff --git a/Lib/fontTools/merge/layout.py b/Lib/fontTools/merge/layout.py
+index 575a328..5550a9c 100644
+--- a/Lib/fontTools/merge/layout.py
++++ b/Lib/fontTools/merge/layout.py
+@@ -170,11 +170,43 @@ otTables.BaseTagList.mergeMap = {
+ 
+ otTables.GDEF.mergeMap = otTables.GSUB.mergeMap = otTables.GPOS.mergeMap = (
+     otTables.BASE.mergeMap
+-) = otTables.JSTF.mergeMap = otTables.MATH.mergeMap = {
++) = otTables.JSTF.mergeMap = {
+     "*": mergeObjects,
+     "Version": max,
+ }
+ 
++
++def joinGlyphData(lst):
++    """Joins what tables record for each glyph: lists and coverages one after the other, counts added."""
++    lst = [item for item in lst if item is not None and item is not NotImplemented]
++    if not lst:
++        return None
++    if isinstance(lst[0], int):
++        return sum(lst)
++    if isinstance(lst[0], list):
++        return sumLists(lst)
++    return mergeObjects(lst)
++
++
++def firstOne(lst):
++    return next((x for x in lst if x is not None and x is not NotImplemented), None)
++
++
++otTables.MATH.mergeMap = {
++    "Version": max,
++    "MathConstants": firstOne,
++    "MathGlyphInfo": mergeObjects,
++    "MathVariants": mergeObjects,
++}
++for _table in (
++    otTables.MathGlyphInfo,
++    otTables.MathItalicsCorrectionInfo,
++    otTables.MathTopAccentAttachment,
++    otTables.MathKernInfo,
++):
++    _table.mergeMap = {"*": joinGlyphData}
++otTables.MathVariants.mergeMap = {"MinConnectorOverlap": firstOne, "*": joinGlyphData}
++
+ ttLib.getTableClass("GDEF").mergeMap = ttLib.getTableClass("GSUB").mergeMap = (
+     ttLib.getTableClass("GPOS").mergeMap
+ ) = ttLib.getTableClass("BASE").mergeMap = ttLib.getTableClass(

@@ -1,0 +1,40 @@
+{
+  "title": "Stop after the last match when inverted matches are limited",
+  "kind": "bugfix",
+  "prompt": "With `-v`, `-m` and `-A` together ripgrep prints far too much since 15.0, in 14.1.1 it was right. This file\n\n```\na\nb\nfoo\nc\nfoo\nd\n```\n\nsearched with `rg -n -v -m 2 -A 1 '\\Afoo' h.log` gives me every line of it, all as matches. I asked for two matches and one line of context after them, so I expect\n\n```\n1:a\n2:b\n3-foo\n```\n\nWith a simpler pattern such as `foo` the same command on the same file is right, but I have seen it go wrong there too, when the text comes slowly through a pipe: with `-m 1` more lines than one were printed as matches. How many lines come out should depend neither on the pattern nor on how the text arrives.",
+  "verify": "cargo test --locked -p grep-searcher --lib && cargo test --locked --test integration",
+  "protected": [
+    "tests/tests.rs",
+    "tests/util.rs",
+    "tests/macros.rs",
+    "tests/regression.rs",
+    "tests/feature.rs",
+    "tests/misc.rs"
+  ],
+  "timeoutMs": 1800000,
+  "verifyTimeoutMs": 600000,
+  "tests": "tests",
+  "tier": 2,
+  "split": "dev",
+  "language": "rust",
+  "group": "project",
+  "tags": [
+    "regression"
+  ],
+  "project": {
+    "name": "BurntSushi/ripgrep",
+    "license": "MIT",
+    "url": "https://codeload.github.com/BurntSushi/ripgrep/tar.gz/16f9b2e64a42c43a469f72260226a6c65a4c88b9",
+    "commit": "16f9b2e64a42c43a469f72260226a6c65a4c88b9",
+    "sha256": "532e19385b5f60e7e1fc7c42603354e0a95c13b4baa043853337a64eb59803ee",
+    "fixed": "2026-11-19",
+    "lines": 55567,
+    "env": {
+      "CARGO_HOME": "{home}/.cargo",
+      "CARGO_NET_OFFLINE": "true",
+      "CARGO_BUILD_JOBS": "3",
+      "CARGO_PROFILE_DEV_DEBUG": "0",
+      "CARGO_PROFILE_TEST_DEBUG": "0"
+    }
+  }
+}

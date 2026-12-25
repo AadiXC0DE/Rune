@@ -1,0 +1,181 @@
+diff --git a/pkg/yqlib/operator_delete.go b/pkg/yqlib/operator_delete.go
+index 7fee0fd..ef41a6e 100644
+--- a/pkg/yqlib/operator_delete.go
++++ b/pkg/yqlib/operator_delete.go
+@@ -11,13 +11,28 @@ func deleteChildOperator(d *dataTreeNavigator, context Context, expressionNode *
+ 	if err != nil {
+ 		return Context{}, err
+ 	}
++	return deleteNodes(context, nodesToDelete.MatchingNodes)
++}
++
++func deleteNodes(context Context, nodesToDelete *list.List) (Context, error) {
++	// the same node can match more than once, but must only be deleted once:
++	// after that its index belongs to another element
++	deleted := make(map[*CandidateNode]bool)
++	deletedDocuments := false
++
+ 	//need to iterate backwards to ensure correct indices when deleting multiple
+-	for el := nodesToDelete.MatchingNodes.Back(); el != nil; el = el.Prev() {
++	for el := nodesToDelete.Back(); el != nil; el = el.Prev() {
+ 		candidate := el.Value.(*CandidateNode)
+ 
++		if deleted[candidate] {
++			continue
++		}
++		deleted[candidate] = true
++
+ 		if candidate.Parent == nil {
+ 			// must be a top level thing, delete it
+-			return removeFromContext(context, candidate)
++			deletedDocuments = true
++			continue
+ 		}
+ 		log.Debugf("processing deletion of candidate %v", NodeToString(candidate))
+ 
+@@ -35,20 +50,25 @@ func deleteChildOperator(d *dataTreeNavigator, context Context, expressionNode *
+ 			return Context{}, fmt.Errorf("cannot delete nodes from parent of tag %v", parentNode.Tag)
+ 		}
+ 	}
++	if deletedDocuments {
++		return context.ChildContext(withoutDocuments(context.MatchingNodes, deleted)), nil
++	}
+ 	return context, nil
+ }
+ 
+-func removeFromContext(context Context, candidate *CandidateNode) (Context, error) {
++// withoutDocuments leaves out the top level nodes that are in deleted. Nested nodes
++// are kept: deleting one removes it from its parent, not from the current context.
++func withoutDocuments(nodes *list.List, deleted map[*CandidateNode]bool) *list.List {
+ 	newResults := list.New()
+-	for item := context.MatchingNodes.Front(); item != nil; item = item.Next() {
++	for item := nodes.Front(); item != nil; item = item.Next() {
+ 		nodeInContext := item.Value.(*CandidateNode)
+-		if nodeInContext != candidate {
++		if nodeInContext.Parent != nil || !deleted[nodeInContext] {
+ 			newResults.PushBack(nodeInContext)
+ 		} else {
+ 			log.Infof("Need to delete this %v", NodeToString(nodeInContext))
+ 		}
+ 	}
+-	return context.ChildContext(newResults), nil
++	return newResults
+ }
+ 
+ func deleteFromMap(node *CandidateNode, childPath interface{}) {
+diff --git a/pkg/yqlib/operator_path.go b/pkg/yqlib/operator_path.go
+index 3fb8f8d..637d02d 100644
+--- a/pkg/yqlib/operator_path.go
++++ b/pkg/yqlib/operator_path.go
+@@ -115,7 +115,13 @@ func delPathsOperator(d *dataTreeNavigator, context Context, expressionNode *Exp
+ 		return Context{}, fmt.Errorf("DELPATHS: expected a sequence of sequences, but found %v", pathArraysNode.Tag)
+ 	}
+ 
+-	updatedContext := context
++	// Resolve every path before deleting anything. Deleting one path at a time
++	// would shift array indices and remove the wrong elements.
++	nodesToDelete := list.New()
++	var pastEnd []pathFromNode
++	alreadyMatched := make(map[*CandidateNode]bool)
++	// eval-all collects the paths once per document, so they are often repeated
++	resolvedPaths := make(map[string]bool)
+ 
+ 	for i, child := range pathArraysNode.Content {
+ 
+@@ -128,24 +134,88 @@ func delPathsOperator(d *dataTreeNavigator, context Context, expressionNode *Exp
+ 			return Context{}, err
+ 		}
+ 
+-		childTraversalExp := createTraversalTree(childPath, traversePreferences{}, false)
+-		deleteChildOp := &Operation{OperationType: deleteChildOpType}
+-
+-		deleteChildOpNode := &ExpressionNode{
+-			Operation: deleteChildOp,
+-			RHS:       childTraversalExp,
++		pathKey := fmt.Sprintf("%#v", childPath)
++		if resolvedPaths[pathKey] {
++			continue
+ 		}
++		resolvedPaths[pathKey] = true
+ 
+-		updatedContext, err = d.GetMatchingNodes(updatedContext, deleteChildOpNode)
++		startingNodes := withoutDocuments(context.MatchingNodes, alreadyMatched)
++		matches, childPastEnd, err := resolvePathToDelete(d, context.ChildContext(startingNodes), childPath, alreadyMatched)
++		if err != nil {
++			return Context{}, err
++		}
++		nodesToDelete.PushBackList(matches)
++		pastEnd = append(pastEnd, childPastEnd...)
++	}
+ 
++	// Looking up an index past the end of an array fills the array with nulls, so do
++	// that last: otherwise negative indices would count back from the new end.
++	for _, unresolved := range pastEnd {
++		expression := createTraversalTree(unresolved.path, traversePreferences{}, false)
++		matches, err := d.GetMatchingNodes(context.SingleReadonlyChildContext(unresolved.node), expression)
+ 		if err != nil {
+ 			return Context{}, err
+ 		}
++		nodesToDelete.PushBackList(matches.MatchingNodes)
++	}
++
++	return deleteNodes(context, nodesToDelete)
++}
++
++type pathFromNode struct {
++	node *CandidateNode
++	path []interface{}
++}
++
++// resolvePathToDelete follows the path one element at a time, and adds the nodes it
++// finds to alreadyMatched. It stops at nodes that an earlier path will delete: whatever
++// is under them goes too, and following an alias from there would change its anchor.
++// It also stops at arrays that are too short for the next index, and returns those
++// with the rest of their path.
++func resolvePathToDelete(d *dataTreeNavigator, context Context, path []interface{}, alreadyMatched map[*CandidateNode]bool) (*list.List, []pathFromNode, error) {
++	current := context.ReadOnlyClone()
++	var pastEnd []pathFromNode
++
++	for i := range path {
++		longEnough := list.New()
++		for el := current.MatchingNodes.Front(); el != nil; el = el.Next() {
++			node := el.Value.(*CandidateNode)
++			if isPastEndOfArray(node, path[i]) {
++				pastEnd = append(pastEnd, pathFromNode{node, path[i:]})
++			} else {
++				longEnough.PushBack(node)
++			}
++		}
++		current.MatchingNodes = longEnough
++
++		matches, err := d.GetMatchingNodes(current, createTraversalTree(path[i:i+1], traversePreferences{}, false))
++		if err != nil {
++			return nil, nil, err
++		}
+ 
++		remaining := list.New()
++		for el := matches.MatchingNodes.Front(); el != nil; el = el.Next() {
++			if !alreadyMatched[el.Value.(*CandidateNode)] {
++				remaining.PushBack(el.Value)
++			}
++		}
++		current.MatchingNodes = remaining
+ 	}
+ 
+-	return updatedContext, nil
++	for el := current.MatchingNodes.Front(); el != nil; el = el.Next() {
++		alreadyMatched[el.Value.(*CandidateNode)] = true
++	}
++	return current.MatchingNodes, pastEnd, nil
++}
+ 
++func isPastEndOfArray(node *CandidateNode, pathElement interface{}) bool {
++	index, err := parseInt(fmt.Sprintf("%v", pathElement))
++	if err != nil {
++		return false
++	}
++	node, err = resolveAliasChain(node)
++	return err == nil && node.Kind == SequenceNode && index >= len(node.Content)
+ }
+ 
+ func getPathOperator(_ *dataTreeNavigator, context Context, _ *ExpressionNode) (Context, error) {

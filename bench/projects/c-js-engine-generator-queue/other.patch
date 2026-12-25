@@ -1,0 +1,59 @@
+diff --git a/quickjs.c b/quickjs.c
+index 1e35fe9..d150116 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22201,6 +22201,30 @@ static int js_async_generator_completed_return(JSContext *ctx,
+     return res;
+ }
+ 
++/* answers what still waits in the queue of a generator that is done, up to
++   a return(), whose value has to be awaited first */
++static void js_async_generator_answer_rest(JSContext *ctx,
++                                           JSAsyncGeneratorData *s)
++{
++    JSAsyncGeneratorRequest *next;
++
++    while (!list_empty(&s->queue)) {
++        next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
++        switch (next->completion_type) {
++        case GEN_MAGIC_NEXT:
++            js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
++            break;
++        case GEN_MAGIC_RETURN:
++            s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
++            js_async_generator_completed_return(ctx, s, next->result);
++            return;
++        default:
++            js_async_generator_reject(ctx, s, next->result);
++            break;
++        }
++    }
++}
++
+ static void js_async_generator_resume_next(JSContext *ctx,
+                                            JSAsyncGeneratorData *s)
+ {
+@@ -22225,14 +22249,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
+             }
+             break;
+         case JS_ASYNC_GENERATOR_STATE_COMPLETED:
+-            if (next->completion_type == GEN_MAGIC_NEXT) {
+-                js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
+-            } else if (next->completion_type == GEN_MAGIC_RETURN) {
+-                s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
+-                js_async_generator_completed_return(ctx, s, next->result);
+-            } else {
+-                js_async_generator_reject(ctx, s, next->result);
+-            }
++            js_async_generator_answer_rest(ctx, s);
+             goto done;
+         case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD:
+         case JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD_STAR:
+@@ -22327,6 +22344,7 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
+         } else {
+             js_async_generator_resolve(ctx, s, arg, true);
+         }
++        js_async_generator_answer_rest(ctx, s);
+     } else if (s->state == JS_ASYNC_GENERATOR_STATE_EXECUTING) {
+         /* restart function execution after await() */
+         s->func_state.throw_flag = is_reject;
