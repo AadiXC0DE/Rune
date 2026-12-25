@@ -1020,6 +1020,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- A request that Rune could not read was answered without its id, so the client waited for
+  ever: a photo of more than about 6 MB, a text cut in the middle of an emoji, a frame
+  without its version. Each is answered under its own id now, and half an emoji becomes
+  the replacement character. A tool of the client whose answer is too large fails at once
+  instead of after 300 seconds.
 - While one session opened, no other of the same connection heard a stop, an answer to a
   permission or a prompt: for half a minute when an MCP server did not answer, and up to
   two seconds when another process had the session open. Opening, closing and deleting no

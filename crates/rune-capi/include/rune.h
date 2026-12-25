@@ -120,7 +120,8 @@ int rune_set_callback(RuneHandle *handle, RuneCallback callback, void *user);
  * Returns RUNE_OK, RUNE_ERR_NULL, RUNE_ERR_UTF8, RUNE_ERR_JSON (not valid
  * JSON; nothing is sent), or RUNE_ERR_STATE (no callback is set, or the
  * server has stopped). A message that is valid JSON but not a valid request
- * is answered by the server with a JSON-RPC error, as over stdio.
+ * is answered by the server with a JSON-RPC error, as over stdio, and so is
+ * one of more than 8 MiB, under its own "id".
  */
 int rune_send(RuneHandle *handle, const char *frame_json);
 

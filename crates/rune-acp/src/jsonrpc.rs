@@ -42,13 +42,33 @@ fn protocol_version() -> String {
 ///
 /// Restricted to a number or a string so an identifier can be used as a map key
 /// and echoed back exactly. A frame carrying any other shape is rejected.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Id {
     /// A numeric identifier.
     Number(i64),
+    /// A number that is no 64-bit integer, as it is written.
+    Other(String),
     /// A string identifier.
     Text(String),
+}
+
+impl Serialize for Id {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_value(&value)
+            .ok_or_else(|| serde::de::Error::custom("an id must be a number or a string"))
+    }
 }
 
 impl Id {
@@ -56,7 +76,11 @@ impl Id {
     #[must_use]
     pub fn from_value(value: &Value) -> Option<Self> {
         match value {
-            Value::Number(number) => number.as_i64().map(Self::Number),
+            Value::Number(number) => Some(
+                number
+                    .as_i64()
+                    .map_or_else(|| Self::Other(number.to_string()), Self::Number),
+            ),
             Value::String(text) => Some(Self::Text(text.clone())),
             _ => None,
         }
@@ -67,6 +91,7 @@ impl Id {
     pub fn to_value(&self) -> Value {
         match self {
             Self::Number(number) => Value::Number((*number).into()),
+            Self::Other(number) => serde_json::from_str(number).unwrap_or(Value::Null),
             Self::Text(text) => Value::String(text.clone()),
         }
     }
@@ -76,7 +101,7 @@ impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(number) => write!(f, "{number}"),
-            Self::Text(text) => f.write_str(text),
+            Self::Other(text) | Self::Text(text) => f.write_str(text),
         }
     }
 }
@@ -320,10 +345,15 @@ impl Message {
     ///
     /// A line that is not valid JSON is a parse error; a line that is valid JSON
     /// but not a JSON-RPC 2.0 message is an invalid request. The distinction
-    /// decides the code the client receives.
+    /// decides the code the client receives. Half a character is no failure: see
+    /// [`mend_halves`].
     pub fn parse(line: &str) -> std::result::Result<Self, FrameError> {
-        let value: Value =
-            serde_json::from_str(line).map_err(|err| FrameError::Syntax(err.to_string()))?;
+        let value: Value = serde_json::from_str(line)
+            .or_else(|err| match mend_halves(line) {
+                Some(mended) => serde_json::from_str(&mended),
+                None => Err(err),
+            })
+            .map_err(|err| FrameError::Syntax(err.to_string()))?;
         let Some(object) = value.as_object() else {
             return Err(FrameError::Malformed(
                 "a message must be a JSON object".to_owned(),
@@ -356,6 +386,45 @@ impl Message {
             "a message must carry `method`, or `id` with `result` or `error`".to_owned(),
         ))
     }
+}
+
+/// Puts the replacement character where a string holds one half of a character that
+/// takes two, or returns `None` when there is no such half.
+///
+/// JSON allows it, and a program that cuts a text by its UTF-16 length, as those in
+/// JavaScript do, writes it whenever it cuts an emoji in two.
+fn mend_halves(line: &str) -> Option<String> {
+    let unit = |at: usize| {
+        let escape = line.as_bytes().get(at..at.checked_add(6)?)?;
+        let digits = std::str::from_utf8(escape.strip_prefix(b"\\u")?).ok()?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    let mut mended = String::new();
+    let mut copied = 0_usize;
+    let mut at = 0_usize;
+    while let Some(found) = line.get(at..).and_then(|rest| rest.find('\\')) {
+        at = at.saturating_add(found);
+        at = match unit(at) {
+            Some(0xD800..=0xDBFF)
+                if matches!(unit(at.saturating_add(6)), Some(0xDC00..=0xDFFF)) =>
+            {
+                at.saturating_add(12)
+            }
+            Some(0xD800..=0xDFFF) => {
+                mended.push_str(line.get(copied..at)?);
+                mended.push_str("\\ufffd");
+                copied = at.saturating_add(6);
+                copied
+            }
+            // Past what is escaped, which may be a backslash itself.
+            _ => at.saturating_add(2),
+        };
+    }
+    if copied == 0 {
+        return None;
+    }
+    mended.push_str(line.get(copied..)?);
+    Some(mended)
 }
 
 /// Distinguishes a request from a notification, and validates the call shape.
@@ -473,8 +542,8 @@ impl FrameError {
             Self::TooLarge { observed, limit } => RpcError::new(
                 self.code(),
                 format!(
-                    "the frame holds {observed} bytes, {} over the limit of {limit}",
-                    observed.saturating_sub(*limit)
+                    "the message is too large: {observed} bytes, and the limit is {limit}; send \
+                     less text or a smaller image"
                 ),
             )
             .with_data(serde_json::json!({
@@ -517,16 +586,114 @@ impl fmt::Display for FrameError {
     }
 }
 
+/// Longest identifier read out of a frame that is not read whole.
+const MAX_SKIMMED_BYTES: usize = 1024;
+
+/// What a frame that could not be read says of itself, found in constant memory: its
+/// identifier, for the answer, and whether it asks for something or answers.
+#[derive(Debug, Default)]
+pub struct Skim {
+    /// The identifier, when the frame has one.
+    pub id: Option<Id>,
+    /// Whether it names a method, as a request does and an answer does not.
+    pub calls: bool,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// The member being read of the outermost object: its name once that is over, and
+    /// the start of what is written now.
+    name: Vec<u8>,
+    text: Vec<u8>,
+}
+
+impl Skim {
+    /// Reads all there is of a frame.
+    fn of(frame: &[u8]) -> Self {
+        let mut skim = Self::default();
+        skim.read(frame);
+        skim
+    }
+
+    /// Goes on with the next bytes of a frame.
+    fn read(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            let outer = self.depth == 1;
+            if self.in_string {
+                if outer {
+                    self.keep(byte);
+                }
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => {
+                    self.in_string = true;
+                    if outer {
+                        self.keep(byte);
+                    }
+                }
+                b'{' | b'[' => self.depth = self.depth.saturating_add(1),
+                b'}' | b']' => {
+                    if outer {
+                        self.end_member();
+                    }
+                    self.depth = self.depth.saturating_sub(1);
+                }
+                b':' if outer => self.name = std::mem::take(&mut self.text),
+                b',' if outer => self.end_member(),
+                _ if outer && !byte.is_ascii_whitespace() => self.keep(byte),
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps the start of what is written, and one byte more when it is cut.
+    fn keep(&mut self, byte: u8) {
+        if self.text.len() <= MAX_SKIMMED_BYTES {
+            self.text.push(byte);
+        }
+    }
+
+    fn end_member(&mut self) {
+        let text = std::mem::take(&mut self.text);
+        match std::mem::take(&mut self.name).as_slice() {
+            b"\"id\"" => {
+                self.id = serde_json::from_slice(&text)
+                    .ok()
+                    .and_then(|value| Id::from_value(&value));
+            }
+            b"\"method\"" => self.calls = true,
+            _ => {}
+        }
+    }
+}
+
 /// Reads messages from a buffered byte stream.
 #[derive(Debug)]
 pub struct Reader<R> {
     input: R,
+    /// What the frame rejected last says of itself.
+    rejected: Skim,
 }
 
 impl<R: BufRead> Reader<R> {
     /// Wraps a buffered stream.
-    pub const fn new(input: R) -> Self {
-        Self { input }
+    pub fn new(input: R) -> Self {
+        Self {
+            input,
+            rejected: Skim::default(),
+        }
+    }
+
+    /// Takes what the frame rejected last says of itself, so that it can be answered.
+    pub fn take_rejected(&mut self) -> Skim {
+        std::mem::take(&mut self.rejected)
     }
 
     /// Reads one message.
@@ -558,9 +725,14 @@ impl<R: BufRead> Reader<R> {
                         if !oversized {
                             if frame.len().saturating_add(copy) > MAX_FRAME_BYTES {
                                 oversized = true;
+                                self.rejected = Skim::of(&frame);
+                                frame = Vec::new();
                             } else {
                                 frame.extend_from_slice(&available[..copy]);
                             }
+                        }
+                        if oversized {
+                            self.rejected.read(&available[..copy]);
                         }
                         (copy.saturating_add(terminator), terminator == 1, false)
                     }
@@ -593,9 +765,11 @@ impl<R: BufRead> Reader<R> {
             if frame.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let text = std::str::from_utf8(&frame)
-                .map_err(|err| FrameError::Syntax(format!("the frame is not UTF-8: {err}")))?;
-            return Message::parse(text).map(Some);
+            return std::str::from_utf8(&frame)
+                .map_err(|err| FrameError::Syntax(format!("the frame is not UTF-8: {err}")))
+                .and_then(Message::parse)
+                .map(Some)
+                .inspect_err(|_| self.rejected = Skim::of(&frame));
         }
     }
 }
@@ -725,6 +899,81 @@ mod tests {
             }
         );
         assert_eq!(error.to_rune_error().code(), ErrorCode::TooLarge);
+    }
+
+    #[test]
+    fn a_frame_nobody_can_read_still_says_which_request_it_is() {
+        let long = "x".repeat(MAX_FRAME_BYTES);
+        let nested = r#"{"id":1,"method":"no","deep":[{"id":2}]}"#;
+        for (line, id, calls) in [
+            // At the start, at the end, and not the ones inside.
+            (
+                format!(r#"{{"id":7,"method":"m","params":["{long}"]}}"#),
+                Some(Id::Number(7)),
+                true,
+            ),
+            (
+                format!(r#"{{"params":{nested},"x":"{long}","method":"m", "id" : "a\"b" }}"#),
+                Some(Id::Text("a\"b".to_owned())),
+                true,
+            ),
+            (
+                format!(r#"{{"result":{{"id":1,"text":"\"{long}"}},"id":8}}"#),
+                Some(Id::Number(8)),
+                false,
+            ),
+            (format!(r#"{{"id":"{long}","method":"m"}}"#), None, true),
+            (long.clone(), None, false),
+            // Read whole, and not understood.
+            (
+                r#"{"id":9,"method":"m"}"#.to_owned(),
+                Some(Id::Number(9)),
+                true,
+            ),
+            (
+                r#"{"id":9,"method":"m","params":{]}"#.to_owned(),
+                Some(Id::Number(9)),
+                true,
+            ),
+        ] {
+            let mut reader = reader(&format!("{line}\n"));
+            reader.read_message().expect_err("rejected");
+            let said = reader.take_rejected();
+            let start: String = line.chars().take(40).collect();
+            assert_eq!((said.id, said.calls), (id, calls), "{start}");
+        }
+        let mut broken = br#"{"jsonrpc":"2.0","id":3,"method":"m","params":""#.to_vec();
+        broken.extend_from_slice(b"\xff\"}\n");
+        let mut reader = Reader::new(Cursor::new(broken));
+        let error = reader.read_message().expect_err("not text");
+        assert_eq!(error.code(), PARSE_ERROR);
+        assert_eq!(reader.take_rejected().id, Some(Id::Number(3)));
+    }
+
+    #[test]
+    fn an_id_beyond_a_64_bit_integer_is_echoed_as_it_came() {
+        for id in ["18446744073709551615", "1.5", "-3", r#""x""#] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"m","params":null}}"#);
+            let message = Message::parse(&line).expect("a request");
+            assert_eq!(message.to_line().expect("encode"), line);
+        }
+    }
+
+    #[test]
+    fn half_a_character_becomes_the_replacement_character() {
+        for (sent, read) in [
+            (r"cut \ud83d", "cut \u{fffd}"),
+            (r"\ude00 late", "\u{fffd} late"),
+            (r"\ud83d\ud83d\ude00", "\u{fffd}\u{1f600}"),
+            // No escape at all, but a backslash and letters.
+            (r"\\ud83d \ud83d.", "\\ud83d \u{fffd}."),
+        ] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"m","params":"{sent}"}}"#);
+            let Message::Request(request) = Message::parse(&line).expect(sent) else {
+                panic!("expected a request");
+            };
+            assert_eq!(request.params, read, "{sent}");
+        }
     }
 
     #[test]

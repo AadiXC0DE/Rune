@@ -60,7 +60,9 @@ use crate::extras::{
     Abilities, AskedCall, Extras, ModelChoice, QUESTION_TOOL, Record, SessionSetup, Settled,
     Submitted, TurnScope,
 };
-use crate::jsonrpc::{FrameError, Id, Message, Notification, Request, Response, RpcError, Writer};
+use crate::jsonrpc::{
+    FrameError, Id, Message, Notification, Request, Response, RpcError, Skim, Writer,
+};
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
 use crate::session::{
@@ -595,7 +597,7 @@ impl<W: Write + Send + 'static> Server<W> {
                     self.shutdown();
                     return Err(err.to_rune_error());
                 }
-                Err(err) => self.reject(&err),
+                Err(err) => self.reject(reader.take_rejected(), &err),
             }
         }
         self.shutdown();
@@ -609,10 +611,24 @@ impl<W: Write + Send + 'static> Server<W> {
         self.dispatch(Message::Request(request));
     }
 
-    /// Reports a frame the reader could not accept.
-    fn reject(&self, err: &FrameError) {
+    /// Reports a frame the reader could not accept to whoever waits for it: the
+    /// client, under the identifier of its request, or the turn that asked the client
+    /// for something.
+    fn reject(&self, frame: Skim, err: &FrameError) {
         self.note(format_args!("rejected a frame: {err}"));
-        self.fail(None, err.to_rpc_error());
+        let mut error = err.to_rpc_error();
+        if let Some(Id::Number(id)) = &frame.id
+            && !frame.calls
+            && self
+                .pending
+                .lock()
+                .is_ok_and(|pending| pending.contains_key(id))
+        {
+            error.message = format!("its answer cannot be read: {}", error.message);
+            self.resolve(Response::failed(frame.id, error));
+            return;
+        }
+        self.fail(frame.id, error);
     }
 
     /// Writes one frame.

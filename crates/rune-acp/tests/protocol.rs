@@ -2721,10 +2721,8 @@ fn a_frame_over_the_cap_is_rejected_and_the_connection_survives() {
     };
     assert_eq!(rejection["error"]["code"], -32600);
     assert_eq!(rejection["error"]["data"]["code"], "too_large");
-    assert!(
-        rejection["id"].is_null(),
-        "the identifier was unrecoverable"
-    );
+    // The request that waits for it is the one that is told.
+    assert_eq!(rejection["id"], 1);
 
     let alive = harness.client().call(
         2,
@@ -3213,4 +3211,67 @@ fn a_prompt_too_long_for_the_model_does_not_end_the_conversation() {
         .filter(|frame| frame["params"]["update"]["content"]["text"] == *paste)
         .count();
     assert_eq!(pasted, 2, "once as it was sent and once on opening again");
+}
+
+#[test]
+fn every_request_is_answered_under_its_own_id() {
+    let mut harness = Harness::start(vec![Script::text("fine")], PermissionMode::Ask);
+    let session = harness.open_session();
+    let client = harness.client();
+    let huge = "x".repeat(MAX_FRAME_BYTES);
+    let refused = client.call(3, "session/prompt", &prompt(&session, &huge));
+    assert_eq!(refused["error"]["data"]["code"], "too_large", "{refused}");
+    // Without the version, and with text that is none.
+    writeln!(client.to_server, r#"{{"id":4,"method":"session/list"}}"#).expect("write");
+    assert_eq!(client.response(4)["error"]["code"], -32600);
+    client
+        .to_server
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"\xff\"}\n")
+        .expect("write");
+    assert_eq!(client.response(5)["error"]["code"], -32700);
+    // Half an emoji, as a program that cuts a text by its length sends it.
+    let half = prompt(&session, "HALF")
+        .to_string()
+        .replace("HALF", r"cut \ud83d");
+    writeln!(
+        client.to_server,
+        r#"{{"jsonrpc":"2.0","id":6,"method":"session/prompt","params":{half}}}"#
+    )
+    .expect("write");
+    let answered = client.response(6);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    let body = harness.mock.last_body().expect("a request").to_string();
+    assert!(body.contains("cut \u{fffd}"), "{body}");
+}
+
+#[test]
+fn a_tool_answer_nobody_can_read_ends_the_call() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("c1", "lookup", "{}"),
+            Script::text("understood"),
+        ],
+        PermissionMode::Ask,
+    );
+    harness.initialize(1);
+    let cwd = harness.root.path().join("workspace");
+    let huge = "x".repeat(MAX_FRAME_BYTES);
+    let client = harness.client();
+    client.tool_answer = Some(json!({"content": [{"type": "text", "text": huge}]}));
+    let opened = client.call(
+        2,
+        "session/new",
+        &json!({"cwd": cwd, "mcpServers": [], "_meta": {"rune": {"tools": [
+            {"name": "lookup", "description": "Look it up.", "readOnly": true}
+        ]}}}),
+    );
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let answered = client.call(3, "session/prompt", &prompt(&session, "go"));
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+    assert!(client.errors.is_empty(), "{:?}", client.errors);
+    let body = harness.mock.last_body().expect("a request").to_string();
+    assert!(body.contains("its answer cannot be read"), "{body}");
 }

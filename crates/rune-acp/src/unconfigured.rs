@@ -59,7 +59,8 @@ pub fn serve<R: BufRead, W: Write, T>(
             Ok(None) => return Ok(None),
             Err(FrameError::Io(_)) => return Ok(None),
             Err(error) => {
-                let response = Response::failed(None, error.to_rpc_error());
+                let id = reader.take_rejected().id;
+                let response = Response::failed(id, error.to_rpc_error());
                 writer.write_message(&Message::Response(response))?;
                 continue;
             }
