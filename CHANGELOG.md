@@ -640,6 +640,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- One message that was too long for the model, such as a pasted log, ended the conversation:
+  every later message was refused as well, in a copy, after opening the session again and
+  in the Rust SDK too. It is now left out, which the refusal says, and the conversation
+  goes on. A saved session that got stuck this way goes on again.
 - A saved session goes on with the model, provider, effort and permission mode it was left
   on, in the terminal, in `rune ask --continue` and in editors, and one line says so. It
   took them from the settings: a session left in `ask` or in plan mode could change files,

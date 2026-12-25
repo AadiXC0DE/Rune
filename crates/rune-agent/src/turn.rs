@@ -1543,6 +1543,70 @@ const JUDGE_AGAIN: &str =
 /// Returns the outcome; a failure to reach a terminal state is an error, not a
 /// partial success.
 pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
+    let asked = history.last().filter(|turn| turn.is_message()).cloned();
+    run_steps(history, host).map_err(|err| match asked {
+        // The limit of something else, such as a response, names its field.
+        Some(asked) if err.code() == ErrorCode::TooLarge && err.field().is_none() => {
+            leave_out(history, &asked, err)
+        }
+        _ => err,
+    })
+}
+
+/// What does not hold when a message was left out of the conversation.
+const PROMPT_FITS: &str = "prompt_fits";
+
+/// Takes a message that no request could carry out of the conversation. It would be
+/// part of every later request, and none of them could be sent either. A log says the
+/// same by a turn that failed with this code before anything was answered.
+fn leave_out(history: &mut History, asked: &crate::history::Turn, err: RuneError) -> RuneError {
+    // Notes may have joined it, and corrections of the user may follow.
+    let Some(at) = history
+        .turns()
+        .iter()
+        .rposition(|turn| turn.is_message() && turn.parts.starts_with(&asked.parts))
+    else {
+        return err;
+    };
+    history.truncate_to(at);
+    let mut said = if err == crate::compaction::cannot_fit_error() {
+        RuneError::new(
+            ErrorCode::TooLarge,
+            "this message is too long for the model's context window, together with the \
+             conversation it belongs to; it was left out, and the conversation goes on without it",
+        )
+        .with_hint(
+            "send a shorter one, or save the text to a file and name the file; when a short one \
+             does not fit either, start a new session",
+        )
+    } else {
+        let mut said = RuneError::new(
+            ErrorCode::TooLarge,
+            format!(
+                "{}; the message was left out, and the conversation goes on without it",
+                err.message().trim_end_matches('.')
+            ),
+        );
+        if let Some(hint) = err.hint() {
+            said = said.with_hint(hint);
+        }
+        said
+    };
+    if let Some(code) = &err.detail().provider_code {
+        said = said.with_provider_code(code.clone());
+    }
+    said.with_invariant(PROMPT_FITS)
+}
+
+/// Whether a turn failed because its message fits no request, so that the message is
+/// no part of the conversation.
+#[must_use]
+pub fn was_left_out(err: &RuneError) -> bool {
+    err.detail().invariant.as_deref() == Some(PROMPT_FITS)
+}
+
+/// Runs the steps of [`run_turn`].
+fn run_steps(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     let limits = host.limits();
     let cancellation = host.cancellation();
     let steering = host.steering();

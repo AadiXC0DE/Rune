@@ -101,6 +101,17 @@ impl Turn {
             .collect()
     }
 
+    /// Whether this is a message to the model rather than an answer of it or the
+    /// results of its calls.
+    #[must_use]
+    pub fn is_message(&self) -> bool {
+        self.role == Role::User
+            && !self
+                .parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::ToolResult { .. }))
+    }
+
     /// Returns true when the turn carries no content.
     #[must_use]
     pub fn is_empty(&self) -> bool {

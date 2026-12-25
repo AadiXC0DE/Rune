@@ -378,3 +378,47 @@ fn the_prices_in_the_binary_know_long_prompts() {
         "{cost} is the ordinary price"
     );
 }
+
+/// A message no request can carry is left out, so the conversation goes on: in the
+/// terminal, and in a headless run that takes it up.
+#[test]
+fn a_message_too_long_for_the_model_does_not_end_the_conversation() {
+    let home = Home::new(
+        RouteServer::start(|asked| {
+            if asked.path.ends_with("/chat/completions") {
+                Reply::chat(&["fine"], &short())
+            } else {
+                Reply::missing()
+            }
+        }),
+        "",
+    );
+    let paste = "a line of the log ".repeat(40_000);
+    let shown = home.session(&format!(
+        "remember seven
+{paste}
+forget the log
+/quit
+"
+    ));
+    assert!(shown.contains("it was left out"), "{shown}");
+    let output = home
+        .command("mistral", "m", &["ask", "--resume", "last", "opened again"])
+        .output()
+        .expect("ask");
+    assert!(output.status.success(), "{output:?}");
+    let asked = home.server.asked();
+    let chats: Vec<&str> = asked
+        .iter()
+        .filter(|asked| asked.path == "/v1/chat/completions")
+        .map(|asked| asked.body.as_str())
+        .collect();
+    assert_eq!(chats.len(), 3, "{shown}");
+    for (body, text) in chats
+        .iter()
+        .zip(["remember seven", "forget the log", "opened again"])
+    {
+        assert!(body.contains("remember seven") && body.contains(text));
+        assert!(!body.contains("a line of the log"), "the paste was sent");
+    }
+}

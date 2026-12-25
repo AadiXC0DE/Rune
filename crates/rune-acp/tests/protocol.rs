@@ -3159,3 +3159,58 @@ fn what_is_sent_for_a_session_that_opens_waits_for_it() {
     assert_eq!(state["result"]["mode"], "plan", "{state}");
     assert!(client.errors.is_empty(), "{:?}", client.errors);
 }
+
+#[test]
+fn a_prompt_too_long_for_the_model_does_not_end_the_conversation() {
+    let answers = ["one", "two", "three", "four"].map(text_without_usage);
+    let mut harness = Harness::start_windowed(
+        answers.into(),
+        PermissionMode::Ask,
+        BudgetSet::new(),
+        Vec::new(),
+        Dialect::ChatCompletions,
+        Some(20_000),
+    );
+    let session = harness.open_session();
+    let ask = |harness: &mut Harness, id: i64, session: &str, text: &str| {
+        harness
+            .client()
+            .call(id, "session/prompt", &prompt(session, text))
+    };
+    let goes_on = |harness: &mut Harness, id: i64, session: &str, text: &str| {
+        let answered = ask(harness, id, session, text);
+        assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+        let body = harness.mock.last_body().expect("a request").to_string();
+        assert!(body.contains("remember seven"), "{body}");
+        assert!(body.contains(text), "{body}");
+        assert!(!body.contains("a line of the log"), "the paste was sent");
+    };
+    goes_on(&mut harness, 3, &session, "remember seven");
+    let paste = "a line of the log\n".repeat(12_000);
+    let refused = ask(&mut harness, 4, &session, &paste);
+    assert_eq!(refused["error"]["data"]["code"], "too_large", "{refused}");
+    let said = refused["error"]["message"].as_str().expect("a message");
+    assert!(said.contains("left out"), "{said}");
+    assert_eq!(harness.mock.request_count(), 1);
+    goes_on(&mut harness, 5, &session, "forget the log");
+
+    // A copy, and the session once it was closed and opened again.
+    let named = json!({"sessionId": session});
+    let forked = harness.client().call(6, "_rune/session/fork", &named);
+    let copy = forked["result"]["sessionId"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    goes_on(&mut harness, 7, &copy, "in the copy");
+    harness.client().call(8, "session/close", &named);
+    let opened = harness.client().call(9, "session/load", &named);
+    assert!(opened["error"].is_null(), "{opened}");
+    goes_on(&mut harness, 10, &session, "opened again");
+    // The user still sees what was typed.
+    let shown = harness.client().updates("user_message_chunk");
+    let pasted = shown
+        .iter()
+        .filter(|frame| frame["params"]["update"]["content"]["text"] == *paste)
+        .count();
+    assert_eq!(pasted, 2, "once as it was sent and once on opening again");
+}

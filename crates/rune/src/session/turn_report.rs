@@ -484,6 +484,8 @@ pub(super) fn recovery(err: &RuneError, provider: &str) -> Recovery {
         ErrorCode::NotFound if err.message().starts_with("the endpoint returned HTTP ") => {
             Recovery::Model
         }
+        // What was left is short enough: it is the message that has to be another.
+        ErrorCode::TooLarge if turn::was_left_out(err) => Recovery::None,
         ErrorCode::TooLarge => Recovery::Compact,
         ErrorCode::RateLimited
         | ErrorCode::LimitExceeded

@@ -565,3 +565,33 @@ fn auto_compact_off_by_default_sends_the_whole_history() {
         assert!(body.contains("question 0"), "{body}");
     }
 }
+
+#[test]
+fn a_prompt_too_long_for_the_model_does_not_end_the_agent() {
+    let fetch = Arc::new(SummaryFetch::default());
+    let build = || {
+        let mut options = options(fetch.clone());
+        options.auto_compact = true;
+        options.context_window = Some(8_192 + 4_000);
+        options
+    };
+    let ask = |agent: &mut Agent, text: &str| {
+        agent
+            .prompt(text, PromptOptions::default())
+            .expect("turn")
+            .result()
+    };
+    let mut agent = Agent::new(build()).expect("agent");
+    ask(&mut agent, "remember seven").expect("an answer");
+    let paste = "a line of the log\n".repeat(12_000);
+    let refused = ask(&mut agent, &paste).expect_err("too long");
+    assert_eq!(refused.code(), ErrorCode::TooLarge);
+    ask(&mut agent, "forget the log").expect("an answer");
+    let checkpoint = agent.checkpoint().expect("checkpoint");
+    let mut restored = Agent::restore(build(), &checkpoint).expect("restored");
+    ask(&mut restored, "opened again").expect("an answer");
+    let requests = fetch.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].contains("remember seven"), "{}", requests[2]);
+    assert!(!requests[2].contains("a line of the log"));
+}
