@@ -691,6 +691,17 @@ fn saving_a_project_rule_appends_to_the_user_file() {
     let (outcome, _) = host.decide("shell", Some("docker ps"));
     assert_eq!(outcome, Outcome::Allow);
 
+    // A resolved Windows path is shown and saved as people write it.
+    let windows = root.join("windows.toml");
+    let mut host = project_rule_host(&windows);
+    host.permission_settings.workspace = Some(Utf8PathBuf::from(r"\\?\C:\work\app"));
+    let shown = host
+        .save_project_rule("shell", "docker ps -a")
+        .expect("saved");
+    assert_eq!(shown, r#"allow shell "docker ps *" in C:\work\app"#);
+    let text = std::fs::read_to_string(&windows).expect("created");
+    assert!(text.contains(r"workspace = 'C:\work\app'"), "{text}");
+
     // A user file that does not exist yet is created, private.
     let fresh = root.join("fresh.toml");
     let host = project_rule_host(&fresh);

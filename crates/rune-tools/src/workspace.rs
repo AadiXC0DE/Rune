@@ -180,6 +180,7 @@ pub fn resolve(context: &ExecutionContext, raw: &str) -> Result<ResolvedPath> {
         .collect::<Vec<_>>()
         .join(", ");
     let message = if permitted.iter().any(|root| contains(root, &path)) {
+        let real = display_separators(&rune_core::paths::display_path(real.as_str()));
         format!("`{raw}` leads through a link to `{real}`, outside every permitted root")
     } else {
         format!("`{raw}` resolves to `{path}`, outside every permitted root")

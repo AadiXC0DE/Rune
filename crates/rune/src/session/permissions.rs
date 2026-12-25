@@ -55,12 +55,14 @@ impl SessionHost {
             })
     }
 
-    /// The workspace a saved rule is limited to.
+    /// The workspace a saved rule is limited to, as a person writes its path.
     pub(super) fn rule_workspace(&self) -> Utf8PathBuf {
-        self.permission_settings
+        let workspace = self
+            .permission_settings
             .workspace
             .clone()
-            .unwrap_or_else(|| rune_policy::trust::canonical_workspace(self.context.workspace()))
+            .unwrap_or_else(|| rune_policy::trust::canonical_workspace(self.context.workspace()));
+        rune_core::paths::display_path(workspace.as_str()).into()
     }
 
     /// Returns the model the session is sending to.

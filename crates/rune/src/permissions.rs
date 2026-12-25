@@ -344,12 +344,13 @@ pub fn refusals(settings: &Settings) -> Option<String> {
 }
 
 /// Whether a user rule applies in the settings' workspace: it names no
-/// workspace, or names this one.
+/// workspace, or names this one, in either spelling Windows has for it.
 #[must_use]
 pub fn applies_here(rule: &ConfiguredRule, settings: &Settings) -> bool {
+    let plain = |path: &Utf8PathBuf| rune_core::paths::display_path(path.as_str());
     rule.workspace
         .as_ref()
-        .is_none_or(|workspace| Some(workspace) == settings.workspace.as_ref())
+        .is_none_or(|workspace| settings.workspace.as_ref().map(plain) == Some(plain(workspace)))
 }
 
 /// Names a call is judged under besides those of the tools every run has.
@@ -1204,6 +1205,23 @@ mod tests {
         let rules = validated(&settings).expect("rules");
         let text = explain(&rules, &settings, mode, "shell", "rm -rf x");
         assert!(text.contains(": refused"), "{text}");
+    }
+
+    #[test]
+    fn a_rule_for_a_windows_folder_applies_however_its_path_is_spelled() {
+        let (long, plain) = (r"\\?\C:\work\app", r"C:\work\app");
+        for (written, here, applies) in [
+            (plain, long, true),
+            (long, long, true),
+            (long, plain, true),
+            (r"C:\work\other", long, false),
+        ] {
+            let mut settings = default_settings();
+            settings.workspace = Some(here.into());
+            let mut rule = rule("shell", "x", RuleDecision::Deny);
+            rule.workspace = Some(written.into());
+            assert_eq!(applies_here(&rule, &settings), applies, "{written} {here}");
+        }
     }
 
     #[test]

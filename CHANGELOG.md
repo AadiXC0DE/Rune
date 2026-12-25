@@ -1097,6 +1097,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
   "allowed" although the file might have refused it.
 - A permission rule for a tool that does not exist, such as `Shel`, is named at the start, by
   `rune ask` and by `rune doctor`. It looked like a protection and did nothing.
+- On Windows a saved permission rule shows and stores the folder as `C:\work\app`, not as
+  `\\?\C:\work\app`, and a rule you write with `workspace = 'C:\work\app'` applies. It did
+  nothing. `rune sandbox explain` names its folders that way too.
 - Reading a named pipe or a device hung a session until it was killed.
 - A rule for `Bash` or `Shell` did nothing without a word. It is one for the shell tool.
 - With `cmd` as the shell, `git status` started a `git.exe` that lay in the project.
