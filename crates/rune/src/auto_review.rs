@@ -22,10 +22,10 @@ use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::error::FailureKind;
 use rune_net::error::NetError;
 use rune_net::message::Message;
-use rune_net::provider::{MarkerPolicy, Provider, RequestPlan};
-use rune_net::stream::Usage;
+use rune_net::provider::{MarkerPolicy, Provider, RequestPlan, THINKING_ROOM};
+use rune_net::stream::{FinishReason, Usage};
 use rune_net::transport::{
-    Endpoint, RequestTimeouts, agent, is_loopback_url, stream_completion_observed,
+    Endpoint, RequestTimeouts, StreamOutcome, agent, is_loopback_url, stream_completion_observed,
 };
 use rune_policy::decision::{Layer, Outcome};
 use rune_policy::effects::Dialect;
@@ -841,11 +841,20 @@ impl Reviewer for ModelReviewer {
             Failed(NetError),
         }
 
-        for attempt in 0..=self.attempts {
-            let last = attempt >= self.attempts;
-            let retry = match self.ask(request) {
-                Ok(text) => match rune_policy::review::ReviewDecision::parse(&text) {
+        let mut thought_long = false;
+        let mut left = self.attempts;
+        loop {
+            let last = left == 0;
+            left = left.saturating_sub(1);
+            let retry = match self.ask(request, thought_long) {
+                Ok(answer) => match rune_policy::review::ReviewDecision::parse(&answer.text()) {
                     Ok(decision) => return verdict(decision, &request.action),
+                    // One that thought until no room was left for its answer is
+                    // asked once more with more room, whatever went before.
+                    Err(_) if answer.finish == Some(FinishReason::MaxTokens) && !thought_long => {
+                        thought_long = true;
+                        continue;
+                    }
                     // A malformed answer earns a retry, because the model
                     // produced prose where a decision was asked for.
                     Err(_) => Attempt::Malformed,
@@ -870,15 +879,17 @@ impl Reviewer for ModelReviewer {
                 };
             }
         }
-        ReviewOutcome::Unavailable {
-            reason: String::from("the reviewer could not be reached in the attempts allowed"),
-        }
     }
 }
 
 impl ModelReviewer {
-    /// Sends one review request and returns the model's text.
-    fn ask(&self, request: &ReviewRequest) -> std::result::Result<String, NetError> {
+    /// Sends one review request and returns the answer, with more room for
+    /// thinking where the one before `thought_long`.
+    fn ask(
+        &self,
+        request: &ReviewRequest,
+        thought_long: bool,
+    ) -> std::result::Result<StreamOutcome, NetError> {
         if self.endpoint.offline && !is_loopback_url(&self.endpoint.base_url) {
             return Err(NetError::new(
                 FailureKind::Network,
@@ -889,10 +900,16 @@ impl ModelReviewer {
         let mut plan = RequestPlan::new(self.model.clone());
         INSTRUCTIONS.clone_into(&mut plan.instructions);
         plan.messages = vec![Message::user(render_request(request))];
-        plan.max_output_tokens = Some(200);
         plan.effort = self.effort;
         plan.compat = self.compat;
         plan.traits = self.traits;
+        // A model that cannot stop thinking spends the ceiling on that first. What
+        // it does not use costs nothing.
+        plan.max_output_tokens = Some(if thought_long {
+            ANSWER_TOKENS.saturating_add(THINKING_ROOM)
+        } else {
+            ANSWER_TOKENS.saturating_add(plan.thinking_room().min(FIRST_ROOM))
+        });
         plan.cache_markers = MarkerPolicy::None;
 
         let mut reported = Usage::default();
@@ -915,9 +932,16 @@ impl ModelReviewer {
             outcome.as_ref().ok().map(|done| done.usage),
             reported,
         );
-        Ok(outcome?.text())
+        outcome
     }
 }
+
+/// Room for a decision and its reason.
+const ANSWER_TOKENS: u64 = 200;
+
+/// Room a review is first given to think in: at the least effort it seldom needs
+/// more, and a review that goes on and on holds up the work.
+const FIRST_ROOM: u64 = 4_096;
 
 /// What the reviewer is told to do.
 ///

@@ -500,3 +500,59 @@ fn what_a_model_thinks_after_it_spoke_stays_behind_what_it_said() {
 fn item_is_rewritten(item: &serde_json::Map<String, Value>) -> bool {
     item["type"] != "reasoning"
 }
+
+#[test]
+fn a_reviewer_that_has_to_think_has_room_for_its_decision() {
+    for (provider, model, reviews) in [
+        // They are known to think, so the first review has the room.
+        ("moonshot", "kimi-k3.1-pro", 1),
+        ("zai", "glm-5.3", 1),
+        ("minimax", "MiniMax-M3.1-Flash", 1),
+        // Nothing is known of this one, which is found out by asking.
+        ("chat_completions", "my-model", 2),
+    ] {
+        let server = RouteServer::start(|asked| {
+            let usage = json!({"prompt_tokens":10,"completion_tokens":5,"total_tokens":15});
+            if asked.method == "GET" {
+                return Reply::missing();
+            }
+            if asked.body.contains("You review one action") {
+                // It thinks a good thousand tokens before it says anything.
+                let ceiling = asked.json()["max_tokens"].as_u64().expect("a ceiling");
+                let thought = json!({"reasoning_content":"The user asked for it."});
+                return if ceiling < 2_000 {
+                    chat(&[thought], "length", &usage)
+                } else {
+                    chat(&[thought, json!({"content":"clear"})], "stop", &usage)
+                };
+            }
+            if called(asked) {
+                return chat(&[json!({"content":"Done."})], "stop", &usage);
+            }
+            let arguments = r#"{"action":"run","command":"echo x >> ran.txt"}"#;
+            let call = json!({"tool_calls":[{"index":0,"id":"D681PevKs","type":"function",
+                "function":{"name":"shell","arguments":arguments}}]});
+            chat(&[call], "tool_calls", &usage)
+        });
+        let home = Home::new();
+        let ran = home.0.path().join("work/ran.txt");
+        // There already: a command that only creates a file needs no review where
+        // a sandbox holds it.
+        std::fs::write(&ran, "").expect("file");
+        let output = home
+            .rune(&server, provider, model)
+            .with_external_programs()
+            .args(["--permission-mode", "auto", "--allow-unsandboxed"])
+            .args(["ask", "--json", "Mark the file."])
+            .output()
+            .expect("rune runs");
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let asked = posts(&server);
+        let asked = asked
+            .iter()
+            .filter(|body| body.to_string().contains("You review one action"));
+        assert_eq!(asked.count(), reviews, "{provider}: {said}");
+        let marked = std::fs::read_to_string(&ran).expect("file");
+        assert!(marked.contains('x'), "{provider}: {said}");
+    }
+}

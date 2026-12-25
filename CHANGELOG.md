@@ -564,6 +564,10 @@ background, and secrets Rune recognizes are masked before a model sees them.
   what the model thought, in the field it came in, as their documentation asks.
   `reasoning_replay = "none"` under `[providers.<name>.compat]` turns it off for a server
   that refuses it.
+- In `auto` mode a model that cannot stop thinking, such as Kimi K3, GLM-5.3 or MiniMax
+  M3.1, could use up the 200 tokens of a safety review before it decided, and the action
+  was held. It has room to think now, and a review that ran out of it is asked once more
+  with more. The same goes for the description of an image.
 
 #### Costs and limits
 
