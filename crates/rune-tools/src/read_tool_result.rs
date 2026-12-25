@@ -113,15 +113,15 @@ impl Tool for ReadToolResult {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "handle": {"type": "string", "description": "From the truncated result."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Byte offset. Defaults to 0."},
-                "length": {"type": "integer", "minimum": 1},
+                "length": {"type": "integer", "minimum": 1}
             },
             "required": ["handle"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 

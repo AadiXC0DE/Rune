@@ -19,6 +19,26 @@ pub struct ToolSpec {
     pub input_schema: serde_json::Value,
 }
 
+/// Writes the schema of a tool's arguments as `serde_json::json!` does.
+///
+/// It is kept as text and read when it is asked for, a third of the size of the
+/// code that would put it together. It therefore holds literals only and no comma
+/// after the last entry; a number known by name is put in afterwards.
+#[macro_export]
+macro_rules! tool_schema {
+    ($schema:tt) => {
+        $crate::tool::read_schema(stringify!($schema))
+    };
+}
+
+/// Reads what [`tool_schema`](crate::tool_schema) wrote.
+#[must_use]
+pub fn read_schema(text: &str) -> serde_json::Value {
+    let schema = serde_json::from_str(text);
+    debug_assert!(schema.is_ok(), "{schema:?} in {text}");
+    schema.unwrap_or_default()
+}
+
 /// Largest number of distinct tools advertised in one request.
 pub const MAX_TOOLS: usize = 256;
 

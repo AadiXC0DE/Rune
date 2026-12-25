@@ -105,15 +105,15 @@ impl Tool for GitDiff {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut schema = rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "staged": {
-                    "type": "boolean",
+                    "type": "boolean"
                 },
                 "paths": {
                     "type": "array",
-                    "maxItems": MAX_PATHS,
+                    "maxItems": 0,
                     "items": {"type": "string"},
                     "description": "Limit to these paths."
                 },
@@ -127,7 +127,9 @@ impl Tool for GitDiff {
                 }
             },
             "additionalProperties": false
-        })
+        });
+        schema["properties"]["paths"]["maxItems"] = MAX_PATHS.into();
+        schema
     }
 
     fn activity(&self) -> Activity {

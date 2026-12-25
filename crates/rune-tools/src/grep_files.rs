@@ -151,52 +151,54 @@ impl Tool for GrepFiles {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut schema = rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "pattern": {
-                    "type": "string",
+                    "type": "string"
                 },
                 "literal": {
                     "type": "boolean",
-                    "description": "Match the pattern as plain text.",
+                    "description": "Match the pattern as plain text."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Defaults to the workspace root.",
+                    "description": "Defaults to the workspace root."
                 },
                 "include": {
                     "type": "string",
-                    "description": "Glob filter, for example `**/*.rs`.",
+                    "description": "Glob filter, for example `**/*.rs`."
                 },
                 "case_insensitive": {
-                    "type": "boolean",
+                    "type": "boolean"
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["matches", "files_with_matches", "count"],
-                    "description": "Lines, file names, or counts.",
+                    "description": "Lines, file names, or counts."
                 },
                 "head_limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Entries to return.",
+                    "description": "Entries to return."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Entries to skip.",
+                    "description": "Entries to skip."
                 },
                 "context_lines": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": MAX_CONTEXT_LINES,
-                    "description": "Lines around each match.",
-                },
+                    "maximum": 0,
+                    "description": "Lines around each match."
+                }
             },
             "required": ["pattern"],
-            "additionalProperties": false,
-        })
+            "additionalProperties": false
+        });
+        schema["properties"]["context_lines"]["maximum"] = MAX_CONTEXT_LINES.into();
+        schema
     }
 
     fn activity(&self) -> Activity {

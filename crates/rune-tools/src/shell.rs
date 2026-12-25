@@ -996,70 +996,72 @@ impl Tool for Shell {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        let mut schema = serde_json::json!({
+        let mut schema = rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["run", "interact", "stop"],
+                    "enum": ["run", "interact", "stop"]
                 },
                 "command": {
                     "type": "string",
-                    "description": "For `run`.",
+                    "description": "For `run`."
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Default: workspace root.",
+                    "description": "Default: workspace root."
                 },
                 "interactive": {
                     "type": "boolean",
-                    "description": "Keep stdin open.",
+                    "description": "Keep stdin open."
                 },
                 "pty": {
                     "type": "boolean",
-                    "description": "Run in a terminal; Linux only.",
+                    "description": "Run in a terminal; Linux only."
                 },
                 "rows": {
-                    "type": "integer",
+                    "type": "integer"
                 },
                 "cols": {
-                    "type": "integer",
+                    "type": "integer"
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "From `run`.",
+                    "description": "From `run`."
                 },
                 "chars": {
                     "type": "string",
-                    "description": "Input, newline included.",
+                    "description": "Input, newline included."
                 },
                 "yield_time_ms": {
                     "type": "integer",
-                    "maximum": MAX_YIELD_MS,
-                    "description": "Wait before returning.",
+                    "maximum": 0,
+                    "description": "Wait before returning."
                 },
                 "timeout_ms": {
                     "type": "integer",
-                    "maximum": MAX_TIMEOUT_MS,
-                    "description": "Kill it after this long.",
+                    "maximum": 0,
+                    "description": "Kill it after this long."
                 },
                 "wait_for": {
                     "type": "string",
-                    "description": "Return once output matches this regex.",
+                    "description": "Return once output matches this regex."
                 },
                 "until": {
                     "type": "string",
                     "enum": ["output", "exit"],
-                    "description": "`exit`: wait until it ends.",
+                    "description": "`exit`: wait until it ends."
                 },
                 "force": {
                     "type": "boolean",
-                    "description": "Kill at once.",
-                },
+                    "description": "Kill at once."
+                }
             },
             "required": ["action"],
-            "additionalProperties": false,
+            "additionalProperties": false
         });
+        schema["properties"]["yield_time_ms"]["maximum"] = MAX_YIELD_MS.into();
+        schema["properties"]["timeout_ms"]["maximum"] = MAX_TIMEOUT_MS.into();
         // Offered only where there is a sandbox the user can let one command out of.
         if rune_exec::sandbox::windows_container_chosen() {
             schema["properties"][OUTSIDE_SANDBOX] = serde_json::json!({

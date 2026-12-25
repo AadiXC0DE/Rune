@@ -43,25 +43,25 @@ impl Tool for GlobFiles {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "For example `**/*.rs`.",
+                    "description": "For example `**/*.rs`."
                 },
                 "path": {
                     "type": "string",
-                    "description": "Defaults to the workspace root.",
+                    "description": "Defaults to the workspace root."
                 },
                 "mode": {
                     "type": "string",
                     "enum": ["matches", "count"],
-                    "description": "`count` returns only the total.",
-                },
+                    "description": "`count` returns only the total."
+                }
             },
             "required": ["pattern"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 

@@ -1,7 +1,6 @@
 //! The `rename_file` tool.
 
 use rune_core::error::{ErrorCode, Result, RuneError};
-use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::workspace::shown_path;
@@ -21,7 +20,7 @@ impl Tool for RenameFile {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {
@@ -171,6 +170,7 @@ fn rename_no_replace(
 mod tests {
     use super::*;
     use camino::Utf8Path;
+    use serde_json::json;
 
     #[cfg(target_os = "linux")]
     #[test]

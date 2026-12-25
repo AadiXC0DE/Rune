@@ -64,25 +64,25 @@ impl Tool for ReadFile {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative to the workspace root, or absolute.",
+                    "description": "Relative to the workspace root, or absolute."
                 },
                 "start_line": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based.",
+                    "description": "1-based."
                 },
                 "line_count": {
                     "type": "integer",
-                    "minimum": 1,
-                },
+                    "minimum": 1
+                }
             },
             "required": ["path"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 

@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
-use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::matching::{closest_lines, fold, indents_with_tabs, level};
@@ -907,7 +906,7 @@ In an update, \"@@ <text>\" names a line just above the change; then each line s
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "input": {"type": "string", "description": "The whole patch."}
@@ -1200,6 +1199,7 @@ fn invalid(message: impl Into<String>) -> RuneError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn message(input: &str) -> String {
         parse(input).unwrap_err().message().to_owned()

@@ -1,7 +1,6 @@
 //! The `create_directory` tool.
 
 use rune_core::error::{ErrorCode, Result, RuneError};
-use serde_json::json;
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::workspace::FileLimits;
@@ -36,7 +35,7 @@ impl Tool for CreateDirectory {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {
@@ -158,6 +157,7 @@ impl Tool for CreateDirectory {
 mod tests {
     use super::*;
     use camino::Utf8Path;
+    use serde_json::json;
 
     #[test]
     fn creation_declares_a_write_and_the_directory_permission_target() {

@@ -41,7 +41,7 @@ impl Tool for SyntaxDiagnostics {
     }
 
     fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
+        rune_core::tool_schema!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Rust file to check."},
