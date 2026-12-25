@@ -3323,12 +3323,12 @@ mod tests {
         }
         // Somebody can give the two keys a meaning of their own.
         let mut keys = rune_core::SortedMap::new();
-        keys.insert("submit".to_owned(), vec!["ctrl+enter".to_owned()]);
+        keys.insert("queue".to_owned(), vec!["ctrl+enter".to_owned()]);
         let mut reader = reader();
         reader.burst_enabled = true;
-        reader.set_context(Context::Editor);
+        reader.set_context(Context::Turn);
         reader.set_keymap(Keymap::with_overrides(&keys).expect("keys"));
-        assert_eq!(reader.apply_at(feed, at(0)), KeyAction::Submit);
+        assert_eq!(reader.apply_at(feed, at(0)), KeyAction::Queue);
     }
 
     #[test]
