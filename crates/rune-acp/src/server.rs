@@ -61,7 +61,8 @@ use crate::extras::{
     Submitted, TurnScope,
 };
 use crate::jsonrpc::{
-    FrameError, Id, Message, Notification, Request, Response, RpcError, Skim, Writer,
+    FrameError, Id, Message, Notification, REQUEST_CANCELLED, Request, Response, RpcError, Skim,
+    Writer,
 };
 use crate::models::{ModelProfile, Models, RequestSettings};
 use crate::prompt::{Prompt, SessionImages};
@@ -430,13 +431,14 @@ struct Queued {
 type Turns = SortedMap<String, Active>;
 
 /// The requests that open or end a session. They can wait for a server that starts,
-/// for another process or for a snapshot.
-const LIFECYCLE: [&str; 6] = [
+/// for another process or for a snapshot. So can naming one that is not open here.
+const LIFECYCLE: [&str; 7] = [
     "session/new",
     "session/load",
     "session/resume",
     "session/close",
     "session/delete",
+    "session/set_title",
     "_rune/session/fork",
 ];
 
@@ -465,6 +467,8 @@ fn session_of(message: &Message) -> Option<&str> {
 struct Active {
     /// Absent once the turn is over.
     cancellation: Option<Cancellation>,
+    /// The request the turn answers.
+    request: Option<Id>,
     /// Cancels the tools the running turn invoked. Registered once the turn has
     /// taken its execution context, which is the point at which a tool may exist.
     tools: Option<rune_tools::contract::Cancellation>,
@@ -868,6 +872,7 @@ impl<W: Write + Send + 'static> Server<W> {
             | "session/list"
             | "session/set_config_option"
             | "session/set_mode"
+            | "session/set_title"
             | "session/cancel"
             | "session/prompt"
             | "_rune/session/steer"
@@ -893,6 +898,8 @@ impl<W: Write + Send + 'static> Server<W> {
             "session/list" => self.list_sessions(params).map(Some),
             "session/set_config_option" => self.set_config_option(params).map(Some),
             "session/set_mode" => self.set_mode(params).map(Some),
+            "session/set_title" => self.set_title(params).map(Some),
+            "$/cancel_request" => self.withdraw(params).map(Some),
             "session/cancel" => self.cancel(params).map(Some),
             "session/prompt" => self.prompt(params, id),
             "_rune/session/steer" => self.steer(params).map(Some),
@@ -1244,10 +1251,46 @@ impl<W: Write + Send + 'static> Server<W> {
             // open here, for what is left to write.
             Self::end_setup(&id, &setup);
         }
-        self.lock_sessions()?
-            .close(&id)
-            .map_err(|err| RpcError::from_rune(&err))?;
+        let mut sessions = self.lock_sessions()?;
+        // One that is closed already is as the client wants it.
+        if let Err(err) = sessions.close(&id)
+            && sessions.dir_of(&id).is_err()
+        {
+            return Err(RpcError::from_rune(&err));
+        }
         Ok(json!({}))
+    }
+
+    /// Answers `session/set_title`, for an open session as for a stored one.
+    fn set_title(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let id = string_field(params, "sessionId")?;
+        let title = string_field(params, "title")?;
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
+        if title.is_empty() {
+            return Err(RpcError::from_rune(&RuneError::invalid_field(
+                "title",
+                "must not be empty",
+            )));
+        }
+        let event = SessionEvent::TitleSet {
+            title: title.clone(),
+        };
+        let dir = {
+            let mut sessions = self.lock_sessions()?;
+            if sessions.get(&id).is_ok() {
+                sessions.record(&id, event.clone()).map(|_| None)
+            } else {
+                sessions.dir_of(&id).map(Some)
+            }
+        }
+        .map_err(|err| RpcError::from_rune(&err))?;
+        if let Some(dir) = dir {
+            rune_session::store::SessionStore::open(&dir)
+                .and_then(|store| store.append(event))
+                .map_err(|err| RpcError::from_rune(&err))?;
+        }
+        Ok(json!({ "title": title }))
     }
 
     /// Answers `session/delete`, for an open session as for a stored one. A client
@@ -1654,6 +1697,44 @@ impl<W: Write + Send + 'static> Server<W> {
         Ok(json!({}))
     }
 
+    /// Takes back a prompt the client withdraws: one that runs is stopped, as by
+    /// `session/cancel`, and one that waits is answered without having run. Any other
+    /// request is carried out as it is.
+    fn withdraw(&self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let wanted = params
+            .get("requestId")
+            .and_then(Id::from_value)
+            .ok_or_else(|| RpcError::from_rune(&RuneError::missing_field("requestId")))?;
+        let mut waiting = None;
+        // Behind a session that is being opened.
+        for held in self.lock_changing().held.values_mut() {
+            let is_wanted = |message: &Message| {
+                matches!(message, Message::Request(request)
+                    if request.id == wanted && request.method == "session/prompt")
+            };
+            if let Some(at) = held.iter().position(is_wanted) {
+                held.remove(at);
+                waiting = Some(wanted.clone());
+            }
+        }
+        if let Ok(mut turns) = self.active.lock() {
+            for active in turns.values_mut() {
+                if active.request.as_ref() == Some(&wanted) {
+                    active.cancel();
+                }
+                if let Some(at) = active.queue.iter().position(|queued| queued.id == wanted) {
+                    active.queue.remove(at);
+                    waiting = Some(wanted.clone());
+                }
+            }
+        }
+        if waiting.is_some() {
+            let said = "the prompt was withdrawn before it ran";
+            self.fail(waiting, RpcError::new(REQUEST_CANCELLED, said));
+        }
+        Ok(json!({}))
+    }
+
     /// Answers `_rune/session/steer`: the text reaches the running turn at its
     /// next model boundary, where `session/prompt` would wait for the turn to
     /// end. With no turn running for the session it is refused, so a client
@@ -1830,7 +1911,11 @@ impl<W: Write + Send + 'static> Server<W> {
                     None
                 }
             } else {
-                turns.insert(arriving.session.clone(), Active::starting());
+                let active = Active {
+                    request: Some(arriving.id.clone()),
+                    ..Active::starting()
+                };
+                turns.insert(arriving.session.clone(), active);
                 Some(arriving)
             }
         };
@@ -1904,6 +1989,7 @@ pub(crate) fn welcome(images: bool, auth_methods: &Value) -> Value {
                 "delete": {},
                 "list": {},
                 "resume": {},
+                "title": {},
             },
         },
         "agentInfo": {
@@ -1956,8 +2042,9 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
                 if server.output_failed.load(Ordering::SeqCst) {
                     active.queue.clear();
                 }
-                active.queue.pop_front().inspect(|_| {
+                active.queue.pop_front().inspect(|next| {
                     active.cancellation = Some(Cancellation::new());
+                    active.request = Some(next.id.clone());
                 })
             });
             if following.is_none() {
@@ -1970,6 +2057,9 @@ fn run_queued<W: Write + Send + 'static>(server: &Arc<Server<W>>, first: Queued)
         }
     }
 }
+
+/// Longest name a client can give a session.
+const MAX_TITLE_CHARS: usize = 200;
 
 /// How often, and how long apart, a session's setup is looked at until nothing else
 /// holds it: half a second together.
@@ -2199,7 +2289,7 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         .setup
         .extras
         .as_ref()
-        .filter(|_| history.is_empty())
+        .filter(|_| history.is_empty() && !server.is_named(&session))
         .and_then(|extras| extras.title(&prompt_text));
     if let Some(title) = title {
         server.send(&Message::Notification(title_update(&session, &title)));
@@ -2475,6 +2565,13 @@ impl<W: Write + Send + 'static> Server<W> {
                 self.cancel_session(session);
             }
         }
+    }
+
+    /// Whether a session has a name, which the client may have given it.
+    fn is_named(&self, session: &str) -> bool {
+        self.sessions
+            .lock()
+            .is_ok_and(|sessions| sessions.is_named(session))
     }
 
     /// Why the log of a session takes no more, when it does not.

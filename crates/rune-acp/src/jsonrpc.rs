@@ -27,6 +27,8 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 /// Code reported when a method failed for a reason the client cannot fix.
 pub const INTERNAL_ERROR: i64 = -32603;
+/// Code reported for a request the client withdrew before it was carried out.
+pub const REQUEST_CANCELLED: i64 = -32800;
 /// Code reported when a request names a session that is not there.
 pub const RESOURCE_NOT_FOUND: i64 = -32002;
 

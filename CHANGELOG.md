@@ -265,6 +265,9 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editors and libraries
 
+- An editor can rename a session (`session/set_title`), an open one as well as a saved one,
+  and `rune sessions` shows that name. It can withdraw a prompt with `$/cancel_request`,
+  also one that still waits, and closing a session twice is no error.
 - The model can ask the user a question in an editor or application that shows forms, such
   as T3 Code and Zed, and waits for the answer. It could only do that in the terminal.
 - An application can delete a session, so one it opened just to read the models does not

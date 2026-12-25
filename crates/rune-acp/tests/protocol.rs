@@ -3496,3 +3496,51 @@ fn a_reopened_session_shows_its_changes_and_its_plan() {
     assert_eq!(entry["content"], "write it");
     assert_eq!(entry["status"], "in_progress");
 }
+
+#[test]
+fn a_client_names_a_session_and_withdraws_a_prompt() {
+    let mut harness = Harness::start(
+        vec![
+            Script::tool_call("c1", "shell", r#"{"command":"echo hi"}"#),
+            Script::text("after"),
+        ],
+        PermissionMode::Ask,
+    );
+    let session = harness.open_session();
+    let client = harness.client();
+    client.approval = Approval::Ignore;
+    client.request(3, "session/prompt", &prompt(&session, "first"));
+    client.await_permission_request();
+    client.request(4, "session/prompt", &prompt(&session, "second"));
+    client.request(5, "session/prompt", &prompt(&session, "third"));
+    client.notify("$/cancel_request", &json!({"requestId": 4}));
+    let withdrawn = client.response(4);
+    assert_eq!(withdrawn["error"]["code"], -32800, "{withdrawn}");
+    client.notify("$/cancel_request", &json!({"requestId": 3}));
+    let stopped = client.response(3);
+    assert_eq!(stopped["result"]["stopReason"], "cancelled", "{stopped}");
+    let answered = client.response(5);
+    assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
+
+    // While it is open, and once it is closed, which it can be twice.
+    let title = |text: &str| json!({"sessionId": session, "title": text});
+    let named = client.call(6, "session/set_title", &title("  Find\nthe  leak "));
+    assert_eq!(named["result"]["title"], "Find the leak", "{named}");
+    let empty = client.call(7, "session/set_title", &title(" \n"));
+    assert_eq!(empty["error"]["code"], -32602, "{empty}");
+    for id in [8, 9] {
+        let closed = client.call(id, "session/close", &json!({"sessionId": session}));
+        assert_eq!(closed["result"], json!({}), "{closed}");
+    }
+    let shown = |client: &mut Client, id: i64| {
+        client.call(id, "session/list", &json!({}))["result"]["sessions"][0]["title"].clone()
+    };
+    assert_eq!(shown(client, 10), "Find the leak");
+    client.call(11, "session/set_title", &title("Fix the leak"));
+    assert_eq!(shown(client, 12), "Fix the leak");
+    let params = json!({"sessionId": "aaaaaaaaaaaa", "title": "none"});
+    for (id, method) in [(13, "session/set_title"), (14, "session/close")] {
+        let refused = client.call(id, method, &params);
+        assert_eq!(refused["error"]["code"], -32002, "{method}: {refused}");
+    }
+}

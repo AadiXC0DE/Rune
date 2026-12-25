@@ -3573,7 +3573,8 @@ replaces a configured one of the same name), the permission rules, and the instr
 folder once a tool works in it. `session/list` takes a `cwd` and
 lists the sessions of every way of running Rune there, or without one those of all
 folders, but for those nothing was said in unless something has them open. A long list
-comes in pages, with a `nextCursor`. `session/delete` removes one, with
+comes in pages, with a `nextCursor`. `session/set_title` names a session, open or not, and
+`$/cancel_request` withdraws a prompt that runs or waits. `session/delete` removes one, with
 the children its turns started; a session another process has open stays. A session works
 in the `cwd` it is opened with, which has to exist. When `session/load` or
 `session/resume` names another one than before, because the project was moved or by

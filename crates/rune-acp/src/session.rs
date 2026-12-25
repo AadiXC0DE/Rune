@@ -804,6 +804,12 @@ impl Sessions {
         Ok(())
     }
 
+    /// Whether an open session has a name.
+    pub(crate) fn is_named(&self, id: &str) -> bool {
+        self.get(id)
+            .is_ok_and(|session| session.store.title().is_some())
+    }
+
     /// Returns one session.
     pub fn get(&self, id: &str) -> Result<&Session> {
         let key = Self::key(id)?;
