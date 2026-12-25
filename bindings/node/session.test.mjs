@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { RuneRequestError, askStream, createRune, tool } from "./index.js";
+import { RuneRequestError, ask, askStream, createRune, tool } from "./index.js";
 
 const root = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 const bin =
@@ -310,6 +310,29 @@ test("a tool is told when its turn is stopped", async (t) => {
   assert.equal(await aborted, "told");
 });
 
+test("an approval that throws ends the prompt with its error", async (t) => {
+  const { rune, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "write_file", arguments: { path: ".github/workflows/ci.yml", content: "on: push" } }] },
+    { text: "an answer" },
+  ]);
+  const session = await rune.session({
+    cwd: workspace,
+    approve: () => {
+      throw new Error("no such user");
+    },
+  });
+  await session.setMode("ask");
+  await assert.rejects(session.prompt("add the workflow"), /no such user/);
+  assert.equal((await session.prompt("go on")).text, "an answer");
+});
+
+test("a folder that is not there is named", async () => {
+  const cwd = join(tmpdir(), "nowhere-at-all");
+  const named = (error) => error.code === "OPTIONS" && error.message.includes("nowhere-at-all: there is no such folder");
+  await assert.rejects(createRune({ bin, cwd }), named);
+  await assert.rejects(ask("go", { bin, cwd }), named);
+});
+
 test("a prompt after the program ended is refused", async (t) => {
   const { rune, workspace } = await fixture(t, [{ text: "one" }]);
   const session = await rune.session({ cwd: workspace });
@@ -318,7 +341,8 @@ test("a prompt after the program ended is refused", async (t) => {
   await rune.exited;
   await assert.rejects(session.prompt("second"), (error) => {
     assert.ok(error instanceof RuneRequestError);
-    assert.match(error.message, /rune exited/);
+    // Nothing was said, and the greeting is not taken for the reason.
+    assert.match(error.message, /^rune exited \(\w+\)$/);
     return true;
   });
   await assert.rejects(session.state(), /rune exited/);

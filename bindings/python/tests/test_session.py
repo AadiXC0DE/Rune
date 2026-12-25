@@ -178,6 +178,40 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(session.prompt("go").text, answer)
             self.assertIn(said, str(fixture.provider.requests[-1]["messages"]))
 
+    def test_an_approval_that_raises_ends_the_prompt_with_its_error(self) -> None:
+        arguments = {"path": ".github/workflows/ci.yml", "content": "on: push\n"}
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "write_file", "arguments": arguments}]},
+            {"text": "an answer"},
+        ])
+
+        def approve(request) -> bool:
+            raise KeyError("no such user")
+
+        session = fixture.rune.session(str(fixture.workspace), approve=approve)
+        session.set_mode("ask")
+        with self.assertRaises(KeyError):
+            session.prompt("add the workflow")
+        self.assertEqual(session.prompt("go on").text, "an answer")
+
+    def test_a_start_that_fails_says_why(self) -> None:
+        nowhere = str(Path(tempfile.gettempdir()) / "nowhere-at-all")
+        with self.assertRaises(RuneError) as refused:
+            Rune(nowhere)
+        self.assertIn("nowhere-at-all could not be started", str(refused.exception))
+        with self.assertRaises(RuneError) as refused:
+            Rune(binary(), cwd=nowhere)
+        self.assertIn("no such folder", str(refused.exception))
+
+    def test_a_program_that_ended_is_not_said_to_have_greeted(self) -> None:
+        fixture = self.fixture([{"text": "one"}])
+        session = fixture.rune.session(str(fixture.workspace))
+        fixture.rune._process.kill()
+        fixture.rune._reader.join(10)
+        with self.assertRaises(RuneError) as refused:
+            session.prompt("go")
+        self.assertRegex(str(refused.exception), r"^rune exited with status -?\d+$")
+
     def test_a_prompt_that_cannot_be_sent_is_refused_at_once(self) -> None:
         fixture = self.fixture([{"text": "fine"}])
         session = fixture.rune.session(str(fixture.workspace))

@@ -930,7 +930,11 @@ impl<W: Write + Send + 'static> Server<W> {
             .and_then(|info| info.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        self.note(format_args!("client `{client}` opened a connection"));
+        // On standard error it would be the last line of a server that ends without a
+        // word, and read as the reason.
+        if self.config.log_file.is_some() {
+            self.note(format_args!("client `{client}` opened a connection"));
+        }
         let images = self.config.dialect.provider().capabilities().images;
         let methods = if self.config.login {
             crate::unconfigured::login_methods(params)

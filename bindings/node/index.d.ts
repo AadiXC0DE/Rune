@@ -20,7 +20,8 @@ export type RuneEffort =
  *
  * - `BINARY_NOT_FOUND`: no executable through the option, `RUNE_BIN`, or `PATH`,
  *   and no release to download when `download` was set.
- * - `OPTIONS`: options that cannot be combined, such as `checkpoints` with `noSave`.
+ * - `OPTIONS`: options that cannot be combined, such as `checkpoints` with `noSave`, or a
+ *   `cwd` that is no folder.
  * - `EXIT`: the binary exited non-zero.
  * - `OUTPUT`: invalid result output or a malformed JSONL stream.
  * - `OUTPUT_LIMIT`: combined output exceeded `maxOutputBytes` or a record exceeded `maxEventBytes`.

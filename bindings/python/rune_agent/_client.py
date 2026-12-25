@@ -149,28 +149,39 @@ class Rune:
         self._closed = False
         # What the program said when it ended.
         self._ended: Optional[str] = None
-        self._process = subprocess.Popen(
-            [find_binary(binary), *args, "rpc"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            env=env,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
-        )
+        program = find_binary(binary)
+        if cwd is not None and not os.path.isdir(cwd):
+            raise RuneError(f"rune cannot start in {cwd}: there is no such folder")
+        try:
+            self._process = subprocess.Popen(
+                [program, *args, "rpc"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=env,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+        except OSError as error:
+            raise RuneError(f"{program} could not be started: {error.strerror or error}") from error
+        self._errors = threading.Thread(target=self._drain_stderr, name="rune-stderr", daemon=True)
+        self._errors.start()
         self._reader = threading.Thread(target=self._read, name="rune-read", daemon=True)
         self._reader.start()
-        threading.Thread(target=self._drain_stderr, name="rune-stderr", daemon=True).start()
-        self.info = self.request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {"session": {"notices": {}}},
-                "clientInfo": {"name": "rune-agent-python", "version": _version()},
-            },
-        )
+        try:
+            self.info = self.request(
+                "initialize",
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "clientCapabilities": {"session": {"notices": {}}},
+                    "clientInfo": {"name": "rune-agent-python", "version": _version()},
+                },
+            )
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> "Rune":
         return self
@@ -289,7 +300,7 @@ class Rune:
                 continue
             self._dispatch(frame)
         # The process ended: every waiter gets an error instead of hanging.
-        said = "rune exited: " + self.stderr.strip()
+        said = self._last_words()
         ended = {"error": {"code": _ENDED, "message": said}}
         with self._lock:
             self._ended = said
@@ -300,6 +311,17 @@ class Rune:
             replies.put(ended)
         for session in sessions:
             session._events.put(("ended", ended))
+
+    def _last_words(self) -> str:
+        """How the program ended, with what it wrote to its standard error."""
+        try:
+            status: Optional[int] = self._process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            status = None
+        self._errors.join(timeout=5)
+        said = "rune exited" + ("" if status is None else f" with status {status}")
+        written = self.stderr.strip()
+        return f"{said}: {written}" if written else said
 
     def _dispatch(self, frame: Dict[str, Any]) -> None:
         method = frame.get("method")
@@ -472,6 +494,8 @@ class Session:
                     collected.append(payload)
                     yield payload
                     continue
+                if kind == "failed":
+                    raise payload
                 reply = payload
                 break
             outcome = _result_of(reply)
@@ -532,7 +556,11 @@ class Session:
             title=str(call.get("title", "")),
             arguments=call.get("rawInput") or {},
         )
-        answer: Approval = False if self._approve is None else self._approve(request)
+        try:
+            answer: Approval = False if self._approve is None else self._approve(request)
+        except BaseException as error:  # noqa: BLE001 - raised where the prompt was sent
+            self._events.put(("failed", error))
+            return {"outcome": {"outcome": "cancelled"}}
         option = {
             True: "allow_once",
             "once": "allow_once",

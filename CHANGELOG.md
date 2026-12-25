@@ -1020,6 +1020,7 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Editor sessions
 
+- Errors such as "must contain some text", which an editor shows alone, name the field.
 - A conversation opened again in an editor shows what its edits and writes changed, the
   reasoning of the model and the plan as it was left. They were gone.
 - A call that was running when the user stopped the turn stayed "in progress" for a program
@@ -1205,6 +1206,11 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Python and Node: an `approve` that raises ends the prompt with that error. The model was
+  told that nobody had answered, and the program never heard of its mistake.
+- Failures of the Python and Node packages name their cause: a program that cannot be
+  started and a `cwd` that is no folder were both "file not found", and a `rune` that was
+  ended seemed to have ended because a client had opened a connection.
 - The result of a prompt in Python and Node has the tokens of the turn (`usage`) and whether
   what it changed was checked (`verification`). Rune told them and the packages left them out.
 - Rust SDK: `Agent::close` returned the failure of the last turn, though the agent was

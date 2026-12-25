@@ -11,7 +11,7 @@ import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
 
 import { ensureBinary, targetFor } from "./download.js";
-import { RuneError } from "./errors.js";
+import { RuneError, checkFolder } from "./errors.js";
 
 /** This package's version, which is the release a download fetches. */
 const VERSION = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
@@ -608,6 +608,7 @@ function prepareAsk(prompt, options, format) {
     }
   }
 
+  checkFolder(cwd);
   const executable = locate(options, download);
   const args = [];
   // Options that apply to the whole process are only read before the command

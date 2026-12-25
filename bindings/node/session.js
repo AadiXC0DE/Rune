@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 
-import { RuneError } from "./errors.js";
+import { RuneError, checkFolder } from "./errors.js";
 import { resolveBinary } from "./index.js";
 
 const PROTOCOL_VERSION = 1;
@@ -89,6 +89,7 @@ class RuneProcess {
     this.closed = false;
     // Why the program is gone, once it is: nothing sent to it is answered.
     this.failure = null;
+    checkFolder(options.cwd);
     const bin = resolveBinary({ bin: options.bin, cwd: options.cwd });
     this.child = spawn(bin, [...(options.args ?? []), "rpc"], {
       cwd: options.cwd,
@@ -440,14 +441,19 @@ class Session {
 
   async permission(params) {
     const call = params.toolCall ?? {};
-    const answer = this.approve
-      ? await this.approve({
-          sessionId: this.id,
-          tool: String(call.name ?? ""),
-          title: String(call.title ?? ""),
-          arguments: call.rawInput ?? {},
-        })
-      : false;
+    let answer = false;
+    try {
+      answer = await this.approve?.({
+        sessionId: this.id,
+        tool: String(call.name ?? ""),
+        title: String(call.title ?? ""),
+        arguments: call.rawInput ?? {},
+      });
+    } catch (error) {
+      // Thrown where the prompt was sent, and the turn is stopped.
+      this.ended(error);
+      return { outcome: { outcome: "cancelled" } };
+    }
     const option =
       answer === true || answer === "once"
         ? "allow_once"

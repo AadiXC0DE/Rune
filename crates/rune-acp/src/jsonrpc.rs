@@ -202,7 +202,13 @@ impl RpcError {
         if no_session && let Some(id) = &error.detail().observed {
             data["sessionId"] = Value::String(id.clone());
         }
-        Self::new(code, error.message()).with_data(data)
+        // Shown alone, which the field is not part of.
+        let said = error.message();
+        let named = error
+            .field()
+            .filter(|_| said.starts_with("must ") || said.starts_with("contains "))
+            .map(|field| format!("`{field}` {said}"));
+        Self::new(code, named.unwrap_or_else(|| said.to_owned())).with_data(data)
     }
 }
 
@@ -1050,6 +1056,15 @@ mod tests {
         let error = RpcError::from_rune(&RuneError::missing_field("sessionId"));
         assert_eq!(error.code, INVALID_PARAMS);
         assert_eq!(error.data.expect("data")["code"], "missing_field");
+    }
+
+    #[test]
+    fn an_error_about_a_field_names_it_in_its_words() {
+        let said = |error: RuneError| RpcError::from_rune(&error).message;
+        let named = RuneError::invalid_field("prompt", "must contain some text");
+        assert_eq!(said(named), "`prompt` must contain some text");
+        let sentence = RuneError::invalid_field("cwd", "the folder x does not exist");
+        assert_eq!(said(sentence), "the folder x does not exist");
     }
 
     #[test]
