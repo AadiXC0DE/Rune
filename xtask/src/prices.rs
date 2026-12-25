@@ -74,16 +74,30 @@ fn download() -> Result<String, String> {
 fn table(catalog: &str) -> Result<String, String> {
     let catalog: Value =
         serde_json::from_str(catalog).map_err(|err| format!("the catalog is not JSON: {err}"))?;
-    let mut providers = Vec::new();
+    // Two providers can have the prices of one: OpenAI with a key and with a plan.
+    let mut wanted: Vec<(&str, Vec<&str>)> = Vec::new();
     for provider in rune_net::KNOWN_PROVIDERS {
         let Some(key) = provider.models_dev_key else {
             continue;
         };
-        let mut ids: Vec<&str> = [provider.default_model, provider.review_model]
+        let at = wanted
+            .iter()
+            .position(|(known, _)| *known == key)
+            .unwrap_or_else(|| {
+                wanted.push((key, Vec::new()));
+                wanted.len().saturating_sub(1)
+            });
+        for id in [provider.default_model, provider.review_model]
             .into_iter()
             .flatten()
-            .collect();
-        ids.dedup();
+        {
+            if !wanted[at].1.contains(&id) {
+                wanted[at].1.push(id);
+            }
+        }
+    }
+    let mut providers = Vec::new();
+    for (key, ids) in wanted {
         let models = ids
             .into_iter()
             .map(|id| {
@@ -194,6 +208,23 @@ mod tests {
         assert_eq!(prices.input, 500_000);
         let long = prices.tiers[0].expect("a tier");
         assert_eq!((long.over, long.input), (700, 1_000_000));
+    }
+
+    #[test]
+    fn every_model_a_provider_starts_with_is_read_back() {
+        let table = table(&catalog().to_string()).expect("table");
+        for provider in rune_net::KNOWN_PROVIDERS {
+            let Some(key) = provider.models_dev_key else {
+                continue;
+            };
+            let read = rune_net::models_dev::parse(&table, key).expect("readable");
+            for id in [provider.default_model, provider.review_model]
+                .into_iter()
+                .flatten()
+            {
+                assert!(read.get(id).is_some(), "{key} {id}");
+            }
+        }
     }
 
     #[test]
