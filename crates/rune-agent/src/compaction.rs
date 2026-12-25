@@ -545,11 +545,12 @@ fn standalone_summary_request(
 /// The output ceiling of a standalone request: a summary, and room to think where
 /// the model cannot help it, as far as the window, zero when unknown, has it left.
 fn standalone_ceiling(request: &RequestPlan, window: u64) -> u64 {
-    let bytes = request.messages.iter().map(|message| message.text().len());
-    let bytes = bytes.fold(request.instructions.len(), usize::saturating_add) as u64;
+    let messages = request.messages.iter();
+    let messages = messages.map(|message| wire_tokens(&message.text()));
+    let tokens = messages.fold(wire_tokens(&request.instructions), u64::saturating_add);
     let window = if window == 0 { u64::MAX } else { window };
     let left = window
-        .saturating_sub(crate::tokens::estimate_tokens(bytes))
+        .saturating_sub(tokens)
         .saturating_sub(SUMMARY_OUTPUT_TOKENS);
     SUMMARY_OUTPUT_TOKENS.saturating_add(request.thinking_room().min(left))
 }
