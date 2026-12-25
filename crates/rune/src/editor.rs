@@ -330,7 +330,7 @@ impl Keeper for Kept<'_> {
             .checkpoints
             .as_ref()
             .ok_or("this session has no checkpoints")?;
-        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, None, HOLD_WAIT)?;
         if let crate::checkpoint::Held::Now(commit) = held {
             self.turn.host.emit(Event::Notice {
                 text: crate::checkpoint::taken_notice(&commit, command, self.turn.session),
@@ -792,6 +792,19 @@ impl Extras for EditorSession {
 
     fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome> {
         self.with_tool_hooks(turn, |hooks| hooks.pre_tool(call))
+    }
+
+    fn before_replacing(&self, turn: &TurnScope<'_>, raw: &str, path: &Utf8Path, mixed: bool) {
+        let told = crate::checkpoint::keep_replaced(
+            self.checkpoints().as_deref(),
+            &self.paths.sessions_dir(),
+            turn.session,
+            &self.workspace,
+            &crate::checkpoint::Replaced { raw, path, mixed },
+        );
+        if let Some(text) = told {
+            turn.host.emit(Event::Notice { text });
+        }
     }
 
     fn post_tool(&self, turn: &TurnScope<'_>, result: &CallResult) -> Option<PostToolEffect> {

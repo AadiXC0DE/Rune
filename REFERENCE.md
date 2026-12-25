@@ -904,6 +904,18 @@ does not change stay as they are, byte for byte, and the result names what was l
 Text found exactly as given is replaced exactly as given, except that new lines take the
 line endings of a CRLF file.
 
+`write_file` replaces a whole file, so it is refused once when that would take away what
+the model has not seen: a file it has not read, the lines a read left out, or what changed
+on disk since it last saw the file. The answer has those lines when they are few, so the
+next write can keep them. A write over a file the model knows in full goes through at once,
+and so does one that keeps every line it has not seen.
+
+When a file tool is about to replace a file you saved while the turn ran, Rune first keeps
+it as you saved it, in a checkpoint, and prints the command that brings it back. A file no
+checkpoint takes, such as one git ignores, is copied to `replaced` in the session's folder,
+but for a `.env` file or another private one. A run with `--no-save` keeps nothing. Both are
+said.
+
 A `shell` command still running when its call stops waiting (30 s by default,
 `yield_time_ms` up to 600 s) keeps running as a session the model can read
 with `action: "interact"`, give input, or stop. `wait_for` returns once the
@@ -2329,7 +2341,9 @@ files that cannot be read show a per-file error.
 In a git repository undo goes through the session's checkpoints, which hold what
 commands changed too, and lists each file with what happens to it: `delete` for a
 file the turn created, `restore` with the lines that come back and go for one it
-changed or deleted. Outside one, what commands change is not tracked, and a session
+changed or deleted. Outside one, what commands change is not tracked. A file you saved
+between two changes of the session goes back to that first, and with another `/undo` to
+before the session changed it. A session
 that `/fork` or `/rewind` starts has nothing to undo yet: `/resume` the earlier one to
 take back what was done there.
 `rune session restore --dry-run` says the same, and with

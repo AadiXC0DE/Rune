@@ -1,0 +1,420 @@
+//! What the model knows of the files it changes, and which of them somebody else
+//! changed meanwhile, so that a whole write takes nothing away unseen.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash as _, Hasher as _};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use sha2::{Digest as _, Sha256};
+
+/// Largest file that is read to tell whether it is still the same. A larger one is told
+/// by its size and time.
+const MAX_DIGESTED: u64 = 16 * 1024 * 1024;
+/// Files remembered; past this, one is dropped to make room.
+const MAX_FILES: usize = 1024;
+/// Lines remembered of all files together, eight bytes each.
+const MAX_LINES: usize = 1 << 20;
+/// The bit of a line's fingerprint that says the model was shown it.
+const SEEN: u64 = 1;
+
+/// A file as it is on disk now.
+pub(crate) struct Sight {
+    /// Tells its content from any other.
+    pub(crate) digest: [u8; 32],
+    /// Its content; empty for a file told by its size and time.
+    pub(crate) bytes: Vec<u8>,
+    /// Whether it is told by its size and time.
+    large: bool,
+    /// When it was last changed or put in its place.
+    arrived: SystemTime,
+}
+
+impl Sight {
+    /// Looks at a file; `None` when it cannot be read or is no file.
+    ///
+    /// Opening a pipe waits for somebody who writes to it, and a device never ends.
+    pub(crate) fn of(path: &Utf8Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)?;
+        let modified = metadata.modified().ok()?;
+        #[cfg(unix)]
+        let arrived = {
+            use std::os::unix::fs::MetadataExt as _;
+            use std::time::Duration;
+            let seconds = u64::try_from(metadata.ctime()).unwrap_or_default();
+            let rest = u64::try_from(metadata.ctime_nsec()).unwrap_or_default();
+            let age = Duration::from_secs(seconds).checked_add(Duration::from_nanos(rest));
+            age.and_then(|age| UNIX_EPOCH.checked_add(age))
+        };
+        #[cfg(not(unix))]
+        let arrived = metadata.created().ok();
+        let arrived = arrived.map_or(modified, |arrived| arrived.max(modified));
+        if metadata.len() > MAX_DIGESTED {
+            let age = modified.duration_since(UNIX_EPOCH).ok()?;
+            let told = format!("{} {}", metadata.len(), age.as_nanos());
+            return Some(Self {
+                digest: Sha256::digest(told).into(),
+                bytes: Vec::new(),
+                large: true,
+                arrived,
+            });
+        }
+        let bytes = std::fs::read(path).ok()?;
+        Some(Self {
+            digest: Sha256::digest(&bytes).into(),
+            bytes,
+            large: false,
+            arrived,
+        })
+    }
+
+    /// Its lines, without what ends them.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &[u8]> {
+        lines(&self.bytes)
+    }
+}
+
+fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\n").unwrap_or(line))
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn fingerprint(line: &[u8]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    line.hash(&mut hasher);
+    hasher.finish() & !SEEN
+}
+
+/// How a file differs from what the model knows of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Difference {
+    /// Whether somebody else changed it since the model last saw all of it.
+    pub(crate) changed: bool,
+    /// Lines there that it was not shown. A file too large to compare counts as one.
+    pub(crate) unseen: usize,
+    /// Lines it had been shown that are no longer there.
+    pub(crate) gone: usize,
+    /// Whether the same lines are in another order.
+    pub(crate) moved: bool,
+}
+
+/// A file as the model knows it.
+#[derive(Clone, Debug)]
+struct View {
+    digest: [u8; 32],
+    /// The fingerprint of each line, with [`SEEN`] set in those it was shown. None
+    /// for a file too large to compare.
+    lines: Vec<u64>,
+    difference: Difference,
+}
+
+/// The files of a conversation as the model last saw them, and as this program
+/// last left them. Kept in memory: a resumed session starts with none.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Views {
+    files: BTreeMap<Utf8PathBuf, View>,
+    /// What each file held after a tool changed it, `None` for one that was gone
+    /// then, and whether that was in this turn.
+    left: BTreeMap<Utf8PathBuf, (Option<[u8; 32]>, bool)>,
+    /// Calls refused once, each with the file it would have replaced.
+    refused: BTreeSet<[u8; 32]>,
+    /// When the turn began.
+    since: Option<SystemTime>,
+}
+
+impl Views {
+    /// Starts a turn, in which nothing has been changed yet.
+    pub(crate) fn begin_turn(&mut self) {
+        for (_, now) in self.left.values_mut() {
+            *now = false;
+        }
+        self.since = Some(SystemTime::now());
+    }
+
+    /// The digest of a file as the model last saw it, if it has.
+    pub(crate) fn digest(&self, path: &Utf8Path) -> Option<[u8; 32]> {
+        self.files.get(path).map(|view| view.digest)
+    }
+
+    /// How the file differs from what the model knows, which is not at all when it
+    /// knows every line of it. `None` for a file it has not seen.
+    pub(crate) fn difference(&self, path: &Utf8Path) -> Option<Difference> {
+        self.files.get(path).map(|view| view.difference)
+    }
+
+    /// Takes a file as it is now. Lines that are new to it count as shown when the
+    /// change is `known`, as one the model made itself.
+    pub(crate) fn follow(&mut self, path: &Utf8Path, now: &Sight, known: bool) {
+        let earlier = self.files.remove(path);
+        let mut difference = earlier
+            .as_ref()
+            .map_or_else(Difference::default, |view| view.difference);
+        let changed = earlier
+            .as_ref()
+            .is_some_and(|view| view.digest != now.digest);
+        let mut lines: Vec<u64> = now.lines().map(fingerprint).collect();
+        let old = earlier.as_ref().map_or(&[][..], |view| &view.lines);
+        let same = |(old, new): &(&u64, &mut u64)| **old & !SEEN == **new;
+        let mut start = 0_usize;
+        for (old, new) in old.iter().zip(&mut lines).take_while(same) {
+            *new = *old;
+            start = start.saturating_add(1);
+        }
+        let mut end = 0_usize;
+        for (old, new) in old
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .zip(lines.get_mut(start..).unwrap_or_default().iter_mut().rev())
+            .take_while(same)
+        {
+            *new = *old;
+            end = end.saturating_add(1);
+        }
+        // Between them, a line is as it was before, wherever that was.
+        let mut before: HashMap<u64, [usize; 2]> = HashMap::new();
+        let inner = start..old.len().saturating_sub(end);
+        for line in old.get(inner).unwrap_or_default() {
+            let counts = before.entry(line & !SEEN).or_default();
+            let [shown, not_shown] = counts;
+            let count = if line & SEEN == 0 { not_shown } else { shown };
+            *count = count.saturating_add(1);
+        }
+        let mut arrived = false;
+        let inner = start..lines.len().saturating_sub(end);
+        let moved = !inner.is_empty();
+        for line in lines.get_mut(inner).unwrap_or_default() {
+            match before.get_mut(line) {
+                Some([shown, _]) if *shown > 0 => {
+                    *shown = shown.saturating_sub(1);
+                    *line |= SEEN;
+                }
+                Some([_, not_shown]) if *not_shown > 0 => {
+                    *not_shown = not_shown.saturating_sub(1);
+                }
+                _ if known => *line |= SEEN,
+                _ => arrived = true,
+            }
+        }
+        if !known {
+            let gone: usize = before.values().map(|[shown, _]| shown).sum();
+            difference.gone = difference.gone.saturating_add(gone);
+            difference.changed |= changed;
+            difference.moved |= changed && moved && !arrived && gone == 0;
+        }
+        difference.unseen = if now.large {
+            // Nothing is known of one unless the model wrote it.
+            let known = known || (earlier.is_some() && !changed && difference.unseen == 0);
+            usize::from(!known)
+        } else {
+            lines.iter().filter(|line| **line & SEEN == 0).count()
+        };
+        let mut held: usize = self.files.values().map(|view| view.lines.len()).sum();
+        while self.files.len() >= MAX_FILES || held.saturating_add(lines.len()) > MAX_LINES {
+            let Some((_, dropped)) = self.files.pop_first() else {
+                break;
+            };
+            held = held.saturating_sub(dropped.lines.len());
+        }
+        self.files.insert(
+            path.to_owned(),
+            View {
+                digest: now.digest,
+                lines,
+                difference,
+            },
+        );
+    }
+
+    /// Notes lines the model was shown, by their numbers, or that it knows the file.
+    pub(crate) fn show(&mut self, path: &Utf8Path, numbers: Option<&[usize]>) {
+        let Some(view) = self.files.get_mut(path) else {
+            return;
+        };
+        for number in numbers.unwrap_or_default() {
+            if let Some(line) = view.lines.get_mut(number.wrapping_sub(1))
+                && *line & SEEN == 0
+            {
+                *line |= SEEN;
+                view.difference.unseen = view.difference.unseen.saturating_sub(1);
+            }
+        }
+        if numbers.is_none_or(|numbers| numbers.len() == view.lines.len()) {
+            view.lines.iter_mut().for_each(|line| *line |= SEEN);
+            view.difference = Difference::default();
+        }
+    }
+
+    /// The numbers of the lines the model was not shown.
+    pub(crate) fn unseen(&self, path: &Utf8Path) -> Vec<usize> {
+        let lines = self.files.get(path).map_or(&[][..], |view| &view.lines);
+        lines
+            .iter()
+            .zip(1..)
+            .filter(|(line, _)| **line & SEEN == 0)
+            .map(|(_, number)| number)
+            .collect()
+    }
+
+    /// Whether `content` still has each line the model was not shown.
+    pub(crate) fn keeps_unseen(&self, path: &Utf8Path, content: &str) -> bool {
+        let kept: BTreeSet<u64> = lines(content.as_bytes()).map(fingerprint).collect();
+        self.files.get(path).is_some_and(|view| {
+            !view.lines.is_empty()
+                && view
+                    .lines
+                    .iter()
+                    .all(|line| line & SEEN != 0 || kept.contains(line))
+        })
+    }
+
+    /// Drops what is known of a file.
+    pub(crate) fn forget(&mut self, path: &Utf8Path) {
+        self.files.remove(path);
+    }
+
+    /// Notes a file a tool changed, as it is now, and drops what was known of one
+    /// that is gone.
+    pub(crate) fn leave(&mut self, path: &Utf8Path, now: Option<&Sight>) {
+        if now.is_none() {
+            self.forget(path);
+        }
+        if self.left.len() >= MAX_FILES && !self.left.contains_key(path) {
+            self.left.pop_first();
+        }
+        self.left
+            .insert(path.to_owned(), (now.map(|now| now.digest), true));
+    }
+
+    /// What a tool left a file as, if one changed it.
+    pub(crate) fn left(&self, path: &Utf8Path) -> Option<[u8; 32]> {
+        self.left.get(path)?.0
+    }
+
+    /// Whether a tool of this turn changed the file.
+    pub(crate) fn changed_now(&self, path: &Utf8Path) -> bool {
+        self.left.get(path).is_some_and(|(_, now)| *now)
+    }
+
+    /// Whether the file may hold what somebody else wrote since a tool changed it or,
+    /// where none did, since this turn began.
+    pub(crate) fn may_be_others(&self, path: &Utf8Path, now: &Sight) -> bool {
+        match self.left.get(path) {
+            Some((left, _)) => *left != Some(now.digest),
+            None => self.since.is_some_and(|since| now.arrived > since),
+        }
+    }
+
+    /// Moves what is known of a file along with it.
+    pub(crate) fn rename(&mut self, from: &Utf8Path, to: &Utf8Path) {
+        if let Some(view) = self.files.remove(from) {
+            self.files.insert(to.to_owned(), view);
+        }
+    }
+
+    /// Notes a refused overwrite; false when the same one was refused before.
+    pub(crate) fn refuse(&mut self, arguments: &str, digest: [u8; 32]) -> bool {
+        let mut hasher = Sha256::new();
+        hasher.update(digest);
+        hasher.update(arguments.as_bytes());
+        self.refused.insert(hasher.finalize().into())
+    }
+}
+
+/// The numbers of the lines a `read_file` result shows whole.
+pub(crate) fn shown_lines(result: &str, cut: bool) -> Vec<usize> {
+    let mut shown = Vec::new();
+    for line in result.lines() {
+        if let Some((number, text)) = line.split_once('\t')
+            && let Ok(number) = number.trim_start().parse()
+            && !(text.ends_with(" bytes]") && text.contains(rune_tools::workspace::LINE_CUT))
+        {
+            shown.push(number);
+        }
+    }
+    if cut {
+        shown.pop();
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sight(text: &str) -> Sight {
+        Sight {
+            digest: Sha256::digest(text).into(),
+            bytes: text.as_bytes().to_vec(),
+            large: false,
+            arrived: SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn lines_count_as_shown_only_when_they_were() {
+        let path = Utf8Path::new("a.txt");
+        let mut views = Views::default();
+        let whole = sight("one\ntwo\nthree\nfour\n");
+        views.follow(path, &whole, false);
+        views.show(path, Some(&[1, 2, 9]));
+        assert_eq!(views.unseen(path), [3, 4]);
+        // Read page by page it is known.
+        views.follow(path, &whole, false);
+        views.show(path, Some(&[3, 4]));
+        assert_eq!(views.difference(path), Some(Difference::default()));
+
+        // Somebody adds a line and takes one away.
+        let edited = sight("one\nNEW\ntwo\nfour\n");
+        views.follow(path, &edited, false);
+        let difference = Difference {
+            changed: true,
+            unseen: 1,
+            gone: 1,
+            moved: false,
+        };
+        assert_eq!(views.difference(path), Some(difference));
+        assert_eq!(views.unseen(path), [2]);
+        assert!(!views.keeps_unseen(path, "one\ntwo\n"));
+        assert!(views.keeps_unseen(path, "NEW\r\nother\n"));
+        // Another read of other lines does not make it known, nor does a change of
+        // the model's own elsewhere.
+        views.follow(path, &edited, false);
+        views.show(path, Some(&[1]));
+        views.follow(path, &sight("ONE\nNEW\ntwo\nFOUR\n"), true);
+        assert_eq!(views.difference(path), Some(difference));
+        assert_eq!(views.unseen(path), [2]);
+        // A read of all of it does.
+        views.show(path, Some(&[1, 2, 3, 4]));
+        assert_eq!(views.difference(path), Some(Difference::default()));
+
+        // Only what ends the lines changed, then only their order.
+        views.follow(path, &sight("ONE\r\nNEW\r\ntwo\r\nFOUR\r\n"), false);
+        assert!(!views.difference(path).expect("seen").moved);
+        views.follow(path, &sight("NEW\nONE\ntwo\nFOUR\n"), false);
+        assert!(views.difference(path).expect("seen").moved);
+    }
+
+    #[test]
+    fn a_read_shows_the_lines_it_has_whole() {
+        let text = "a.txt: 9 lines, 90 bytes\n     1\tone\n     2\ttw... [line truncated, the line is 9000 bytes]\n     3\t4\tfive\n[end of file: 9 lines]\n";
+        assert_eq!(shown_lines(text, false), [1, 3]);
+        assert_eq!(shown_lines(text, true), [1]);
+    }
+
+    #[test]
+    fn what_is_remembered_is_bounded() {
+        let mut views = Views::default();
+        let long = sight(&"x\n".repeat(MAX_LINES / 4));
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            views.follow(Utf8Path::new(name), &long, true);
+        }
+        assert_eq!(views.files.len(), 4);
+        assert!(views.difference(Utf8Path::new("f")).is_some());
+    }
+}

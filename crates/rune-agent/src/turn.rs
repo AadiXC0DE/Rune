@@ -42,6 +42,7 @@ use crate::retry::{self, Decision, RetryPolicy, RetryState};
 use crate::steering::{Boundary, Cancellation, SteeringQueue};
 pub use crate::verify::Verification;
 use crate::verify::{self, CheckSummary};
+use crate::views::{self, Difference, Sight};
 
 /// How a turn ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -620,6 +621,11 @@ pub trait Host {
 
     /// Called as each history change a resume must repeat happens.
     fn journal(&self, entry: &JournalEntry);
+
+    /// Called before a file tool replaces what a file holds and somebody else wrote
+    /// during this turn, so that the host can keep it. `raw` is the path as the model
+    /// wrote it. `mixed` says that the turn had changed the file before them.
+    fn before_replacing(&self, _raw: &str, _path: &Utf8Path, _mixed: bool) {}
 
     /// Called once per step with that step's results exactly as the history
     /// will hold them, after hooks, the appendix and the meter line, and
@@ -1579,6 +1585,7 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
     // The judge's last reason, normalized, and how many times in a row it came.
     let mut judge_reason = String::new();
     let mut judge_same: u32 = 0;
+    history.views.begin_turn();
     // What commands change, compared beside the requests that follow them.
     let mut watcher = Watcher::new(host.changes_workspace().as_deref(), verify::is_test_path);
 
@@ -2178,8 +2185,32 @@ pub fn run_turn(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
         }
 
         for result in &mut results {
+            // Where a hook changes the file after the tool, such as a formatter, that
+            // is not somebody else's change.
+            let own: Vec<Utf8PathBuf> = if result.executed && verify::names_paths(&result.call.name)
+            {
+                let named = verify::named_paths(&result.call);
+                let paths = named.iter().map(|raw| resolved_path(host, raw));
+                paths
+                    .filter(|path| {
+                        Sight::of(path)
+                            .is_some_and(|now| history.views.left(path) == Some(now.digest))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if let Some(effect) = host.post_tool_effect(result) {
                 effect.apply(&mut result.output);
+            }
+            for path in own {
+                let now = Sight::of(&path);
+                if now.as_ref().map(|now| now.digest) != history.views.left(&path) {
+                    if let Some(now) = &now {
+                        history.views.follow(&path, now, true);
+                    }
+                    history.views.leave(&path, now.as_ref());
+                }
             }
         }
         let appendix = host
@@ -3352,7 +3383,19 @@ fn execute_batch(
                     &mut stalled,
                 )
             })
-            .or_else(|| overwrite_guard(&view, host, history))
+            .or_else(|| {
+                overwrite_guard(&view, host, history).map(|output| {
+                    host.emit(Event::ToolDenied {
+                        call: view.as_ref().clone(),
+                        reason: output.text.clone(),
+                    });
+                    CallResult {
+                        call: view.as_ref().clone(),
+                        output,
+                        executed: false,
+                    }
+                })
+            })
             .unwrap_or_else(|| {
                 execute_call(
                     call,
@@ -3459,7 +3502,7 @@ fn repeat_guard(
         if repeated_here {
             return None;
         }
-        let digest = file_digest(host, &call.arguments)?;
+        let digest = Sight::of(&file_read(host, &call.arguments)?)?.digest;
         let (id, succeeded) = results
             .iter()
             .rev()
@@ -3586,10 +3629,10 @@ fn latest_identical_result(history: &History, call: &PreparedCall) -> Option<(St
     })
 }
 
-/// Digests the file a `read_file` call names, as it is now.
-fn file_digest(host: &dyn Host, arguments: &str) -> Option<[u8; 32]> {
+/// The file a `read_file` call names.
+fn file_read(host: &dyn Host, arguments: &str) -> Option<Utf8PathBuf> {
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    digest_of(&resolved_path(host, value.get("path")?.as_str()?))
+    Some(resolved_path(host, value.get("path")?.as_str()?))
 }
 
 /// The path a file tool would use for `raw`: resolved like the tools resolve
@@ -3607,28 +3650,6 @@ fn resolved_path(host: &dyn Host, raw: &str) -> Utf8PathBuf {
         },
         |resolved| resolved.path,
     )
-}
-
-/// Largest file that is read to tell whether it is still the same. A larger one is told
-/// by its size and time.
-const MAX_DIGESTED: u64 = 16 * 1024 * 1024;
-
-/// A digest of what a file holds, `None` when it cannot be read or is no file.
-///
-/// Opening a pipe waits for somebody who writes to it, and a device never ends.
-fn digest_of(path: &Utf8Path) -> Option<[u8; 32]> {
-    use sha2::{Digest as _, Sha256};
-    let metadata = std::fs::metadata(path)
-        .ok()
-        .filter(std::fs::Metadata::is_file)?;
-    if metadata.len() > MAX_DIGESTED {
-        let since = std::time::UNIX_EPOCH;
-        let age = metadata.modified().ok()?.duration_since(since).ok()?;
-        let told = format!("{} {}", metadata.len(), age.as_nanos());
-        return Some(Sha256::digest(told).into());
-    }
-    let bytes = std::fs::read(path).ok()?;
-    Some(Sha256::digest(&bytes).into())
 }
 
 /// The paths a write, edit or patch changes, as the model wrote them.
@@ -3652,7 +3673,12 @@ fn changed_paths(name: &str, arguments: &serde_json::Value) -> Vec<String> {
 /// Longest file looked for in the results of commands: about what one keeps.
 const SHOWN_BY_A_COMMAND: u64 = 32 * 1024;
 
-/// Answers a `write_file` over an existing file the model has not seen, once.
+/// Most lines quoted to the model that it has not seen, and their bytes.
+const QUOTED_LINES: usize = 60;
+const QUOTED_BYTES: usize = 4 * 1024;
+
+/// Answers a `write_file` that would replace what the model has not seen of a file,
+/// once: all of it, the lines a read left out, or what somebody else changed since.
 ///
 /// The identical call sent again runs, so a deliberate overwrite costs one
 /// extra step and a blind one is caught.
@@ -3660,8 +3686,7 @@ fn overwrite_guard(
     call: &PreparedCall,
     host: &dyn Host,
     history: &mut History,
-) -> Option<CallResult> {
-    use sha2::{Digest as _, Sha256};
+) -> Option<ToolOutput> {
     if call.name != "write_file" {
         return None;
     }
@@ -3669,21 +3694,34 @@ fn overwrite_guard(
     let raw = value.get("path")?.as_str()?;
     let path = resolved_path(host, raw);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() == 0 || history.view(&path).is_some() {
+    if !metadata.is_file() || metadata.len() == 0 {
         return None;
     }
-    // `cat` in a command shows a file as well as `read_file` does.
-    if metadata.len() <= SHOWN_BY_A_COMMAND
-        && std::fs::read_to_string(&path)
-            .is_ok_and(|text| history.has_shown(&text, path.file_name().unwrap_or(raw)))
+    let now = Sight::of(&path)?;
+    let read = history.views.digest(&path).is_some();
+    catch_up(history, &path, &now);
+    let difference = history.views.difference(&path).unwrap_or_default();
+    if difference.gone == 0
+        && !difference.moved
+        && (difference.unseen == 0
+            // A write that has every line the model has not seen takes none away.
+            || read
+                && value
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|content| history.views.keeps_unseen(&path, content)))
     {
         return None;
+    }
+    if !read {
+        history.views.forget(&path);
     }
     // A write policy refuses anyway is left to policy: sending it again would
     // not overwrite anything, so the advice below would be wrong.
     if host.decide_quietly(&call.name, Some(raw)) == Outcome::Deny {
         return None;
     }
+    let lines = now.lines().count();
     // An existing test file is refused every time until it has been read:
     // sending the same call again is how a model that has decided to rewrite
     // a test gets past a one-time refusal, and rewriting tests is rarely the
@@ -3695,22 +3733,10 @@ fn overwrite_guard(
         |_| path.file_name().unwrap_or_default().to_owned(),
         |relative| relative.as_str().replace('\\', "/"),
     );
-    let test_file = verify::is_test_path(&inside);
-    if !test_file {
-        let mut hasher = Sha256::new();
-        hasher.update(call.name.as_bytes());
-        hasher.update([0]);
-        hasher.update(call.arguments.as_bytes());
-        if !history.refuse_overwrite(hasher.finalize().into()) {
-            return None;
-        }
+    let test_file = !read && verify::is_test_path(&inside);
+    if !test_file && !history.views.refuse(&call.arguments, now.digest) {
+        return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
-    // Pieces between newlines, less the empty one after a final newline.
-    let lines = bytes
-        .split(|&byte| byte == b'\n')
-        .count()
-        .saturating_sub(usize::from(bytes.ends_with(b"\n")));
     let text = if test_file {
         format!(
             "`{raw}` is an existing test file ({lines} lines) that has not been read in this \
@@ -3718,21 +3744,103 @@ fn overwrite_guard(
              existing test only when the task asks for that: otherwise make the code pass the \
              test."
         )
+    } else if read {
+        let quote = host.decide_quietly("read_file", Some(raw)) == Outcome::Allow;
+        replaces_unseen(raw, &path, &now, difference, lines, quote, history)
     } else {
         format!(
             "`{raw}` already exists ({lines} lines) and has not been read in this session. Read \
              it first, or send this same call again to overwrite it."
         )
     };
-    host.emit(Event::ToolDenied {
-        call: call.clone(),
-        reason: text.clone(),
-    });
-    Some(CallResult {
-        call: call.clone(),
-        output: ToolOutput::failure(text),
-        executed: false,
-    })
+    let refusal = Ok(ToolOutput::failure(text));
+    learn_secrets(call, host, &refusal);
+    refusal.ok().map(|output| redact_output(output, host))
+}
+
+/// Takes a file as it is now into what the model knows, with what a command printed.
+fn catch_up(history: &mut History, path: &Utf8Path, now: &Sight) {
+    if history.views.digest(path) != Some(now.digest)
+        || history.views.difference(path) != Some(Difference::default())
+    {
+        history.views.follow(path, now, false);
+        // `cat` in a command shows a file as well as `read_file` does.
+        if now.bytes.len() as u64 <= SHOWN_BY_A_COMMAND
+            && std::str::from_utf8(&now.bytes)
+                .is_ok_and(|text| history.has_shown(text, path.file_name().unwrap_or("")))
+        {
+            history.views.show(path, None);
+        }
+    }
+}
+
+/// What the model is told of a file that is not as it last saw it, or of which it saw
+/// a part: the lines it has not seen, where they are few, and are then known to it.
+fn replaces_unseen(
+    raw: &str,
+    path: &Utf8Path,
+    now: &Sight,
+    difference: Difference,
+    lines: usize,
+    quote: bool,
+    history: &mut History,
+) -> String {
+    let unseen = history.views.unseen(path);
+    let mut text = if difference.changed {
+        format!("`{raw}` changed on disk after you last saw it, so it was not overwritten.")
+    } else {
+        format!(
+            "You have seen {} of the {lines} lines of `{raw}`, so it was not overwritten.",
+            lines.saturating_sub(unseen.len())
+        )
+    };
+    let mut quoted = String::new();
+    let whole = std::str::from_utf8(&now.bytes).ok().filter(|_| quote);
+    if let Some(whole) = whole.filter(|_| unseen.len() <= QUOTED_LINES) {
+        let mut wanted = unseen.iter().peekable();
+        for (line, number) in whole.lines().zip(1_usize..) {
+            if wanted.next_if_eq(&&number).is_some() {
+                let _ = write!(quoted, "\n{number:>6}\t{line}");
+            }
+        }
+    }
+    let told = unseen.is_empty() || !quoted.is_empty() && quoted.len() <= QUOTED_BYTES;
+    if unseen.is_empty() {
+        if difference.moved {
+            text.push_str(" Its lines are in another order now: read it again.");
+        }
+    } else if told {
+        let _ = writeln!(text, " These lines are new to you:{quoted}");
+    } else {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for line in unseen {
+            match ranges.last_mut() {
+                Some((_, end)) if end.saturating_add(1) == line => *end = line,
+                _ => ranges.push((line, line)),
+            }
+        }
+        let more = if ranges.len() > 8 { " and more" } else { "" };
+        let ranges: Vec<String> = ranges
+            .iter()
+            .take(8)
+            .map(|(start, end)| format!("{start}-{end}"))
+            .collect();
+        let _ = write!(text, " Read lines {}{more} first.", ranges.join(", "));
+    }
+    if !text.ends_with('\n') {
+        text.push(' ');
+    }
+    if difference.gone > 0 {
+        let _ = write!(text, "Lines you had seen are gone: {}. ", difference.gone);
+    }
+    text.push_str(
+        "Then write the file with what it holds now, or edit only your part. Sending this same \
+         call again overwrites it.",
+    );
+    if told {
+        history.views.show(path, None);
+    }
+    text
 }
 
 /// Answer for a call refused because it already failed the same way.
@@ -3989,20 +4097,16 @@ fn retain_result(
     results: &mut Vec<CallResult>,
 ) {
     // Taken now, before any later call in the batch can change the file.
+    let mut read = None;
     if result.executed
         && !result.output.is_error
         && result.call.name == "read_file"
-        && let Some(digest) = file_digest(host, &result.call.arguments)
+        && let Some(path) = file_read(host, &result.call.arguments)
+        && let Some(now) = Sight::of(&path)
     {
-        history.record_read(&result.call.id, digest);
-        if let Some(raw) = serde_json::from_str::<serde_json::Value>(&result.call.arguments)
-            .ok()
-            .as_ref()
-            .and_then(|value| value.get("path"))
-            .and_then(serde_json::Value::as_str)
-        {
-            history.record_view(resolved_path(host, raw), digest);
-        }
+        history.record_read(&result.call.id, now.digest);
+        history.views.follow(&path, &now, false);
+        read = Some(path);
     }
     if result.executed
         && result.call.name == "shell"
@@ -4032,6 +4136,7 @@ fn retain_result(
             preview.handle
         );
     }
+    let cut = text.len() > cap;
     let bounded = if text.len() > cap && retains {
         spill_result(history, &result, text, cap)
     } else if text.len() > cap {
@@ -4039,6 +4144,10 @@ fn retain_result(
     } else {
         text
     };
+    if let Some(path) = read {
+        let shown = views::shown_lines(&bounded, cut);
+        history.views.show(&path, Some(&shown));
+    }
     *result_bytes = result_bytes.saturating_add(bounded.len());
     result.output.text = bounded;
     results.push(result);
@@ -4622,26 +4731,43 @@ fn execute_call(
         Ok(cleared) => cleared,
         Err(result) => return result,
     };
+    // Somebody may have changed the file while the user was asked about this.
+    let refused = overwrite_guard(&call, host, history);
     // Each changed path as written, resolved, and as it was before the call.
-    let targets: Vec<(String, Utf8PathBuf, Option<[u8; 32]>)> =
-        changed_paths(&call.name, &arguments)
-            .into_iter()
-            .map(|raw| {
-                let path = resolved_path(host, &raw);
-                let before = digest_of(&path);
-                (raw, path, before)
-            })
-            .collect();
+    let targets: Vec<(String, Utf8PathBuf, Option<Sight>)> = changed_paths(&call.name, &arguments)
+        .into_iter()
+        .map(|raw| {
+            let path = resolved_path(host, &raw);
+            let before = Sight::of(&path);
+            (raw, path, before)
+        })
+        .collect();
     let writes = Writes::of(&call, host);
     match writes {
         Writes::Nothing => {}
-        Writes::Named => watcher.settle(),
+        Writes::Named => {
+            for (raw, path, before) in targets.iter().filter(|_| refused.is_none()) {
+                let Some(before) = before else {
+                    continue;
+                };
+                if history.views.may_be_others(path, before) {
+                    let command = watcher.by_command(path);
+                    if command != Some(true) {
+                        let mixed = command.is_some() || history.views.changed_now(path);
+                        host.before_replacing(raw, path, mixed);
+                    }
+                }
+            }
+            watcher.settle();
+        }
         Writes::Anything => watcher.begin(),
     }
     // Retained output is owned by the history rather than the host. Supply
     // that store only after advertisement and policy checks have passed.
     let started = Instant::now();
-    let execution = if call.name == "read_tool_result" {
+    let execution = if let Some(output) = refused {
+        Ok(output)
+    } else if call.name == "read_tool_result" {
         let cap = context.max_output_bytes.min(output_cap);
         rune_tools::ReadToolResult::default().call(
             &arguments,
@@ -4757,7 +4883,7 @@ fn note_changes(
     host: &dyn Host,
     history: &mut History,
     arguments: &serde_json::Value,
-    targets: &[(String, Utf8PathBuf, Option<[u8; 32]>)],
+    targets: &[(String, Utf8PathBuf, Option<Sight>)],
     output: &mut ToolOutput,
 ) {
     if call.name == "rename_file"
@@ -4767,24 +4893,41 @@ fn note_changes(
                 .get("new_path")
                 .and_then(serde_json::Value::as_str),
         )
-        && let Some(digest) = history.forget_view(&resolved_path(host, source))
     {
-        history.record_view(resolved_path(host, destination), digest);
+        let (source, destination) = (
+            resolved_path(host, source),
+            resolved_path(host, destination),
+        );
+        history.views.rename(&source, &destination);
+        history.views.leave(&source, None);
+        history
+            .views
+            .leave(&destination, Sight::of(&destination).as_ref());
     }
     let mut stale: Vec<&str> = Vec::new();
     for (raw, path, before) in targets {
-        if let (Some(before), Some(seen)) = (before, history.view(path))
-            && *before != seen
-            && !stale.contains(&raw.as_str())
-        {
-            stale.push(raw);
-        }
-        match digest_of(path) {
-            Some(after) => history.record_view(path.clone(), after),
-            None => {
-                history.forget_view(path);
+        if let Some(before) = before {
+            if history
+                .views
+                .digest(path)
+                .is_some_and(|seen| seen != before.digest)
+                && !stale.contains(&raw.as_str())
+            {
+                stale.push(raw);
+            }
+            // What somebody else changed is still unknown to the model afterwards.
+            if call.name != "write_file" {
+                catch_up(history, path, before);
             }
         }
+        let after = Sight::of(path);
+        if let Some(after) = &after {
+            history.views.follow(path, after, true);
+        }
+        if call.name == "write_file" {
+            history.views.show(path, None);
+        }
+        history.views.leave(path, after.as_ref());
     }
     let notice = match stale.as_slice() {
         [] => return,

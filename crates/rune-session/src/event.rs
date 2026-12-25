@@ -278,6 +278,10 @@ pub enum SessionEvent {
         /// turn; absent for one at the turn's start or end.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<String>,
+        /// The file somebody else had changed during the turn, for a snapshot
+        /// taken because a tool was about to replace it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outside: Option<OutsideChange>,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -290,6 +294,15 @@ pub enum SessionEvent {
         /// Commit of the snapshot taken just before restoring.
         saved: String,
     },
+}
+
+/// A file that changed outside a session while a turn of it ran.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct OutsideChange {
+    /// The file, relative to the workspace, with `/` between its parts.
+    pub path: String,
+    /// Whether the turn had changed it before that, so that it holds both.
+    pub mixed: bool,
 }
 
 /// What asked for a workspace restore.
@@ -1185,12 +1198,14 @@ mod tests {
                 skipped: vec!["big.bin".to_owned()],
                 complete: false,
                 before: None,
+                outside: None,
             },
         );
         let line = original.encode().expect("encode");
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
         // As every version before the field wrote it.
         assert_eq!(value["event"].get("before"), None);
+        assert_eq!(value["event"].get("outside"), None);
         assert_eq!(value["event"]["kind"], "workspace_checkpoint");
         assert_eq!(value["event"]["boundary"], "end");
         assert_eq!(original.event.kind(), "workspace_checkpoint");

@@ -180,14 +180,9 @@ pub struct History {
     /// digest is unchanged can point at that result instead of running.
     #[serde(skip)]
     read_digests: std::collections::BTreeMap<String, [u8; 32]>,
-    /// Digest of each file as the model last saw it: after its last successful
-    /// read, write, edit or patch of that path. Keyed by resolved path. Not
-    /// persisted: a resumed session starts with none.
+    /// The files as the model last saw them, by resolved path.
     #[serde(skip)]
-    file_views: std::collections::BTreeMap<camino::Utf8PathBuf, [u8; 32]>,
-    /// Digests of `write_file` calls refused once by the overwrite guard.
-    #[serde(skip)]
-    refused_overwrites: std::collections::BTreeSet<[u8; 32]>,
+    pub(crate) views: crate::views::Views,
     /// The background generation (`rune_tools::shell::background`) when each
     /// repeatable check command finished, by call id.
     #[serde(skip)]
@@ -228,9 +223,6 @@ pub struct History {
 /// Reads whose file digest is kept; past this, one is dropped to make room.
 const MAX_READ_DIGESTS: usize = 256;
 
-/// Files whose last seen digest is kept; past this, one is dropped to make room.
-const MAX_FILE_VIEWS: usize = 1024;
-
 fn new_result_store() -> Arc<Store> {
     Arc::new(Store::new(rune_core::id::SessionId::generate().to_string()))
 }
@@ -245,8 +237,7 @@ impl Default for History {
             result_store: new_result_store(),
             live_plan: Arc::default(),
             read_digests: std::collections::BTreeMap::new(),
-            file_views: std::collections::BTreeMap::new(),
-            refused_overwrites: std::collections::BTreeSet::new(),
+            views: crate::views::Views::default(),
             check_generations: std::collections::BTreeMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
@@ -273,8 +264,7 @@ impl History {
             result_store: new_result_store(),
             live_plan: Arc::default(),
             read_digests: std::collections::BTreeMap::new(),
-            file_views: std::collections::BTreeMap::new(),
-            refused_overwrites: std::collections::BTreeSet::new(),
+            views: crate::views::Views::default(),
             check_generations: std::collections::BTreeMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
@@ -356,22 +346,10 @@ impl History {
         self.check_generations.get(call_id).copied()
     }
 
-    /// Records a file's digest as the model now knows it.
-    pub(crate) fn record_view(&mut self, path: camino::Utf8PathBuf, digest: [u8; 32]) {
-        if self.file_views.len() >= MAX_FILE_VIEWS && !self.file_views.contains_key(&path) {
-            self.file_views.pop_first();
-        }
-        self.file_views.insert(path, digest);
-    }
-
-    /// Returns the digest of a file as the model last saw it, if it has.
-    pub(crate) fn view(&self, path: &camino::Utf8Path) -> Option<[u8; 32]> {
-        self.file_views.get(path).copied()
-    }
-
     /// Whether a command in the conversation printed all of this text, line by line,
-    /// whatever the line endings. A text of a line or two counts only when the command
-    /// names the file, `name`: any output may hold a line that another file is.
+    /// whatever the line endings, or was given it to write. A text of a line or two
+    /// counts only when the command names the file, `name`: any output may hold a line
+    /// that another file is.
     pub(crate) fn has_shown(&self, text: &str, name: &str) -> bool {
         let text = text.trim_end();
         let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
@@ -384,7 +362,12 @@ impl History {
             .any(|part| match part {
                 ContentPart::ToolCall { id, arguments, .. } => {
                     calls.insert(id.as_str(), arguments.as_str());
-                    false
+                    arguments.contains(name)
+                        && serde_json::from_str::<serde_json::Value>(arguments).is_ok_and(|call| {
+                            call.get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|command| holds_lines(command, wanted))
+                        })
                 }
                 ContentPart::ToolResult { id, content, .. } => {
                     let named = || {
@@ -396,16 +379,6 @@ impl History {
                 }
                 _ => false,
             })
-    }
-
-    /// Drops the record of a file, returning it.
-    pub(crate) fn forget_view(&mut self, path: &camino::Utf8Path) -> Option<[u8; 32]> {
-        self.file_views.remove(path)
-    }
-
-    /// Notes a refused overwrite; false when the same call was refused before.
-    pub(crate) fn refuse_overwrite(&mut self, digest: [u8; 32]) -> bool {
-        self.refused_overwrites.insert(digest)
     }
 
     /// Returns the full tool results spilled from this live conversation.
@@ -1081,8 +1054,7 @@ impl History {
             result_store: self.result_store.clone(),
             live_plan: Arc::default(),
             read_digests: self.read_digests.clone(),
-            file_views: self.file_views.clone(),
-            refused_overwrites: self.refused_overwrites.clone(),
+            views: self.views.clone(),
             check_generations: self.check_generations.clone(),
             anchor: None,
             ledger: self.ledger.clone(),

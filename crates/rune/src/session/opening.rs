@@ -1,7 +1,6 @@
 //! Starting a session: everything that is read, asked and drawn once before the
 //! first prompt.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal as _};
 use std::sync::{Arc, Mutex};
 
@@ -210,15 +209,15 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     if let (Some(checkpoints), Some(id)) = (&checkpoints, &config.resume) {
         checkpoints.follow_log(&config.paths, id, false);
     }
-    let (preimage_dir, preimage_count, resumed_undo) = if no_repository {
+    let (preimage_dir, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
-        let loaded = load_preimages(&dir);
+        let mut loaded = load_preimages(&dir);
         if let Ok(mut notices) = checkpoint_notices.lock() {
-            notices.extend(loaded.notices);
+            notices.append(&mut loaded.notices);
         }
-        (Some(dir), loaded.count, loaded.undo)
+        (Some(dir), loaded)
     } else {
-        (None, 0, BTreeMap::new())
+        (None, super::undo::LoadedPreimages::default())
     };
     let live_tail = Arc::new(Mutex::new(Vec::new()));
     let context = context.with_live_tail(Arc::clone(&live_tail));
@@ -383,13 +382,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         turn_started: Mutex::new(None),
         review,
         helper_usage,
-        undo: Undo::new(
-            checkpoints,
-            checkpoint_notices,
-            preimage_dir,
-            resumed_undo,
-            preimage_count,
-        ),
+        undo: Undo::new(checkpoints, checkpoint_notices, preimage_dir, resumed_undo),
         hook_notices: Arc::default(),
         warming: Warming::new(crate::cache_warming::WARM_INTERVAL),
         asides: Arc::default(),

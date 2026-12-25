@@ -240,6 +240,9 @@ pub trait Extras: Send + Sync {
     /// See [`Host::pre_tool_outcome`].
     fn pre_tool(&self, turn: &TurnScope<'_>, call: &PreparedCall) -> Result<PreToolOutcome>;
 
+    /// See [`Host::before_replacing`].
+    fn before_replacing(&self, turn: &TurnScope<'_>, raw: &str, path: &Utf8Path, mixed: bool);
+
     /// See [`Host::post_tool_effect`].
     fn post_tool(&self, turn: &TurnScope<'_>, result: &CallResult) -> Option<PostToolEffect>;
 

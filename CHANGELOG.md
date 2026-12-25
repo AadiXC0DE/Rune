@@ -591,6 +591,12 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Sessions and undo
 
+- A whole-file write no longer replaces what you saved while the model worked. It is refused
+  once, with the lines the model has not seen, and so is one over a file of which it read
+  only a part. When a file tool does replace your version, Rune keeps it first and prints
+  how to get it back. After an earlier change in the same turn nothing had it.
+- Without a git repository `/undo` goes back to what you saved between two changes of the
+  session, and with another `/undo` to before the session. It went past your version.
 - What you tell Rune while it works stays in the conversation, where the model got it. It
   stood above the prompt until then and was nowhere afterwards, so it looked ignored. The
   transcript under Ctrl-O shows your words without the marks the model gets with them.

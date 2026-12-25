@@ -3313,6 +3313,12 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
         }
     }
 
+    fn before_replacing(&self, raw: &str, path: &Utf8Path, mixed: bool) {
+        if let Some(extras) = &self.setup.extras {
+            extras.before_replacing(&self.scope(), raw, path, mixed);
+        }
+    }
+
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
         self.setup.extras.as_ref()?.post_tool(&self.scope(), result)
     }

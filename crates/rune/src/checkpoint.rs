@@ -10,8 +10,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use camino::Utf8Path;
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_session::event::{Boundary, RestoreDirection, SessionEvent};
+use rune_session::event::{Boundary, OutsideChange, RestoreDirection, SessionEvent};
 pub use rune_session::shadow::{
     ChangeKind, Entry, FileChange, HeldFile, NotHeld, Shadow, Snapshot, Touched, remove_session,
     store_size,
@@ -36,6 +37,8 @@ pub struct CheckpointRecord {
     pub complete: bool,
     /// The command it was taken before, for one in the middle of a turn.
     pub before: Option<String>,
+    /// The file it was taken for, when somebody else had changed that.
+    pub outside: Option<OutsideChange>,
 }
 
 impl CheckpointRecord {
@@ -49,6 +52,7 @@ impl CheckpointRecord {
             skipped: self.snapshot.skipped.clone(),
             complete: self.complete,
             before: self.before.clone(),
+            outside: self.outside.clone(),
         }
     }
 }
@@ -501,7 +505,7 @@ pub fn error_lines(err: &RuneError) -> Vec<String> {
 /// there is no repository to take them in.
 pub fn open(
     paths: &rune_core::paths::Paths,
-    workspace: &camino::Utf8Path,
+    workspace: &Utf8Path,
     session: &str,
     record: Record,
     notify: Notify,
@@ -614,6 +618,70 @@ pub fn taken_notice(commit: &str, command: &str, session: &str) -> String {
         "checkpoint {id} taken before `{shown}`; to go back: \
          rune session restore {session} --checkpoint {id}"
     )
+}
+
+/// A file a tool is about to replace that somebody else changed while the turn ran.
+pub struct Replaced<'a> {
+    /// The file as the model named it, and where it is.
+    pub raw: &'a str,
+    pub path: &'a Utf8Path,
+    /// Whether the turn had changed it before them.
+    pub mixed: bool,
+}
+
+/// Longest the call waits for a snapshot still being written.
+const KEEP_WAIT: Duration = Duration::from_secs(10);
+
+/// Keeps such a file as it is, in a checkpoint of the running turn or else as a copy
+/// in the folder of the session, and returns what to tell the user. Nothing is to be
+/// said when the checkpoint from before the turn has it.
+pub fn keep_replaced(
+    checkpoints: Option<&Checkpoints>,
+    sessions: &Utf8Path,
+    session: &str,
+    workspace: &Utf8Path,
+    replaced: &Replaced<'_>,
+) -> Option<String> {
+    let Replaced { raw, path, mixed } = replaced;
+    let changed = format!("{raw} changed outside this session while the turn ran");
+    if let Some(checkpoints) = checkpoints
+        && let Ok(relative) = path.strip_prefix(workspace)
+    {
+        let file = relative.as_str().replace('\\', "/");
+        let outside = OutsideChange {
+            path: file.clone(),
+            mixed: *mixed,
+        };
+        let turn = checkpoints.turn();
+        let before = format!("write {raw}");
+        match checkpoints.hold(turn, &[file], &before, false, Some(outside), KEEP_WAIT) {
+            Ok(Held::AtStart) => return None,
+            Ok(Held::Now(commit)) => {
+                let id = commit.get(..SHORT_ID).unwrap_or(&commit);
+                return Some(format!(
+                    "{changed}; to get it back as it was: rune session restore {session} --checkpoint {id}"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    let private = rune_core::private_files::PrivateFiles::current();
+    if rune_core::secrets::names_env_file(raw) || private.below(workspace, workspace).holds(path) {
+        return Some(format!(
+            "{changed}, and nothing is kept of what a private file held"
+        ));
+    }
+    let folder = sessions.join(session).join("replaced");
+    let number = std::fs::read_dir(&folder).map_or(0, Iterator::count);
+    let name = path.file_name().unwrap_or("file");
+    let copy = folder.join(number.to_string()).join(name);
+    let kept = std::fs::read(path)
+        .map_err(RuneError::from)
+        .and_then(|bytes| rune_core::paths::write_private_bytes(&copy, &bytes));
+    Some(match kept {
+        Ok(()) => format!("{changed}; a copy of it as it was is in {copy}"),
+        Err(error) => format!("{changed}, and what it held could not be kept: {error}"),
+    })
 }
 
 /// What the turns of a session changed.
@@ -1004,7 +1072,8 @@ impl Checkpoints {
     /// now, taking one before the command `before` when none does yet.
     ///
     /// `untouched` says that nothing in the turn has changed a file so far. A
-    /// first checkpoint is then also the state the turn started from.
+    /// first checkpoint is then also the state the turn started from. `outside`
+    /// is recorded with a checkpoint taken now.
     /// Waits at most `wait` for snapshots still being written. An error says why
     /// the files are not held, in words that follow a colon.
     pub fn hold(
@@ -1013,6 +1082,7 @@ impl Checkpoints {
         files: &[String],
         before: &str,
         untouched: bool,
+        outside: Option<OutsideChange>,
         wait: Duration,
     ) -> std::result::Result<Held, String> {
         /// Longest command kept in the record of a checkpoint.
@@ -1071,6 +1141,7 @@ impl Checkpoints {
             snapshot,
             complete: untouched || start.is_some(),
             before: Some(before.chars().take(COMMAND_CHARS).collect()),
+            outside,
         };
         let event = checkpoint.event();
         (self.record)(event.clone()).map_err(|error| failed(&error))?;
@@ -1161,6 +1232,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         snapshot,
         complete,
         before: None,
+        outside: None,
     };
     let event = checkpoint.event();
     record(event.clone())?;
@@ -1253,6 +1325,7 @@ mod tests {
             skipped: Vec::new(),
             complete: true,
             before: None,
+            outside: None,
         }
     }
 
@@ -1415,6 +1488,7 @@ mod tests {
             skipped: Vec::new(),
             complete,
             before: Some("rm a.txt".to_owned()),
+            outside: None,
         }
     }
 
@@ -1458,7 +1532,7 @@ mod tests {
         .expect("file");
         let wait = Duration::from_secs(60);
         assert!(checkpoints.wait_idle(wait));
-        let hold = |file: &str| checkpoints.hold(1, &[file.to_owned()], "rm x", false, wait);
+        let hold = |file: &str| checkpoints.hold(1, &[file.to_owned()], "rm x", false, None, wait);
         std::fs::write(
             fixture.workspace.join("new.txt"),
             "changed

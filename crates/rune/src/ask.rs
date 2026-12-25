@@ -1388,7 +1388,7 @@ impl crate::auto_review::Keeper for AskHost<'_> {
             .as_ref()
             .ok_or("no checkpoint can be made here, which takes git and a repository")?;
         let untouched = !self.changed.load(std::sync::atomic::Ordering::SeqCst);
-        let held = checkpoints.hold(log.turn, files, command, untouched, HOLD_WAIT)?;
+        let held = checkpoints.hold(log.turn, files, command, untouched, None, HOLD_WAIT)?;
         if let crate::checkpoint::Held::Now(commit) = held {
             self.emit(Event::Notice {
                 text: crate::checkpoint::taken_notice(&commit, command, log.id.as_str()),
@@ -2400,6 +2400,26 @@ impl Host for AskHost<'_> {
                 &crate::hooks::payload("automatic", automatic),
             );
         });
+    }
+
+    fn before_replacing(&self, raw: &str, path: &camino::Utf8Path, mixed: bool) {
+        let Some(log) = &self.log else {
+            return self.emit(Event::Notice {
+                text: format!(
+                    "{raw} changed outside this run while it ran, and a run with --no-save keeps no copy"
+                ),
+            });
+        };
+        let told = crate::checkpoint::keep_replaced(
+            self.checkpoints(),
+            &self.paths.sessions_dir(),
+            log.id.as_str(),
+            self.context.workspace(),
+            &crate::checkpoint::Replaced { raw, path, mixed },
+        );
+        if let Some(text) = told {
+            self.emit(Event::Notice { text });
+        }
     }
 
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {

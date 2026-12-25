@@ -595,6 +595,10 @@ impl Host for SessionHost {
         });
     }
 
+    fn before_replacing(&self, raw: &str, path: &Utf8Path, mixed: bool) {
+        self.keep_outside_change(raw, path, mixed);
+    }
+
     fn post_tool_effect(&self, result: &turn::CallResult) -> Option<turn::PostToolEffect> {
         self.with_tool_hooks(|hooks| hooks.post_tool(result))
     }
@@ -817,7 +821,7 @@ impl SessionHost {
 impl crate::auto_review::Keeper for SessionHost {
     fn keep(&self, files: &[String], command: &str) -> std::result::Result<(), String> {
         let checkpoints = self.undo.checkpoints.as_ref().ok_or(NO_CHECKPOINTS)?;
-        let held = checkpoints.hold(checkpoints.turn(), files, command, false, HOLD_WAIT)?;
+        let held = checkpoints.hold(checkpoints.turn(), files, command, false, None, HOLD_WAIT)?;
         self.show_checkpoint_notices();
         if let crate::checkpoint::Held::Now(commit) = held {
             self.checkpoint_notice(crate::checkpoint::taken_notice(

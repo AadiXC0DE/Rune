@@ -16,6 +16,7 @@
 //! test that stubbed the transport would not have caught the framing bug that
 //! shipped once.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -94,6 +95,10 @@ struct TestHost {
     cancel_on_execute: Mutex<bool>,
     /// Where requests really go, when `endpoint` only names another service.
     stand_in: Option<String>,
+    /// Files a tool was about to replace that somebody else had changed.
+    kept: Mutex<Vec<(String, bool)>>,
+    /// What a post-tool hook does, given the tool's name.
+    after_tool: Mutex<Option<OnExecute>>,
     /// Runs before each tool call with the tool's name.
     on_execute: Mutex<Option<OnExecute>>,
     /// Largest answer the model is described as producing.
@@ -187,6 +192,8 @@ impl TestHost {
             private_decisions: Mutex::new(Vec::new()),
             submit_on_first_delta: Mutex::new(None),
             cancel_on_execute: Mutex::new(false),
+            kept: Mutex::default(),
+            after_tool: Mutex::new(None),
             on_execute: Mutex::new(None),
             max_output: None,
             context_window: None,
@@ -529,6 +536,11 @@ impl Host for TestHost {
         ))
     }
 
+    fn before_replacing(&self, raw: &str, _path: &camino::Utf8Path, mixed: bool) {
+        let mut kept = self.kept.lock().expect("kept");
+        kept.push((raw.to_owned(), mixed));
+    }
+
     fn post_tool_effect(
         &self,
         result: &rune_agent::turn::CallResult,
@@ -537,6 +549,9 @@ impl Host for TestHost {
             .lock()
             .expect("post results")
             .push((result.clone(), std::thread::current().id()));
+        if let Some(hook) = self.after_tool.lock().expect("hook").as_mut() {
+            hook(&result.call.name);
+        }
         self.post_effects.lock().expect("effects").pop_front()
     }
 
@@ -679,6 +694,7 @@ impl Host for TestHost {
 
     fn context(&self) -> ExecutionContext {
         ExecutionContext::new(self.workspace.clone())
+            .with_allow_unsandboxed(self.registry.is_some())
     }
 
     fn limits(&self) -> BudgetSet {
@@ -6496,6 +6512,195 @@ fn write_call(id: &str, path: &str, content: &str) -> Script {
 
 const STALE_NOTICE: &str = "[the file had changed on disk since you last read it]";
 
+fn numbered(lines: usize) -> String {
+    (1..=lines).fold(String::new(), |mut text, line| {
+        let _ = writeln!(text, "line {line}");
+        text
+    })
+}
+
+/// Runs `scripts` in one turn. Before the first `glob_files` of it the user saves
+/// `text` as `name`.
+fn while_the_user_saves(
+    workspace: &tempfile::TempDir,
+    scripts: Vec<Script>,
+    name: &str,
+    text: &str,
+) -> (TestHost, Vec<rune_agent::turn::CallResult>) {
+    let mut host = file_host(workspace, scripts);
+    for tool in ["glob_files", "shell"] {
+        host.rules.push(Rule::allow(tool, "*", Layer::User));
+    }
+    let (file, text) = (workspace.path().join(name), text.to_owned());
+    let mut saved = false;
+    *host.on_execute.lock().expect("hook") = Some(Box::new(move |tool: &str| {
+        if tool == "glob_files" && !saved {
+            saved = true;
+            std::fs::write(&file, &text).expect("the user's save");
+        }
+    }));
+    let mut history = rune_agent::History::new();
+    history.push_user("go");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    (host, outcome.calls)
+}
+
+fn list_call(id: &str) -> Script {
+    Script::tool_call(id, "glob_files", r#"{"pattern":"*"}"#)
+}
+
+fn read_part(id: &str, path: &str, start: usize, count: usize) -> Script {
+    let arguments = serde_json::json!({ "path": path, "start_line": start, "line_count": count });
+    Script::tool_call(id, "read_file", &arguments.to_string())
+}
+
+#[test]
+fn a_write_over_what_the_user_saved_meanwhile_is_refused_once_with_the_lines() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    std::fs::write(workspace.path().join("a.txt"), "one\ntwo\nthree\n").expect("fixture");
+    let (host, calls) = while_the_user_saves(
+        &workspace,
+        vec![
+            read_call("read", "a.txt"),
+            list_call("list"),
+            write_call("blind", "a.txt", "ONE\ntwo\nthree\n"),
+            write_call("merged", "a.txt", "ONE\ntwo\nMINE\n"),
+            Script::text("done"),
+        ],
+        "a.txt",
+        "one\ntwo\nMINE\n",
+    );
+    assert!(!calls[2].executed);
+    assert_eq!(
+        calls[2].output.text,
+        "`a.txt` changed on disk after you last saw it, so it was not overwritten. These lines \
+         are new to you:\n     3\tMINE\nLines you had seen are gone: 1. Then write the file with \
+         what it holds now, or edit only your part. Sending this same call again overwrites it."
+    );
+    // The lines were in the answer, so nothing has to be read again.
+    assert!(calls[3].executed && !calls[3].output.is_error);
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("a.txt")).expect("read"),
+        "ONE\ntwo\nMINE\n"
+    );
+    // What the user saved is replaced all the same, so the host may keep it.
+    assert_eq!(
+        *host.kept.lock().expect("kept"),
+        [("a.txt".to_owned(), false)]
+    );
+}
+
+#[test]
+fn a_read_of_other_lines_does_not_hide_what_the_user_saved() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let text = numbered(100);
+    std::fs::write(workspace.path().join("a.txt"), &text).expect("fixture");
+    let theirs = text.replace("line 60\n", "line 60 MINE\n");
+    let blind = write_call("blind", "a.txt", &text.replace("line 1\n", "LINE 1\n"));
+    let (_, calls) = while_the_user_saves(
+        &workspace,
+        vec![
+            read_call("read", "a.txt"),
+            list_call("list"),
+            read_part("again", "a.txt", 1, 5),
+            blind,
+            Script::text("done"),
+        ],
+        "a.txt",
+        &theirs,
+    );
+    assert!(!calls[3].executed);
+    let answer = &calls[3].output.text;
+    assert!(answer.contains("\n    60\tline 60 MINE\n"), "{answer}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("a.txt")).expect("read"),
+        theirs
+    );
+}
+
+#[test]
+fn a_whole_write_after_reading_a_part_is_refused_once() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let text = numbered(400);
+    std::fs::write(workspace.path().join("big.txt"), &text).expect("fixture");
+    let (host, calls) = while_the_user_saves(
+        &workspace,
+        vec![
+            read_part("some", "big.txt", 1, 5),
+            write_call("w1", "big.txt", "short\n"),
+            write_call("w2", "big.txt", "short\n"),
+            Script::text("done"),
+        ],
+        "unrelated.txt",
+        "",
+    );
+    assert!(!calls[1].executed);
+    let answer = &calls[1].output.text;
+    assert!(
+        answer.starts_with("You have seen 5 of the 400 lines of `big.txt`, so it was not")
+            && answer.contains("Read lines 6-400 first."),
+        "{answer}"
+    );
+    assert!(calls[2].executed, "{}", calls[2].output.text);
+    // Nobody changed it since the turn began.
+    assert!(host.kept.lock().expect("kept").is_empty());
+}
+
+/// Each refusal costs a request, so what the model knows must go through at once.
+#[test]
+fn a_write_of_a_file_the_model_knows_takes_no_extra_step() {
+    let long = numbered(30);
+    let cat = |id| Script::tool_call(id, "shell", r#"{"command":"cat a.txt"}"#);
+    let whole = |id| write_call(id, "a.txt", "new\n");
+    let edit = |id| edit_call(id, "a.txt", "line 7\n", "seven\n");
+    let ways: Vec<(&str, Vec<Script>)> = vec![
+        ("read", vec![read_call("r", "a.txt"), whole("w")]),
+        (
+            "read by pages",
+            vec![
+                read_part("r1", "a.txt", 1, 12),
+                read_part("r2", "a.txt", 13, 30),
+                whole("w"),
+            ],
+        ),
+        (
+            "read and edited",
+            vec![read_call("r", "a.txt"), edit("e"), whole("w")],
+        ),
+        (
+            "written before",
+            vec![
+                read_call("r", "a.txt"),
+                write_call("w1", "a.txt", "first\n"),
+                whole("w"),
+            ],
+        ),
+        ("printed", vec![cat("c"), whole("w")]),
+        ("printed and edited", vec![cat("c"), edit("e"), whole("w")]),
+        (
+            "only added to",
+            vec![
+                read_part("r", "a.txt", 1, 5),
+                write_call("w", "a.txt", &format!("{long}more\n")),
+            ],
+        ),
+    ];
+    for (way, mut scripts) in ways {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::write(workspace.path().join("a.txt"), &long).expect("fixture");
+        let steps = scripts.len();
+        scripts.push(Script::text("done"));
+        let (host, calls) = while_the_user_saves(&workspace, scripts, "a.txt", "");
+        for call in &calls {
+            let text = &call.output.text;
+            assert!(call.executed && !call.output.is_error, "{way}: {text}");
+        }
+        assert_eq!(calls.len(), steps, "{way}");
+        let requests = host.server.as_ref().expect("server").request_count();
+        assert_eq!(requests, steps + 1, "{way}");
+    }
+}
+
 #[test]
 fn an_edit_after_an_outside_change_says_the_file_had_changed() {
     let workspace = tempfile::tempdir().expect("workspace");
@@ -7818,4 +8023,38 @@ fn delivered_keys_are_forgotten_by_a_checkpoint() {
     let last = history.next_seq();
     history.replace_with_summary("summary", last);
     assert!(!history.is_delivered("rules:a/AGENTS.md"));
+}
+
+/// A formatter that runs after each edit is the user's own setting, not somebody
+/// else's change, and must not cost a refusal at every write.
+#[test]
+fn what_a_hook_makes_of_a_file_is_no_change_of_somebody_else() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let file = workspace.path().join("a.txt");
+    std::fs::write(&file, "one\n").expect("fixture");
+    let host = file_host(
+        &workspace,
+        vec![
+            read_call("read", "a.txt"),
+            write_call("first", "a.txt", "two\n"),
+            write_call("second", "a.txt", "three\n"),
+            Script::text("done"),
+        ],
+    );
+    let formatted = file.clone();
+    *host.after_tool.lock().expect("hook") = Some(Box::new(move |tool: &str| {
+        if tool == "write_file" {
+            let text = std::fs::read_to_string(&formatted).expect("text");
+            std::fs::write(&formatted, format!("{text}formatted\n")).expect("format");
+        }
+    }));
+    let mut history = rune_agent::History::new();
+    history.push_user("go");
+    let outcome = run_turn(&mut history, &host).expect("turn");
+    assert!(outcome.calls.iter().all(|call| call.executed));
+    assert!(host.kept.lock().expect("kept").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("text"),
+        "three\nformatted\n"
+    );
 }

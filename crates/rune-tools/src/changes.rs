@@ -66,6 +66,9 @@ impl Watcher {
     pub fn still_lacks_lines(&mut self, _path: &str) -> bool {
         true
     }
+    pub fn by_command(&mut self, _path: &camino::Utf8Path) -> Option<bool> {
+        None
+    }
     pub fn take(&mut self) -> Vec<(String, Changes)> {
         Vec::new()
     }
@@ -232,6 +235,27 @@ mod native {
             })
         }
 
+        /// Whether a file is as a command of this turn left it. `None` when none
+        /// changed it, as far as is known.
+        pub fn by_command(&mut self, path: &Utf8Path) -> Option<bool> {
+            self.settle();
+            let tree = self.tree.as_ref()?;
+            let relative = path.strip_prefix(&tree.root).ok()?;
+            let relative = relative.as_str().replace('\\', "/");
+            let theirs = *tree.commands.get(&relative)?;
+            let (directory, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
+            let listed = tree.files.as_ref()?.get(directory)?;
+            let stamp = std::fs::symlink_metadata(path)
+                .ok()
+                .map(|now| Stamp::of(&now));
+            Some(
+                theirs
+                    && listed
+                        .iter()
+                        .any(|(known, was)| known == name && Some(*was) == stamp),
+            )
+        }
+
         /// Returns the comparisons finished since the last call, each with the
         /// call it was for, after waiting for the one still running.
         pub fn take(&mut self) -> Vec<(String, Changes)> {
@@ -296,6 +320,8 @@ mod native {
         /// This program's own directories, when they lie in the workspace, as
         /// they do when that is the user's home.
         own: Vec<String>,
+        /// The files commands changed, and whether nobody else has since.
+        commands: HashMap<String, bool>,
         /// Set once a scan was cut short. The next would be too, so none is
         /// made for the rest of the turn, nor for [`RETRY_AFTER`].
         cut: bool,
@@ -386,6 +412,7 @@ mod native {
                 known: HashMap::new(),
                 first: HashMap::new(),
                 own: own_directories(root),
+                commands: HashMap::new(),
                 cut: too_large()
                     .iter()
                     .any(|(known, at)| known == root && at.elapsed() < RETRY_AFTER),
@@ -470,12 +497,19 @@ mod native {
                 for (name, stamp) in files {
                     let path = join(directory, name);
                     let old = earlier.get(name.as_str()).copied();
-                    if old == Some(*stamp)
-                        || by_others(stamp)
-                        || old.is_some_and(|old| !self.differs(&path, old, *stamp))
-                    {
+                    if old == Some(*stamp) {
                         continue;
                     }
+                    if by_others(stamp) {
+                        if let Some(theirs) = self.commands.get_mut(&path) {
+                            *theirs = false;
+                        }
+                        continue;
+                    }
+                    if old.is_some_and(|old| !self.differs(&path, old, *stamp)) {
+                        continue;
+                    }
+                    self.commands.insert(path.clone(), true);
                     let last = stamp.modified.max(stamp.arrived);
                     times = Some(times.map_or((last, last), |(newest, oldest)| {
                         (newest.max(last), oldest.min(last))

@@ -27,6 +27,9 @@ pub(super) struct Undo {
     /// command can honestly do. A file the session created is held as absent,
     /// so undoing removes it.
     pub(super) before: Mutex<BTreeMap<Utf8PathBuf, Option<Vec<u8>>>>,
+    /// What the user made of such a file later, where the session went on to change
+    /// it again. `/undo` goes back to that first, and then to `before`.
+    pub(super) theirs: Mutex<BTreeMap<Utf8PathBuf, Vec<u8>>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// Turn whose start snapshot a changing tool call already waited for.
@@ -51,15 +54,15 @@ impl Undo {
         checkpoints: Option<crate::checkpoint::Checkpoints>,
         notices: Arc<Mutex<Vec<String>>>,
         preimage_dir: Option<Utf8PathBuf>,
-        before: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
-        preimage_count: usize,
+        loaded: LoadedPreimages,
     ) -> Self {
         Self {
-            before: Mutex::new(before),
+            before: Mutex::new(loaded.undo),
+            theirs: Mutex::new(loaded.theirs),
             checkpoints,
             notices,
             preimage_dir: Mutex::new(preimage_dir),
-            preimage_count: std::sync::atomic::AtomicUsize::new(preimage_count),
+            preimage_count: std::sync::atomic::AtomicUsize::new(loaded.count),
             ..Self::default()
         }
     }
@@ -84,20 +87,51 @@ impl SessionHost {
         // a creation removes the file and an unreadable file is not silently
         // reported as restored.
         let before = std::fs::read(path).ok();
+        self.save_preimage(path, before.as_deref(), false);
+        undo.insert(path.to_owned(), before);
+    }
+
+    /// Keeps a file somebody else changed while the turn ran, before a tool
+    /// replaces it.
+    pub(super) fn keep_outside_change(&self, raw: &str, path: &Utf8Path, mixed: bool) {
+        if let (Some(_), Some(paths)) = (&self.undo.checkpoints, &self.usage_paths) {
+            let told = crate::checkpoint::keep_replaced(
+                self.undo.checkpoints.as_ref(),
+                &paths.sessions_dir(),
+                &self.session_id_name(),
+                self.context.workspace(),
+                &crate::checkpoint::Replaced { raw, path, mixed },
+            );
+            if let Some(told) = told {
+                self.checkpoint_notice(told);
+            }
+            return;
+        }
+        // The first time a file is changed it is remembered as it is anyway.
+        let key = Utf8Path::new(raw);
+        if lock_value(&self.undo.before).contains_key(key)
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            self.save_preimage(key, Some(&bytes), true);
+            lock_value(&self.undo.theirs).insert(key.to_owned(), bytes);
+        }
+    }
+
+    /// Writes an undo record to disk in a session without a repository.
+    fn save_preimage(&self, path: &Utf8Path, bytes: Option<&[u8]>, theirs: bool) {
         if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref() {
             let number = self
                 .undo
                 .preimage_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 .saturating_add(1);
-            if let Err(err) = persist_preimage(dir, number, path, before.as_deref()) {
+            if let Err(err) = persist_preimage(dir, number, path, bytes, theirs) {
                 self.checkpoint_notice(format!(
                     "the undo record for {path} was not saved: {}",
                     err.message()
                 ));
             }
         }
-        undo.insert(path.to_owned(), before);
     }
 
     /// Says once, before the first command runs, that changes made by commands
@@ -200,7 +234,10 @@ impl SessionHost {
             return vec!["nothing to undo: this session has not changed any file".to_owned()];
         }
         let mut lines = vec!["undo preview (files and mutation journal unchanged)".to_owned()];
+        let theirs = lock_value(&self.undo.theirs);
         for (path, original) in undo.iter() {
+            let later = theirs.get(path).cloned().map(Some);
+            let original = later.as_ref().unwrap_or(original);
             let current = match preview_snapshot(path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -234,7 +271,17 @@ impl SessionHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut report = Vec::with_capacity(undo.len());
         let mut done: Vec<Utf8PathBuf> = Vec::with_capacity(undo.len());
+        let mut theirs = lock_value(&self.undo.theirs);
         for (path, before) in undo.iter() {
+            if let Some(bytes) = theirs.get(path) {
+                std::fs::write(path, bytes)?;
+                theirs.remove(path);
+                report.push(format!(
+                    "restored {path} as it was saved outside this session; /undo again goes \
+                     back to before this session changed it"
+                ));
+                continue;
+            }
             match before {
                 Some(bytes) => {
                     std::fs::write(path, bytes).map_err(|err| {
@@ -269,7 +316,9 @@ impl SessionHost {
         }
         self.index_files();
         // Everything recorded was put back, so the saved pre-images are spent.
-        if let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref() {
+        if undo.is_empty()
+            && let Some(dir) = lock_value(&self.undo.preimage_dir).as_deref()
+        {
             let _ = std::fs::remove_dir_all(dir);
             self.undo
                 .preimage_count
@@ -496,6 +545,8 @@ const NO_REPOSITORY_NOTICE: &str =
 pub(super) struct LoadedPreimages {
     /// The original bytes of each file, or `None` for a file that did not exist.
     pub(super) undo: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
+    /// What somebody else made of one later, the last of them.
+    pub(super) theirs: BTreeMap<Utf8PathBuf, Vec<u8>>,
     /// Records found, so new ones are numbered after them.
     pub(super) count: usize,
     /// One line for each record whose bytes are missing.
@@ -507,6 +558,9 @@ pub(super) struct LoadedPreimages {
 struct PreimageRecord {
     path: Utf8PathBuf,
     file: Option<String>,
+    /// Whether it is what somebody else made of a file the session had changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    theirs: bool,
 }
 
 /// Saves the pre-image of `path` as record `number` in `dir`.
@@ -515,6 +569,7 @@ fn persist_preimage(
     number: usize,
     path: &Utf8Path,
     bytes: Option<&[u8]>,
+    theirs: bool,
 ) -> Result<()> {
     let mut file = None;
     if let Some(bytes) = bytes {
@@ -525,6 +580,7 @@ fn persist_preimage(
     let line = serde_json::to_string(&PreimageRecord {
         path: path.to_owned(),
         file,
+        theirs,
     })
     .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
     let index = dir.join("index.jsonl");
@@ -534,7 +590,8 @@ fn persist_preimage(
     rune_core::paths::write_private(&index, &text)
 }
 
-/// Reads the pre-images a session saved; the first record per path wins.
+/// Reads the pre-images a session saved; the first record per path wins, and the last
+/// of what somebody else made of it.
 pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
     let mut loaded = LoadedPreimages::default();
     let Ok(text) = std::fs::read_to_string(dir.join("index.jsonl")) else {
@@ -545,7 +602,7 @@ pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
             continue;
         };
         loaded.count = loaded.count.saturating_add(1);
-        if loaded.undo.contains_key(&record.path) {
+        if !record.theirs && loaded.undo.contains_key(&record.path) {
             continue;
         }
         let mut bytes = None;
@@ -557,6 +614,10 @@ pub(super) fn load_preimages(dir: &Utf8Path) -> LoadedPreimages {
                 continue;
             };
             bytes = Some(read);
+        }
+        if let (true, Some(bytes)) = (record.theirs, &bytes) {
+            loaded.theirs.insert(record.path, bytes.clone());
+            continue;
         }
         loaded.undo.insert(record.path, bytes);
     }

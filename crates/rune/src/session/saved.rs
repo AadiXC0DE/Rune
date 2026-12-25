@@ -29,6 +29,7 @@ impl SessionHost {
         self.review.begin_conversation();
         // What the session left behind changed is not this one's.
         lock_value(&self.undo.before).clear();
+        lock_value(&self.undo.theirs).clear();
         lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
             checkpoints.follow_log(paths, id, same_files);
@@ -49,6 +50,7 @@ impl SessionHost {
             self.checkpoint_notice(notice);
         }
         *lock_value(&self.undo.before) = loaded.undo;
+        *lock_value(&self.undo.theirs) = loaded.theirs;
         self.undo
             .preimage_count
             .store(loaded.count, std::sync::atomic::Ordering::SeqCst);

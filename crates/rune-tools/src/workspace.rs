@@ -396,8 +396,11 @@ pub fn truncate_line(line: &str, length: usize, limit: usize) -> String {
         return line.to_owned();
     }
     let head = truncate_to_bytes(line, limit);
-    format!("{head}... [line truncated, the line is {length} bytes]")
+    format!("{head}{LINE_CUT}{length} bytes]")
 }
+
+/// What follows the part of a line that [`truncate_line`] keeps, before its length.
+pub const LINE_CUT: &str = "... [line truncated, the line is ";
 
 /// What one bounded line read found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
