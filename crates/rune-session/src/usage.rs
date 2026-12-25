@@ -1176,7 +1176,7 @@ mod tests {
     fn a_line_nobody_can_read_is_left_out_and_ends_no_recording() {
         let dir = tempfile::tempdir().expect("tempdir");
         let caps = LedgerCaps {
-            max_records: 3,
+            max_records: 4,
             ..LedgerCaps::default()
         };
         let ledger = Ledger::with_caps(path_in(&dir), caps);
