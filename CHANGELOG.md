@@ -1203,6 +1203,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Rust SDK: `Agent::close` returned the failure of the last turn, though the agent was
+  closed. The turn's own result tells it.
 - Rust SDK: `Turn::canceller()` stops a turn from another thread, as a stop button does.
   Only closing the agent did that, which ended its conversation.
 - A tool of a program is told that the user stopped the turn, with `$/cancel_request` over

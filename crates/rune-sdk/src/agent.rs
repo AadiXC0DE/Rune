@@ -1383,7 +1383,8 @@ impl Agent {
         // Wait for the turn to settle, so a caller that closes and then reads
         // the checkpoint sees the final state rather than a race.
         if let Some(completion) = self.current.take() {
-            let _ = completion.wait()?;
+            // A failure of it is told by its result, and closing did not fail.
+            let _ = completion.wait();
         }
         Ok(())
     }

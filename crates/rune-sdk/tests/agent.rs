@@ -2030,3 +2030,18 @@ fn a_turn_is_stopped_from_another_thread_and_the_agent_goes_on() {
     assert_eq!(result.stop_reason, StopReason::Completed);
     assert_eq!(result.text, "gone on");
 }
+
+#[test]
+fn closing_after_a_failed_turn_does_not_fail_with_it() {
+    let endpoint = MockEndpoint::start(vec![Script::Status {
+        code: 401,
+        body: "{}".to_owned(),
+    }]);
+    let fetch = Arc::new(CountingFetch::new());
+    let mut agent = Agent::new(options(&endpoint.base_url(), fetch)).expect("agent");
+    let mut turn = agent.prompt("go", PromptOptions::default()).expect("turn");
+    turn.result().expect_err("the key is refused");
+    drop(turn);
+    agent.close().expect("closed");
+    assert!(agent.is_closed());
+}
