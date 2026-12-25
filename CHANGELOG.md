@@ -1205,6 +1205,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- The result of a prompt in Python and Node has the tokens of the turn (`usage`) and whether
+  what it changed was checked (`verification`). Rune told them and the packages left them out.
 - Rust SDK: `Agent::close` returned the failure of the last turn, though the agent was
   closed. The turn's own result tells it.
 - Rust SDK: `Turn::canceller()` stops a turn from another thread, as a stop button does.

@@ -79,6 +79,15 @@ class TurnResult:
     stop_reason: str
     text: str
     events: List[Event] = field(default_factory=list)
+    #: The tokens of the turn, those of children and helpers included: ``inputTokens``,
+    #: ``outputTokens``, ``totalTokens`` and, where the provider says them,
+    #: ``cachedReadTokens``, ``cachedWriteTokens`` and ``thoughtTokens``. ``None`` when
+    #: it counts none.
+    usage: Optional[Dict[str, int]] = None
+    #: For a turn that changed files, whether a check passed after the last change, and
+    #: what is known of that. ``None`` for any other.
+    verification: Optional[str] = None
+    verification_facts: Optional[Dict[str, Any]] = None
 
     @property
     def tool_calls(self) -> List[Dict[str, Any]]:
@@ -467,10 +476,14 @@ class Session:
                 break
             outcome = _result_of(reply)
             text_parts = [event.text for event in collected if event.kind == "text"]
+            proof = (outcome.get("_meta") or {}).get("rune") or {}
             yield TurnResult(
                 stop_reason=str(outcome.get("stopReason", "")),
                 text="".join(text_parts),
                 events=collected,
+                usage=outcome.get("usage"),
+                verification=proof.get("verification"),
+                verification_facts=proof.get("verification_facts"),
             )
         finally:
             turn.end()

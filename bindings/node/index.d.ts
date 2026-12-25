@@ -370,6 +370,19 @@ export interface TurnResult {
   text: string;
   events: SessionEvent[];
   toolCalls: Record<string, unknown>[];
+  /** The tokens of the turn, children and helpers included; absent when the provider counts none. */
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    cachedReadTokens?: number;
+    cachedWriteTokens?: number;
+    thoughtTokens?: number;
+  };
+  /** For a turn that changed files, whether a check passed after the last change. */
+  verification?: string;
+  /** What is known of that check. */
+  verificationFacts?: Record<string, unknown>;
 }
 
 export interface SessionState {

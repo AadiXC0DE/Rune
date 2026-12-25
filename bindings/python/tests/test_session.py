@@ -110,6 +110,21 @@ class SessionTests(unittest.TestCase):
         self.assertIn("T-7 is open", str(fixture.provider.requests[-1]["messages"]))
         self.assertEqual(result.tool_calls[0]["name"], "lookup_ticket")
 
+    def test_the_result_says_what_the_turn_used_and_whether_it_was_checked(self) -> None:
+        fixture = self.fixture([
+            {"tool_calls": [{"id": "c1", "name": "write_file",
+                             "arguments": {"path": "made.py", "content": "x = 1\n"}}]},
+            {"text": "written"},
+        ])
+        session = fixture.rune.session(str(fixture.workspace))
+        session.set_mode("full_access")
+        result = session.prompt("write it")
+        assert result.usage is not None
+        self.assertEqual(result.usage["outputTokens"], 3 * len(fixture.provider.requests))
+        self.assertGreater(result.usage["inputTokens"], 0)
+        self.assertEqual(result.verification, "unverified")
+        self.assertIsNotNone(result.verification_facts)
+
     def test_a_tool_that_raises_is_a_failed_call(self) -> None:
         fixture = self.fixture([
             {"tool_calls": [{"id": "c1", "name": "deploy", "arguments": {}}]},

@@ -172,6 +172,20 @@ test("a JavaScript function is a tool the model can call", async (t) => {
   assert.equal(result.toolCalls[0].name, "lookupTicket");
 });
 
+test("the result says what the turn used and whether it was checked", async (t) => {
+  const { rune, provider, workspace } = await fixture(t, [
+    { toolCalls: [{ id: "c1", name: "write_file", arguments: { path: "made.py", content: "x = 1\n" } }] },
+    { text: "written" },
+  ]);
+  const session = await rune.session({ cwd: workspace });
+  await session.setMode("full_access");
+  const result = await session.prompt("write it");
+  assert.equal(result.usage.inputTokens, 12 * provider.requests.length);
+  assert.equal(result.usage.outputTokens, 3 * provider.requests.length);
+  assert.equal(result.verification, "unverified");
+  assert.ok(result.verificationFacts);
+});
+
 test("a tool that throws is a failed call", async (t) => {
   const { rune, provider, workspace } = await fixture(t, [
     { toolCalls: [{ id: "c1", name: "deploy", arguments: {} }] },

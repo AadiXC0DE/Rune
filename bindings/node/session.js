@@ -323,8 +323,9 @@ class Session {
 
   /**
    * Sends a prompt and yields each event as it happens, then the result
-   * (`{stopReason, text, events, toolCalls}`). One turn runs at a time. Leaving
-   * the loop before the result stops the turn.
+   * (`{stopReason, text, events, toolCalls, usage, verification,
+   * verificationFacts}`). One turn runs at a time. Leaving the loop before the
+   * result stops the turn.
    */
   async *stream(text) {
     const previous = this.turn;
@@ -367,12 +368,16 @@ class Session {
         }
         if (item.error) throw item.error;
         const outcome = item.outcome ?? {};
+        const proof = outcome._meta?.rune ?? {};
         const textParts = events.filter((event) => event.kind === "text").map((event) => event.data?.content?.text ?? "");
         yield {
           stopReason: outcome.stopReason ?? "",
           text: textParts.join(""),
           events,
           toolCalls: events.filter((event) => event.kind === "tool_call").map((event) => event.data),
+          usage: outcome.usage,
+          verification: proof.verification,
+          verificationFacts: proof.verification_facts,
         };
         return;
       }

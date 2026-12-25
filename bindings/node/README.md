@@ -185,7 +185,8 @@ await rune.close();
 A tool's `execute` runs in this process when the model calls it; what it returns is the
 result (a non-string is sent as JSON) and a throw becomes a failed call. Its second
 argument has a `signal` that aborts when the user stops the turn. `stream(text)` is an
-async iterator of events ending with the result; one turn runs at a time. Leaving the
+async iterator of events ending with the result, which also has the tokens of the turn
+(`usage`) and whether what it changed was checked (`verification`); one turn runs at a time. Leaving the
 loop before the result, with `break` or a throw, stops the turn and waits the moment
 that takes, so the next prompt gets its own answer. An iterator you advance yourself
 needs its `return()` called for that. `steer(text)` reaches a running turn at its next
