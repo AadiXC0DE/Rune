@@ -1984,3 +1984,49 @@ fn a_read_only_tool_is_asked_each_time_it_is_called() {
         .expect("result");
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn a_turn_is_stopped_from_another_thread_and_the_agent_goes_on() {
+    let endpoint = MockEndpoint::start(vec![
+        Script::tool_call("c1", "work", "{}"),
+        Script::text("gone on"),
+    ]);
+    let (begun, wait) = std::sync::mpsc::channel();
+    let mut agent_options = options(&endpoint.base_url(), Arc::new(CountingFetch::new()));
+    // Works until it is told to stop.
+    agent_options.tools.push(HostTool::new(
+        "work",
+        "Works.",
+        json!({"type": "object", "properties": {}}),
+        move |_arguments, context| {
+            begun.send(()).expect("the test waits");
+            while !context.signal.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            context.signal.check()?;
+            Ok(rune_sdk::agent::HostToolResult::text("done"))
+        },
+    ));
+    let mut agent = Agent::new(agent_options).expect("agent");
+    let mut turn = agent
+        .prompt("work", PromptOptions::default())
+        .expect("turn");
+    let canceller = turn.canceller();
+    let button = std::thread::spawn(move || {
+        wait.recv().expect("the tool runs");
+        canceller.cancel();
+        canceller
+    });
+    let stopped = turn.result().expect("result");
+    assert_eq!(stopped.stop_reason, StopReason::Cancelled);
+    let old = button.join().expect("button");
+
+    let mut next = agent
+        .prompt("go on", PromptOptions::default())
+        .expect("turn");
+    // The handle of the turn before says nothing to this one.
+    old.cancel();
+    let result = next.result().expect("result");
+    assert_eq!(result.stop_reason, StopReason::Completed);
+    assert_eq!(result.text, "gone on");
+}

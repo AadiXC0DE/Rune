@@ -182,18 +182,18 @@ console.log(result.stopReason, result.toolCalls.length);
 await rune.close();
 ```
 
-A tool's `execute` runs in this process when the model calls it; what it
-returns is the result (a non-string is sent as JSON) and a throw becomes a
-failed call. Its second argument has a `signal` that aborts when the user stops the turn. `stream(text)` is an async iterator of events ending with the
-result; one turn runs at a time. Leaving the loop before the result, with `break` or a
-throw, stops the turn and waits the moment that takes, so the next prompt gets its own
-answer. An iterator you advance yourself needs its `return()` called for that.
-`steer(text)` reaches a running turn at its next step and rejects with
-`data.code` `no_turn` when none runs; `cancel()` stops the turn; `state()`,
-`fork()`, `setMode()` and `close()` do what they say. A call that needs
-approval goes to the session's `approve` callback (`true`, `"always"` or
-`false`); without one it is refused. The permission rules decide which calls
-those are, as in a terminal session.
+A tool's `execute` runs in this process when the model calls it; what it returns is the
+result (a non-string is sent as JSON) and a throw becomes a failed call. Its second
+argument has a `signal` that aborts when the user stops the turn. `stream(text)` is an
+async iterator of events ending with the result; one turn runs at a time. Leaving the
+loop before the result, with `break` or a throw, stops the turn and waits the moment
+that takes, so the next prompt gets its own answer. An iterator you advance yourself
+needs its `return()` called for that. `steer(text)` reaches a running turn at its next
+step and rejects with `data.code` `no_turn` when none runs; `cancel()` stops the turn;
+`state()`, `fork()`, `setMode()` and `close()` do what they say. A call that needs
+approval goes to the session's `approve` callback (`true`, `"always"` or `false`);
+without one it is refused. The permission rules decide which calls those are, as in a
+terminal session.
 
 ## Running the tests
 

@@ -1198,6 +1198,8 @@ background, and secrets Rune recognizes are masked before a model sees them.
 
 #### Libraries
 
+- Rust SDK: `Turn::canceller()` stops a turn from another thread, as a stop button does.
+  Only closing the agent did that, which ended its conversation.
 - A tool of a program is told that the user stopped the turn, with `$/cancel_request` over
   the protocol, `cancel_event()` in Python and a `signal` in Node. It worked on for as
   long as it took. An open question and an approval are withdrawn the same way.

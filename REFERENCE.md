@@ -3689,18 +3689,17 @@ list them under `_meta.rune.tools` in `session/new`, `session/load` or
 }}
 ```
 
-A call arrives as `{"sessionId", "name", "arguments"}` and is answered with
-`{"content": [{"type": "text", "text": "..."}], "isError": false}`; an error
-answer, `isError: true`, one of more than 8 MiB, the largest message Rune takes,
-or no answer within 300 seconds reaches the model as a
-failed call. Cancelling the turn stops the wait, and the request is withdrawn with
-`$/cancel_request` and its `requestId`, so the tool can stop too. A name must be 1 to 64
-letters, digits, `_` or `-` and may not repeat a built-in or MCP tool; a session
-takes at most 64 tools. The program defined the tool, so a call needs no
-approval unless the tool sets `requiresApproval: true`, which sends each call
-through `session/request_permission` first. A `readOnly` tool runs in `plan`
-mode and beside other reads, and is asked again each time the model calls it; any other
-one is refused in `plan` mode.
+A call arrives as `{"sessionId", "name", "arguments"}` and is answered with `{"content":
+[{"type": "text", "text": "..."}], "isError": false}`; an error answer, `isError: true`,
+one of more than 8 MiB, the largest message Rune takes, or no answer within 300 seconds
+reaches the model as a failed call. Cancelling the turn stops the wait, and the request
+is withdrawn with `$/cancel_request` and its `requestId`, so the tool can stop too. A
+name must be 1 to 64 letters, digits, `_` or `-` and may not repeat a built-in or MCP
+tool; a session takes at most 64 tools. The program defined the tool, so a call needs no
+approval unless the tool sets `requiresApproval: true`, which sends each call through
+`session/request_permission` first. A `readOnly` tool runs in `plan` mode and beside
+other reads, and is asked again each time the model calls it; any other one is refused
+in `plan` mode.
 
 Three more requests round out a session for an embedding program:
 
@@ -3719,15 +3718,16 @@ Requests are shaped for the endpoint and the model as everywhere else in Rune.
 answers; set the output limit for a model whose dialect requires one, or a long answer
 is cut at a small default.
 
-An agent can also take `with_hooks`, whose `pre_tool`, `post_tool` and
-`turn_end` callbacks run where the terminal's hooks run (a rewritten call is
-checked by policy again, and a turn is continued at most three times), and
-`with_snapshots`, which records the workspace's tree at the start and end of
-each prompt in a private git store, leaving the workspace's repository alone.
-A turn that fails after producing text or calls returns them, with the failure
-in `TurnResult::error`. `Turn::steer` hands the running turn more text, which
-the model reads at its next step; every tool in an embedded agent is the host's
-own, so the host decides in its tool what a call may do.
+An agent can also take `with_hooks`, whose `pre_tool`, `post_tool` and `turn_end`
+callbacks run where the terminal's hooks run (a rewritten call is checked by policy
+again, and a turn is continued at most three times), and `with_snapshots`, which records
+the workspace's tree at the start and end of each prompt in a private git store, leaving
+the workspace's repository alone. A turn that fails after producing text or calls
+returns them, with the failure in `TurnResult::error`. `Turn::steer` hands the running
+turn more text, which the model reads at its next step, and `Turn::canceller` returns a
+handle that stops the turn from another thread, after which the agent takes the next
+prompt; every tool in an embedded agent is the host's own, so the host decides in its
+tool what a call may do.
 
 Rust hosts can call `Agent::diagnostics()` before the first turn, without a
 network request, and serialize the snapshot with `serde_json::to_string`.

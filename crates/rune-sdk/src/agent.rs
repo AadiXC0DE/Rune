@@ -798,6 +798,15 @@ pub struct Turn {
 }
 
 impl Turn {
+    /// Returns a handle that stops this turn from any thread, such as that of a stop
+    /// button while another one reads the events. The turn ends with a cancelled stop
+    /// reason, and the agent goes on with the next prompt. Once the turn has ended the
+    /// handle does nothing.
+    #[must_use]
+    pub fn canceller(&self) -> CancelFlag {
+        self.cancel.clone().into()
+    }
+
     /// Hands text to the running turn, which the model reads at its next step,
     /// after the tool calls in flight finish.
     ///
