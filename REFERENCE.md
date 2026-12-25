@@ -273,7 +273,10 @@ without one and shows a list of providers under the prompt:
   and `/theme` work without a provider.
 - An API key typed or pasted there is not a message: it is taken out of the draft, and
   is not shown, saved or sent. If only one provider issues keys of that kind, the list
-  offers it with the key, and Enter connects it. Escape forgets the key.
+  offers it with the key, and Enter connects it; otherwise you choose whose it is, and that
+  provider alone gets it. A key without a shape of its own, one word of 24 letters and digits
+  or more, is recognized when you press Enter. Escape forgets the key.
+- The name of a provider, typed and entered, marks its row.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
 
@@ -3321,8 +3324,9 @@ under `~`, absolute, or in the project. A folder covers what is in it:
 private_files = ["~/vault", "deploy/secrets", ".env"]
 ```
 
-- The file tools and commands ask before they touch one, and in `auto` mode the
-  safety reviewer is told that the call names a private file.
+- The file tools and commands ask before they touch one. In `auto` mode the
+  safety reviewer is told that the call names a private file and cannot clear it: you are
+  asked, and `rune ask`, where nobody can be, refuses it.
 - A sandboxed command cannot read or write it.
 - Without a sandbox that hides them, a command can also read one it does not name, as
   `grep -r key ~` or `cat ~/.*/credentials` does. So no built-in rule covers a command that
@@ -3337,6 +3341,22 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
 
 A project that needs a private file at run time, such as `.env`, cannot read it from a
 sandboxed command once it is on the list.
+
+To be asked is not to refuse. A `deny` rule for every tool keeps a file from Rune
+altogether, in every mode:
+
+```toml
+private_files = [".env"]
+
+[[permission.rules]]
+tool = "*"
+match = ".env"
+decision = "deny"
+```
+
+The file tools and a command that names it are refused, and `grep_files`, `glob_files`,
+`git_diff` and `rune review` leave it out. What still gets through is a command that reads
+the folder without naming the file, such as `grep -r key .`, where no sandbox hides it.
 
 ### Secrets
 
@@ -3355,7 +3375,8 @@ export: `[hidden by rune: value of DB_PASSWORD]`, `[hidden by rune: GitHub token
   are read when a turn starts, others when a call names them. When a command or its
   output names such a file, a line `NAME=value` in the output counts as well, wherever
   the file is. A value that is an ordinary word, such as `postgres`, is hidden only where
-  its name stands before it.
+  its name stands before it. In a `.env` file four characters are enough to be hidden,
+  there and in an address; elsewhere it takes eight.
 - The same in a file you attach in an editor, saved or not.
 
 The model can use a variable by name. When it edits a file that holds a secret it writes

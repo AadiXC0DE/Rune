@@ -16,7 +16,7 @@ use ignore::{Walk, WalkBuilder};
 use rune_core::LimitName;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_core::private_files::{Below, PrivateFiles};
+use rune_core::private_files::{self, Below, Denied, PrivateFiles};
 
 use crate::contract::ExecutionContext;
 
@@ -672,6 +672,13 @@ pub fn walk_notes(walker: &Walker) -> String {
             walker.private
         );
     }
+    if walker.denied > 0 {
+        let _ = writeln!(
+            out,
+            "[files that a rule denies passed over: {}]",
+            walker.denied
+        );
+    }
     out
 }
 
@@ -704,6 +711,9 @@ pub struct Walker {
     /// Private locations this walk passes over, and how many files it met there.
     below: Below,
     private: usize,
+    /// What a written rule denies reading in a project, and how many files it met.
+    kept: Option<(Denied, Utf8PathBuf)>,
+    denied: usize,
 }
 
 impl std::fmt::Debug for Walker {
@@ -750,6 +760,8 @@ impl Walker {
                 unreadable: 0,
                 below: Below::default(),
                 private: 0,
+                kept: None,
+                denied: 0,
             });
         }
         if !metadata.is_dir() {
@@ -780,15 +792,18 @@ impl Walker {
             unreadable: 0,
             below: Below::default(),
             private: 0,
+            kept: None,
+            denied: 0,
         })
     }
 
-    /// Passes over the user's private files, for a tool that works in
-    /// `workspace`. A private file or folder that is itself the root was asked
+    /// Passes over the user's private files and what a rule denies reading, for a tool
+    /// that works in `workspace`. A private file or folder that is itself the root was asked
     /// for by name, which the permission rules decide.
     #[must_use]
     pub fn without_private(mut self, workspace: &Utf8Path) -> Self {
         self.below = PrivateFiles::current().below(workspace, &self.root);
+        self.kept = private_files::denied().map(|denied| (denied, workspace.to_owned()));
         self
     }
 
@@ -869,6 +884,12 @@ impl Iterator for Walker {
             };
             if self.below.holds(&path) {
                 self.private = self.private.saturating_add(1);
+                continue;
+            }
+            if let Some((denied, workspace)) = &self.kept
+                && denied.holds(workspace, &path)
+            {
+                self.denied = self.denied.saturating_add(1);
                 continue;
             }
             self.visited = self.visited.saturating_add(1);

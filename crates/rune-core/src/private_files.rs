@@ -5,7 +5,7 @@
 //! them and a checkpoint leaves them out. Each of those reads [`PrivateFiles`],
 //! so a location added here, or by the user, holds everywhere at once.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -58,6 +58,61 @@ static CONFIGURED: Mutex<(Vec<String>, Vec<String>)> = Mutex::new((Vec::new(), V
 /// sockets a sandboxed command may reach after all, `sandbox_expose`.
 pub fn configure(added: &[String], exposed: &[String]) {
     *CONFIGURED.lock().unwrap_or_else(PoisonError::into_inner) = (added.to_vec(), exposed.to_vec());
+}
+
+/// Whether a rule that the user or the project wrote keeps `path`, in a project, from
+/// being read.
+type Kept = Arc<dyn Fn(&Utf8Path, &Utf8Path) -> bool + Send + Sync>;
+
+/// The files that a written rule denies reading.
+#[derive(Clone)]
+pub struct Denied {
+    /// The patterns of those rules, as they were written.
+    pub patterns: Vec<String>,
+    keeps: Kept,
+}
+
+impl std::fmt::Debug for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Denied").field(&self.patterns).finish()
+    }
+}
+
+impl Denied {
+    /// Takes the patterns of the rules, and what says of a project and a path in it
+    /// whether they deny reading it.
+    pub fn new(
+        patterns: Vec<String>,
+        keeps: impl Fn(&Utf8Path, &Utf8Path) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            patterns,
+            keeps: Arc::new(keeps),
+        }
+    }
+
+    /// Whether `path` in the project at `workspace` may not be read.
+    #[must_use]
+    pub fn holds(&self, workspace: &Utf8Path, path: &Utf8Path) -> bool {
+        (self.keeps)(workspace, path)
+    }
+}
+
+/// What the rules in force deny, set when they are loaded.
+static DENIED: Mutex<Option<Denied>> = Mutex::new(None);
+
+/// Sets what a search and a diff leave out because a written rule denies reading it.
+pub fn deny(denied: Option<Denied>) {
+    *DENIED.lock().unwrap_or_else(PoisonError::into_inner) = denied;
+}
+
+/// What a written rule denies reading, when there is one that does.
+#[must_use]
+pub fn denied() -> Option<Denied> {
+    DENIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Working copies of projects, each with the folder it stands for.

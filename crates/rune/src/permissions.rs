@@ -272,6 +272,29 @@ pub fn configured(settings: &Settings) -> Vec<Configured> {
     out
 }
 
+/// Tells the tools that search and compare which files a rule somebody wrote denies
+/// reading: a search would print what the rule keeps.
+pub fn keep_denied(settings: &Settings) {
+    let mut rules = RuleSet::new();
+    for entry in configured(settings) {
+        if entry.rule.covers_tool("read_file") {
+            rules.push(entry.rule);
+        }
+    }
+    let patterns: Vec<String> = rules
+        .rules()
+        .iter()
+        .filter(|rule| rule.outcome == Outcome::Deny)
+        .map(|rule| rule.pattern.clone())
+        .collect();
+    let denied = (!patterns.is_empty()).then(|| {
+        rune_core::private_files::Denied::new(patterns, move |workspace, path| {
+            rules.deny_reading(path, workspace)
+        })
+    });
+    rune_core::private_files::deny(denied);
+}
+
 /// How many refusals are stated, how many exceptions to one, and how much of
 /// one pattern.
 const STATED_REFUSALS: usize = 20;

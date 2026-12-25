@@ -13,7 +13,7 @@ use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
-use rune_core::secrets::{begins_like_token, token_kind};
+use rune_core::secrets::{begins_like_token, may_be_key, token_kind};
 use rune_net::catalog::ModelMetadata;
 use rune_net::providers::{self, KnownProvider};
 use rune_net::transport::Endpoint;
@@ -66,8 +66,9 @@ pub(super) struct Setup {
     /// What the next card says went wrong.
     problem: Mutex<Option<String>>,
     /// A key given before its provider was chosen, and the one provider that
-    /// issues such keys. It goes to no other, and is gone with the card.
-    key: Mutex<Option<(&'static KnownProvider, String)>>,
+    /// issues such keys, where there is one: it goes to no other then. It is gone with
+    /// the card.
+    key: Mutex<Option<(Option<&'static KnownProvider>, String)>>,
 }
 
 /// A message waiting for somewhere to go.
@@ -166,15 +167,20 @@ impl Setup {
 
     fn show(&self, mut ready: Vec<Ready>) {
         *lock_value(&self.ready) = Some(ready.clone());
-        if let Some((entry, _)) = &*lock_value(&self.key) {
-            ready.retain(|found| found.entry.name != entry.name);
-            ready.insert(
-                0,
-                Ready {
-                    entry,
-                    because: "with the key you gave".to_owned(),
-                },
-            );
+        match &*lock_value(&self.key) {
+            Some((Some(entry), _)) => {
+                ready.retain(|found| found.entry.name != entry.name);
+                ready.insert(
+                    0,
+                    Ready {
+                        entry,
+                        because: "with the key you gave".to_owned(),
+                    },
+                );
+            }
+            // Whose it is has to be chosen, and what is here already needs none.
+            Some((None, _)) => ready.clear(),
+            None => {}
         }
         let problem = lock_value(&self.problem).take();
         *lock_value(&self.card) = Some(Card::new(ready, problem));
@@ -194,23 +200,27 @@ impl Setup {
     }
 
     /// Opens the card for a key that was given as a message: on the provider
-    /// that issues such keys when only one does.
-    fn offer_key(&self, kind: &str, key: String) {
-        const NOT_SENT: &str = "that is an API key, not a message, so it was not kept or sent";
-        let issuer = providers::issuer(kind);
+    /// that issues such keys when only one does. `kind` is its shape, when it has one.
+    fn offer_key(&self, kind: Option<&str>, key: String) {
+        let issuer = kind.and_then(providers::issuer);
+        let what = if kind.is_some() {
+            "that is an API key, not a message, so it was not kept or sent"
+        } else {
+            "that looks like an API key, so it was not kept or sent"
+        };
         let next = match issuer {
             Some(entry) => format!("enter connects {} with it", entry.name),
-            None => "choose its provider, then paste it there".to_owned(),
+            None => "choose whose it is, and only that provider gets it".to_owned(),
         };
-        *lock_value(&self.key) = issuer.map(|entry| (entry, key));
-        self.open(Some(format!("{NOT_SENT}; {next}")));
+        *lock_value(&self.key) = Some((issuer, key));
+        self.open(Some(format!("{what}; {next}")));
     }
 
     /// Takes the key given before a provider was chosen, for the one chosen.
     fn take_key(&self, entry: &KnownProvider) -> Option<Key> {
         lock_value(&self.key)
             .take()
-            .filter(|(issuer, _)| issuer.name == entry.name)
+            .filter(|(issuer, _)| issuer.is_none_or(|issuer| issuer.name == entry.name))
             .map(|(_, key)| Key::given(key))
     }
 
@@ -427,7 +437,9 @@ pub(super) fn card_key(
     if !host.setup.is_connected() {
         key = whole_key(reader, key);
         let text = reader.expanded_line();
-        if let Some(kind) = token_kind(text.trim()) {
+        let kind = token_kind(text.trim());
+        // One without a shape may be a word still being typed, until it is sent.
+        if kind.is_some() || key == KeyAction::Submit && may_be_key(text.trim()) {
             reader.forget();
             host.clear_draft();
             host.setup.offer_key(kind, text.trim().to_owned());

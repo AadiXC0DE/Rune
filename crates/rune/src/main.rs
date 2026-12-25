@@ -293,6 +293,7 @@ fn load_settings(
         rune_core::experiment::Experiments::from_lookup(|key| std::env::var(key).ok())?;
     settings.apply_experiment_limits();
     apply_project_rule_approval(paths, workspace, &mut settings)?;
+    permissions::keep_denied(&settings);
     // Without a model of its own a provider starts on its default, as it does when
     // `--provider` names it.
     let unnamed = settings.provider.is_configured() && !settings.has_model();

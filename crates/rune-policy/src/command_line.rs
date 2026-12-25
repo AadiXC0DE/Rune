@@ -229,6 +229,23 @@ impl Command {
         words
     }
 
+    /// Returns what may be a file among the words after the program and in the
+    /// redirections, with what stands behind `=` or `@` in a word, as in `--data=@.env`.
+    pub(crate) fn named_files(&self) -> impl Iterator<Item = &str> {
+        let words = self.argv().iter().skip(1).map(String::as_str);
+        let redirected = self.reads.iter().chain(&self.writes);
+        words
+            .chain(redirected.map(|word| word.text.as_str()))
+            .flat_map(|word| {
+                let behind = word
+                    .rfind(['=', '@'])
+                    .and_then(|at| word.get(at..)?.get(1..));
+                [Some(word), behind]
+            })
+            .flatten()
+            .filter(|word| !word.is_empty())
+    }
+
     /// Returns the form an allow rule is matched against, with a program named
     /// from a system directory reduced to its name.
     #[must_use]

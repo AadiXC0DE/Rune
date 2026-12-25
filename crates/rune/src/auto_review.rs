@@ -232,6 +232,10 @@ impl AutoReview {
             request.starts = call.rules.started_by_git(call.label(), workspace);
         }
         match lock(&self.session).review(reviewer.as_ref(), &request) {
+            // What the user keeps private is theirs to give, whatever a model thinks of it.
+            ReviewOutcome::Clear { .. } if request.names_private_file => {
+                Verdict::Person("it names a private file, which only you can allow".to_owned())
+            }
             ReviewOutcome::Clear { .. } => Verdict::Cleared,
             ReviewOutcome::Caution { reason } => Verdict::Held(reason),
             ReviewOutcome::Invalid => Verdict::Held(String::from("it gave no clear answer")),

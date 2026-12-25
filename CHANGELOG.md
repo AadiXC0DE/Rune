@@ -673,6 +673,19 @@ background, and secrets Rune recognizes are masked before a model sees them.
 - The status row of a summarized session that was opened again showed the size from before.
 - `rune --resume` without an id lets you choose, as `rune -r` does; it opened the latest
   session, which is `rune -c`. `rune help` lists the three.
+
+#### Secrets and private files
+
+- A `deny` rule for a file and every tool (`tool = "*"`, `match = ".env"`) kept `read_file`
+  from it, but not `grep_files`, `git_diff` and `cat .env`. It holds for all of them, and a
+  search says how many files it left out.
+- A call that names one of your private files is no longer cleared by the safety reviewer
+  alone. You are asked.
+- Passwords of four to seven characters in a `.env` file are hidden from the model too, and
+  so are such passwords in an address there.
+- A key pasted at the prompt before a provider was connected went out as the first message
+  when it had no shape Rune knows, as those of Mistral and Z.ai. It is taken for a key, and
+  one that several providers could have given is used for the one you choose.
 - A command that still ran when you left, such as a server, was stopped without a word, and
   the next day the model believed that it was running. It is named when you leave, and both
   of you are told when the session is opened again. `rune ask --resume` tells the model too.

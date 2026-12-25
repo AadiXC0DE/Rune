@@ -630,6 +630,45 @@ impl RuleSet {
         }
     }
 
+    /// Whether these rules deny reading `path`, an absolute one, for a search that
+    /// looks at every file of a project: a link is followed only where a pattern may be
+    /// about it.
+    #[must_use]
+    pub fn deny_reading(&self, path: &Utf8Path, workspace: &Utf8Path) -> bool {
+        let relative = path.strip_prefix(workspace).ok();
+        let named = self.rules.iter().any(|rule| {
+            rule.outcome == Outcome::Deny
+                && rule.covers_tool("read_file")
+                && relative.is_none_or(|relative| {
+                    rule.matches_path(relative.as_str()) || rule.matches_path(path.as_str())
+                })
+        });
+        named
+            && self
+                .evaluate_in_workspace("read_file", path.as_str(), Outcome::Ask, workspace)
+                .outcome
+                == Outcome::Deny
+    }
+
+    /// The refusal of a line that names a file which a written rule denies to every
+    /// tool: `cat .env` says it to the shell as `read_file` does to Rune.
+    fn denied_file(&self, commands: &[Command], workspace: Option<&Utf8Path>) -> Option<Decision> {
+        let everywhere = |rule: &&Rule| rule.tool == "*" && rule.layer != Layer::Default;
+        let denies = |rule: &Rule| rule.outcome == Outcome::Deny && rule.pattern != "*";
+        if !self.rules.iter().filter(everywhere).any(denies) {
+            return None;
+        }
+        let rules = Self {
+            rules: self.rules.iter().filter(everywhere).cloned().collect(),
+            ..Self::default()
+        };
+        commands
+            .iter()
+            .flat_map(Command::named_files)
+            .map(|file| rules.evaluate_target("read_file", file, Outcome::Allow, workspace))
+            .find(|decision| decision.outcome == Outcome::Deny)
+    }
+
     /// Takes back the first rule equal to `rule`, and says whether there was one.
     pub fn remove(&mut self, rule: &Rule) -> bool {
         let position = self.rules.iter().position(|kept| kept == rule);
@@ -666,6 +705,10 @@ impl RuleSet {
                 None => Decision::default_for(fallback, Layer::Default, "no rule matched")
                     .with_considered(considered),
             };
+        }
+
+        if let Some(refusal) = self.denied_file(&commands, workspace) {
+            return refusal;
         }
 
         let mut considered: Vec<ConsideredRule> = Vec::new();

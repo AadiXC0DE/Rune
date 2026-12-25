@@ -6,7 +6,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::git_index::Repository;
-use rune_core::private_files::{Below, PrivateFiles};
+use rune_core::private_files::{self, Below, Denied, PrivateFiles};
 use rune_exec::command::{Exit, minimal_environment};
 use rune_exec::session::{Input, POLL_INTERVAL, Process, Reading};
 
@@ -20,12 +20,14 @@ const MAX_PATHS: usize = 16;
 const UNTRACKED_BYTES: usize = 16 * 1024;
 const UNTRACKED_SHOWN: usize = 20;
 
-/// The user's private files in the repository of a workspace, which no diff
-/// shows a model: it would show what they hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The user's private files in the repository of a workspace, and those a written rule
+/// denies reading, which no diff shows a model: it would show what they hold.
+#[derive(Clone, Debug)]
 pub struct LeftOut {
     root: Utf8PathBuf,
     below: Below,
+    workspace: Utf8PathBuf,
+    denied: Option<Denied>,
 }
 
 impl LeftOut {
@@ -36,39 +38,60 @@ impl LeftOut {
         Self {
             below: PrivateFiles::current().below(workspace, &root),
             root,
+            workspace: workspace.to_owned(),
+            denied: private_files::denied(),
         }
     }
 
     /// Whether the repository can hold none, so that nothing has to be left out.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.below.relative().is_empty()
+        self.below.relative().is_empty() && self.denied.is_none()
     }
 
     /// Whether a file, named from the top of the repository, is one of them.
     #[must_use]
     pub fn holds(&self, path: &str) -> bool {
-        self.below.holds(&self.root.join(path))
+        let path = self.root.join(path);
+        self.below.holds(&path)
+            || (self.denied.as_ref()).is_some_and(|denied| denied.holds(&self.workspace, &path))
     }
 
     /// Pathspecs that take them out of what other pathspecs name.
     #[must_use]
     pub fn excluded(&self) -> Vec<String> {
-        self.pathspecs("top,exclude,icase,literal")
+        self.pathspecs("exclude,icase")
     }
 
     /// Pathspecs that name them and nothing else, to count them.
     #[must_use]
     pub fn only(&self) -> Vec<String> {
-        self.pathspecs("top,icase,literal")
+        self.pathspecs("icase")
     }
 
     fn pathspecs(&self, magic: &str) -> Vec<String> {
-        let paths = self.below.relative().iter();
-        paths.map(|path| format!(":({magic}){path}")).collect()
+        let private = self.below.relative().iter();
+        let private = private.map(|path| format!(":(top,literal,{magic}){path}"));
+        // A rule is about a path in the workspace, where git is run. In a pattern of
+        // git, too, `*` goes across folders.
+        let patterns = self.denied.iter().flat_map(|denied| &denied.patterns);
+        let here = patterns.filter_map(|pattern| {
+            let pattern = pattern.replace('\\', "/");
+            let root = self.workspace.as_str().replace('\\', "/");
+            let inside = pattern
+                .strip_prefix(root.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(str::to_owned);
+            let elsewhere = pattern.starts_with(['/', '~']) || pattern.contains(':');
+            inside.or_else(|| (!elsewhere).then_some(pattern))
+        });
+        private
+            .chain(here.map(|pattern| format!(":({magic}){pattern}")))
+            .collect()
     }
 
-    /// Says how many were left out: `2 private files were left out`.
+    /// Says how many were left out: `2 private files were left out`. One a rule denies
+    /// is private too.
     #[must_use]
     pub fn note(count: usize) -> String {
         let (files, were) = if count == 1 {

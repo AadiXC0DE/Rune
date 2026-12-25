@@ -385,8 +385,15 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
     let mut console = home.spawn(&[], &[]);
     expect(&mut console, "connect a model provider to start");
     console.write(key.as_bytes()).expect("paste");
-    let screen = expect(&mut console, "choose its provider, then paste it there");
+    let screen = expect(&mut console, "choose whose it is");
     assert!(!screen.contains("your message is kept"), "{screen}");
+    // Escape forgets it.
+    console.write(b"\x1b").expect("escape");
+    console
+        .wait_until("the card to be gone", WAIT, |screen| {
+            !screen.contains("esc not now")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
     submit(&mut console, "what is this?");
     expect(&mut console, "your message is kept");
     take_row(&mut console, "more");
@@ -409,6 +416,34 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
     );
     assert_eq!(home.holding(&key), Vec::<String>::new());
     assert!(!console.transcript().contains(&key[..30]), "it was drawn");
+}
+
+#[test]
+fn a_key_that_could_be_anybodys_goes_to_the_provider_that_is_chosen_for_it() {
+    // With a shape several services give theirs, and with none at all.
+    for key in [
+        key_like("sk-"),
+        "k3Vx9Qm2Tz7Lp4Wb8Rn5Hd6Jc1Fg0Sa".to_owned(),
+    ] {
+        // Offline, so the made-up key goes nowhere.
+        let home = Home::new("offline = true\n");
+        let mut console = home.spawn(&[], &[]);
+        expect(&mut console, "connect a model provider to start");
+        console.write(key.as_bytes()).expect("paste");
+        if !key.starts_with("sk-") {
+            expect(&mut console, &key);
+            enter(&mut console);
+        }
+        let screen = expect(&mut console, "choose whose it is");
+        assert!(!screen.contains("your message is kept"), "{screen}");
+        assert_eq!(home.holding(&key), Vec::<String>::new());
+        take_row(&mut console, "deepseek");
+        let screen = expect(&mut console, "saved deepseek without checking it");
+        assert!(!screen.contains("paste your API key"), "{screen}");
+        submit(&mut console, "/quit");
+        assert_eq!(console.wait_exit(WAIT), Some(0));
+        assert_eq!(home.holding(&key), ["credentials.json"]);
+    }
 }
 
 #[test]
