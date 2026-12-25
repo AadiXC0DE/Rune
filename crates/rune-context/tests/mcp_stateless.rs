@@ -14,7 +14,6 @@
 #[path = "fixtures/stateless.rs"]
 mod stateless;
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use rune_context::mcp::client::Authorizer;
 use rune_context::mcp::{CallOutcome, Client, ConnectReport, ServerConfig, Transport};
+use rune_core::SortedMap;
 use rune_core::budget::{Budget, BudgetSet, LimitName};
 use rune_core::config::Layer;
 use rune_core::error::{ErrorCode, Result};
@@ -34,7 +34,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 const REVISION: &str = "2026-07-28";
 
-type Headers = BTreeMap<String, String>;
+type Headers = SortedMap<String, String>;
 
 /// A server of the script, over one transport.
 struct Server {
@@ -61,7 +61,7 @@ impl Server {
         Self {
             config: config(Transport::Stdio {
                 command,
-                environment: BTreeMap::new(),
+                environment: SortedMap::new(),
             }),
             directory,
             headers: Arc::default(),
@@ -84,8 +84,8 @@ impl Server {
         Self {
             config: config(Transport::Http {
                 url: format!("http://127.0.0.1:{port}/mcp"),
-                headers: BTreeMap::new(),
-                header_env: BTreeMap::new(),
+                headers: SortedMap::new(),
+                header_env: SortedMap::new(),
                 bearer_token_env: None,
             }),
             directory,

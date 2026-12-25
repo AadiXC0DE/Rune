@@ -13,11 +13,11 @@
 //!   exhausted retry/objective budget or consecutive identical failure cap stops it.
 //! - Finalization happens exactly once, so a session cannot record a turn twice.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedSet;
 use rune_core::budget::{BudgetSet, LimitName, window_result_bytes};
 use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -2501,7 +2501,7 @@ pub fn check_objective_budget(host: &dyn Host) -> Result<()> {
 pub struct ObjectiveAccounting {
     input_estimate: Option<u64>,
     output_bytes: u64,
-    argument_bytes: std::collections::BTreeMap<rune_core::id::ToolCallId, u64>,
+    argument_bytes: rune_core::SortedMap<rune_core::id::ToolCallId, u64>,
     usage: Usage,
 }
 
@@ -2535,7 +2535,7 @@ impl ObjectiveAccounting {
         Ok(Self {
             input_estimate,
             output_bytes: 0,
-            argument_bytes: std::collections::BTreeMap::new(),
+            argument_bytes: rune_core::SortedMap::new(),
             usage: Usage::default(),
         })
     }
@@ -4988,7 +4988,8 @@ fn redact_output(mut output: ToolOutput, host: &dyn Host) -> ToolOutput {
 
 /// Commands left running that read a `.env` file, by the session their later
 /// output is asked for with.
-static SHOWS_SETTINGS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+static SHOWS_SETTINGS: std::sync::Mutex<SortedSet<String>> =
+    std::sync::Mutex::new(SortedSet::new());
 
 /// Learns the secrets of the files a call read, which its output may show in
 /// part or without their names.

@@ -1,6 +1,6 @@
 //! The settings `rune_open` accepts, as one JSON object.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use camino::Utf8PathBuf;
 use rune_acp::{Dialect, ServerConfig};
@@ -54,7 +54,7 @@ pub struct Options {
     pub allow_unsandboxed: Option<bool>,
     /// Limits by name, as `rune limits` lists them: a number, or `"off"`.
     #[serde(default)]
-    pub limits: BTreeMap<String, serde_json::Value>,
+    pub limits: SortedMap<String, serde_json::Value>,
 }
 
 impl Options {
@@ -130,7 +130,7 @@ impl Options {
 }
 
 /// Reads limits by name.
-fn limits(given: &BTreeMap<String, serde_json::Value>) -> Result<BudgetSet, String> {
+fn limits(given: &SortedMap<String, serde_json::Value>) -> Result<BudgetSet, String> {
     let mut limits = BudgetSet::new();
     for (name, value) in given {
         if name == LimitName::SessionSpendCents.as_str() {

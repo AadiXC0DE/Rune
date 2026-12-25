@@ -336,7 +336,7 @@ fn looks_like_model_id(value: &str) -> bool {
 #[must_use]
 pub fn from_configured_models(
     provider: &str,
-    models: &std::collections::BTreeMap<String, serde_json::Value>,
+    models: &rune_core::SortedMap<String, serde_json::Value>,
 ) -> Catalog {
     let mut catalog = Catalog::new(provider);
     catalog.source = CatalogSource::Configured;
@@ -978,7 +978,7 @@ mod tests {
 
     #[test]
     fn a_configured_connection_builds_a_catalog_from_its_declared_models() {
-        let models = std::collections::BTreeMap::from([(
+        let models = rune_core::SortedMap::from([(
             "local/llama".to_owned(),
             serde_json::json!({
                 "context_window": 32768,
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn vision_implies_file_input_for_a_configured_model() {
-        let models = std::collections::BTreeMap::from([(
+        let models = rune_core::SortedMap::from([(
             "m".to_owned(),
             serde_json::json!({ "supports_vision": true }),
         )]);

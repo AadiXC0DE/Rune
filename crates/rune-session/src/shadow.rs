@@ -3,11 +3,12 @@
 //! The shadow directory lives under the state root and has its own index, so
 //! the workspace's repository, index, refs and hooks are never read or written.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
 use rune_core::private_files::{Below, PrivateFiles};
@@ -433,7 +434,7 @@ impl Shadow {
         let mut numstat_args = base.to_vec();
         numstat_args.extend(["--numstat", from, to]);
         let numstat = self.git(&numstat_args, DEFAULT_DEADLINE)?;
-        let mut counts: BTreeMap<String, (Option<u64>, Option<u64>)> = BTreeMap::new();
+        let mut counts: SortedMap<String, (Option<u64>, Option<u64>)> = SortedMap::new();
         for record in numstat
             .split(|byte| *byte == 0)
             .filter(|part| !part.is_empty())
@@ -641,7 +642,7 @@ impl Shadow {
             &["ls-tree", "-r", "-z", "--full-tree", tree],
             DEFAULT_DEADLINE,
         )?;
-        let mut held: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut held: SortedMap<&str, &str> = SortedMap::new();
         for entry in listed.split(|byte| *byte == 0) {
             // `<mode> blob <id>\t<path>`; a link or a repository inside this
             // one has another mode and is not a file this could compare.
@@ -1281,8 +1282,8 @@ fn git_available(workspace: &Utf8Path) -> bool {
 const FILE_CACHE: &str = "core.fscache=true";
 
 /// The whole environment a git command gets.
-fn environment(index: Option<&Utf8Path>) -> BTreeMap<String, String> {
-    let mut environment = BTreeMap::new();
+fn environment(index: Option<&Utf8Path>) -> SortedMap<String, String> {
+    let mut environment = SortedMap::new();
     let inherited: &[&str] = if cfg!(windows) {
         &["PATH", "SystemRoot", "TEMP"]
     } else {
@@ -1318,7 +1319,7 @@ fn environment(index: Option<&Utf8Path>) -> BTreeMap<String, String> {
 fn run_git(
     args: &[String],
     cwd: &Utf8Path,
-    environment: &BTreeMap<String, String>,
+    environment: &SortedMap<String, String>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
     let name = args.first().map_or("git", String::as_str).to_owned();
@@ -1333,7 +1334,7 @@ pub(crate) fn run_git_named(
     args: &[String],
     name: &str,
     cwd: &Utf8Path,
-    environment: &BTreeMap<String, String>,
+    environment: &SortedMap<String, String>,
     timeout: Duration,
     feed: Option<&Feed<'_>>,
 ) -> GitResult {

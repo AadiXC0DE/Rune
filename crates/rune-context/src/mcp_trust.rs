@@ -12,12 +12,12 @@
 //! user for their own machine and reinterpreting its strings would silently
 //! change what it means.
 
-use std::collections::BTreeSet;
 use std::fmt;
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 
+use rune_core::SortedSet;
 use rune_core::budget::LimitName;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
@@ -132,9 +132,9 @@ impl ProjectServers {
 #[serde(default)]
 pub struct TrustStore {
     /// Names the user approved.
-    pub approved: BTreeSet<String>,
+    pub approved: SortedSet<String>,
     /// Names the user refused.
-    pub rejected: BTreeSet<String>,
+    pub rejected: SortedSet<String>,
     /// Whether the whole file was approved at once.
     pub enable_all: bool,
 }
@@ -182,11 +182,11 @@ pub struct ProjectServer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// Environment values the server would receive.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub environment: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    pub environment: rune_core::SortedMap<String, String>,
     /// Headers a remote server would receive.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    pub headers: rune_core::SortedMap<String, String>,
 }
 
 /// Expands `${VAR}` and `${VAR:-default}` in a project configuration string.
@@ -337,11 +337,11 @@ pub fn expand_approved(
     for part in &server.command {
         command.push(expand(part)?);
     }
-    let mut environment = std::collections::BTreeMap::new();
+    let mut environment = rune_core::SortedMap::new();
     for (name, value) in &server.environment {
         environment.insert(name.clone(), expand(value)?);
     }
-    let mut headers = std::collections::BTreeMap::new();
+    let mut headers = rune_core::SortedMap::new();
     for (name, value) in &server.headers {
         headers.insert(name.clone(), expand(value)?);
     }
@@ -443,8 +443,8 @@ pub fn parse_project_file(text: &str, path: &Utf8Path) -> Result<Vec<ProjectServ
         // order the file wrote its keys in, and `args` may come first.
         let mut command = Vec::new();
         let mut args = Vec::new();
-        let mut environment = std::collections::BTreeMap::new();
-        let mut headers = std::collections::BTreeMap::new();
+        let mut environment = rune_core::SortedMap::new();
+        let mut headers = rune_core::SortedMap::new();
         let (mut has_command, mut has_url) = (false, false);
         for (key, value) in object {
             match key.as_str() {
@@ -532,14 +532,14 @@ fn string_map(
     value: &serde_json::Value,
     path: &Utf8Path,
     name: &str,
-) -> Result<std::collections::BTreeMap<String, String>> {
+) -> Result<rune_core::SortedMap<String, String>> {
     let object = value.as_object().ok_or_else(|| {
         RuneError::invalid_field(
             "mcpServers",
             format!("`{name}` in {path} has a map that is not an object"),
         )
     })?;
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = rune_core::SortedMap::new();
     for (key, entry) in object {
         let text = entry.as_str().ok_or_else(|| {
             RuneError::invalid_field(
@@ -576,11 +576,11 @@ impl fmt::Display for ProjectServers {
 mod tests {
     use super::*;
     use camino::Utf8PathBuf;
-    use std::collections::BTreeMap;
+    use rune_core::SortedMap;
 
     /// Returns an environment lookup over a fixed map.
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
-        let map: BTreeMap<String, String> = pairs
+        let map: SortedMap<String, String> = pairs
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
@@ -783,11 +783,11 @@ mod tests {
         let server = ProjectServer {
             name: "project-local".to_owned(),
             command: vec!["server".to_owned(), "${PROJECT_TOKEN}".to_owned()],
-            environment: BTreeMap::from([(
+            environment: SortedMap::from([(
                 "PROJECT_TOKEN".to_owned(),
                 "${PROJECT_TOKEN}".to_owned(),
             )]),
-            headers: BTreeMap::new(),
+            headers: SortedMap::new(),
         };
         let seen = std::cell::RefCell::new(Vec::new());
         let watched = Watched { seen: &seen };
@@ -814,8 +814,8 @@ mod tests {
         let server = ProjectServer {
             name: "project-local".to_owned(),
             command: vec!["server".to_owned(), "${PROJECT_ROOT:-.}".to_owned()],
-            environment: BTreeMap::from([("ROOT".to_owned(), "${WORKSPACE}".to_owned())]),
-            headers: BTreeMap::from([("X-Root".to_owned(), "${PROJECT_ROOT:-.}".to_owned())]),
+            environment: SortedMap::from([("ROOT".to_owned(), "${WORKSPACE}".to_owned())]),
+            headers: SortedMap::from([("X-Root".to_owned(), "${PROJECT_ROOT:-.}".to_owned())]),
         };
 
         let expanded = expand_approved(
@@ -836,8 +836,8 @@ mod tests {
         let server = ProjectServer {
             name: "project-local".to_owned(),
             command: vec!["server".to_owned(), "${ABSENT}".to_owned()],
-            environment: BTreeMap::new(),
-            headers: BTreeMap::new(),
+            environment: SortedMap::new(),
+            headers: SortedMap::new(),
         };
 
         let err = expand_approved(
@@ -857,8 +857,8 @@ mod tests {
         let server = ProjectServer {
             name: "s".to_owned(),
             command: vec![value.clone(), value],
-            environment: BTreeMap::new(),
-            headers: BTreeMap::new(),
+            environment: SortedMap::new(),
+            headers: SortedMap::new(),
         };
 
         let err = expand_approved(

@@ -246,7 +246,7 @@ impl SignIn {
     fn settle(
         &self,
         paths: &Paths,
-        answer: &std::collections::BTreeMap<String, String>,
+        answer: &rune_core::SortedMap<String, String>,
         stopped: &AtomicBool,
     ) -> Result<String> {
         let part = |name: &str| {

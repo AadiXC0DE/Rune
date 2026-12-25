@@ -4,7 +4,7 @@
 //! counts money instead, and money stays spent when the conversation goes back
 //! or another one is opened: only `/new` starts it again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use rune_core::{SortedMap, SortedSet};
 
 use rune_net::cost::{Cost, Tally};
 
@@ -17,19 +17,19 @@ struct Shown {
     turns: u64,
     totals: Totals,
     /// The totals each of its turns began with.
-    before: BTreeMap<u64, Totals>,
+    before: SortedMap<u64, Totals>,
 }
 
 /// The money and the totals of the sessions this process was in.
 #[derive(Default, Debug)]
 pub(super) struct Spending {
     /// What each session cost here.
-    sessions: BTreeMap<String, Tally>,
+    sessions: SortedMap<String, Tally>,
     /// The sessions that count against one limit, the current ones last.
-    groups: Vec<BTreeSet<String>>,
+    groups: Vec<SortedSet<String>>,
     /// The totals each turn of the session on screen began with.
-    before: BTreeMap<u64, Totals>,
-    left: BTreeMap<String, Shown>,
+    before: SortedMap<u64, Totals>,
+    left: SortedMap<String, Shown>,
 }
 
 impl Spending {
@@ -65,7 +65,7 @@ impl Spending {
     /// again.
     pub(super) fn begin(&mut self, session: &str, turns: u64, totals: &Totals) {
         self.leave(session, turns, totals);
-        self.groups.push(BTreeSet::new());
+        self.groups.push(SortedSet::new());
     }
 
     /// Leaves `session` for the saved session `next`, which has `turns` turns,
@@ -111,7 +111,7 @@ impl Spending {
         self.groups.retain_mut(|group| {
             let same = group.contains(session);
             if same {
-                current.append(group);
+                current.extend(std::mem::take(group));
             }
             !same
         });

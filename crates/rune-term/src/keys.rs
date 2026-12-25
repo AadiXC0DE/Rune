@@ -5,9 +5,10 @@
 //! current [`Context`], so the defaults here are the only description of what
 //! those keys do.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use rune_core::SortedMap;
 
 /// Where a key is read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -601,7 +602,7 @@ impl Keymap {
     /// The keys of [`ACTIONS`] as written there.
     #[must_use]
     pub fn defaults() -> Self {
-        Self::with_overrides(&BTreeMap::new()).unwrap_or_else(|_| Self {
+        Self::with_overrides(&SortedMap::new()).unwrap_or_else(|_| Self {
             map: HashMap::new(),
             keys: HashMap::new(),
         })
@@ -613,7 +614,7 @@ impl Keymap {
     ///
     /// Returns a message naming an unknown action, an unreadable key, a key
     /// bound to two actions in one context, or a reserved key.
-    pub fn with_overrides(overrides: &BTreeMap<String, Vec<String>>) -> Result<Self, String> {
+    pub fn with_overrides(overrides: &SortedMap<String, Vec<String>>) -> Result<Self, String> {
         if let Some(id) = overrides
             .keys()
             .find(|id| !ACTIONS.iter().any(|action| action.id == id.as_str()))
@@ -734,7 +735,7 @@ mod tests {
             "{one:?}"
         );
         // Rebound keys are what the overlay names.
-        let mut file = BTreeMap::new();
+        let mut file = SortedMap::new();
         file.insert("queue".to_owned(), vec!["ctrl+q".to_owned()]);
         let rebound = Keymap::with_overrides(&file).expect("valid");
         let rows = help_rows(&rebound, 40, "", "");
@@ -756,7 +757,7 @@ mod tests {
         }
     }
 
-    fn overrides(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    fn overrides(pairs: &[(&str, &[&str])]) -> SortedMap<String, Vec<String>> {
         pairs
             .iter()
             .map(|(id, keys)| {
@@ -813,7 +814,7 @@ mod tests {
 
     #[test]
     fn the_default_table_has_no_conflicts() {
-        let keymap = Keymap::with_overrides(&BTreeMap::new()).expect("defaults build");
+        let keymap = Keymap::with_overrides(&SortedMap::new()).expect("defaults build");
         let mut ids: Vec<&str> = ACTIONS.iter().map(|info| info.id).collect();
         ids.sort_unstable();
         ids.dedup();

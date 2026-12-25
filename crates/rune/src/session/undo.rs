@@ -1,10 +1,10 @@
 //! Putting files back: `/undo` and `/redo`, from the snapshots of a git work tree
 //! or from what each file held before its first change.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_term::transcript::Entry;
@@ -26,10 +26,10 @@ pub(super) struct Undo {
     /// a file back to where a chain of edits began is what a single undo
     /// command can honestly do. A file the session created is held as absent,
     /// so undoing removes it.
-    pub(super) before: Mutex<BTreeMap<Utf8PathBuf, Option<Vec<u8>>>>,
+    pub(super) before: Mutex<SortedMap<Utf8PathBuf, Option<Vec<u8>>>>,
     /// What the user made of such a file later, where the session went on to change
     /// it again. `/undo` goes back to that first, and then to `before`.
-    pub(super) theirs: Mutex<BTreeMap<Utf8PathBuf, Option<Vec<u8>>>>,
+    pub(super) theirs: Mutex<SortedMap<Utf8PathBuf, Option<Vec<u8>>>>,
     /// What each of those files held after the last change of a tool, by its hash.
     /// One that holds something else now is asked about before it goes back.
     pub(super) left: Mutex<Vec<(Utf8PathBuf, Option<u64>)>>,
@@ -609,9 +609,9 @@ const NO_REPOSITORY_NOTICE: &str =
 #[derive(Debug, Default)]
 pub(super) struct LoadedPreimages {
     /// The original bytes of each file, or `None` for a file that did not exist.
-    pub(super) undo: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
+    pub(super) undo: SortedMap<Utf8PathBuf, Option<Vec<u8>>>,
     /// What somebody else made of one later, the last of them.
-    pub(super) theirs: BTreeMap<Utf8PathBuf, Option<Vec<u8>>>,
+    pub(super) theirs: SortedMap<Utf8PathBuf, Option<Vec<u8>>>,
     /// Records found, so new ones are numbered after them.
     pub(super) count: usize,
     /// One line for each record whose bytes are missing.

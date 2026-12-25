@@ -1,6 +1,6 @@
 //! A bounded plan owned by the live conversation, without filesystem writes.
 
-use std::collections::BTreeSet;
+use rune_core::SortedSet;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,7 @@ fn decode(arguments: &serde_json::Value) -> Result<PlanUpdate> {
         })
         .transpose()?;
     let mut plan = Vec::with_capacity(steps.len());
-    let mut descriptions = BTreeSet::new();
+    let mut descriptions = SortedSet::new();
     let mut active = false;
     for (index, raw) in steps.iter().enumerate() {
         let field = format!("plan[{index}]");

@@ -7,7 +7,6 @@
 //! the standard sort already.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Sorts by a comparison, keeping equal items in the order they had.
 pub fn by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
@@ -33,21 +32,6 @@ pub fn by<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
 /// Sorts by a key, keeping items with equal keys in the order they had.
 pub fn by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     by(items, |left, right| key(left).cmp(&key(right)));
-}
-
-/// Builds a map by putting in one pair after the other. `collect` sorts the
-/// pairs first, which pays off for many thousands of them only.
-pub fn map<K: Ord, V>(pairs: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, V> {
-    let mut map = BTreeMap::new();
-    map.extend(pairs);
-    map
-}
-
-/// Builds a set as [`map`] builds a map.
-pub fn set<K: Ord>(items: impl IntoIterator<Item = K>) -> BTreeSet<K> {
-    let mut set = BTreeSet::new();
-    set.extend(items);
-    set
 }
 
 /// The one copy: neither the items nor the comparison are part of its type.
@@ -84,12 +68,5 @@ mod tests {
                 assert_eq!(sorted, expected, "{length} items, {distinct} keys");
             }
         }
-    }
-
-    #[test]
-    fn a_map_keeps_the_last_of_two_equal_keys_as_collect_does() {
-        let pairs = [(3, 'a'), (1, 'b'), (3, 'c'), (2, 'd')];
-        assert_eq!(map(pairs), pairs.into_iter().collect());
-        assert_eq!(set([3, 1, 3, 2]), BTreeSet::from([1, 2, 3]));
     }
 }

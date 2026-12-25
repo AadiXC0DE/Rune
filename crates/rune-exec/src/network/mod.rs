@@ -12,12 +12,12 @@
 mod gate;
 mod relay;
 
-use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::hosts::{Host, HostList};
 
 pub use gate::Gate;
@@ -349,7 +349,7 @@ impl Way {
     }
 
     /// Names the gate in a command's environment, in place of any other proxy.
-    pub fn name_in(&self, environment: &mut BTreeMap<String, String>) {
+    pub fn name_in(&self, environment: &mut SortedMap<String, String>) {
         let url = format!("http://127.0.0.1:{}", self.port);
         environment.retain(|name, _| {
             !["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]

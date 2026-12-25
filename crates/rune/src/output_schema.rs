@@ -5,7 +5,7 @@
 //! this check does not know is refused before the run, because an answer
 //! called matching has to match all of it.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use camino::Utf8Path;
 use regex::Regex;
@@ -47,7 +47,7 @@ const ANNOTATIONS: &[&str] = &[
 pub struct OutputSchema {
     root: Value,
     /// Every `pattern` of the schema, compiled.
-    patterns: BTreeMap<String, Regex>,
+    patterns: SortedMap<String, Regex>,
 }
 
 impl OutputSchema {
@@ -78,7 +78,7 @@ impl OutputSchema {
 
     /// Takes a schema whose every keyword can be checked, or says which cannot.
     fn new(root: Value) -> std::result::Result<Self, String> {
-        let mut patterns = BTreeMap::new();
+        let mut patterns = SortedMap::new();
         prepare(&root, &root, "#", 0, &mut patterns)?;
         Ok(Self { root, patterns })
     }
@@ -341,7 +341,7 @@ fn prepare(
     root: &Value,
     at: &str,
     depth: usize,
-    patterns: &mut BTreeMap<String, Regex>,
+    patterns: &mut SortedMap<String, Regex>,
 ) -> std::result::Result<(), String> {
     let schema = match schema {
         Value::Bool(_) => return Ok(()),

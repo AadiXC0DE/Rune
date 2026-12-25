@@ -341,12 +341,12 @@ struct PartialCall {
 pub struct Reducer {
     limits: Limit,
     /// Function calls, keyed by the call identifier a result answers.
-    calls: std::collections::BTreeMap<String, PartialCall>,
+    calls: rune_core::SortedMap<String, PartialCall>,
     /// The call identifier of each function call item, keyed by item.
     ///
     /// Argument deltas name the output item, whose identifier differs from the
     /// call's own, so a delta is resolved through this map.
-    item_calls: std::collections::BTreeMap<String, String>,
+    item_calls: rune_core::SortedMap<String, String>,
     /// Opaque reasoning items, in arrival order.
     reasoning: Vec<serde_json::Value>,
     content: String,
@@ -370,8 +370,8 @@ impl Reducer {
     pub fn new() -> Self {
         Self {
             limits: Limit::default(),
-            calls: std::collections::BTreeMap::new(),
-            item_calls: std::collections::BTreeMap::new(),
+            calls: rune_core::SortedMap::new(),
+            item_calls: rune_core::SortedMap::new(),
             reasoning: Vec::new(),
             content: String::new(),
             usage: Usage::default(),

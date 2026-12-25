@@ -638,7 +638,7 @@ struct PartialBlock {
 #[derive(Debug)]
 pub struct Reducer {
     limits: Limit,
-    blocks: std::collections::BTreeMap<u64, PartialBlock>,
+    blocks: rune_core::SortedMap<u64, PartialBlock>,
     /// Finished blocks in the order they stopped, kept for replay.
     ordered: Vec<serde_json::Value>,
     content: String,
@@ -664,7 +664,7 @@ impl Reducer {
     pub fn new() -> Self {
         Self {
             limits: Limit::default(),
-            blocks: std::collections::BTreeMap::new(),
+            blocks: rune_core::SortedMap::new(),
             ordered: Vec::new(),
             content: String::new(),
             reasoning_bytes: 0,

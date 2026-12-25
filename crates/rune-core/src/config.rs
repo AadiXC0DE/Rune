@@ -16,7 +16,6 @@
 //! `rune config --explain` can show it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -24,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use toml::Spanned;
 use toml::de::{DeArray, DeTable, DeValue};
 
+use crate::SortedMap;
 use crate::budget::{Budget, BudgetSet, LimitName};
 use crate::error::{ErrorCode, Result, RuneError};
 
@@ -401,7 +401,7 @@ pub struct ProjectConfig {
     pub provider_strict: Option<bool>,
     /// Limit overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<BTreeMap<String, Budget>>,
+    pub limits: Option<SortedMap<String, Budget>>,
     /// Hosts its commands need, as in the user's `network_hosts`. Only told to
     /// the user: a repository cannot open the network for its own commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -791,12 +791,12 @@ pub struct UserConfig {
 
     /// MCP servers connected in every workspace, keyed by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_servers: Option<BTreeMap<String, UserMcpServer>>,
+    pub mcp_servers: Option<SortedMap<String, UserMcpServer>>,
 
     /// Command tools offered in every workspace, keyed by name: programs that
     /// read JSON arguments on stdin and print their result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<BTreeMap<String, toml::Value>>,
+    pub tools: Option<SortedMap<String, toml::Value>>,
 
     /// Whether sandboxed shell commands may use the network. Off by default; offline mode overrules it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -832,11 +832,11 @@ pub struct UserConfig {
 
     /// Model per provider, either a bare identifier or a table describing it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<BTreeMap<String, ModelEntry>>,
+    pub models: Option<SortedMap<String, ModelEntry>>,
 
     /// Per-provider settings, keyed by provider name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub providers: Option<BTreeMap<String, ProviderEntry>>,
+    pub providers: Option<SortedMap<String, ProviderEntry>>,
 
     /// Endpoint for the active provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -938,7 +938,7 @@ pub struct UserConfig {
 
     /// Limit overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<BTreeMap<String, Budget>>,
+    pub limits: Option<SortedMap<String, Budget>>,
 
     /// Permission rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1013,10 +1013,10 @@ pub struct UserMcpServer {
     pub url: Option<String>,
     /// Variables for a stdio server; values may use `${VAR}` and `${VAR:-default}`.
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: SortedMap<String, String>,
     /// Headers for an HTTP server; values may use `${VAR}` and `${VAR:-default}`.
     #[serde(default)]
-    pub headers: BTreeMap<String, String>,
+    pub headers: SortedMap<String, String>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
@@ -1061,14 +1061,14 @@ impl UserMcpServer {
 pub struct ProviderEntry {
     /// Request shape settings that replace the built-in ones for this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compat: Option<BTreeMap<String, toml::Value>>,
+    pub compat: Option<SortedMap<String, toml::Value>>,
     /// Time to wait for the first byte of a reply, in milliseconds, over the
     /// `provider_head_timeout_ms` limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_timeout_ms: Option<u64>,
     /// Headers added to every request to this provider, after the ones it requires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub headers: Option<BTreeMap<String, String>>,
+    pub headers: Option<SortedMap<String, String>>,
     /// The private address the user agreed to reach over plain HTTP, where the
     /// key and the code travel unencrypted. No other address is meant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1083,7 +1083,7 @@ pub struct ProviderEntry {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct ProviderSettings {
     /// Request shape settings by name, each value as written.
-    pub compat: BTreeMap<String, String>,
+    pub compat: SortedMap<String, String>,
     /// Time to wait for the first byte of a reply, in milliseconds.
     pub head_timeout_ms: Option<u64>,
     /// Headers added to every request, in name order.
@@ -1192,7 +1192,7 @@ impl Diagnostic {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MergeReport {
     /// Layer supplying each key, keyed by configuration key.
-    pub sources: BTreeMap<String, Layer>,
+    pub sources: SortedMap<String, Layer>,
 }
 
 impl MergeReport {
@@ -1222,9 +1222,9 @@ pub struct Settings {
     /// Effective model identifier for the active provider.
     pub model: String,
     /// User-configured models retained for environment and command-line provider selection.
-    pub configured_models: BTreeMap<String, ModelEntry>,
+    pub configured_models: SortedMap<String, ModelEntry>,
     /// Per-provider settings from the user configuration, keyed by provider name.
-    pub providers: BTreeMap<String, ProviderSettings>,
+    pub providers: SortedMap<String, ProviderSettings>,
     /// Whether the web tools may reach the network.
     pub web_tools: bool,
     /// Which file-edit tool models are offered.
@@ -1232,10 +1232,10 @@ pub struct Settings {
     /// How MCP tools are offered.
     pub mcp_tools: McpTools,
     /// Valid MCP servers from the user configuration.
-    pub mcp_servers: BTreeMap<String, UserMcpServer>,
+    pub mcp_servers: SortedMap<String, UserMcpServer>,
     /// Command tool definitions from the user configuration, as written; the
     /// tools crate checks each one.
-    pub command_tools: BTreeMap<String, toml::Value>,
+    pub command_tools: SortedMap<String, toml::Value>,
     /// Command tools that only read, allowed without asking like the built-in
     /// readers. Filled by the host after it loads command tools, never from a
     /// file.
@@ -1416,16 +1416,16 @@ impl Default for Settings {
         Self {
             provider: Provider::default(),
             model: String::new(),
-            configured_models: BTreeMap::new(),
-            providers: BTreeMap::new(),
+            configured_models: SortedMap::new(),
+            providers: SortedMap::new(),
             pre_tool_hook: None,
             post_tool_hook: None,
             hooks: Vec::new(),
             web_tools: true,
             edit_tool: EditToolSetting::Auto,
             mcp_tools: McpTools::Auto,
-            mcp_servers: BTreeMap::new(),
-            command_tools: BTreeMap::new(),
+            mcp_servers: SortedMap::new(),
+            command_tools: SortedMap::new(),
             read_only_tools: Vec::new(),
             experiments: crate::experiment::Experiments::default(),
             shell_network: false,
@@ -3266,7 +3266,7 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
     }
     if let Some(models) = &user.models {
         settings.configured_models.clone_from(models);
-        for (provider, entry) in &mut settings.configured_models {
+        for (provider, entry) in settings.configured_models.iter_mut() {
             if let ModelEntry::Detailed(model) = entry
                 && model.context_window == Some(0)
             {
@@ -3542,7 +3542,7 @@ fn apply_user(settings: &mut Settings, user: &UserConfig, layer: Layer) {
 /// and skipped rather than guessed at.
 fn apply_providers(
     settings: &mut Settings,
-    providers: &BTreeMap<String, ProviderEntry>,
+    providers: &SortedMap<String, ProviderEntry>,
     layer: Layer,
 ) {
     for (name, entry) in providers {
@@ -3614,7 +3614,7 @@ fn settable_header(name: &str) -> bool {
 fn apply_provider_headers(
     settings: &mut Settings,
     name: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &SortedMap<String, String>,
     layer: Layer,
 ) {
     for (header, value) in headers {
@@ -3718,7 +3718,7 @@ fn user_set(limits: &BudgetSet, name: LimitName) -> bool {
 /// Applies a `limits` table from any layer.
 fn apply_limit_table(
     budgets: &mut BudgetSet,
-    table: Option<&BTreeMap<String, Budget>>,
+    table: Option<&SortedMap<String, Budget>>,
     layer: Layer,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -4070,7 +4070,7 @@ pub fn legacy_provider_key(key: &str) -> Option<&'static str> {
 /// earlier build stored it under, else the `default` entry.
 #[must_use]
 pub fn configured_model<'a>(
-    models: &'a BTreeMap<String, ModelEntry>,
+    models: &'a SortedMap<String, ModelEntry>,
     provider: &Provider,
 ) -> Option<&'a ModelEntry> {
     let key = provider_key(provider);
@@ -5270,8 +5270,8 @@ child_effort = \"low\"
         let written = toml::to_string(&parsed).expect("serialize");
         let reparsed: UserConfig = toml::from_str(&written).expect("reparse");
         assert_eq!(
-            reparsed.providers.as_ref().map(BTreeMap::len),
-            parsed.providers.as_ref().map(BTreeMap::len)
+            reparsed.providers.as_ref().map(SortedMap::len),
+            parsed.providers.as_ref().map(SortedMap::len)
         );
 
         let dir = TempDir::new().expect("tempdir");
@@ -5282,14 +5282,14 @@ child_effort = \"low\"
                 .providers
                 .get("deepseek")
                 .map(|entry| &entry.compat),
-            Some(&BTreeMap::from([
+            Some(&SortedMap::from([
                 ("reasoning_always".to_owned(), "false".to_owned()),
                 ("thinking_format".to_owned(), "none".to_owned()),
             ]))
         );
         assert_eq!(
             settings.providers.get("zai").map(|entry| &entry.compat),
-            Some(&BTreeMap::from([(
+            Some(&SortedMap::from([(
                 "strict_schema".to_owned(),
                 "true".to_owned()
             )]))

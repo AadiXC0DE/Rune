@@ -174,7 +174,7 @@ struct LiveTurn {
     /// Calls of the written responses.
     calls: Vec<String>,
     /// Calls whose results were written.
-    answered: std::collections::BTreeSet<String>,
+    answered: rune_core::SortedSet<String>,
     /// Corrections written where they entered the conversation.
     corrections: usize,
 }

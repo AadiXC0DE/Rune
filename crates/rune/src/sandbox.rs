@@ -804,7 +804,7 @@ mod tests {
             "echo fixture",
             workspace,
             None,
-            std::collections::BTreeMap::default(),
+            rune_core::SortedMap::default(),
         )
         .expect("prepare");
         let policy = rune_exec::SandboxPolicy::new(workspace.to_owned(), vec![], false);

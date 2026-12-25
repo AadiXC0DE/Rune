@@ -39,7 +39,6 @@
 //! credential whose expiry is unknown is treated as valid: the server answers
 //! with a rejection if it disagrees, and only that answer triggers a reconnect.
 
-use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -51,6 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::{Value, json};
 
+use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::error::{ErrorCode, Result, RuneError};
 
@@ -399,7 +399,7 @@ impl Variables for ProcessEnvironment {
 
 /// A fixed set of variable values.
 #[derive(Clone, Debug, Default)]
-pub struct FixedEnvironment(BTreeMap<String, String>);
+pub struct FixedEnvironment(SortedMap<String, String>);
 
 impl FixedEnvironment {
     /// Builds a set from name and value pairs.
@@ -420,11 +420,11 @@ struct State {
     servers: Vec<ServerEntry>,
     shutdown: bool,
     /// Tool names each restricted server may expose, by server name.
-    allow: BTreeMap<String, Vec<String>>,
+    allow: SortedMap<String, Vec<String>>,
     /// Servers whose tools are refused without contacting them.
-    disabled: std::collections::BTreeSet<String>,
+    disabled: rune_core::SortedSet<String>,
     /// Bearer token sources, by server name.
-    authorizers: BTreeMap<String, Arc<dyn Authorizer>>,
+    authorizers: SortedMap<String, Arc<dyn Authorizer>>,
     /// Where tool listings are kept between sessions.
     cache: Option<Utf8PathBuf>,
     /// Set to end the servers that are still starting.
@@ -2324,7 +2324,7 @@ impl Session {
         if let Self::Http(session) = self
             && session.stateless
         {
-            let mut mirrored = BTreeMap::new();
+            let mut mirrored = SortedMap::new();
             let Projection {
                 tools, warnings, ..
             } = page;
@@ -2681,7 +2681,7 @@ impl StdioSession {
     fn open(
         server: &str,
         command: &[String],
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
         directory: Option<&Utf8Path>,
     ) -> Result<Self> {
         let program = command
@@ -3268,7 +3268,7 @@ struct HttpSession {
     /// What it refused the last request with.
     refusal: Option<RpcError>,
     /// The arguments each tool wants repeated in headers.
-    mirrored: Arc<BTreeMap<String, Vec<stateless::Mirrored>>>,
+    mirrored: Arc<SortedMap<String, Vec<stateless::Mirrored>>>,
     /// Longest a connection may stay silent.
     silence: Duration,
     /// Closes the connections of this session.
@@ -3281,8 +3281,8 @@ impl HttpSession {
     fn open(
         config: &ServerConfig,
         url: &str,
-        headers: &BTreeMap<String, String>,
-        header_env: &BTreeMap<String, String>,
+        headers: &SortedMap<String, String>,
+        header_env: &SortedMap<String, String>,
         variables: &Arc<dyn Variables>,
         bearer_token_env: Option<&str>,
         authorizer: Option<Arc<dyn Authorizer>>,
@@ -3899,7 +3899,7 @@ fn extra_roots() -> ureq::tls::TlsConfig {
 
 /// Copies a string map into request order.
 #[cfg(not(target_family = "wasm"))]
-fn pairs(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
+fn pairs(map: &SortedMap<String, String>) -> Vec<(String, String)> {
     map.iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect()
@@ -4270,7 +4270,7 @@ mod tests {
             let mut session = StdioSession::open(
                 "blocked",
                 &["/bin/sh".to_owned(), "-c".to_owned(), "sleep 3".to_owned()],
-                &BTreeMap::new(),
+                &SortedMap::new(),
                 None,
             )
             .expect("server");

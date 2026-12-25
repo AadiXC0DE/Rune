@@ -8,7 +8,6 @@
 //! still waiting on it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::LimitName;
+use rune_core::SortedMap;
 use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
@@ -90,7 +90,7 @@ const NOTICE_COMMAND_CHARS: usize = 80;
 /// tool the caller holds, which need not be the instance that owns the session.
 /// Input sent to a session is judged together with the command it goes to, so
 /// that command is kept where every view can read it.
-static COMMANDS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static COMMANDS: Mutex<SortedMap<String, String>> = Mutex::new(SortedMap::new());
 
 /// Idle interactions in a row after which each one carries [`IDLE_HINT`].
 const IDLE_POLLS_BEFORE_HINT: u32 = 4;
@@ -166,7 +166,7 @@ pub struct Shell {
     state: Mutex<State>,
     /// The last log of each test command that finished in its call, by the
     /// folder it ran in and its text, so a repeat can be shown as what changed.
-    runs: Mutex<BTreeMap<String, String>>,
+    runs: Mutex<SortedMap<String, String>>,
 }
 
 /// Test commands whose last log is kept for a delta.
@@ -188,7 +188,7 @@ fn ended_by(process: u32) -> String {
 /// The sessions one tool instance owns.
 #[derive(Debug, Default)]
 struct State {
-    sessions: BTreeMap<String, Arc<Session>>,
+    sessions: SortedMap<String, Arc<Session>>,
     /// Commands that are starting but do not yet have a session entry.
     starting: usize,
     /// Finished commands whose groups still have processes running, oldest
@@ -197,7 +197,7 @@ struct State {
     /// What the commands of each conversation see as `/tmp`, made with its first
     /// command.
     #[cfg(target_os = "linux")]
-    scratch: BTreeMap<Option<Arc<str>>, Option<crate::scratch::Scratch>>,
+    scratch: SortedMap<Option<Arc<str>>, Option<crate::scratch::Scratch>>,
 }
 
 /// A finished command whose group still has processes running.
@@ -418,7 +418,7 @@ impl Shell {
             limits: FileLimits::from_budget(budget),
             max_sessions: budget.get_usize(LimitName::ParallelToolCalls).max(1),
             state: Mutex::new(State::default()),
-            runs: Mutex::new(BTreeMap::new()),
+            runs: Mutex::new(SortedMap::new()),
         }
     }
 
@@ -1492,7 +1492,7 @@ fn observe(
     state: &str,
     seen: &mut Position,
     cap: usize,
-    runs: Option<(&Mutex<BTreeMap<String, String>>, &Utf8Path)>,
+    runs: Option<(&Mutex<SortedMap<String, String>>, &Utf8Path)>,
 ) -> (String, Option<String>, Option<CheckRun>) {
     // Standard error shares the standard output pipe, so this one stream holds
     // everything in the order the command wrote it.

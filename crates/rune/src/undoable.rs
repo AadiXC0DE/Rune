@@ -7,11 +7,11 @@
 //! the command to be approved as before: a path outside the project, a link, a
 //! file a rule protects, a folder with too many files to look at.
 
-use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_policy::decision::Outcome;
 use rune_policy::effects::{self, Dialect, Effect, Operand, Step};
 use rune_policy::rules::{RuleSet, glob_match};
@@ -26,7 +26,7 @@ const MAX_DIRECTORIES: usize = 16;
 
 /// The files this process let commands write in the temporary folder, each with
 /// the time. Models put their own scripts there, and take them away again.
-static SCRATCH: Mutex<BTreeMap<Utf8PathBuf, SystemTime>> = Mutex::new(BTreeMap::new());
+static SCRATCH: Mutex<SortedMap<Utf8PathBuf, SystemTime>> = Mutex::new(SortedMap::new());
 
 /// How far the clock of a file system may be behind ours.
 const CLOCK_SLACK: Duration = Duration::from_secs(2);

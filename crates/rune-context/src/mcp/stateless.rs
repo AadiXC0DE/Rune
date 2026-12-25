@@ -9,7 +9,7 @@
 // Headers are for HTTP, which a target without sockets does not have.
 #![cfg_attr(target_family = "wasm", allow(dead_code))]
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use serde_json::{Map, Value, json};
 
@@ -217,7 +217,7 @@ fn find_marks(
 pub(super) fn headers(
     method: &str,
     params: &Value,
-    mirrored: &BTreeMap<String, Vec<Mirrored>>,
+    mirrored: &SortedMap<String, Vec<Mirrored>>,
 ) -> Vec<(String, String)> {
     let mut headers = vec![("mcp-method".to_owned(), method.to_owned())];
     let name = match method {
@@ -378,7 +378,7 @@ mod tests {
                 "x-mcp-header": { "type": "string", "default": { "x-mcp-header": "" } }
             }
         });
-        let marks = BTreeMap::from([("run".to_owned(), mirrored(&schema).expect("valid"))]);
+        let marks = SortedMap::from([("run".to_owned(), mirrored(&schema).expect("valid"))]);
         let call = |arguments: Value| {
             let params = json!({ "name": "run", "arguments": arguments });
             headers("tools/call", &params, &marks)

@@ -1,9 +1,9 @@
 //! Bounded, read-only inspection of staged or unstaged workspace changes.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::git_index::Repository;
 use rune_core::private_files::{Below, PrivateFiles};
@@ -415,7 +415,7 @@ fn base_argv() -> Vec<String> {
     .to_vec()
 }
 
-fn environment() -> BTreeMap<String, String> {
+fn environment() -> SortedMap<String, String> {
     let mut environment = minimal_environment();
     // Do not inherit Git overrides, credentials, pagers, or helper commands.
     // Suppress optional index writes and network fetches in partial clones.
@@ -494,7 +494,7 @@ fn inspect(
     argv: &[String],
     workspace: &Utf8Path,
     cap: usize,
-    environment: &BTreeMap<String, String>,
+    environment: &SortedMap<String, String>,
     context: &ExecutionContext,
     started: Instant,
 ) -> Result<Inspection> {
@@ -644,8 +644,8 @@ mod tests {
         directory
     }
 
-    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
-        fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+    fn snapshot(root: &Path) -> SortedMap<PathBuf, Option<Vec<u8>>> {
+        fn visit(root: &Path, directory: &Path, files: &mut SortedMap<PathBuf, Option<Vec<u8>>>) {
             for entry in std::fs::read_dir(directory).expect("entries") {
                 let path = entry.expect("entry").path();
                 let directory = path.is_dir();
@@ -662,7 +662,7 @@ mod tests {
                 }
             }
         }
-        let mut files = BTreeMap::new();
+        let mut files = SortedMap::new();
         visit(root, root, &mut files);
         files
     }

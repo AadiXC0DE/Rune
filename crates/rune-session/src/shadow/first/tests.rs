@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
 use std::process::Command;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::paths::Paths;
 
 use crate::shadow::Shadow;
@@ -133,7 +133,7 @@ pub(in crate::shadow) fn files(root: &Utf8Path) -> Vec<String> {
 }
 
 /// The content of every file below a folder.
-pub(in crate::shadow) fn contents(root: &Utf8Path) -> BTreeMap<String, Vec<u8>> {
+pub(in crate::shadow) fn contents(root: &Utf8Path) -> SortedMap<String, Vec<u8>> {
     files(root)
         .into_iter()
         .map(|file| {
@@ -144,7 +144,7 @@ pub(in crate::shadow) fn contents(root: &Utf8Path) -> BTreeMap<String, Vec<u8>> 
 }
 
 /// The size and time of every file below a folder.
-fn stamps(root: &Utf8Path) -> BTreeMap<String, (u64, std::time::SystemTime)> {
+fn stamps(root: &Utf8Path) -> SortedMap<String, (u64, std::time::SystemTime)> {
     files(root)
         .into_iter()
         .map(|file| {

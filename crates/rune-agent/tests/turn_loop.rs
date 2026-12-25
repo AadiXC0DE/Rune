@@ -119,7 +119,7 @@ struct TestHost {
     /// Whether the model is described as seeing images tools attach.
     accepts_images: bool,
     /// Base64 data of the images tools attached, by image id.
-    tool_images: Mutex<std::collections::BTreeMap<u64, Arc<str>>>,
+    tool_images: Mutex<rune_core::SortedMap<u64, Arc<str>>>,
     /// The objective a judge checks.
     goal_judge: Option<String>,
     /// The effort a judge request asks for.
@@ -203,7 +203,7 @@ impl TestHost {
             table_compat: false,
             planned_cache: Mutex::new(Vec::new()),
             accepts_images: false,
-            tool_images: Mutex::new(std::collections::BTreeMap::new()),
+            tool_images: Mutex::new(rune_core::SortedMap::new()),
             goal_judge: None,
             lowest_effort: Effort::Auto,
             steer_after_judge: Mutex::new(None),

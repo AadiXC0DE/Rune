@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedSet;
 use rune_term::fuzzy::{self, fold};
 use rune_tools::workspace::Walker;
 
@@ -24,7 +25,7 @@ pub struct FileIndex {
 }
 
 impl FileIndex {
-    fn build(root: &Utf8Path, named: &BTreeSet<String>) -> Self {
+    fn build(root: &Utf8Path, named: &SortedSet<String>) -> Self {
         let built = Instant::now();
         let started = std::time::SystemTime::now();
         let Ok(walker) = Walker::new(root, INDEX_CAP) else {
@@ -95,7 +96,7 @@ struct State {
     /// Something ran that may have changed files.
     changed: bool,
     /// Files that were worked on, to keep them where the walk stops early.
-    named: BTreeSet<String>,
+    named: SortedSet<String>,
 }
 
 impl SharedIndex {
@@ -103,7 +104,7 @@ impl SharedIndex {
     pub fn start(root: Utf8PathBuf) -> Self {
         let index = Self::default();
         index.state().root = Some(root);
-        index.refresh(&BTreeSet::new());
+        index.refresh(&SortedSet::new());
         index
     }
 
@@ -112,7 +113,7 @@ impl SharedIndex {
     }
 
     /// Rebuilds in the background when the index is older than [`REFRESH_AFTER`].
-    pub fn refresh_if_stale(&self, named: &BTreeSet<String>) {
+    pub fn refresh_if_stale(&self, named: &SortedSet<String>) {
         let stale = self
             .state()
             .index
@@ -130,14 +131,14 @@ impl SharedIndex {
 
     /// Rebuilds in the background when files may have changed since the last
     /// time this was asked.
-    pub fn refresh_if_changed(&self, named: &BTreeSet<String>) {
+    pub fn refresh_if_changed(&self, named: &SortedSet<String>) {
         if std::mem::take(&mut self.state().changed) {
             self.refresh(named);
         }
     }
 
     /// Rebuilds in the background. `named` are files that were worked on.
-    pub fn refresh(&self, named: &BTreeSet<String>) {
+    pub fn refresh(&self, named: &SortedSet<String>) {
         let mut state = self.state();
         let Some(root) = state.root.clone() else {
             return;
@@ -228,7 +229,7 @@ impl SharedIndex {
 pub fn rank(
     paths: &[String],
     query: &str,
-    touched: &BTreeSet<String>,
+    touched: &SortedSet<String>,
     limit: usize,
 ) -> Vec<String> {
     let query: Vec<char> = query.chars().map(fold).collect();
@@ -315,7 +316,7 @@ mod tests {
     #[test]
     fn rank_orders_the_fixture_tree() {
         let paths = owned(&FIXTURE);
-        let none = BTreeSet::new();
+        let none = SortedSet::new();
         for (query, expected) in [
             (
                 "srmain",
@@ -360,7 +361,7 @@ mod tests {
     #[test]
     fn hidden_paths_need_a_dot_query() {
         let paths = owned(&[".github/workflows/ci.yml", "src/cli.rs", ".gitignore"]);
-        let none = BTreeSet::new();
+        let none = SortedSet::new();
         assert_eq!(rank(&paths, "ci", &none, 10), ["src/cli.rs"]);
         assert_eq!(
             rank(&paths, ".git", &none, 10),
@@ -371,9 +372,9 @@ mod tests {
     #[test]
     fn touched_files_rank_higher() {
         let paths = owned(&["src/main.rs", "crates/rune/src/main.rs"]);
-        let touched = BTreeSet::from(["crates/rune/src/main.rs".to_owned()]);
+        let touched = SortedSet::from(["crates/rune/src/main.rs".to_owned()]);
         assert_eq!(
-            rank(&paths, "main", &BTreeSet::new(), 10),
+            rank(&paths, "main", &SortedSet::new(), 10),
             ["src/main.rs", "crates/rune/src/main.rs"]
         );
         assert_eq!(
@@ -385,7 +386,7 @@ mod tests {
     #[test]
     fn empty_query_lists_touched_then_short_paths() {
         let paths = owned(&FIXTURE);
-        let touched = BTreeSet::from(["crates/rune/src/session.rs".to_owned()]);
+        let touched = SortedSet::from(["crates/rune/src/session.rs".to_owned()]);
         assert_eq!(
             rank(&paths, "", &touched, 5),
             [
@@ -433,7 +434,7 @@ mod tests {
             .map(|at| format!("f{at}"))
             .find(|name| found.binary_search(name).is_err())
             .expect("a file the walk missed");
-        index.refresh(&BTreeSet::from([missed.clone(), "gone".to_owned()]));
+        index.refresh(&SortedSet::from([missed.clone(), "gone".to_owned()]));
         index.wait();
         let found = index.snapshot().expect("built");
         assert!(found.binary_search(&missed).is_ok());
@@ -447,7 +448,7 @@ mod tests {
         let index = SharedIndex::start(root.clone());
         index.wait();
         std::fs::write(root.join("later.txt"), "").expect("file");
-        let none = BTreeSet::new();
+        let none = SortedSet::new();
         index.refresh_if_changed(&none);
         index.wait();
         assert!(index.snapshot().expect("built").is_empty());
@@ -466,7 +467,7 @@ mod tests {
         // A walk that has begun and has not come back yet.
         index.state().root = Some(root.clone());
         index.state().building = true;
-        index.refresh(&BTreeSet::new());
+        index.refresh(&SortedSet::new());
         assert_eq!(*index.snapshot().expect("still readable"), ["old.txt"]);
         assert!(index.building() && index.state().again);
         std::fs::write(root.join("new.txt"), "").expect("file");
@@ -479,8 +480,8 @@ mod tests {
     fn a_default_index_never_builds() {
         let index = SharedIndex::default();
         index.note_change();
-        index.refresh_if_changed(&BTreeSet::new());
-        index.refresh(&BTreeSet::new());
+        index.refresh_if_changed(&SortedSet::new());
+        index.refresh(&SortedSet::new());
         index.wait();
         assert!(index.snapshot().is_none());
     }
@@ -490,7 +491,7 @@ mod tests {
         let paths: Vec<String> = (0..20_000)
             .map(|at| format!("crates/module{}/src/file_{at}_handler.rs", at % 97))
             .collect();
-        let touched = BTreeSet::new();
+        let touched = SortedSet::new();
         let started = Instant::now();
         let ranked = rank(&paths, "mod/hand", &touched, 50);
         let elapsed = started.elapsed();

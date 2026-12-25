@@ -9,10 +9,10 @@
 //!   fixed window, so a thirty day report from a ledger that starts nine days
 //!   ago is not a quiet thirty day total.
 
-use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
+use rune_core::SortedMap;
 use rune_core::config::is_account;
 use rune_core::error::{ErrorCode, RuneError};
 use serde_json::{Map, Value, json};
@@ -161,15 +161,15 @@ pub struct Summary {
     /// Requests a plan covers, which have no cost.
     pub covered: u64,
     /// Requests and tokens per helper kind, always listing every kind.
-    pub by_helper: BTreeMap<HelperKind, Breakdown>,
+    pub by_helper: SortedMap<HelperKind, Breakdown>,
     /// Requests and tokens per model, ordered by model name.
-    pub by_model: BTreeMap<String, Breakdown>,
+    pub by_model: SortedMap<String, Breakdown>,
     /// The same per provider and model. Records that name no provider are under
     /// an empty name.
-    pub by_provider: BTreeMap<String, BTreeMap<String, Breakdown>>,
+    pub by_provider: SortedMap<String, SortedMap<String, Breakdown>>,
     /// Requests and tokens per connection, for a user with named accounts, so
     /// that each can be billed. Empty for anybody else.
-    pub by_account: BTreeMap<String, Breakdown>,
+    pub by_account: SortedMap<String, Breakdown>,
     /// Whether the period is only partly covered by the records available.
     pub coverage_is_partial: bool,
     /// Timestamp of the oldest record the ledger holds, at any age.
@@ -199,14 +199,13 @@ pub fn summarize(records: &[UsageRecord], period: Period, now_ms: i64) -> Summar
         total_cost: None,
         unpriced: 0,
         covered: 0,
-        by_helper: rune_core::sort::map(
-            HelperKind::all()
-                .iter()
-                .map(|kind| (*kind, Breakdown::default())),
-        ),
-        by_model: BTreeMap::new(),
-        by_provider: BTreeMap::new(),
-        by_account: BTreeMap::new(),
+        by_helper: HelperKind::all()
+            .iter()
+            .map(|kind| (*kind, Breakdown::default()))
+            .collect(),
+        by_model: SortedMap::new(),
+        by_provider: SortedMap::new(),
+        by_account: SortedMap::new(),
         coverage_is_partial: false,
         first_record_at_ms,
     };
@@ -290,7 +289,7 @@ pub fn to_json(summary: &Summary) -> Value {
         .collect();
     object.insert("by_helper".to_owned(), Value::Object(by_helper));
 
-    let models = |groups: &BTreeMap<String, Breakdown>| -> Value {
+    let models = |groups: &SortedMap<String, Breakdown>| -> Value {
         groups
             .iter()
             .map(|(model, group)| (model.clone(), breakdown_json(group)))

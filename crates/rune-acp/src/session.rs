@@ -9,7 +9,6 @@
 //! workspace is the default when no working directory was supplied, including
 //! for older stored sessions that have no recorded workspace.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -17,6 +16,7 @@ use rune_agent::earlier::Earlier;
 use rune_agent::history::History;
 use rune_agent::steering::SteeringQueue;
 use rune_context::mcp::Client;
+use rune_core::SortedMap;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::config::{Effort, MODEL_SEPARATOR, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -309,7 +309,7 @@ fn spelled_as(named: &Utf8Path, stored: &str) -> Utf8PathBuf {
 /// The sessions held by one connection.
 #[derive(Debug)]
 pub struct Sessions {
-    entries: BTreeMap<String, Session>,
+    entries: SortedMap<String, Session>,
     paths: Paths,
     workspace: Utf8PathBuf,
     defaults: Defaults,
@@ -329,7 +329,7 @@ impl Sessions {
     ) -> Self {
         let cap = limits.get_usize(LimitName::ListEntries).max(1);
         Self {
-            entries: BTreeMap::new(),
+            entries: SortedMap::new(),
             paths,
             defaults: Defaults {
                 config: defaults,

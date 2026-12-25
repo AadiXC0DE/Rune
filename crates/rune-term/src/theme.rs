@@ -10,10 +10,10 @@
 //! made by hand for each slot.
 
 use camino::Utf8Path;
+use rune_core::SortedMap;
 use rune_core::budget::LimitName;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 use crate::engine::{Color, Style};
 
@@ -460,7 +460,7 @@ fn palette_text(name: &str, light: bool) -> Option<&'static str> {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Theme {
     base: Base,
-    overrides: BTreeMap<Slot, Color>,
+    overrides: SortedMap<Slot, Color>,
 }
 
 impl Theme {
@@ -469,7 +469,7 @@ impl Theme {
     pub const fn builtin(base: Base) -> Self {
         Self {
             base,
-            overrides: BTreeMap::new(),
+            overrides: SortedMap::new(),
         }
     }
 
@@ -535,7 +535,7 @@ impl Theme {
 
     /// Returns the slot overrides, without the base values.
     #[must_use]
-    pub const fn overrides(&self) -> &BTreeMap<Slot, Color> {
+    pub const fn overrides(&self) -> &SortedMap<Slot, Color> {
         &self.overrides
     }
 

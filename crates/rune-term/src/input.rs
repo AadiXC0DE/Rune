@@ -2152,7 +2152,7 @@ mod tests {
                 "{event:?}"
             );
         }
-        let mut file = std::collections::BTreeMap::new();
+        let mut file = rune_core::SortedMap::new();
         file.insert("viewer_search".to_owned(), vec!["ctrl+f".to_owned()]);
         let moved = Keymap::with_overrides(&file).expect("valid");
         assert_eq!(
@@ -2925,7 +2925,7 @@ mod tests {
         assert_eq!(reader.apply(tab), KeyAction::Queue);
         assert_eq!(reader.apply(control_q), KeyAction::Ignored);
 
-        let mut file = std::collections::BTreeMap::new();
+        let mut file = rune_core::SortedMap::new();
         file.insert("queue".to_owned(), vec!["ctrl+q".to_owned()]);
         reader.set_keymap(Keymap::with_overrides(&file).expect("valid"));
         assert_eq!(reader.apply(control_q), KeyAction::Queue);
@@ -2938,7 +2938,7 @@ mod tests {
 
     #[test]
     fn a_rebound_clear_key_leaves_escape_to_menus_only() {
-        let mut file = std::collections::BTreeMap::new();
+        let mut file = rune_core::SortedMap::new();
         file.insert("clear".to_owned(), vec!["ctrl+l".to_owned()]);
         file.insert("interrupt".to_owned(), vec!["ctrl+n".to_owned()]);
         let mut reader = reader();
@@ -2964,7 +2964,7 @@ mod tests {
         assert!(help.contains("Shift-Tab"), "{help}");
         assert!(help.contains("Home / Ctrl-A"), "{help}");
         assert!(help.contains("(mode_cycle)"), "{help}");
-        let mut file = std::collections::BTreeMap::new();
+        let mut file = rune_core::SortedMap::new();
         file.insert("transcript".to_owned(), vec!["ctrl+s".to_owned()]);
         let help = render_bindings_help(true, &Keymap::with_overrides(&file).expect("valid"));
         let row = help
@@ -3139,7 +3139,7 @@ mod tests {
             reader.choice_event(key(KeyCode::Tab)),
             Some(ChoiceKey::Bound("deny_with_message"))
         );
-        let mut file = std::collections::BTreeMap::new();
+        let mut file = rune_core::SortedMap::new();
         file.insert("approve_once".to_owned(), vec!["o".to_owned()]);
         reader.set_keymap(Keymap::with_overrides(&file).expect("valid"));
         assert_eq!(

@@ -1,10 +1,10 @@
 //! Prices, shared by every way Rune runs.
 
-use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
+use rune_core::SortedMap;
 use rune_core::config::Settings;
 use rune_core::paths::Paths;
 use rune_net::models_dev::Prices;
@@ -28,7 +28,7 @@ struct Known {
     /// Time and size of the cached catalog the answers came from.
     catalog: Option<(SystemTime, u64)>,
     /// By provider and model.
-    prices: BTreeMap<(String, String), Option<Prices>>,
+    prices: SortedMap<(String, String), Option<Prices>>,
 }
 
 impl PriceBook {
@@ -51,7 +51,7 @@ impl PriceBook {
         if known.catalog != catalog {
             *known = Known {
                 catalog,
-                prices: BTreeMap::new(),
+                prices: SortedMap::new(),
             };
         }
         let key = (provider.to_owned(), model.to_owned());

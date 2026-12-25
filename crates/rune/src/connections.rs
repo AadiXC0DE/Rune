@@ -5,7 +5,7 @@
 //! its key comes from, the models it listed last, and which models were used
 //! most recently. None of it is a secret, and losing it costs a listing.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use rune_core::config::{Layer, Provider, Settings, provider_key};
 use rune_core::paths::Paths;
@@ -32,7 +32,7 @@ pub struct Connections {
     version: u32,
     /// By the provider's settings key.
     #[serde(default)]
-    providers: BTreeMap<String, Known>,
+    providers: SortedMap<String, Known>,
     /// Newest first.
     #[serde(default)]
     used: Vec<Used>,
@@ -45,7 +45,7 @@ impl Default for Connections {
     fn default() -> Self {
         Self {
             version: VERSION,
-            providers: BTreeMap::new(),
+            providers: SortedMap::new(),
             used: Vec::new(),
             key_hosts: Vec::new(),
         }

@@ -7,7 +7,6 @@
 //! command exits zero and no protected file was changed. The format and the
 //! rule are those of `bench/kit`, so the same tasks measure other harnesses.
 
-use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::process::{Command, Stdio};
@@ -15,6 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
 
@@ -606,7 +606,7 @@ fn remove_path(path: &Utf8Path) {
 }
 
 /// The content of files by their path under some root.
-type Files = BTreeMap<String, Vec<u8>>;
+type Files = SortedMap<String, Vec<u8>>;
 
 /// Every file at or under `root`, without the caches that running the tests
 /// writes beside them.

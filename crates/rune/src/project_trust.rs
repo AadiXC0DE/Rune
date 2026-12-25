@@ -4,7 +4,7 @@
 //! change to the file asks again. Approvals live in user state, where a
 //! repository cannot write them and a clone carries none.
 
-use std::collections::BTreeMap;
+use rune_core::SortedMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::agent_profile::{self, Approval};
@@ -29,23 +29,23 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rules: Option<String>,
     /// The digest of each approved MCP server definition, by server name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    servers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "SortedMap::is_empty")]
+    servers: SortedMap<String, String>,
     /// The digest of each tool and agent profile file there was, as
     /// [`file_key`] names it. `None` in an approval older than this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    files: Option<BTreeMap<String, String>>,
+    files: Option<SortedMap<String, String>>,
     /// What the user said of each connection the project asked for, by name:
     /// [`AGREED`] or anything else for a no.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    accounts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "SortedMap::is_empty")]
+    accounts: SortedMap<String, String>,
 }
 
 /// Approved digests, keyed by canonical workspace.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Approvals {
-    workspaces: BTreeMap<String, Record>,
+    workspaces: SortedMap<String, Record>,
 }
 
 fn approvals_file(paths: &Paths) -> Utf8PathBuf {
@@ -166,7 +166,7 @@ impl Approvals {
 
     /// Records the approved MCP server definitions for the workspace,
     /// replacing any earlier set: an approval covers the file as it is now.
-    pub fn approve_servers(&mut self, workspace: &Utf8Path, servers: BTreeMap<String, String>) {
+    pub fn approve_servers(&mut self, workspace: &Utf8Path, servers: SortedMap<String, String>) {
         self.workspaces.entry(key(workspace)).or_default().servers = servers;
     }
 
@@ -177,7 +177,7 @@ impl Approvals {
             .iter()
             .map(|file| (file_key(file.kind, &file.name), file.digest.clone()));
         self.workspaces.entry(key(workspace)).or_default().files =
-            Some(rune_core::sort::map(files));
+            Some(files.into_iter().collect());
     }
 
     /// What the user said when the project asked for a connection of theirs.
@@ -286,7 +286,7 @@ pub fn brought(workspace: &Utf8Path) -> Vec<Brought> {
 /// What the user approved of the tools and agent profiles of a workspace.
 pub struct Files {
     trusted: bool,
-    approved: Option<BTreeMap<String, String>>,
+    approved: Option<SortedMap<String, String>>,
 }
 
 impl Files {
@@ -387,7 +387,7 @@ impl Files {
 pub fn held_servers(
     paths: &Paths,
     workspace: &Utf8Path,
-    entries: &BTreeMap<String, serde_json::Value>,
+    entries: &SortedMap<String, serde_json::Value>,
 ) -> Result<Vec<String>> {
     let approvals = load(paths)?;
     Ok(entries
@@ -595,7 +595,7 @@ mod tests {
         let mut approvals = Approvals::default();
         approvals.approve_servers(
             &workspace,
-            BTreeMap::from([("db".to_owned(), definition_digest(&one))]),
+            SortedMap::from([("db".to_owned(), definition_digest(&one))]),
         );
         assert!(approvals.server_approved(&workspace, "db", &definition_digest(&reordered)));
         assert!(!approvals.server_approved(&workspace, "db", &definition_digest(&changed)));

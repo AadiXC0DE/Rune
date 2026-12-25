@@ -138,7 +138,7 @@ impl Options {
 /// request already opens with it.
 #[must_use]
 pub fn nested(workspace: &Utf8Path, targets: &[Utf8PathBuf]) -> Vec<InstructionFile> {
-    let mut looked_in = std::collections::BTreeSet::new();
+    let mut looked_in = rune_core::SortedSet::new();
     let mut files: Vec<InstructionFile> = Vec::new();
     for target in targets {
         let target = lexical(target);

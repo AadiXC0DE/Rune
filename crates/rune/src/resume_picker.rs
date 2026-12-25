@@ -9,11 +9,11 @@
 //! changed state.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use rune_core::SortedSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_session::event::SessionEvent;
@@ -115,7 +115,7 @@ impl ResumeRow {
 struct Listed {
     rows: Vec<ResumeRow>,
     /// Every stored session when the rows were read, to notice a new one.
-    known: BTreeSet<Utf8PathBuf>,
+    known: SortedSet<Utf8PathBuf>,
     /// Sessions waiting for the user in other folders.
     elsewhere: usize,
     looks: u32,

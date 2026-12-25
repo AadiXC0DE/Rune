@@ -1,12 +1,12 @@
 //! `/diff`: what the session changed, in the order worth reading, with comments
 //! on its lines that end up in the next message.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hash::Hasher as _;
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use rune_core::SortedMap;
 use rune_core::error::Result;
 use rune_term::diff::{self, DiffLine, DiffStyle, Hunk, Op};
 use rune_term::footer::{self, UiState};
@@ -31,7 +31,7 @@ const MOST_FILES: usize = 1000;
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(3);
 
 /// Files the user closed, by path, each with the state it was closed in.
-pub(super) type Closed = BTreeMap<Utf8PathBuf, u64>;
+pub(super) type Closed = SortedMap<Utf8PathBuf, u64>;
 
 /// What a file held or holds.
 enum Held {
@@ -323,7 +323,7 @@ fn changes(
     let between = |path: &Utf8Path, old: &Held, new: &Held| {
         Change::between(path.to_owned(), shown(path), old, new)
     };
-    let mut found: BTreeMap<Utf8PathBuf, Change> = BTreeMap::new();
+    let mut found: SortedMap<Utf8PathBuf, Change> = SortedMap::new();
     let mut notes = Vec::new();
     if let Some(checkpoints) = &host.undo.checkpoints {
         let changed = checkpoints
@@ -489,13 +489,13 @@ struct Review {
     open: Vec<bool>,
     /// Whether a file changed after the user had closed it.
     again: Vec<bool>,
-    comments: BTreeMap<Spot, String>,
+    comments: SortedMap<Spot, String>,
     at: Spot,
     query: String,
     /// What has to be said of the list itself, above it.
     notes: Vec<String>,
     /// The rows of each file at one width, which never change.
-    bodies: BTreeMap<usize, Vec<String>>,
+    bodies: SortedMap<usize, Vec<String>>,
 }
 
 impl Review {
@@ -520,14 +520,14 @@ impl Review {
             changes,
             open,
             again,
-            comments: BTreeMap::new(),
+            comments: SortedMap::new(),
             at: Spot {
                 file: 0,
                 line: None,
             },
             query: String::new(),
             notes: Vec::new(),
-            bodies: BTreeMap::new(),
+            bodies: SortedMap::new(),
         }
     }
 

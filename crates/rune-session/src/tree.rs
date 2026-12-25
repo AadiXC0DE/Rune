@@ -12,9 +12,9 @@
 //! re-reading an earlier point of a conversation cannot disturb the work that
 //! was done at it.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
+use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use serde::{Deserialize, Serialize};
 
@@ -180,11 +180,11 @@ struct WireTree {
 /// An immutable turn history with named branches.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Tree {
-    nodes: BTreeMap<u64, Node>,
+    nodes: SortedMap<u64, Node>,
     /// Children in append order, so a tree renders the way it was built.
-    children: BTreeMap<u64, Vec<u64>>,
+    children: SortedMap<u64, Vec<u64>>,
     root: Option<u64>,
-    branches: BTreeMap<String, BranchState>,
+    branches: SortedMap<String, BranchState>,
     active: String,
     next_seq: u64,
 }
@@ -194,10 +194,10 @@ impl Tree {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            nodes: BTreeMap::new(),
-            children: BTreeMap::new(),
+            nodes: SortedMap::new(),
+            children: SortedMap::new(),
             root: None,
-            branches: BTreeMap::from([(MAIN_BRANCH.to_owned(), BranchState::default())]),
+            branches: SortedMap::from([(MAIN_BRANCH.to_owned(), BranchState::default())]),
             active: MAIN_BRANCH.to_owned(),
             next_seq: 1,
         }
@@ -510,7 +510,7 @@ impl Tree {
 
     /// Rebuilds the maps and checks that every reference resolves.
     fn assemble(wire: WireTree) -> Result<Self> {
-        let mut nodes: BTreeMap<u64, Node> = BTreeMap::new();
+        let mut nodes: SortedMap<u64, Node> = SortedMap::new();
         for mut node in wire.nodes {
             if node.seq == 0 {
                 return Err(
@@ -527,7 +527,7 @@ impl Tree {
             }
         }
 
-        let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut children: SortedMap<u64, Vec<u64>> = SortedMap::new();
         let mut root = None;
         for node in nodes.values() {
             match node.parent {
@@ -571,7 +571,7 @@ impl Tree {
             .with_observed(format!("next_seq {}", wire.next_seq)));
         }
 
-        let mut branches: BTreeMap<String, BranchState> = BTreeMap::new();
+        let mut branches: SortedMap<String, BranchState> = SortedMap::new();
         for branch in wire.branches {
             let name = checked_branch_name(&branch.name)?.to_owned();
             for reference in [

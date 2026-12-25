@@ -3320,7 +3320,11 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
     rune_core::sort::by_key(&mut sessions, |summary| {
         std::cmp::Reverse(summary.updated_at_ms())
     });
-    let kept = rune_core::sort::set(sessions.iter().take(keep).map(|summary| summary.id.clone()));
+    let kept: rune_core::SortedSet<_> = sessions
+        .iter()
+        .take(keep)
+        .map(|summary| summary.id.clone())
+        .collect();
     let now = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

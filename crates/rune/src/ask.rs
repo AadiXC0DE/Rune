@@ -518,7 +518,7 @@ fn in_brief(action: &str) -> String {
 #[derive(Debug, Default)]
 struct HelperSpend {
     /// Usage of each helper, by its name in the JSON result.
-    by_helper: std::collections::BTreeMap<String, Usage>,
+    by_helper: rune_core::SortedMap<String, Usage>,
 }
 
 impl HelperSpend {
@@ -536,9 +536,11 @@ impl HelperSpend {
     }
 
     /// Returns the per-helper object of the JSON result.
-    fn report(&self) -> std::collections::BTreeMap<String, UsageReport> {
+    fn report(&self) -> rune_core::SortedMap<String, UsageReport> {
         let helpers = self.by_helper.iter();
-        rune_core::sort::map(helpers.map(|(name, usage)| (name.clone(), UsageReport::from(usage))))
+        helpers
+            .map(|(name, usage)| (name.clone(), UsageReport::from(usage)))
+            .collect()
     }
 }
 
@@ -836,8 +838,8 @@ pub struct JsonResult {
     /// Token counts. A count the provider did not report is absent.
     pub usage: UsageReport,
     /// The part of `usage` each helper accounts for, by name. Absent when none ran.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub helper_usage: std::collections::BTreeMap<String, UsageReport>,
+    #[serde(skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    pub helper_usage: rune_core::SortedMap<String, UsageReport>,
     /// The part of `usage` the run's subagents account for, by the model they ran
     /// on. Absent when none made a request.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -886,8 +888,8 @@ pub struct JsonResult {
     pub tests_modified: Option<bool>,
     /// Notes the harness added during the run, counted by kind, such as
     /// `verification` or `question_nudge`. Absent when there were none.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub notes: std::collections::BTreeMap<&'static str, u32>,
+    #[serde(skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    pub notes: rune_core::SortedMap<&'static str, u32>,
     /// Files changed during the run, by the edit tools or by commands, without
     /// ignored paths and build output. Absent when `verification` is.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1106,7 +1108,7 @@ impl JsonResult {
             steps: 0,
             limit_wait_ms: 0,
             usage: UsageReport::default(),
-            helper_usage: std::collections::BTreeMap::new(),
+            helper_usage: rune_core::SortedMap::new(),
             subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
@@ -1120,7 +1122,7 @@ impl JsonResult {
             verification_facts: None,
             proof: None,
             tests_modified: None,
-            notes: std::collections::BTreeMap::new(),
+            notes: rune_core::SortedMap::new(),
             changed_files: None,
             counters: RunCounters::default(),
             stall_notes: 0,
@@ -1329,7 +1331,7 @@ struct AskHost<'a> {
     /// with the run's own.
     beside: std::sync::Mutex<Usage>,
     /// What the run's children used, by the provider and the model.
-    children: std::sync::Mutex<std::collections::BTreeMap<(String, String), ChildSpend>>,
+    children: std::sync::Mutex<rune_core::SortedMap<(String, String), ChildSpend>>,
     /// The run's step limit, when it is bounded.
     step_cap: Option<u64>,
     /// The request `prepare_request` serialized, for the loop to send.
@@ -1337,7 +1339,7 @@ struct AskHost<'a> {
     /// Prices, to estimate what the run spends.
     prices: crate::spend::PriceBook,
     /// Notes the harness added, counted by kind.
-    notes: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>>,
+    notes: std::sync::Mutex<rune_core::SortedMap<&'static str, u32>>,
     /// What the harness did, counted for the JSON result.
     counters: std::sync::Mutex<RunCounters>,
     /// Whether the cached catalog says the model takes images.
@@ -1349,7 +1351,7 @@ struct AskHost<'a> {
     /// Spending limit in millionths of a dollar.
     spend_limit: Option<u64>,
     /// Calls of the current step that have a `tool_call` record.
-    announced: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    announced: std::sync::Mutex<rune_core::SortedSet<String>>,
     /// The call started last, for the records of its progress.
     running: std::sync::Mutex<String>,
     /// The session, written as the run goes; absent with `--no-save`.
@@ -1380,8 +1382,7 @@ struct AskHost<'a> {
     answer_returned: std::sync::atomic::AtomicBool,
     /// How long each call ran, by its id. A provider may give an id again in a
     /// later step, so an id has its times in order.
-    durations:
-        std::sync::Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<u64>>>,
+    durations: std::sync::Mutex<rune_core::SortedMap<String, std::collections::VecDeque<u64>>>,
 }
 
 impl crate::auto_review::Keeper for AskHost<'_> {
@@ -2966,7 +2967,7 @@ pub fn run(
             .map(std::sync::Arc::new),
         output_schema: options.output_schema.clone(),
         answer_returned: std::sync::atomic::AtomicBool::new(false),
-        durations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        durations: std::sync::Mutex::new(rune_core::SortedMap::new()),
         objective,
         judged,
         effort,
@@ -3020,13 +3021,13 @@ pub fn run(
         step_cap,
         encoded_request: std::sync::Mutex::new(None),
         prices,
-        notes: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        notes: std::sync::Mutex::new(rune_core::SortedMap::new()),
         counters: std::sync::Mutex::new(RunCounters::default()),
         vision: crate::provider_setup::cached_vision(settings, paths).unwrap_or(false),
         tool_images: crate::attachments::ToolImages::default(),
         spent: std::sync::Mutex::default(),
         spend_limit,
-        announced: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        announced: std::sync::Mutex::new(rune_core::SortedSet::new()),
         running: std::sync::Mutex::default(),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {
             Some(log) => std::sync::OnceLock::from(start_checkpoints(paths, &workspace, log)),
@@ -3354,8 +3355,9 @@ pub fn run(
         tests_modified: error.is_none().then_some(outcome.checks.tests_modified),
         changed_files: error.is_none().then(|| {
             let changed = outcome.checks.changed_files.iter();
-            let changed =
-                rune_core::sort::set(changed.map(|path| workspace_relative(&workspace, path)));
+            let changed: rune_core::SortedSet<_> = changed
+                .map(|path| workspace_relative(&workspace, path))
+                .collect();
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
@@ -4157,7 +4159,7 @@ mod tests {
             steps: 1,
             limit_wait_ms: 0,
             usage: UsageReport::default(),
-            helper_usage: std::collections::BTreeMap::new(),
+            helper_usage: rune_core::SortedMap::new(),
             subagent_usage: Vec::new(),
             tool_calls: Vec::new(),
             repaired_calls: 0,
@@ -4171,7 +4173,7 @@ mod tests {
             verification_facts: None,
             proof: None,
             tests_modified: Some(false),
-            notes: std::collections::BTreeMap::new(),
+            notes: rune_core::SortedMap::new(),
             changed_files: Some(0),
             counters: RunCounters::default(),
             stall_notes: 0,

@@ -5,7 +5,6 @@
 //! Both share one process-group and exit-status vocabulary, so a caller never
 //! has to learn a second one.
 
-use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -16,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
+
+use rune_core::SortedMap;
 
 /// Bytes read from a pipe in one call.
 const CHUNK_BYTES: usize = 8 * 1024;
@@ -498,7 +499,7 @@ impl Process {
         argv: &[String],
         cwd: Option<&Path>,
         capture_bytes: usize,
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
         input: Input,
     ) -> io::Result<Self> {
         Self::start_argv_with(
@@ -518,7 +519,7 @@ impl Process {
         argv: &[String],
         cwd: Option<&Path>,
         capture_bytes: usize,
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
         input: Input,
         options: SpawnOptions,
     ) -> io::Result<Self> {
@@ -1491,7 +1492,7 @@ mod tests {
             &echo_standard_input(),
             None,
             CAPTURE_BYTES,
-            &BTreeMap::new(),
+            &SortedMap::new(),
             Input::Piped,
         )
         .expect("start");
@@ -1511,7 +1512,7 @@ mod tests {
             &["/bin/cat".to_owned()],
             None,
             CAPTURE_BYTES,
-            &BTreeMap::new(),
+            &SortedMap::new(),
             Input::Piped,
         )
         .expect("start");
@@ -1542,7 +1543,7 @@ mod tests {
     fn run_in(
         shell: &str,
         command: &str,
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
     ) -> (Exit, String) {
         let process = Process::start_argv(
             &crate::command::shell_argv(shell, command),

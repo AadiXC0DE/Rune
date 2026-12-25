@@ -7,9 +7,9 @@
 //! and lets `rune models --explain` show the reason behind every value.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use rune_core::SortedMap;
 use rune_core::config::{EditToolSetting, Effort};
 use rune_core::error::{Result, RuneError};
 use sha2::{Digest as _, Sha256};
@@ -1641,7 +1641,7 @@ pub fn resolve(
 pub fn apply_overrides(
     resolution: &mut Resolution,
     name: &str,
-    overrides: &BTreeMap<String, String>,
+    overrides: &SortedMap<String, String>,
 ) -> Result<()> {
     let rule = format!("user [providers.{name}.compat]");
     for (key, value) in overrides {
@@ -2149,7 +2149,7 @@ mod tests {
         // A thinking format the user sets is what decides.
         let mut resolution = explain("mistral", None, "mistral-large-latest");
         let format =
-            BTreeMap::from([("thinking_format".to_owned(), "reasoning_effort".to_owned())]);
+            SortedMap::from([("thinking_format".to_owned(), "reasoning_effort".to_owned())]);
         apply_overrides(&mut resolution, "mistral", &format).expect("override");
         assert_eq!(resolution.model.efforts, ALL_EFFORTS);
     }
@@ -2279,7 +2279,7 @@ mod tests {
     fn an_override_is_applied_and_named() {
         let mut resolution = explain("deepseek", None, "deepseek-flash");
         assert_eq!(rule(&resolution, "thinking_format"), "preset deepseek");
-        let overrides = BTreeMap::from([
+        let overrides = SortedMap::from([
             ("thinking_format".to_owned(), "none".to_owned()),
             ("strict_schema".to_owned(), "true".to_owned()),
         ]);
@@ -2301,7 +2301,7 @@ mod tests {
     #[test]
     fn an_unknown_override_suggests_the_closest_name() {
         let mut resolution = explain("zai", None, "glm-5");
-        let overrides = BTreeMap::from([("thinking_formt".to_owned(), "zai".to_owned())]);
+        let overrides = SortedMap::from([("thinking_formt".to_owned(), "zai".to_owned())]);
         let error = apply_overrides(&mut resolution, "zai", &overrides).expect_err("unknown key");
         assert_eq!(
             error.message(),
@@ -2314,7 +2314,7 @@ mod tests {
             )
         );
 
-        let overrides = BTreeMap::from([("colour".to_owned(), "red".to_owned())]);
+        let overrides = SortedMap::from([("colour".to_owned(), "red".to_owned())]);
         let error = apply_overrides(&mut resolution, "zai", &overrides).expect_err("unknown key");
         assert_eq!(
             error.hint(),
@@ -2325,7 +2325,7 @@ mod tests {
     #[test]
     fn an_override_value_outside_the_field_is_refused() {
         let mut resolution = explain("moonshot", None, "kimi-k3");
-        let overrides = BTreeMap::from([("reasoning_always".to_owned(), "yes".to_owned())]);
+        let overrides = SortedMap::from([("reasoning_always".to_owned(), "yes".to_owned())]);
         let error =
             apply_overrides(&mut resolution, "moonshot", &overrides).expect_err("bad value");
         assert_eq!(
@@ -2334,7 +2334,7 @@ mod tests {
         );
         assert_eq!(error.hint(), Some("use one of: true, false"));
 
-        let overrides = BTreeMap::from([("tool_call_id".to_owned(), "short".to_owned())]);
+        let overrides = SortedMap::from([("tool_call_id".to_owned(), "short".to_owned())]);
         let error =
             apply_overrides(&mut resolution, "moonshot", &overrides).expect_err("bad value");
         assert_eq!(

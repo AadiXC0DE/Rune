@@ -760,11 +760,10 @@ mod tests {
         host.touch("src/");
         // `/tmp/src/main.rs` is inside the `/tmp` workspace only where a path
         // starting with `/` is absolute.
-        let mut expected: std::collections::BTreeSet<String> =
-            ["docs/guide.md", "notes.txt", "src/"]
-                .map(str::to_owned)
-                .into_iter()
-                .collect();
+        let mut expected: rune_core::SortedSet<String> = ["docs/guide.md", "notes.txt", "src/"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
         if cfg!(unix) {
             expected.insert("src/main.rs".to_owned());
         }

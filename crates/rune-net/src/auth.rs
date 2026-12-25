@@ -123,7 +123,7 @@ struct StoredFile {
     version: u32,
     /// Entries keyed by provider name.
     #[serde(default)]
-    entries: std::collections::BTreeMap<String, StoredEntry>,
+    entries: rune_core::SortedMap<String, StoredEntry>,
 }
 
 /// Current credential file schema version.
@@ -1022,7 +1022,7 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let paths = paths_for(&dir);
         paths::create_dir_private(&paths.state_root).expect("state");
-        let entries: std::collections::BTreeMap<_, _> = (0..1600)
+        let entries: rune_core::SortedMap<_, _> = (0..1600)
             .map(|index| {
                 (
                     format!("provider-{index}"),

@@ -12,7 +12,6 @@
 //! environment itself hands it over apart, with
 //! [`ServerConfig::with_authorization`].
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use rune_core::SortedMap;
 use rune_core::budget::{EMERGENCY_CEILING_BYTES, LimitName};
 use rune_core::error::{Result, RuneError};
 
@@ -100,7 +100,7 @@ pub fn import_claude_desktop(text: &str, max_servers: usize) -> Result<Value> {
 #[derive(Deserialize)]
 struct DesktopConfig {
     #[serde(rename = "mcpServers")]
-    servers: BTreeMap<String, DesktopServer>,
+    servers: SortedMap<String, DesktopServer>,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +110,7 @@ struct DesktopServer {
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
-    env: BTreeMap<String, String>,
+    env: SortedMap<String, String>,
 }
 
 /// Longest accepted server name.
@@ -129,7 +129,7 @@ pub enum Transport {
         command: Vec<String>,
         /// Variables added to the environment the child inherits.
         #[serde(default)]
-        environment: BTreeMap<String, String>,
+        environment: SortedMap<String, String>,
     },
     /// A streamable HTTP endpoint.
     Http {
@@ -137,11 +137,11 @@ pub enum Transport {
         url: String,
         /// Headers sent with every request.
         #[serde(default)]
-        headers: BTreeMap<String, String>,
+        headers: SortedMap<String, String>,
         /// Headers whose value is read from an environment variable. The key is
         /// the header name and the value is the variable name.
         #[serde(default)]
-        header_env: BTreeMap<String, String>,
+        header_env: SortedMap<String, String>,
         /// Environment variable holding a bearer token.
         #[serde(default)]
         bearer_token_env: Option<String>,
@@ -277,7 +277,7 @@ impl fmt::Debug for Transport {
 }
 
 /// Renders a map with its values replaced, keeping the keys.
-struct Redacted<'a>(&'a BTreeMap<String, String>);
+struct Redacted<'a>(&'a SortedMap<String, String>);
 
 impl fmt::Debug for Redacted<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

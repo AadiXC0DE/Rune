@@ -179,14 +179,14 @@ pub struct History {
     /// taken when the result was kept. A later identical read of a file whose
     /// digest is unchanged can point at that result instead of running.
     #[serde(skip)]
-    read_digests: std::collections::BTreeMap<String, [u8; 32]>,
+    read_digests: rune_core::SortedMap<String, [u8; 32]>,
     /// The files as the model last saw them, by resolved path.
     #[serde(skip)]
     pub(crate) views: crate::views::Views,
     /// The background generation (`rune_tools::shell::background`) when each
     /// repeatable check command finished, by call id.
     #[serde(skip)]
-    check_generations: std::collections::BTreeMap<String, u64>,
+    check_generations: rune_core::SortedMap<String, u64>,
     /// Reported input of the latest completed request, for the next estimate.
     #[serde(skip)]
     anchor: Option<crate::tokens::Anchor>,
@@ -194,8 +194,8 @@ pub struct History {
     #[serde(default)]
     ledger: crate::ledger::Ledger,
     /// Call ids whose result was replaced by a receipt.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pruned: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "rune_core::SortedSet::is_empty")]
+    pruned: rune_core::SortedSet<String>,
     /// The tool-result turn whose checks last settled the ledger.
     #[serde(skip)]
     settled_turn: Option<u64>,
@@ -212,8 +212,8 @@ pub struct History {
     window_bound: Option<(String, u64)>,
     /// What a host delivered on a tool result, by key, with the turn that
     /// carries it.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    delivered: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "rune_core::SortedMap::is_empty")]
+    delivered: rune_core::SortedMap<String, u64>,
     /// How many pins the front message carries, once a host has frozen it;
     /// pins added later reach the model another way. `None`: every pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,17 +236,17 @@ impl Default for History {
             next_seq: u64::default(),
             result_store: new_result_store(),
             live_plan: Arc::default(),
-            read_digests: std::collections::BTreeMap::new(),
+            read_digests: rune_core::SortedMap::new(),
             views: crate::views::Views::default(),
-            check_generations: std::collections::BTreeMap::new(),
+            check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: std::collections::BTreeSet::new(),
+            pruned: rune_core::SortedSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
             window_bound: None,
-            delivered: std::collections::BTreeMap::new(),
+            delivered: rune_core::SortedMap::new(),
             pinned_frozen: None,
         }
     }
@@ -263,17 +263,17 @@ impl History {
             next_seq: 1,
             result_store: new_result_store(),
             live_plan: Arc::default(),
-            read_digests: std::collections::BTreeMap::new(),
+            read_digests: rune_core::SortedMap::new(),
             views: crate::views::Views::default(),
-            check_generations: std::collections::BTreeMap::new(),
+            check_generations: rune_core::SortedMap::new(),
             anchor: None,
             ledger: crate::ledger::Ledger::default(),
-            pruned: std::collections::BTreeSet::new(),
+            pruned: rune_core::SortedSet::new(),
             settled_turn: None,
             reasoning_summary_refused: false,
             temperature_noticed: false,
             window_bound: None,
-            delivered: std::collections::BTreeMap::new(),
+            delivered: rune_core::SortedMap::new(),
             pinned_frozen: None,
         }
     }
@@ -355,7 +355,7 @@ impl History {
         let long = text.lines().filter(|line| !line.trim().is_empty()).count() >= TELLING_LINES;
         let plain = text.contains('\r').then(|| text.replace("\r\n", "\n"));
         let wanted = plain.as_deref().unwrap_or(text);
-        let mut calls = std::collections::BTreeMap::new();
+        let mut calls = rune_core::SortedMap::new();
         self.turns
             .iter()
             .flat_map(|turn| &turn.parts)
@@ -785,7 +785,7 @@ impl History {
             origin: None,
             effort: None,
         });
-        let mut commands = std::collections::BTreeMap::new();
+        let mut commands = rune_core::SortedMap::new();
         let mut messages: Vec<Message> = self
             .turns
             .iter()
@@ -938,7 +938,7 @@ impl History {
     /// Sequence numbers are positions, not identities, so they stay contiguous
     /// after a history is modified. A gap would look like a corrupt log.
     fn renumber(&mut self) {
-        let mut moved = std::collections::BTreeMap::new();
+        let mut moved = rune_core::SortedMap::new();
         for (index, turn) in self.turns.iter_mut().enumerate() {
             let seq = u64::try_from(index).unwrap_or(0).saturating_add(1);
             if turn.seq != 0 {
@@ -948,9 +948,9 @@ impl History {
         }
         // Deliveries follow their turn; those whose turn is gone are forgotten.
         let delivered = std::mem::take(&mut self.delivered).into_iter();
-        self.delivered = rune_core::sort::map(
-            delivered.filter_map(|(key, seq)| moved.get(&seq).map(|moved| (key, *moved))),
-        );
+        self.delivered = delivered
+            .filter_map(|(key, seq)| moved.get(&seq).map(|moved| (key, *moved)))
+            .collect();
         self.next_seq = u64::try_from(self.turns.len())
             .unwrap_or(0)
             .saturating_add(1);
@@ -1233,7 +1233,7 @@ pub fn invalid_history(err: &RuneError) -> RuneError {
 /// command when the call before it says the same. `commands` holds the calls seen.
 fn without_echo<'a>(
     part: &'a ContentPart,
-    commands: &mut std::collections::BTreeMap<&'a str, &'a str>,
+    commands: &mut rune_core::SortedMap<&'a str, &'a str>,
 ) -> ContentPart {
     match part {
         ContentPart::ToolCall {

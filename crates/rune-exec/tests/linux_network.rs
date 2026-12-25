@@ -2,7 +2,6 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -10,6 +9,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
+use rune_core::SortedMap;
 use rune_exec::{LinuxSandbox, PreparedCommand, Sandbox, SandboxPolicy, resource_limits, run};
 
 const REQUIRED: &str = "RUNE_REQUIRE_LINUX_SANDBOX";
@@ -87,7 +87,7 @@ fn live_linux_network_isolation() {
             "--nocapture".to_owned(),
         ],
         cwd: workspace.clone(),
-        environment: BTreeMap::from([
+        environment: SortedMap::from([
             ("RUNE_SOCKET_ADDRESS".to_owned(), address.to_string()),
             ("RUNE_SOURCE_CONTENTS".to_owned(), "control".to_owned()),
         ]),

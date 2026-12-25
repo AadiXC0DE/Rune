@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_agent::steering::{Cancellation, SteeringQueue};
+use rune_core::SortedMap;
 use rune_core::config::AutoUpgrade;
 use rune_core::error::Result;
 use rune_core::id::SessionId;
@@ -285,7 +286,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         effort_set: std::sync::atomic::AtomicBool::new(
             settings.source_of("effort") != rune_core::config::Layer::Default,
         ),
-        effort_noticed: Mutex::new(std::collections::BTreeSet::new()),
+        effort_noticed: Mutex::new(rune_core::SortedSet::new()),
         fast_mode: settings.fast_mode,
         limits: limits.clone(),
         turn_context: Mutex::new(context.fork()),
@@ -304,7 +305,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         refusal: Mutex::new(None),
         plan_block: PlanBlock::new(terminal_height() >= PLAN_PIN_MIN_HEIGHT),
         files: crate::file_index::SharedIndex::default(),
-        touched: Mutex::new(std::collections::BTreeSet::new()),
+        touched: Mutex::new(rune_core::SortedSet::new()),
         drafts: Drafts::default(),
         events: Arc::new(Mutex::new(Vec::new())),
         goal_judge: std::sync::atomic::AtomicBool::new(false),
@@ -388,7 +389,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         asides: Arc::default(),
         pending_model: Mutex::new(None),
         earlier: Mutex::new(None),
-        ignored_reported: Mutex::new(std::collections::BTreeSet::new()),
+        ignored_reported: Mutex::new(rune_core::SortedSet::new()),
         agent: Mutex::new(settings.agent.clone()),
         setup: setup::Setup::new(config.connected),
         had_turn: std::sync::atomic::AtomicBool::new(false),

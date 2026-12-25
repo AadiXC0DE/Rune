@@ -7,7 +7,6 @@
 //! could follow the project to another version and fetch it. Only a new
 //! failure is told; anything unclear stays silent.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -17,6 +16,7 @@ use crate::contract::{ExecutionContext, ToolOutput};
 use crate::mutation::Applied;
 use crate::syntax_diagnostics::{EmptyConfig, rustfmt_environment, supervise};
 use crate::workspace::display_path;
+use rune_core::SortedMap;
 
 /// Longest one call waits for its checks, all files together.
 const LIMIT: Duration = Duration::from_secs(3);
@@ -197,7 +197,7 @@ impl Run<'_> {
         &self,
         name: &'static str,
         arguments: &[&str],
-        environment: &BTreeMap<String, String>,
+        environment: &SortedMap<String, String>,
     ) -> Option<(bool, String)> {
         let slow = || SLOW.lock().unwrap_or_else(PoisonError::into_inner);
         if slow().contains(&name) || self.left.is_zero() {
@@ -363,7 +363,7 @@ fn numbered<'a>(text: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
     Some((number.trim().parse().ok()?, message.trim()))
 }
 
-fn plain_environment() -> BTreeMap<String, String> {
+fn plain_environment() -> SortedMap<String, String> {
     rune_exec::command::minimal_environment()
 }
 
@@ -552,7 +552,7 @@ mod tests {
         let program = tools.path().join("hangs");
         std::fs::write(&program, "#!/bin/sh\nwhile :; do :; done\n").expect("program");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let environment = BTreeMap::from([(
+        let environment = SortedMap::from([(
             "PATH".to_owned(),
             tools.path().to_string_lossy().into_owned(),
         )]);

@@ -14,7 +14,7 @@
 //!   admitted. It is queued, or refused with a named reason once the queue is
 //!   full. Output failure cancels the turn and discards its queue.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
@@ -35,6 +35,7 @@ use rune_core::config::{Effort, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
+use rune_core::{SortedMap, SortedSet};
 use rune_net::catalog::Catalog;
 use rune_net::compat::{EndpointCompat, ModelTraits};
 use rune_net::cost::Tally;
@@ -417,7 +418,7 @@ struct Queued {
 }
 
 /// The turns running, by session. One without an entry is idle.
-type Turns = BTreeMap<String, Active>;
+type Turns = SortedMap<String, Active>;
 
 /// The state of the one turn a session may be running.
 #[derive(Default)]
@@ -465,7 +466,7 @@ pub struct Server<W: Write + Send + 'static> {
     /// session that has no setup of its own.
     config: Arc<Setup>,
     /// The setups built for open sessions, by session.
-    setups: Mutex<BTreeMap<String, Arc<Setup>>>,
+    setups: Mutex<SortedMap<String, Arc<Setup>>>,
     writer: Mutex<Writer<W>>,
     /// A failed frame makes this connection unusable for any further work.
     output_failed: AtomicBool,
@@ -473,7 +474,7 @@ pub struct Server<W: Write + Send + 'static> {
     client: OnceLock<Abilities>,
     sessions: Mutex<Sessions>,
     /// Requests this server issued, by identifier, awaiting a client answer.
-    pending: Mutex<BTreeMap<i64, std::sync::mpsc::Sender<Response>>>,
+    pending: Mutex<SortedMap<i64, std::sync::mpsc::Sender<Response>>>,
     next_request: AtomicI64,
     log: Mutex<Option<std::fs::File>>,
     active: Mutex<Turns>,
@@ -521,7 +522,7 @@ impl<W: Write + Send + 'static> Server<W> {
             output_failed: AtomicBool::new(false),
             client: OnceLock::new(),
             sessions: Mutex::new(sessions),
-            pending: Mutex::new(BTreeMap::new()),
+            pending: Mutex::new(SortedMap::new()),
             next_request: AtomicI64::new(1),
             log: Mutex::new(log),
             active: Mutex::default(),
@@ -2357,7 +2358,7 @@ struct TurnHost<W: Write + Send + 'static> {
     proposed: Mutex<(Value, Vec<Value>)>,
     /// The diffs of the changes that run now, by call: what they replace is gone
     /// once they have run.
-    changing: Mutex<BTreeMap<String, Vec<Value>>>,
+    changing: Mutex<SortedMap<String, Vec<Value>>>,
     /// The call being decided, which a permission request is about.
     deciding: Mutex<Option<String>>,
     /// Held while a call is decided: what a request shows is kept above, which
@@ -2383,7 +2384,7 @@ struct SavedTurn {
     /// Whether a response was written, which then holds the answer's text.
     response: bool,
     /// The calls written with no result yet.
-    waiting: BTreeSet<String>,
+    waiting: SortedSet<String>,
 }
 
 impl<W: Write + Send + 'static> TurnHost<W> {

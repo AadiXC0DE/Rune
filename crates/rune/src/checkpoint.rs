@@ -4,7 +4,6 @@
 //! The snapshots themselves live in a private git directory per workspace,
 //! [`Shadow`], shared with embedders through `rune-session`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -12,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::{SortedMap, SortedSet};
 use rune_session::event::{Boundary, RestoreDirection, SessionEvent};
 pub use rune_session::shadow::{
     ChangeKind, Entry, FileChange, HeldFile, NotHeld, Outside, Shadow, Snapshot, Step, Touched,
@@ -81,16 +81,16 @@ pub struct Timeline {
     current: Option<String>,
     /// Every checkpoint tree with its turn, oldest first.
     trees: Vec<(u64, String)>,
-    starts: BTreeMap<u64, TurnStart>,
+    starts: SortedMap<u64, TurnStart>,
     /// Turns whose start and end trees differ, oldest first.
     changed: Vec<u64>,
     /// The tree each of those turns ended with.
-    ends: BTreeMap<u64, String>,
+    ends: SortedMap<u64, String>,
     /// The files somebody else changed while a turn ran, with its number.
     outside: Vec<(u64, Outside)>,
     /// Turns that began and were cut off, so that nothing says how they left the files.
-    open: BTreeSet<u64>,
-    undone: BTreeSet<u64>,
+    open: SortedSet<u64>,
+    undone: SortedSet<u64>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
 }
@@ -276,7 +276,7 @@ impl Timeline {
     /// Notes a step back over `turns`, if there were any.
     fn took_back(&mut self, turns: Vec<u64>, saved: &str, left: &str) {
         if !turns.is_empty() {
-            self.undone.extend(&turns);
+            self.undone.extend(turns.iter().copied());
             self.redo.push(Undone {
                 turns,
                 saved: saved.to_owned(),
@@ -760,7 +760,7 @@ struct State {
     started: u64,
     /// Turns that changed files nobody can name while their start snapshot was not
     /// ready.
-    late: BTreeSet<u64>,
+    late: SortedSet<u64>,
     /// What the files held that a file tool changed while the start snapshot of the
     /// turn was not ready, `None` for one that was not there.
     originals: Vec<(String, Option<Vec<u8>>)>,
@@ -1177,7 +1177,7 @@ impl Checkpoints {
             }
         }
         // As it was before the first span that touched it, and after the last.
-        let mut files: BTreeMap<String, Touched> = BTreeMap::new();
+        let mut files: SortedMap<String, Touched> = SortedMap::new();
         for file in shadow.touched(&spans)?.into_iter().flatten() {
             match files.get_mut(&file.path) {
                 Some(first) => first.after = file.after,

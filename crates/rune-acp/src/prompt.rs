@@ -1,11 +1,11 @@
 //! Prompt validation and the images a session's prompts attach.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_core::error::{Result, RuneError};
+use rune_core::{SortedMap, SortedSet};
 use rune_net::message::{ContentPart, ImageRef, Message};
 use rune_net::provider::{Provider, RequestPlan};
 use serde_json::Value;
@@ -30,7 +30,7 @@ pub(crate) struct Prompt {
     /// Which parts are such files, and what the client calls each.
     attached: Vec<(usize, String)>,
     parts: Vec<ContentPart>,
-    data: BTreeMap<u64, Arc<str>>,
+    data: SortedMap<u64, Arc<str>>,
 }
 
 impl Prompt {
@@ -217,7 +217,7 @@ pub(crate) struct SessionImages {
 struct ImageState {
     /// Ids handed out so far.
     issued: u64,
-    data: BTreeMap<u64, Arc<str>>,
+    data: SortedMap<u64, Arc<str>>,
 }
 
 impl SessionImages {
@@ -374,11 +374,13 @@ fn in_order(raw: &str, parts: Vec<ContentPart>, text: String) -> Vec<ContentPart
 }
 
 /// The ids of the images among `parts`.
-fn image_ids<'a>(parts: impl Iterator<Item = &'a ContentPart>) -> BTreeSet<u64> {
-    rune_core::sort::set(parts.filter_map(|part| match part {
-        ContentPart::Image { image } => Some(image.id),
-        _ => None,
-    }))
+fn image_ids<'a>(parts: impl Iterator<Item = &'a ContentPart>) -> SortedSet<u64> {
+    parts
+        .filter_map(|part| match part {
+            ContentPart::Image { image } => Some(image.id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Validate canonical, padded standard base64 without a decoding allocation.

@@ -441,7 +441,7 @@ mod tests {
     fn the_names_are_unique_and_carry_no_slash() {
         // A duplicated name would be listed twice and one copy would never
         // match; a leading slash would never match what is typed after it.
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = rune_core::SortedSet::new();
         for entry in BUILTINS {
             assert!(
                 seen.insert(entry.name),
@@ -491,7 +491,7 @@ mod tests {
 
     #[test]
     fn what_is_named_instead_is_there_and_the_name_is_not() {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = rune_core::SortedSet::new();
         for (names, instead) in KNOWN_ELSEWHERE {
             for name in *names {
                 assert_eq!(find(name), None, "`/{name}` is a command");
