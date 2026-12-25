@@ -5,7 +5,7 @@ The complete description of Rune's commands, configuration and behaviour. The
 every command and flag.
 
 The published x86_64 Linux binary (`x86_64-unknown-linux-musl`), static and
-stripped, measured 7.84 MiB. Every published binary is held to an 8 MiB ceiling.
+stripped, measured 7.92 MiB. Every published binary is held to an 8 MiB ceiling.
 The build also enforces startup work budgets based on baseline-subtracted
 minimum-of-31 measurements, and a 6 KiB ceiling on the assembled per-turn prompt.
 
