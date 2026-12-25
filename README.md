@@ -3,9 +3,8 @@
 [![CI](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml/badge.svg)](https://github.com/AadiXC0DE/Rune/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-<!-- A recording of a real session goes here, made by scripts/record-first-fix.py:
 ![A terminal session: Rune runs a failing test, changes one file, and the test passes.](assets/first-fix.gif)
-*One real session, waiting time cut. Model, time and cost are in the last frame.* -->
+*One real session, waiting time cut. Model, time and cost are in the last frame.*
 
 Rune is an open-source coding agent. You tell it what you want in a terminal; it reads
 your project, changes files, runs commands and checks the result. It works with the
@@ -17,6 +16,18 @@ It also runs in scripts and CI, in editors that speak the Agent Client Protocol,
 inside other programs.
 
 <!-- five numbers -->
+
+| Measured on Rune 0.2.0 | Linux x86-64 | Windows 11 |
+| --- | --- | --- |
+| Installed size | 7.5 MiB | 7.6 MiB |
+| Memory of an open, idle session of an editor | 7.3 MiB | 9.7 MiB |
+| First request to the model, before your own files | 9,550 bytes | 9,616 bytes |
+| Requests that repeat the last one unchanged, so a provider can cache it | 10 of 10 | 10 of 10 |
+| Times 1,000 files a command changed were restored exactly | 5 of 5 | 5 of 5 |
+
+`python3 bench/nomodel.py $(command -v rune)` repeats this on your machine in a few minutes, without
+a key. It says nothing about how well a model solves a task.
+
 <!-- /five numbers -->
 
 What the same work costs with Rune and with three other agents, and where Rune was behind,
