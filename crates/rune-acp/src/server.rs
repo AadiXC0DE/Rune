@@ -33,7 +33,7 @@ use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason, run_turn};
 use rune_context::mcp::Client;
 use rune_core::budget::{BudgetSet, LimitName};
 use rune_core::channel::RecvTimeoutError;
-use rune_core::config::{Effort, PermissionMode};
+use rune_core::config::{Effort, Layer, PermissionMode};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
@@ -1119,14 +1119,15 @@ impl<W: Write + Send + 'static> Server<W> {
         self.session_state(&id)
     }
 
-    /// Counts what a stored session had cost before it was opened here.
+    /// Counts what a stored session had cost before it was opened here, and what those
+    /// it was branched from had.
     fn count_before(sessions: &Sessions, setup: &Setup, id: &str) {
         if let Some(models) = &setup.models
             && let Ok(session) = sessions.get(id)
             && let Ok(mut spent) = session.spent.lock()
             && spent.cost() == rune_net::cost::Cost::default()
         {
-            models.recall(id, &mut spent);
+            *spent = models.spent_before(&session.counted);
         }
     }
 
@@ -1899,6 +1900,7 @@ impl<W: Write + Send + 'static> Server<W> {
         let forked = sessions
             .fork_from(&setup.defaults(), &id)
             .map_err(|err| RpcError::from_rune(&err))?;
+        Self::count_before(&sessions, &setup, &forked);
         let session = sessions
             .get(&forked)
             .map_err(|err| RpcError::from_rune(&err))?;
@@ -3826,13 +3828,26 @@ impl<W: Write + Send + 'static> Host for TurnHost<W> {
 
     fn check_spending(&self) -> Result<()> {
         let limits = &self.setup.limits;
-        let limit = limits.get(LimitName::SessionSpendCents).value();
-        let limit = match self.config.spend_limit {
-            Some(set) => Some(set).filter(|micros| *micros > 0),
-            None => limit.map(|cents| cents.saturating_mul(10_000)),
+        let name = LimitName::SessionSpendCents;
+        // One that a flag or a variable gave this run comes first, as in the terminal.
+        let given = limits
+            .source(name)
+            .is_some_and(|layer| layer >= Layer::Environment);
+        let (limit, hint) = match self.config.spend_limit.filter(|_| !given) {
+            Some(set) => (
+                Some(set).filter(|micros| *micros > 0),
+                "it was set in this session: raise it with /budget in a terminal, start Rune with --limit session_spend_cents=<cents>, or start a new session",
+            ),
+            None => (
+                limits
+                    .get(name)
+                    .value()
+                    .map(|cents| cents.saturating_mul(10_000)),
+                "raise session_spend_cents, or start a new session",
+            ),
         };
         rune_agent::spend_limit::check(self.spent().cost().known, limit, "session")
-            .map_err(|err| err.with_hint("raise session_spend_cents, or start a new session"))
+            .map_err(|err| err.with_hint(hint))
     }
 
     fn observe_response(&self, outcome: &rune_net::transport::StreamOutcome) {
@@ -4504,7 +4519,7 @@ mod tests {
                 .set(
                     LimitName::AcpPermissionTimeoutMs,
                     rune_core::budget::Budget::Bounded(deadline),
-                    rune_core::config::Layer::User,
+                    Layer::User,
                 )
                 .expect("deadline");
         }

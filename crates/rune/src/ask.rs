@@ -171,6 +171,29 @@ struct Resumed {
     choice: Option<Choice>,
     /// The commands that ended with it.
     left_running: Vec<crate::left_running::Left>,
+    /// Its name and those of the sessions it was branched from.
+    counted: Vec<String>,
+}
+
+/// The spending limit `/budget` gave the session a run goes on with.
+struct SessionLimit {
+    /// What the session had cost when the run began, in millionths of a dollar.
+    before: Option<u64>,
+    /// In millionths of a dollar too.
+    limit: u64,
+}
+
+impl SessionLimit {
+    /// Refuses another request once the session and this run have reached it.
+    fn check(&self, run: Option<u64>) -> Result<()> {
+        let spent = match (self.before, run) {
+            (Some(before), Some(run)) => Some(before.saturating_add(run)),
+            (before, run) => before.or(run),
+        };
+        rune_agent::spend_limit::check(spent, Some(self.limit), "session").map_err(|err| {
+            err.with_hint("it was set in this session: raise it there with /budget, or give this run another with --limit session_spend_cents=<cents>")
+        })
+    }
 }
 
 impl Resumed {
@@ -223,6 +246,7 @@ impl Resumed {
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
             left_running: crate::left_running::of(&state.events),
+            counted: state.with_origins(),
             choice,
             id: *id,
             turn: store.turns().max(stopped).saturating_add(1),
@@ -1356,6 +1380,8 @@ struct AskHost<'a> {
     spent: std::sync::Mutex<Tally>,
     /// Spending limit in millionths of a dollar.
     spend_limit: Option<u64>,
+    /// That of the session the run goes on with.
+    session_limit: Option<SessionLimit>,
     /// Calls of the current step that have a `tool_call` record.
     announced: std::sync::Mutex<rune_core::SortedSet<String>>,
     /// The call started last, for the records of its progress.
@@ -2079,8 +2105,13 @@ impl Host for AskHost<'_> {
 
     fn check_spending(&self) -> Result<()> {
         self.absorb_helper_usage();
-        rune_agent::spend_limit::check(self.spend().known, self.spend_limit, "run")
-            .map_err(|err| err.with_hint("raise it with --max-cost, or with session_spend_cents"))
+        let spent = self.spend().known;
+        rune_agent::spend_limit::check(spent, self.spend_limit, "run").map_err(|err| {
+            err.with_hint("raise it with --max-cost, or with session_spend_cents")
+        })?;
+        self.session_limit
+            .as_ref()
+            .map_or(Ok(()), |limit| limit.check(spent))
     }
 
     fn tool_attachments(&self, result: &turn::CallResult) -> Vec<ContentPart> {
@@ -2704,6 +2735,11 @@ pub fn run(
     let attachments = crate::attachments::Attachments::read(&options.images)?;
     let dialect = attachments.provider(crate::provider_setup::dialect_for(&settings.provider));
 
+    // Before `--max-cost`, which bounds the run and not the session.
+    let session_limit = resumed
+        .as_ref()
+        .and_then(|resumed| crate::goes_on::own_limit(settings, resumed.choice.as_ref()?))
+        .filter(|limit| *limit > 0);
     let mut bounded = settings.clone();
     let steps = options.max_steps.map(|steps| match steps {
         0 => Budget::Unbounded,
@@ -2780,6 +2816,25 @@ pub fn run(
         Some(resumed) => resumed.id,
         None => options.session_id.unwrap_or_else(SessionId::generate),
     };
+    let session_limit = (resumed.as_ref())
+        .zip(session_limit)
+        .map(|(resumed, limit)| SessionLimit {
+            before: prices.spent_by(&resumed.counted).cost().known,
+            limit,
+        });
+    // Before anything is added to the session: a message without an answer would stay.
+    if let Some(Err(error)) = session_limit.as_ref().map(|limit| limit.check(None)) {
+        return Ok(JsonResult {
+            stop_reason: Some(StopReason::SpendLimit.as_str()),
+            session_id: session_id.to_string(),
+            ..JsonResult::failure(
+                &settings.model,
+                effort.as_str(),
+                &error,
+                i32::from(EXIT_LIMIT),
+            )
+        });
+    }
     let unfinished = resumed.as_ref().and_then(|resumed| resumed.unfinished);
     let event_hooks = crate::hooks::Detached {
         hooks: settings.hooks.clone(),
@@ -3071,6 +3126,7 @@ pub fn run(
         tool_images: crate::attachments::ToolImages::default(),
         spent: std::sync::Mutex::default(),
         spend_limit,
+        session_limit,
         announced: std::sync::Mutex::new(rune_core::SortedSet::new()),
         running: std::sync::Mutex::default(),
         checkpoints: match log.as_ref().filter(|_| options.checkpoints) {

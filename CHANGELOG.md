@@ -649,6 +649,14 @@ background, and secrets Rune recognizes are masked before a model sees them.
   `/budget` had set, so three visits could spend it three times. It goes on with the limit
   and with what it has cost, in the terminal and in editors, and `/cost` shows the same
   amounts as before you left.
+- A spending limit given for an editor, with `--limit session_spend_cents=...` or as a
+  variable, held for nothing in a session where `/budget` had been used. It comes first
+  now, as in the terminal, and the error names what raises the limit that was reached.
+- `rune ask --continue` and `--resume` said that the session goes on with the limit
+  `/budget` gave it, and spent past it. Such a run now stops at the limit with exit code 3,
+  and sends nothing when the session has reached it already.
+- In an editor, and with `fork()` in Python and Node, a copy of a session started its
+  spending limit from nothing. What was spent before the copy counts, as after `/fork`.
 - A spending limit does nothing while no price is known for the model. Rune now says so when
   you set one, when a session or `rune ask` starts with such a model and when you choose one.
 - An amount is written the same way everywhere, `$0.17`, with more digits only below a cent.

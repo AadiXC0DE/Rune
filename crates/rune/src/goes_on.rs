@@ -59,6 +59,15 @@ pub fn is_chosen(settings: &Settings) -> bool {
     settings.source_of("permission_mode") > Layer::User
 }
 
+/// The spending limit that was set in a session, in millionths of a dollar and zero for
+/// none, unless a flag or a variable gives this run another.
+#[must_use]
+pub fn own_limit(settings: &Settings, left: &Choice) -> Option<u64> {
+    let given = settings.limits.source(LimitName::SessionSpendCents);
+    left.spend_limit
+        .filter(|_| given.is_none_or(|layer| layer < Layer::Environment))
+}
+
 /// Puts the settings on what the saved session was left on.
 pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn {
     let Some(left) = left_on(paths, id) else {
@@ -92,10 +101,7 @@ pub fn settle(settings: &mut Settings, paths: &Paths, id: &SessionId) -> GoesOn 
     if left.mode.is_some() && !is_chosen(settings) {
         settings.sources.record("permission_mode", Layer::Project);
     }
-    let limited = settings.limits.source(LimitName::SessionSpendCents);
-    let spend_limit = left
-        .spend_limit
-        .filter(|_| limited.is_none_or(|layer| layer < Layer::Environment));
+    let spend_limit = own_limit(settings, &left);
     differs |= spend_limit.is_some();
     // Named by a flag or a variable, it is meant.
     let elsewhere = there

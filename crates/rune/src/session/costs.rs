@@ -212,18 +212,8 @@ impl SessionHost {
     /// which model served them and at what cost. A request only the log knows, made by
     /// an earlier version or longer ago than the ledger reaches, stays without a cost.
     pub(super) fn recall_spending(&self, state: &rune_session::store::SessionState) -> Totals {
-        use rune_session::event::SessionEvent;
-
         let own = state.id.to_string();
-        // What the conversation it was branched from cost counts with it.
-        let mut sessions = vec![own.clone()];
-        for frame in &state.events {
-            if let SessionEvent::ForkedFrom { session, .. } = &frame.event
-                && !sessions.contains(session)
-            {
-                sessions.push(session.clone());
-            }
-        }
+        let sessions = state.with_origins();
         let records = (self.usage_paths.as_ref())
             .map(|paths| crate::helper_usage::of_sessions(paths, &sessions))
             .unwrap_or_default();

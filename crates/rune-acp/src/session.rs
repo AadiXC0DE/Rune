@@ -155,6 +155,9 @@ pub struct Session {
     turn: u64,
     /// What its requests on this connection cost.
     pub(crate) spent: Arc<Mutex<Tally>>,
+    /// Its own name and those of the sessions it was branched from, whose cost counts
+    /// against its limit.
+    pub(crate) counted: Vec<String>,
     /// Whether it was reopened: its log does not say what came before cost.
     reopened: bool,
     /// Taken from the first request, and kept while the conversation goes on.
@@ -458,6 +461,7 @@ impl Sessions {
                             images: Arc::default(),
                             turn: 0,
                             spent: Arc::default(),
+                            counted: vec![id.to_string()],
                             reopened: false,
                             cache_key: Arc::default(),
                             earlier: Arc::default(),
@@ -653,6 +657,7 @@ impl Sessions {
             None => SessionStore::open_and_read(&dir)?,
         };
         let config = goes_on_with(defaults, &state);
+        let counted = state.with_origins();
         let mut history = history_from_events(&state.events);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.validate().map_err(|err| {
@@ -696,6 +701,7 @@ impl Sessions {
                 images: Arc::default(),
                 turn: latest_turn(&state.events),
                 spent,
+                counted,
                 reopened: latest_turn(&state.events) > 0,
                 cache_key: Arc::default(),
                 earlier: Arc::default(),

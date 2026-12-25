@@ -1841,7 +1841,9 @@ so the provider's prompt cache still applies. What changed on disk since, such a
 edited `AGENTS.md`, is told in the new message. Another model or provider, chosen on
 the command line or in the configuration, builds the instructions anew. A session
 that another process has open is refused with `locked`, and `--no-save` cannot be
-combined with it. Limits such as `--max-cost` count this run alone.
+combined with it. `--max-cost` and `session_spend_cents` count this run alone, while a
+limit that `/budget` gave the session counts all of it: see
+[Cost and limits](#cost-and-limits).
 
 `rune ask --output-schema <file> "prompt"` makes the final answer one JSON value
 that matches the JSON Schema in the file, and nothing else. The model is told the
@@ -1885,7 +1887,8 @@ The exit code says how the run ended, and `stop_reason` in the `--json` result w
 (`provider_error`, `refused`, `content_filter`, `stalled`, or an error before the first
 request); 2 a `user_prompt` hook blocked the prompt; 3
 a limit ended it and the output is usable (`max_model_turns`,
-`max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`); 4 the
+`max_output_tokens`, `time_limit`, `spend_limit`, `objective_token_budget`), though empty
+for `spend_limit` when the session had reached its limit before the run; 4 the
 answer does not match `--output-schema`; 5 with `--judge`, the model finished and the goal
 is not met; 130 SIGINT; 143 SIGTERM or SIGHUP. `rune
 help ask` lists the same table.
@@ -2286,9 +2289,14 @@ refused with `limit_exceeded` until the limit is raised, removed with
 was spent along: the limit counts the sessions reached that way together, while
 `/cost` shows the one on screen. A session that is opened again goes on with the limit
 `/budget` gave it and with what it has cost, which the ledger of `rune usage` keeps for
-35 days once it has grown past 1 MB. The turn that crosses the limit finishes,
+35 days once it has grown past 1 MB. A `session_spend_cents` that a flag or a variable gives
+comes before the limit of the session. The turn that crosses the limit finishes,
 but a subagent in it stops. An editor session is held to the same limit, checked before
-each request; the prompt that reaches it ends with that error. A limit does nothing for
+each request; the prompt that reaches it ends with that error. So is a run of `rune ask`
+that goes on with a session whose limit `/budget` set: it stops before the request that
+would come after the limit, with exit code 3, and when the session has reached it already,
+nothing is sent or added to the session. For other runs `session_spend_cents`
+bounds each run by itself, as `--max-cost` does. A limit does nothing for
 a model without a known price: Rune says so when the limit is set, when a session or
 `rune ask` starts with such a model and when one is chosen, and `rune ask --max-cost`
 refuses to start. There is no limit per day or month; `rune usage --by day` shows what

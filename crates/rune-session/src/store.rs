@@ -230,6 +230,21 @@ impl SessionState {
             .any(|frame| matches!(frame.event, SessionEvent::UserMessage { .. }))
     }
 
+    /// Returns its name, and those of the sessions it was branched from: what the
+    /// conversation cost there counts against its spending limit.
+    #[must_use]
+    pub fn with_origins(&self) -> Vec<String> {
+        let mut sessions = vec![self.id.to_string()];
+        for frame in &self.events {
+            if let SessionEvent::ForkedFrom { session, .. } = &frame.event
+                && !sessions.contains(session)
+            {
+                sessions.push(session.clone());
+            }
+        }
+        sessions
+    }
+
     /// Finds saved conversation records by a case-insensitive literal fragment.
     ///
     /// Searches the authoritative frames, including records removed from model

@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use rune_core::SortedMap;
 use rune_core::config::Settings;
 use rune_core::paths::Paths;
+use rune_net::cost::Tally;
 use rune_net::models_dev::Prices;
 use rune_net::stream::Usage;
 use rune_session::usage::UsageRecord;
@@ -82,6 +83,23 @@ impl PriceBook {
             &crate::helper_usage::usage_of(record),
             at,
         )
+    }
+
+    /// Returns what these sessions have cost together, as far as the ledger has it.
+    pub fn spent_by(&self, sessions: &[String]) -> Tally {
+        let mut spent = Tally::default();
+        for record in crate::helper_usage::of_sessions(&self.paths, sessions) {
+            spent.add_all(
+                record.provider.as_deref().unwrap_or_default(),
+                &record.model,
+                &crate::helper_usage::usage_of(&record),
+                self.cost_of(&record),
+                record.request_count,
+            );
+        }
+        // They are not of the next answer.
+        let _ = spent.take_tokens();
+        spent
     }
 
     /// Says that a spending limit does nothing for a model, when no price is known
