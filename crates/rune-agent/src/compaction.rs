@@ -720,10 +720,13 @@ pub fn auto_compact(
     auto_compact_encoded(history, request, host, client, window).map(|(done, _)| done)
 }
 
-/// Whether a summary is needed even after the prune stage: the request still
-/// fits the window (so a summary request made from it fits too), the prune
-/// would not bring it to sixty percent of the ceiling, and the history as it
-/// stands has a tail to keep that makes a summary required.
+/// Whether a summary is needed even after the prune stage: a summary request
+/// made from the history as it stands fits the window, the prune would not bring
+/// the request to sixty percent of the ceiling, and there is a tail to keep that
+/// makes a summary required.
+///
+/// The request itself may not fit. It leaves room for a long answer, 32,000 tokens
+/// with some models, and a summary is short.
 fn summary_regardless_of_prune(
     history: &History,
     request: &RequestPlan,
@@ -733,7 +736,8 @@ fn summary_regardless_of_prune(
     ceiling: u64,
     keep: u64,
 ) -> Result<bool> {
-    if estimate.total_tokens() > estimate.capacity {
+    let summary = estimate.input_tokens.saturating_add(SUMMARY_OUTPUT_TOKENS);
+    if summary > window.0 {
         return Ok(false);
     }
     let reclaimable =
@@ -2992,6 +2996,26 @@ Copy file paths, symbols, commands, error messages and identifiers exactly. Leav
         assert_eq!(host.settled_events(), vec![false]);
         assert_eq!(request.messages, history.to_messages());
         history.validate().expect("valid after compaction");
+    }
+
+    #[test]
+    fn a_request_without_room_for_a_long_answer_is_summarized_from_the_cache() {
+        let host = SummaryHost::new();
+        let fetch = SummaryFetch::default();
+        let mut history = bulky_history(24, 2048, 8192);
+        let window = Window(input_tokens(&host, &history) + 20_000);
+        let mut request = request_for(&host, &history);
+        request.max_output_tokens = Some(32_000);
+        assert!(crate::prune::reclaimable_bytes(&history, &host) > 0);
+
+        let done = auto_compact(&mut history, &mut request, &host, &fetch, window)
+            .expect("compaction")
+            .expect("compacted");
+
+        assert_eq!(done.report.kind, CompactionKind::Checkpoint);
+        assert_eq!(done.report.pruned_results, 0);
+        assert!(pruned_events(&host).is_empty());
+        assert_eq!(fetch.requests(), 1);
     }
 
     fn user_text(history: &History) -> String {
