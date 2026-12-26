@@ -1151,7 +1151,8 @@ change when there is none.
 ### Windows sandbox
 
 On Windows commands run as you, under the permission mode alone, until you choose
-the sandbox in the user configuration:
+the sandbox, with `rune config set sandbox windows` or in the user configuration. Rune
+says so once, when a session starts, and `no sandbox` in the status row says it after that:
 
 ```toml
 sandbox = "windows"
@@ -1547,7 +1548,7 @@ with the keys.
 | `/model [id]`, `/models` | choose a model, of any connected provider |
 | `/connect [provider]` | connect a provider or replace its key |
 | `/effort [level]` | show or set the reasoning effort |
-| `/plan [task\|off]` | plan read-only before acting, or leave plan mode |
+| `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
 | `/permissions [mode\|delete <n>]` | show the mode and the rules, switch the mode, delete a saved rule |
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
@@ -2210,8 +2211,12 @@ cap. Ordinary prompts and `/goal <objective>` have no token budget.
 row: only reads and plan updates run, and every write, edit, rename or command
 is refused at the session layer whatever the permission mode or a remembered
 approval says. Each prompt sent in plan mode tells the model it is planning.
-`/plan <task>` enters plan mode and places the task in the composer to send;
-`/plan off` leaves it so the plan can be carried out.
+`/plan <task>` enters plan mode and sends the task at once; `/plan off` leaves it.
+
+When a turn in plan mode ends with an answer, a card asks whether to carry the plan out.
+Enter, or a plain `yes`, does, in the permission mode you were in. `a` and then Enter does
+in `ask`. Escape keeps planning, and anything else you type is sent as what should be
+different. An Enter pressed as the card appears answers nothing.
 
 With `plan_model` set, what you send in plan mode goes to that model and everything
 after it to the one you were on:
@@ -3110,7 +3115,7 @@ elapsed time, tokens, model when that is not the session's, and task. Enter show
 chosen child's transcript, kept
 current while it works; `k` stops that child alone, and the parent hears that
 it was stopped; `s` sends it one line of steering, read at its next step. An
-approval a child raises names it in the prompt. Accessible output has no chip
+approval a child raises names it on its card. Accessible output has no chip
 or list; it prints `Notice: agent <name> started: <task>` and a line when the
 child finishes, fails or is stopped, with its time and tokens.
 
@@ -3227,6 +3232,27 @@ The permission mode says what happens to an action no rule decides:
 | `ask` | runs | asks you | asks you, except for a web search |
 | `auto`, the default | runs | known reading, test and build commands run; the rest is [reviewed](#safety-review) by a model, and only what that does not clear asks you | reviewed likewise |
 | `full-access` | runs | runs | runs |
+
+A question of the model with its `ask_user_question` tool needs no approval in any mode; a
+`deny` or `ask` rule for it holds.
+
+**What Rune asks you stands on a card**, with a coloured bar at the left, above the status
+row. A permission, a question of the model and a [finished plan](#objectives-plans-and-approvals)
+look alike, and nothing else has that look.
+
+- The first line says what would be done. For a command that destroys something, publishes
+  it or changes the machine it also says what the command does, and that part is marked in
+  the command (named under the question where there are no colours). The line breaks before
+  `&&` and `||` are only for the eye.
+- `y` runs it once, `a` allows it for the session, `p` always in this project, `n` or
+  Escape does not, and Tab says what to do instead. Nothing is chosen for you: Enter does
+  nothing until an arrow has marked an answer. What cannot be remembered, such as a push or
+  a deletion, runs with `y` and then Enter.
+- Keys typed as a card appears answer nothing. They stay in your message.
+- Afterwards one line stays: the row of what was done, with `allowed by you`, or
+  `not run: ...` with what you said instead.
+- A request taller than the screen leaves its text in the scrollback, whole, and keeps the
+  answers in view.
 
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
@@ -3445,7 +3471,7 @@ A clear covers exactly the call that was reviewed; one changed argument is
 another call. Arguments over 64 KiB are shown without their middle, and such a
 call is never cleared by the reviewer.
 
-In a terminal session a held action shows the usual approval prompt with the
+In a terminal session a held action shows the usual card with the
 reviewer's reason, and you decide. So does a command that destroys data, changes
 the machine or publishes (`sudo`, `git push`, `docker push`, `kubectl delete`, `rm` of
 a file no checkpoint holds), which is never sent to the reviewer. After several holds in one turn the session says once that

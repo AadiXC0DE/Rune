@@ -5,12 +5,13 @@
 
 use std::sync::{Arc, Mutex};
 
+use rune_agent::turn;
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
 use super::calls::fit_live_row;
 use super::screen::RowKind;
-use super::text::shorten;
+use super::text::{shorten, styled};
 use super::{SessionHost, lock_value};
 
 /// The text of the step under way, and how its reasoning is shown.
@@ -65,6 +66,8 @@ pub(super) struct StreamingText {
     /// Blank rows at the end of what was printed, held back until more of
     /// the answer follows them, as a finished answer drops its trailing ones.
     held_blanks: usize,
+    /// Whether the answer began before a cut, and that part is printed already.
+    goes_on: bool,
     /// Whether the open table outgrew the screen and is printed row by row,
     /// unaligned.
     raw_table: bool,
@@ -78,6 +81,7 @@ impl StreamingText {
         self.sealer.reset();
         self.committed = 0;
         self.held_blanks = 0;
+        self.goes_on = false;
         self.raw_table = false;
     }
 }
@@ -277,12 +281,13 @@ impl SessionHost {
         if !self.journal_text(None) {
             return false;
         }
-        let committed = self
-            .stream
-            .text
-            .lock()
-            .is_ok_and(|streaming| streaming.committed > 0);
+        let (committed, goes_on) = self.stream.text.lock().map_or((false, false), |streaming| {
+            (streaming.committed > 0, streaming.goes_on)
+        });
         self.clear_streaming();
+        if let Ok(mut streaming) = self.stream.text.lock() {
+            streaming.goes_on = goes_on;
+        }
         if let Some(retry) = self
             .provider_retry
             .lock()
@@ -301,6 +306,23 @@ impl SessionHost {
             self.request_frame();
         }
         true
+    }
+
+    /// Prints what came before the connection was lost, and a line between that
+    /// and what the model goes on with, which may begin anew.
+    pub(super) fn answer_cut(&self) {
+        if self.accessible {
+            // The answer is read whole once the turn has ended.
+            return self.draw_notice(turn::CUT_NOTICE);
+        }
+        let mut lines = self.narration_rows();
+        let dim = self.theme().sgr(Slot::Dim, self.depth);
+        let line = styled(&dim, &format!("  {}", turn::CUT_NOTICE));
+        lines.extend(self.spaced(RowKind::Notice, &[line]));
+        if let Ok(mut streaming) = self.stream.text.lock() {
+            streaming.goes_on = true;
+        }
+        self.commit_lines(&lines);
     }
 
     /// Returns the escape that opens the reasoning lane.
@@ -410,7 +432,7 @@ impl SessionHost {
             |entry| entry.text,
         );
         streaming.reasoning_rows = LazyRows::default();
-        if streaming.committed > 0 {
+        if streaming.committed > 0 || streaming.goes_on {
             return vec![Entry::reasoning(reasoning)];
         }
         let answer = std::mem::take(&mut streaming.answer);
@@ -527,7 +549,7 @@ impl SessionHost {
         let width = usize::from(self.width()).saturating_sub(2).max(1);
         let markdown = self.markdown_style();
         let mut streaming = self.stream.text.lock().ok()?;
-        if streaming.committed == 0 {
+        if streaming.committed == 0 && !streaming.goes_on {
             return None;
         }
         let StreamingText {

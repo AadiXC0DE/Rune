@@ -245,6 +245,11 @@ pub trait InputSource {
     /// The default keeps nothing, which is right for a source whose
     /// `poll_line` never returns a line.
     fn put_back(&mut self, _line: String) {}
+
+    /// Whether lines that were put back wait to be read again.
+    fn holds_lines(&self) -> bool {
+        false
+    }
 }
 
 /// What a poll for a line found.
@@ -373,6 +378,10 @@ impl InputSource for LineChannel {
     fn put_back(&mut self, line: String) {
         self.held.push_back(line);
     }
+
+    fn holds_lines(&self) -> bool {
+        !self.held.is_empty()
+    }
 }
 
 /// Reads lines from a buffered reader.
@@ -433,6 +442,10 @@ impl InputSource for ScriptedSource {
 
     fn put_back(&mut self, line: String) {
         self.held.push_back(line);
+    }
+
+    fn holds_lines(&self) -> bool {
+        !self.held.is_empty()
     }
 }
 

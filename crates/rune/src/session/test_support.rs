@@ -72,6 +72,26 @@ pub(super) fn plain_rows(rows: &[String]) -> Vec<String> {
     rows.iter().map(|row| transcript::sanitize(row)).collect()
 }
 
+/// A request as the policy would put it, to a host with nothing around it.
+pub(super) fn request(tool: &str, target: &str, reason: &str) -> super::approval::ApprovalRequest {
+    let host = test_host();
+    let rememberable = super::approval::rememberable(tool, target);
+    super::approval::ApprovalRequest {
+        tool: tool.to_owned(),
+        target: target.to_owned(),
+        act: host.act(tool, target, &serde_json::Value::Null),
+        why: host.why(tool, target, reason),
+        rememberable,
+        project_pattern: rememberable
+            .then(|| rune_policy::approval::project_pattern(tool, target))
+            .flatten(),
+        preview: Vec::new(),
+        who: None,
+        cwd: None,
+        answer: rune_core::channel::bounded(1).0,
+    }
+}
+
 pub(super) fn fixture_question() -> Question {
     Question {
         text: "Which choice?".to_owned(),

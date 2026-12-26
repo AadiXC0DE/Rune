@@ -69,8 +69,10 @@ use warming::Warming;
 
 mod approval;
 mod aside;
+mod asked;
 mod background;
 mod calls;
+mod card;
 mod commands;
 mod compaction;
 mod completing;
@@ -94,6 +96,7 @@ mod permissions;
 mod pickers;
 mod plan_block;
 mod plan_model;
+mod plan_ready;
 mod plan_sign_in;
 mod prefix;
 mod profile;
@@ -384,6 +387,9 @@ impl SessionHost {
         output: &ToolOutput,
         elapsed: std::time::Duration,
     ) -> Vec<String> {
+        if call.name == "ask_user_question" && !output.is_error {
+            return self.answered_rows(&output.text);
+        }
         let row = self.finished_row(call, output, elapsed);
         if self.accessible {
             // Words for glyphs, and the plain separators with them.
@@ -669,6 +675,8 @@ fn converse(live: Live) -> Result<Ended> {
                     arguments: String::new(),
                 }
             } else if let Some(text) = setup::held_line(&host) {
+                Input::Prompt(text)
+            } else if let Some(text) = host.ask_about_plan(&mut *source) {
                 Input::Prompt(text)
             } else {
                 host.show(&transcript::append_lines(&[

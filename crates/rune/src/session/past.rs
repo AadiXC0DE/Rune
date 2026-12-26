@@ -375,16 +375,16 @@ impl SessionHost {
         if output.is_error
             && let Some((reason, path)) = refusal(&call.name, &output.text)
         {
-            let row = if is_users_own(reason) {
+            if is_users_own(reason) {
                 let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
                 let target = path.map(str::to_owned).or_else(|| {
                     turn::permission_target_for(&self.registry, &call.name, &arguments)
                 });
-                denial_of(reason, &call.name, target.as_deref(), self.ascii)
-            } else {
-                Some(format!("refused {}: {reason}", call.name))
-            };
-            return self.entry_rows(&row.map(Entry::notice).into_iter().collect::<Vec<_>>());
+                let said = denial_of(reason, &call.name, target.as_deref(), self.named());
+                return said.map_or_else(Vec::new, |said| self.denial_rows(&said));
+            }
+            let refused = Entry::notice(format!("refused {}: {reason}", call.name));
+            return self.entry_rows(&[refused]);
         }
         let lines = self.finished_lines(call, output, std::time::Duration::ZERO);
         self.spaced(RowKind::Tool, &lines)
@@ -486,7 +486,7 @@ mod tests {
             rows(events),
             [
                 "\u{258c} go",
-                "[denied: ls (use make)]",
+                "- not run: ls. You said: use make",
                 "[refused shell: deny: matched `shell ls` at the user layer]",
                 "\u{2717} shell ls",
                 "interrupted",
@@ -508,37 +508,37 @@ mod tests {
                 "shell",
                 r#"{"action":"run","command":"npm install left-pad"}"#,
                 format!("`shell` was refused by policy: ask: x{denied} command"),
-                "[denied: npm install left-pad]",
+                "- not run: npm install left-pad",
             ),
             (
                 "shell",
                 r#"{"action":"run","command":"cd a\nrm b"}"#,
                 format!("`shell` was refused by policy: ask: x{denied} command and said: no"),
-                "[denied: cd a<0a>rm b (no)]",
+                "- not run: cd a<0a>rm b. You said: no",
             ),
             (
                 "edit_file",
                 r#"{"path":"app.py","old_string":"a","new_string":"b"}"#,
                 format!("`edit_file` was refused by policy: ask: x{denied} change"),
-                "[denied: edit_file app.py]",
+                "- not changed: app.py",
             ),
             (
                 "apply_patch",
                 &patch,
                 format!("patch path `b.py` was not approved: ask: x{denied} change"),
-                "[denied: apply_patch b.py]",
+                "- not changed: b.py",
             ),
             (
                 "shell",
                 r#"{"action":"run","command":"make"}"#,
                 format!("running outside the sandbox was not approved: it can{denied} call"),
-                "[denied: make]",
+                "- not run: make",
             ),
             (
                 "mcp_notes_add",
                 "{}",
                 format!("`mcp_notes_add` was refused by policy: ask: x{denied} call"),
-                "[denied: mcp_notes_add]",
+                "- not done: mcp_notes_add",
             ),
         ];
         for (name, arguments, output, row) in calls {

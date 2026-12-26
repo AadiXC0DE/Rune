@@ -27,6 +27,9 @@ impl SessionHost {
     pub(super) fn follow_session(&self, paths: &Paths, id: &SessionId, same_files: bool) {
         self.set_session_id(id.as_str());
         self.review.begin_conversation();
+        self.plan_block
+            .finished
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // What the session left behind changed is not this one's.
         lock_value(&self.undo.before).clear();
         lock_value(&self.undo.theirs).clear();

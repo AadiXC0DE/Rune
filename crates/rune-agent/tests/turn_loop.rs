@@ -3192,7 +3192,7 @@ fn a_cut_answer_is_kept_and_continued() {
     );
     assert!(events.iter().any(|event| matches!(
         event,
-        Event::Notice { text } if text == "the response was cut off; continuing from where it stopped"
+        Event::Notice { text } if text == rune_agent::turn::CUT_NOTICE
     )));
     history
         .validate()

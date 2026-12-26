@@ -13,7 +13,7 @@ use super::*;
 use crate::auto_review::AutoReview;
 use crate::session::permissions::set_network;
 use crate::session::screen::LiveSink;
-use crate::session::test_support::{SharedSink, test_host};
+use crate::session::test_support::{SharedSink, request, test_host};
 
 /// A reviewer that answers with whatever it was given. A clear names the
 /// action it was sent, as a real one does.
@@ -72,7 +72,7 @@ fn answering(host: &SessionHost, outcome: ApprovalOutcome) -> std::thread::JoinH
         requests
             .into_iter()
             .map(|request| {
-                let shown = approval_lines(&request, usize::MAX).join("\n");
+                let shown = approval_lines(&request).join("\n");
                 let _ = request.answer.send(outcome.into());
                 shown
             })
@@ -96,7 +96,7 @@ fn a_held_action_is_put_to_the_user_with_the_reviewers_reason() {
         assert_eq!(outcome, expected, "{reason}");
         assert_eq!(asked.len(), 1);
         assert!(
-            asked[0].contains("why: a second model looked at it: it writes outside the project"),
+            asked[0].contains("\nA second model looked at it: it writes outside the project\n"),
             "{asked:?}"
         );
     }
@@ -115,11 +115,11 @@ fn a_command_that_destroys_or_publishes_is_put_to_the_user_whatever_a_review_say
     let asked = user.join().expect("answered");
     assert_eq!(asked.len(), 3, "each was asked about");
     for (asked, why) in asked.iter().zip([
-        "why: `rm a.txt` deletes data or changes this machine",
-        "why: publishes your commits",
-        "why: deletes data or changes this machine",
+        "Run this? It deletes files\nThis part: rm a.txt\n",
+        "Run this? It publishes your commits and cannot be undone here\n",
+        "Run this? It runs as the administrator\n",
     ]) {
-        assert!(asked.ends_with(why), "{asked}");
+        assert!(asked.starts_with(why), "{asked}");
     }
 }
 
@@ -329,8 +329,15 @@ fn private_network_access_requires_a_user_answer_in_every_mode() {
                 .expect("separate private-network approval");
             assert_eq!(request.tool, "web_fetch_private");
             assert_eq!(request.target, "domain:localhost");
-            assert!(request.reason.contains("private-network access"));
-            assert!(request.reason.contains("redirects"));
+            assert_eq!(
+                approval_lines(&request),
+                [
+                    "Fetch from your own network?",
+                    "The page is on this machine or in your own network, and so may be what it \
+                     leads to",
+                    "  localhost",
+                ]
+            );
             request
                 .answer
                 .send(ApprovalOutcome::RunOnce.into())
@@ -383,16 +390,15 @@ fn leaving_the_sandbox_is_asked_every_time_in_every_mode() {
                     .recv_timeout(std::time::Duration::from_secs(20))
                     .expect("a question for each command");
                 assert!(!request.rememberable && request.project_pattern.is_none());
-                let shown = approval_lines(&request, 200).join("\n");
-                for part in [
-                    "run this command outside the sandbox?",
-                    "shell wants to run:",
-                    "touch x",
-                    "in sub",
-                    "delete any file of yours",
-                ] {
-                    assert!(shown.contains(part), "{shown}");
-                }
+                assert_eq!(
+                    approval_lines(&request),
+                    [
+                        "Run this outside the sandbox? It can then change and delete any file of \
+                         yours",
+                        "  touch x",
+                        "  in sub",
+                    ]
+                );
                 request.answer.send(answer.into()).expect("answer");
             }
             let (first, second) = worker.join().expect("worker");
@@ -427,9 +433,9 @@ fn a_refused_host_is_the_users_question_in_every_mode() {
                     .expect("a question");
                 // Once or for the session: no rule is offered.
                 assert!(request.rememberable && request.project_pattern.is_none());
-                let shown = approval_lines(&request, 300).join("\n");
+                let shown = approval_lines(&request).join("\n");
                 for part in [
-                    "let the command reach this host?",
+                    "Let commands reach this address?",
                     "a.test:443",
                     "which this project's .rune.toml names",
                     "it runs again if you allow it",
@@ -522,11 +528,7 @@ fn a_terminal_answer_resolves_only_the_displayed_call() {
             .expect("first approval request");
         assert_eq!(first.tool, "shell");
         assert_eq!(first.target, "touch AUDIT_SHELL_OK");
-        assert!(
-            approval_lines(&first, 80)
-                .join("\n")
-                .contains(&first.target)
-        );
+        assert!(approval_lines(&first).join("\n").contains(&first.target));
         first
             .answer
             .send(ApprovalOutcome::RunOnce.into())
@@ -721,21 +723,17 @@ fn saving_a_project_rule_appends_to_the_user_file() {
 }
 
 fn shell_request(target: &str) -> ApprovalRequest {
-    let (answer, _response) = channel::bounded(1);
-    let rememberable = rememberable("shell", target);
-    ApprovalRequest {
-        tool: "shell".to_owned(),
-        target: target.to_owned(),
-        reason: "requires approval".to_owned(),
-        rememberable,
-        project_pattern: rememberable
-            .then(|| rune_policy::approval::project_pattern("shell", target))
-            .flatten(),
-        preview: Vec::new(),
-        header: None,
-        cwd: Some("/w".to_owned()),
-        answer,
-    }
+    request("shell", target, PLAIN_APPROVAL_REASON)
+}
+
+/// The rows of a request on the screen, without colours.
+fn drawn(request: &ApprovalRequest, menu: &ApprovalMenu, armed: bool, width: usize) -> Vec<String> {
+    let look = Look::default();
+    let keys = rune_term::keys::Keymap::defaults();
+    let card = request.menu_card(&look, menu, armed, &keys);
+    let (mut rows, answers) = card.rows(&look, width);
+    rows.extend(answers);
+    rows
 }
 
 #[test]
@@ -776,20 +774,73 @@ fn the_approval_menu_offers_a_project_rule_only_where_one_is_safe() {
             "deny_with_message"
         ]
     );
-    let rows = ApprovalMenu::for_request(&shell_request("git push")).lines(
-        false,
-        &Theme::no_color(),
-        ColorDepth::Ansi256,
-        &rune_term::keys::Keymap::defaults(),
-    );
+}
+
+#[test]
+fn a_permission_is_a_card_with_one_set_of_keys() {
+    let request = shell_request("docker ps -a");
+    let menu = ApprovalMenu::for_request(&request);
     assert_eq!(
-        rows,
+        drawn(&request, &menu, false, 60),
         [
-            "  y  run once (then enter)",
-            "  n  deny",
-            "  tab  deny and say what to do instead"
+            "",
+            "\u{258c} Run this command?",
+            "\u{258c}",
+            "\u{258c}   docker ps -a",
+            "\u{258c}",
+            "\u{258c}   y     run it once",
+            "\u{258c}   a     allow this command for this session",
+            "\u{258c}   p     always allow docker ps * in this project",
+            "\u{258c}   n     do not run it",
+            "\u{258c}   tab   do not, and say what to do instead",
         ]
     );
+    let line = "git add -A && git push origin main";
+    let request = shell_request(line);
+    let menu = ApprovalMenu::for_request(&request);
+    assert_eq!(
+        drawn(&request, &menu, false, 70),
+        [
+            "",
+            "\u{258c} Run this? It publishes your commits and cannot be undone here",
+            "\u{258c} This part: git push origin main",
+            "\u{258c}",
+            "\u{258c}   git add -A",
+            "\u{258c}   && git push origin main",
+            "\u{258c}",
+            "\u{258c}   y then enter   run it once",
+            "\u{258c}   n              do not run it",
+            "\u{258c}   tab            do not, and say what to do instead",
+        ]
+    );
+    // Once `y` was pressed, only Enter is left, and its row is marked.
+    let armed = drawn(&request, &menu, true, 70);
+    assert_eq!(armed[7], "\u{258c} > enter          run it once");
+    // Colours mark the part in the command itself, and nothing names it twice.
+    let host = test_host();
+    *lock_value(&host.theme) = rune_term::theme::Theme::dark();
+    let look = host.look();
+    let card = request.card(&look);
+    assert!(card.notes.is_empty(), "{:?}", card.notes);
+    let strong = format!("&& {}git push origin main\u{1b}[0m", look.strong);
+    assert!(!look.strong.is_empty() && card.about.contains(&strong));
+    // Nothing is cut on a narrow screen, however narrow.
+    for width in [40, 20] {
+        let rows = drawn(&request, &menu, false, width);
+        assert!(
+            rows.iter()
+                .all(|row| rune_term::width::str_width(row) <= width),
+            "{rows:#?}"
+        );
+        let text = rows.concat().replace(['\u{258c}', ' '], "");
+        for part in [
+            "cannotbeundonehere",
+            "&&gitpushoriginmain",
+            "whattodoinstead",
+        ] {
+            assert!(text.contains(part), "{part} at {width}: {rows:#?}");
+        }
+    }
 }
 
 #[test]
@@ -827,13 +878,18 @@ fn approval_keys_map_to_outcomes() {
     );
 }
 
+fn preview(name: &str, arguments: &serde_json::Value, workspace: &Utf8Path) -> Vec<String> {
+    let plain = rune_term::diff::DiffStyle::plain();
+    approval_preview(name, arguments, workspace, 80, true, &plain)
+}
+
 #[test]
 fn write_file_preview_diffs_an_existing_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
     std::fs::write(root.join("notes.txt"), "one\ntwo\nthree\n").expect("write");
     let arguments = serde_json::json!({ "path": "notes.txt", "content": "one\nTWO\nthree\n" });
-    let rows = approval_preview("write_file", &arguments, &root, 80, true);
+    let rows = preview("write_file", &arguments, &root);
     let text = rows.join("\n");
     assert!(rows.iter().any(|row| row.contains("- two")), "{text}");
     assert!(rows.iter().any(|row| row.contains("+ TWO")), "{text}");
@@ -843,7 +899,7 @@ fn write_file_preview_diffs_an_existing_file() {
         text
     });
     let arguments = serde_json::json!({ "path": "notes.txt", "content": long });
-    let rows = approval_preview("write_file", &arguments, &root, 80, true);
+    let rows = preview("write_file", &arguments, &root);
     assert!(rows.len() <= APPROVAL_PREVIEW_LINES + 1, "{rows:?}");
     assert!(
         rows.last()
@@ -853,7 +909,7 @@ fn write_file_preview_diffs_an_existing_file() {
     let huge = "x\n".repeat(APPROVAL_PREVIEW_BYTES);
     let arguments = serde_json::json!({ "path": "notes.txt", "content": huge });
     assert_eq!(
-        approval_preview("write_file", &arguments, &root, 80, true),
+        preview("write_file", &arguments, &root),
         [format!(
             "new content is {APPROVAL_PREVIEW_BYTES} lines; diff not shown"
         )]
@@ -869,7 +925,7 @@ fn write_file_preview_shows_the_head_of_a_new_file() {
         text
     });
     let arguments = serde_json::json!({ "path": "new.txt", "content": content });
-    let rows = approval_preview("write_file", &arguments, &root, 80, true);
+    let rows = preview("write_file", &arguments, &root);
     assert_eq!(rows[0], "new file, 25 lines");
     assert_eq!(rows[1], "+ row 1");
     assert_eq!(rows.len(), APPROVAL_PREVIEW_LINES + 1);
@@ -877,48 +933,30 @@ fn write_file_preview_shows_the_head_of_a_new_file() {
     let patch = serde_json::json!({
         "input": "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n",
     });
-    let rows = approval_preview("apply_patch", &patch, &root, 80, true);
+    let rows = preview("apply_patch", &patch, &root);
     assert!(rows.iter().any(|row| row.contains("- old")), "{rows:?}");
     assert!(rows.iter().any(|row| row.contains("+ new")), "{rows:?}");
-    assert!(
-        approval_preview(
-            "shell",
-            &serde_json::json!({"command": "ls"}),
-            &root,
-            80,
-            true
-        )
-        .is_empty()
-    );
+    assert!(preview("shell", &serde_json::json!({"command": "ls"}), &root).is_empty());
     // An existing file outside the workspace is never read for a preview.
     let inner = root.join("inner");
     std::fs::create_dir(&inner).expect("inner");
     std::fs::write(root.join("secret.txt"), "hidden\n").expect("secret");
     let arguments = serde_json::json!({ "path": "../secret.txt", "content": "a\n" });
     assert_eq!(
-        approval_preview("write_file", &arguments, &inner, 80, true),
+        preview("write_file", &arguments, &inner),
         ["new content is 1 lines; diff not shown"]
     );
     let arguments = serde_json::json!({ "path": "../fresh.txt", "content": "a\n" });
     assert_eq!(
-        approval_preview("write_file", &arguments, &inner, 80, true),
+        preview("write_file", &arguments, &inner),
         ["new file, 1 line", "+ a"]
     );
 }
 
 #[test]
-fn the_save_question_shows_the_exact_rule() {
+fn a_rule_is_shown_whole_and_only_offered_where_it_is_safe() {
     let rule = project_rule_text("shell", "cargo test*", Utf8Path::new("/w"));
     assert_eq!(rule, "allow shell \"cargo test*\" in /w");
-    assert_eq!(
-        save_rule_rows(&rule),
-        [
-            "  allow shell \"cargo test*\" in /w",
-            "",
-            "  y  yes",
-            "  n  no"
-        ]
-    );
     let answer = ApprovalAnswer::from(ApprovalOutcome::AlwaysForProject);
     assert!(answer.always);
     assert!(!ApprovalAnswer::from(ApprovalOutcome::RunOnce).always);
@@ -942,8 +980,14 @@ fn denial_text_carries_the_user_message() {
         denial_reason("r", "web_fetch", None),
         "r; the user denied this call"
     );
-    assert_eq!(denial_row(Some("no")), "denied: no");
-    assert_eq!(denial_row(None), "denied");
+    assert_eq!(
+        denial_row("shell", Some("ls"), Some("no"), (80, false)),
+        "not run: ls. You said: no"
+    );
+    assert_eq!(
+        denial_row("shell", Some("ls"), None, (80, false)),
+        "not run: ls"
+    );
     let mut menu = ApprovalMenu::for_request(&shell_request("ls"));
     assert_eq!(
         approval_key(ChoiceKey::Bound("deny_with_message"), &mut menu),
@@ -972,13 +1016,12 @@ fn enter_needs_an_arrow_first() {
         ApprovalStep::Stay
     );
     assert_eq!(menu.highlight, Some(menu.deny_row()));
-    let rows = menu.lines(
-        false,
-        &Theme::no_color(),
-        ColorDepth::Ansi256,
-        &rune_term::keys::Keymap::defaults(),
+    let rows = drawn(&shell_request("ls"), &menu, false, 80);
+    assert!(
+        rows.iter()
+            .any(|row| row == "\u{258c} > n     do not run it"),
+        "{rows:?}"
     );
-    assert!(rows.iter().any(|row| row == "> n  deny"), "{rows:?}");
     assert_eq!(
         approval_key(enter, &mut menu),
         ApprovalStep::Answer(ApprovalOutcome::Deny)
@@ -1006,43 +1049,54 @@ fn a_is_ignored_when_not_rememberable() {
         ApprovalStep::Stay
     );
     // No session choice is offered, and running it takes Enter after y.
-    assert_eq!(menu.hint(), "y then enter runs it   n deny   tab comment");
-    let offered = ApprovalMenu::for_request(&shell_request("ls"));
-    assert_eq!(offered.hint(), "y once   a session   n deny   tab comment");
+    assert!(menu.confirm);
+    assert_eq!(menu.by_id("approve_session"), None);
 }
 
 #[test]
-fn destructive_actions_get_the_warning_label() {
-    let lines = approval_lines(&shell_request("git push origin main"), 80);
+fn a_change_to_a_file_names_the_file_and_the_reason() {
+    let edit = request("edit_file", "src/main.rs", "outside the workspace");
     assert_eq!(
-        lines,
-        [
-            "warning: shell wants to run:",
-            "  git push origin main",
-            "  in /w"
-        ]
+        approval_lines(&edit),
+        ["Change src/main.rs?", "Outside the workspace"]
     );
-    let lines = approval_lines(&shell_request("ls -la"), 80);
-    assert_eq!(lines, ["shell wants to run:", "  ls -la", "  in /w"]);
-    let (answer, _response) = channel::bounded(1);
-    let edit = ApprovalRequest {
-        tool: "write_file".to_owned(),
-        target: "src/main.rs".to_owned(),
-        reason: "outside the workspace".to_owned(),
-        rememberable: true,
-        project_pattern: None,
-        preview: Vec::new(),
-        header: None,
-        cwd: None,
-        answer,
-    };
+}
+
+#[test]
+fn a_subagent_that_asks_is_named_on_the_card() {
+    let mut asks = shell_request("npm test");
+    asks.who = Some("child-1".to_owned());
     assert_eq!(
-        approval_lines(&edit, 80),
-        [
-            "write_file wants to change src/main.rs:",
-            "  why: outside the workspace"
-        ]
+        approval_lines(&asks),
+        ["Run this command?", "Subagent child-1 asks", "  npm test"]
     );
+}
+
+/// What was allowed is said by the row of the call, once, and only for that call.
+#[test]
+fn a_yes_leaves_no_line_of_its_own_and_a_no_leaves_one() {
+    let host = test_host();
+    let asked = shell_request("npm test");
+    let yes = ApprovalAnswer::from(ApprovalOutcome::RunOnce);
+    assert!(host.after_answer(&asked, &yes).is_empty());
+    assert!(!host.was_allowed("shell", "npm run test"));
+    assert!(host.was_allowed("shell", "npm test"));
+    assert!(!host.was_allowed("shell", "npm test"), "told twice");
+    let plain = |rows: Vec<String>| crate::session::test_support::plain_rows(&rows);
+    let no = ApprovalAnswer::from(ApprovalOutcome::Deny);
+    assert_eq!(
+        plain(host.after_answer(&asked, &no)),
+        ["  - not run: npm test"]
+    );
+    // Nothing else shows what a subagent does.
+    let mut asked = asked;
+    asked.who = Some("child-1".to_owned());
+    assert_eq!(
+        plain(host.after_answer(&asked, &yes)),
+        ["  \u{2713} allowed for subagent child-1: npm test"]
+    );
+    host.cancellation.cancel();
+    assert!(host.after_answer(&asked, &no).is_empty());
 }
 
 #[test]
@@ -1074,52 +1128,30 @@ fn an_unextendable_file_is_left_alone() {
 
 #[test]
 fn approval_lines_show_hidden_characters_and_leave_a_backslash_alone() {
-    let (answer, _response) = channel::bounded(1);
-    let request = ApprovalRequest {
-        tool: "shell".to_owned(),
-        target: "printf 'a\\b'\n\t\u{1b}[2J\u{202e}TAIL-END".to_owned(),
-        reason: "no rule allows it".to_owned(),
-        rememberable: true,
-        project_pattern: None,
-        preview: Vec::new(),
-        header: None,
-        cwd: None,
-        answer,
-    };
-    let lines = approval_lines(&request, 80).join("\n");
+    let request = shell_request("printf 'a\\b'\n\t\u{1b}[2J\u{202e}TAIL-END");
+    let lines = approval_lines(&request).join("\n");
     // A line of the command ends where its line break is shown.
     assert!(
-        lines.contains("  printf 'a\\b'<0a>\n    <09><1b>[2J<202e>TAIL-END\n"),
+        lines.contains("  printf 'a\\b'<0a>\n  <09><1b>[2J<202e>TAIL-END"),
         "{lines}"
     );
     assert!(!lines.contains('\u{1b}'));
-    assert!(!lines.contains('"'), "{lines}");
-    let narrow = approval_lines(&request, 12);
+    let menu = ApprovalMenu::for_request(&request);
+    let narrow = drawn(&request, &menu, false, 12);
     assert!(
         narrow
             .iter()
             .all(|line| rune_term::width::str_width(line) <= 12)
     );
     // The whole command is shown, never clipped.
-    let joined: String = narrow.iter().map(|line| line.trim_start()).collect();
+    let joined = narrow.concat().replace(['\u{258c}', ' '], "");
     assert!(joined.contains("TAIL-END"), "{narrow:?}");
 }
 
 #[test]
 fn an_approval_prompt_that_cannot_be_displayed_denies() {
     let host = test_host();
-    let (answer, _response) = channel::bounded(1);
-    let request = ApprovalRequest {
-        tool: "shell".to_owned(),
-        target: "touch AUDIT_SHELL_OK".to_owned(),
-        reason: "no rule allows it".to_owned(),
-        rememberable: true,
-        project_pattern: None,
-        preview: Vec::new(),
-        header: None,
-        cwd: None,
-        answer,
-    };
+    let request = shell_request("touch AUDIT_SHELL_OK");
     let mut reader = rune_term::input::KeyReader::new();
     assert_eq!(
         collect_approval(&request, &host, &mut reader).outcome,
@@ -1186,16 +1218,14 @@ fn a_network_failure_asks_once_and_reruns() {
             .expect("the network question");
         assert_eq!(request.tool, "network");
         assert_eq!(request.target, "commands in this session");
-        assert_eq!(request.reason, "the command failed without network access");
         assert!(!request.rememberable);
         assert_eq!(request.project_pattern, None);
         assert_eq!(
-            request.header.as_deref(),
-            Some("allow network access for commands in this session? y/n")
-        );
-        assert_eq!(
-            approval_lines(&request, 80)[0],
-            "allow network access for commands in this session? y/n"
+            approval_lines(&request),
+            [
+                "Let the commands of this session use the network?",
+                "The command failed without network access"
+            ]
         );
         request
             .answer
@@ -1264,20 +1294,9 @@ fn a_refused_network_question_keeps_the_first_output_and_offline_never_asks() {
 #[test]
 fn an_action_that_cannot_be_remembered_runs_only_after_enter_confirms_it() {
     use rune_term::input::ChoiceKey;
-    let request = ApprovalRequest {
-        tool: "shell".to_owned(),
-        target: "rm -rf build".to_owned(),
-        reason: "no rule allows it".to_owned(),
-        rememberable: false,
-        project_pattern: None,
-        preview: Vec::new(),
-        header: None,
-        cwd: None,
-        answer: channel::bounded(1).0,
-    };
+    let request = shell_request("rm -rf build");
     let mut menu = ApprovalMenu::for_request(&request);
     assert!(menu.confirm);
-    assert!(menu.hint().starts_with("y then enter runs it"));
     let mut armed = false;
     let yes = ChoiceKey::Bound("approve_once");
     let enter = ChoiceKey::Action(KeyAction::Submit);
@@ -1345,7 +1364,7 @@ fn an_edit_awaiting_approval_shows_the_lines_it_would_change() {
         let request = requests
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the edit asks");
-        let lines = approval_lines(&request, 80).join("\n");
+        let lines = approval_lines(&request).join("\n");
         request
             .answer
             .send(ApprovalOutcome::Deny.into())
@@ -1360,12 +1379,13 @@ fn an_edit_awaiting_approval_shows_the_lines_it_would_change() {
         Host::decide_with_arguments(&host, "edit_file", Some("src/lib.rs"), &arguments);
     assert_eq!(outcome, Outcome::Deny);
     let lines = answerer.join().expect("answered");
-    assert!(lines.contains("    - old"), "{lines}");
-    assert!(lines.contains("    + new"), "{lines}");
+    assert!(lines.starts_with("Change src/lib.rs?\n"), "{lines}");
+    assert!(lines.contains("- old"), "{lines}");
+    assert!(lines.contains("+ new"), "{lines}");
     // Shared lines are context, and the snippet's own numbers are not shown.
-    assert!(lines.contains("\n      a\n"), "{lines}");
+    assert!(lines.contains("\n        a\n"), "{lines}");
     assert!(!lines.contains("1 1"), "{lines}");
-    assert!(host.approvals.preview.lock().expect("slot").is_empty());
+    assert!(host.approvals.call.lock().expect("slot").is_null());
 }
 
 #[test]
@@ -1398,58 +1418,13 @@ fn a_remembered_approval_covers_the_same_action_and_nothing_else() {
 }
 
 #[test]
-fn a_reason_is_put_to_the_user_in_ordinary_words() {
-    let host = test_host();
-    let turned_off = "cannot be undone here: checkpoints are turned off";
-    for (target, reason, shown) in [
-        (
-            "make deploy",
-            "ask: no rule matched `make deploy`, so the mode's default applies",
-            PLAIN_APPROVAL_REASON,
-        ),
-        (
-            "ls; make deploy",
-            "ask: no rule matched `make deploy`, so the mode's default applies",
-            "no rule covers `make deploy`",
-        ),
-        (
-            "a.txt",
-            "ask: matched `write_file *` at the user layer",
-            "your rule `write_file *` asks about it",
-        ),
-        (
-            "rm a.txt",
-            "`rm a.txt` needs a person's approval: this session has no checkpoints",
-            turned_off,
-        ),
-        (
-            "git -C sub clean -fd",
-            "`git -C sub clean -fd` needs a person's approval: the subcommand destroys state or \
-             publishes an artifact",
-            "deletes files that git does not keep",
-        ),
-        ("x", "outside the workspace", "outside the workspace"),
-    ] {
-        assert_eq!(host.reason_for_a_person(target, reason), shown, "{reason}");
-    }
-    *lock_value(&host.undo.preimage_dir) = Some(Utf8PathBuf::from("/kept"));
-    assert_eq!(
-        host.reason_for_a_person(
-            "ls && rm a.txt",
-            "`rm a.txt` needs a person's approval: this session has no checkpoints"
-        ),
-        "`rm a.txt` cannot be undone here: this folder is not a git repository"
-    );
-}
-
-#[test]
 fn what_the_user_did_themselves_is_told_from_a_refusal() {
     for (reason, own, row) in [
-        ("r; the user denied this command", true, Some("denied: ls")),
+        ("r; the user denied this command", true, Some("not run: ls")),
         (
             "r; the user denied this change and said: no; not here",
             true,
-            Some("denied: ls (no; not here)"),
+            Some("not run: ls. You said: no; not here"),
         ),
         ("r; approval was cancelled", true, None),
         ("held by the safety reviewer: r", false, None),
@@ -1457,7 +1432,7 @@ fn what_the_user_did_themselves_is_told_from_a_refusal() {
     ] {
         assert_eq!(is_users_own(reason), own, "{reason}");
         if own {
-            let shown = denial_of(reason, "shell", Some("ls"), false);
+            let shown = denial_of(reason, "shell", Some("ls"), (80, false));
             assert_eq!(shown.as_deref(), row, "{reason}");
         }
     }

@@ -153,8 +153,10 @@ fn errors_inside_a_session_name_what_works_in_one() {
         );
         let said = shown(&output);
         assert!(said.contains(wanted), "{status}: {said}");
+        // The start names a command for later, which is no advice about the failure.
+        let (_, under) = said.split_once("Error: ").expect("the failure");
         assert!(
-            !said.contains("`rune ") && !said.contains("--model"),
+            !under.contains("`rune ") && !under.contains("--model"),
             "{status}: {said}"
         );
     }

@@ -25,6 +25,7 @@ use super::mentions::{
 };
 use super::models::{cycle_effort, cycle_model};
 use super::permissions::cycle_mode;
+use super::plan_ready::{PlanCard, PlanKey};
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
 use super::text::styled;
@@ -228,6 +229,8 @@ pub(super) fn await_submission(
     // The values of the command whose argument is being typed, read once when
     // its menu opens.
     let mut values: Option<(String, CommandValues)> = None;
+    // The card of a plan that waits for its answer.
+    let mut plan: Option<PlanCard> = None;
 
     loop {
         let typed = value_query(reader.line())
@@ -289,6 +292,8 @@ pub(super) fn await_submission(
             )
         };
         host.show_asides();
+        let typed = (reader.line(), reader.typed_at());
+        PlanCard::follow(&mut plan, host, typed, !rows.is_empty());
         // The setup card takes the place under the prompt that no menu needs.
         let card = if rows.is_empty() {
             setup::card_rows(host)
@@ -467,6 +472,19 @@ pub(super) fn await_submission(
             host.cycle_reasoning();
             continue;
         }
+        if let Some(card) = &mut plan
+            && rows.is_empty()
+        {
+            match card.key(host, key, reader.line()) {
+                PlanKey::Unused => {}
+                PlanKey::Used => continue,
+                PlanKey::Send(text) => {
+                    reader.clear();
+                    lock_value(&host.screen.card).clear();
+                    return Ok(Some(Input::Prompt(text)));
+                }
+            }
+        }
         // After a resume that found the last turn unfinished, Enter on an
         // empty draft continues it and Escape dismisses the offer.
         if reader.line().trim().is_empty() && lock_value(&host.continue_offer).is_some() {
@@ -530,6 +548,7 @@ pub(super) fn await_submission(
             }
             Idle::Stay => {}
             Idle::Leave => {
+                lock_value(&host.screen.card).clear();
                 host.drafts
                     .on_chip
                     .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -537,6 +556,7 @@ pub(super) fn await_submission(
                 return Ok(None);
             }
             Idle::Submit(input) => {
+                lock_value(&host.screen.card).clear();
                 take_submission(host, &input, images);
                 return Ok(Some(input));
             }

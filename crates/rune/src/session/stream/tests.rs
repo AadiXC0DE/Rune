@@ -239,6 +239,45 @@ fn a_sealed_table_is_committed_aligned() {
     assert!(live.contains("after"), "{live:?}");
 }
 
+/// The model may go on where it stopped or begin anew: either way a line stands
+/// between the two, and neither is printed twice.
+#[test]
+fn a_lost_connection_stands_between_the_two_parts_of_an_answer() {
+    for sealed in ["", "BEFORE-IT\n\n"] {
+        let (host, sink) = streaming_host();
+        stream(&host, &format!("{sealed}CUT-IN-THE-MIDDLE"));
+        host.emit(Event::Notice {
+            text: turn::CUT_NOTICE.to_owned(),
+        });
+        // A request that failed on the way changes nothing about that.
+        host.emit(Event::StepRestarted { step: 2 });
+        stream(&host, "AND-GOES-ON");
+        let reasoning = host.take_narration();
+        assert!(reasoning.iter().all(|entry| entry.text.is_empty()));
+        // The turn's own text is the two joined.
+        let whole = format!("{sealed}CUT-IN-THE-MIDDLEAND-GOES-ON");
+        let lines = report_turn(&completed(&whole), &host, "").expect("reported");
+        host.commit_lines(&lines);
+        let rows = screen(&sink);
+        let at = rows.iter().position(|row| row == "CUT-IN-THE-MIDDLE");
+        let at = at.unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(
+            rows[at..at + 5],
+            [
+                "CUT-IN-THE-MIDDLE",
+                "",
+                "  connection lost, going on",
+                "",
+                "AND-GOES-ON"
+            ]
+        );
+        let text = rows.join("\n");
+        assert_eq!(text.matches("CUT-IN").count(), 1, "{text}");
+        assert_eq!(text.matches("AND-GOES-ON").count(), 1, "{text}");
+        assert!(!text.contains("failed attempt"), "{text}");
+    }
+}
+
 #[test]
 fn a_restarted_step_after_a_commit_says_so() {
     let (host, sink) = streaming_host();

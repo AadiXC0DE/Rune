@@ -239,8 +239,6 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         assert b"THINKING" not in terminal.output
 
         terminal.send("question")
-        terminal.wait_for("ask_user_question wants to use")
-        terminal.send("yes")
         terminal.wait_for("Answer: enter an option number")
         assert not tool_results, "question selected an option automatically"
         terminal.send("0")
@@ -262,8 +260,6 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
 
         start = len(terminal.output)
         terminal.send("question")
-        terminal.wait_for("ask_user_question wants to use", start)
-        terminal.send("yes")
         terminal.wait_for("Answer: enter an option number", start)
         terminal.send("/cancel")
         terminal.wait_for("Notice: interrupted", start)

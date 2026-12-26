@@ -4,7 +4,31 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+- A finished plan asks whether to carry it out: Enter does, `a` and Enter does with a
+  question before each command, Escape keeps planning, and what you type is what should be
+  different.
+
+### Changed
+- What Rune asks you stands on a card with a coloured bar, above the status row: permissions,
+  questions of the model and finished plans look alike and like nothing else. The first line
+  says what would be done, a subagent's task and the whole address of a page are shown, and
+  there is one set of keys.
+- For a command with a dangerous part that part gives the reason and is marked, wherever it
+  stands in the line.
+- After an answer one line stays: the row of the call with `allowed by you`, or what was not
+  done and what you said instead.
+- A question of the model shows each answer with its meaning once, and afterwards the answer
+  you chose.
+- `/plan <task>` sends the task at once.
+- That commands run without a sandbox on Windows is said once at the start, with the command
+  that turns one on, and no longer in the middle of the work. `no sandbox` in the status row
+  is no longer in the colour of a warning.
+
 ### Fixed
+- In `ask` mode the model's question to you no longer asks first whether it may be asked.
+- Where the connection was lost in the middle of an answer, a line says so instead of the two
+  parts being glued together.
 - The `@` menu finds a file made a moment ago in a small folder too. It sometimes said that
   nothing matched and looked again only after the next key.
 - A turn that changed a file and ran the tests in one command is no longer told that no test

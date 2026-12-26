@@ -5,15 +5,16 @@ use std::sync::Mutex;
 use rune_agent::steering::Cancellation;
 use rune_core::channel;
 use rune_core::error::Result;
-use rune_term::input::KeyAction;
+use rune_term::input::{KeyAction, KeyReader};
 use rune_term::shell::InputSource;
-use rune_term::transcript;
+use rune_term::transcript::{self, Entry};
 use rune_tools::ask_user::{Answer, Answerer, Question, Unavailable};
 use rune_tools::contract::ExecutionContext;
 
-use super::approval::{draw_choice, wait_for_quiet};
+use super::approval::wait_for_quiet;
+use super::card::{Card, Shown};
 use super::doing::Doing;
-use super::screen::RowKind;
+use super::text::styled;
 use super::turns::set_typed_aside;
 use super::{SessionHost, lock_value};
 
@@ -124,7 +125,7 @@ pub(super) fn collect_accessible_questions(
 pub(super) fn collect_questions(
     questions: &[Question],
     host: &SessionHost,
-    reader: &mut rune_term::input::KeyReader,
+    reader: &mut KeyReader,
 ) -> Result<Answer> {
     host.set_doing(Doing::Question);
     host.notify_unfocused(
@@ -141,40 +142,23 @@ pub(super) fn collect_questions(
 fn collect_questions_inner(
     questions: &[Question],
     host: &SessionHost,
-    reader: &mut rune_term::input::KeyReader,
+    reader: &mut KeyReader,
 ) -> Result<Answer> {
     let mut answers = Vec::with_capacity(questions.len());
     for (index, question) in questions.iter().enumerate() {
         host.cancellation.check()?;
-        let mut picker = rune_term::picker::Picker::new(
-            format!(
-                "answer required ({}/{})",
-                index.saturating_add(1),
-                questions.len()
-            ),
-            question
-                .options
-                .iter()
-                .map(|option| transcript::sanitize(&option.label))
-                .collect(),
-            question.options.len(),
-        );
-        host.refresh_size();
-        let lines = host.spaced(
-            RowKind::Notice,
-            &question_lines(question, usize::from(host.width())),
-        );
-        draw_choice(
-            host,
-            picker.title(),
-            &picker.rows(&host.theme(), host.depth),
-            &lines,
-            false,
-        )?;
+        let mut shown = Shown::new(host);
+        let mut at = 0;
+        let count = if questions.len() > 1 {
+            format!("{} of {}", index.saturating_add(1), questions.len())
+        } else {
+            String::new()
+        };
+        let mut card = question_card(question, count, host.ascii);
+        shown.draw(&card, (reader.line(), reader.column()), false)?;
         // Enter sends a message as well as it takes a row.
-        let rows = picker.rows(&host.theme(), host.depth);
-        if !wait_for_quiet(host, reader, None, &mut |idle| {
-            draw_choice(host, picker.title(), &rows, &[], idle)
+        if !wait_for_quiet(host, reader, None, &mut |reader, idle| {
+            shown.draw(&card, (reader.line(), reader.column()), idle)
         })? {
             host.cancellation.check()?;
         }
@@ -185,78 +169,93 @@ fn collect_questions_inner(
             let key = reader.poll_choice(rune_term::shell::POLL_INTERVAL);
             let idle = key.is_none();
             if let Some(key) = key {
-                let chosen = question_key(key, &mut picker, host);
+                let chosen = question_key(key, &mut at, question.options.len(), host);
                 host.cancellation.check()?;
-                if let Some(chosen) = chosen {
-                    answers.push(chosen);
+                if chosen {
+                    answers.push(at);
                     break;
                 }
             }
-            draw_choice(
-                host,
-                picker.title(),
-                &picker.rows(&host.theme(), host.depth),
-                &[],
-                idle,
-            )?;
+            card.marked = Some(at);
+            shown.draw(&card, (reader.line(), reader.column()), idle)?;
         }
     }
     Ok(Answer::Chosen(answers))
 }
 
-/// Keeps the full question and option descriptions available in scrollback.
-fn question_lines(question: &Question, width: usize) -> Vec<String> {
-    std::iter::once(question.text.clone())
-        .chain(question.options.iter().map(|option| {
-            option.description.as_ref().map_or_else(
-                || option.label.clone(),
-                |description| format!("{}: {description}", option.label),
-            )
-        }))
-        .flat_map(|line| rune_term::width::wrap(&transcript::sanitize(&line), width.max(1)))
-        .collect()
+/// The card of one question, with the first answer marked.
+fn question_card(question: &Question, count: String, ascii: bool) -> Card {
+    let line = |text: &str| {
+        let text = transcript::sanitize(text);
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let options = question.options.iter();
+    let arrows = if ascii { "up/down" } else { "\u{2191}\u{2193}" };
+    Card {
+        title: line(&question.text),
+        count,
+        answers: options
+            .map(|option| {
+                let meaning = option.description.as_deref().map(line);
+                (line(&option.label), meaning.unwrap_or_default())
+            })
+            .collect(),
+        marked: Some(0),
+        explains: true,
+        keys: vec![
+            format!("{arrows} choose"),
+            "enter answer".to_owned(),
+            "esc cancel".to_owned(),
+        ],
+        ..Card::default()
+    }
 }
 
-fn question_key(
-    key: KeyAction,
-    picker: &mut rune_term::picker::Picker,
-    host: &SessionHost,
-) -> Option<usize> {
-    match key {
-        KeyAction::Suspend => {
-            rune_term::modes::suspend();
-            None
+impl SessionHost {
+    /// The line that stays for each question once it is answered. `told` is what
+    /// the model was told, so a saved session shows the same.
+    pub(super) fn answered_rows(&self, told: &str) -> Vec<String> {
+        let look = self.look();
+        let mut rows = Vec::new();
+        let mut asked: Vec<&str> = Vec::new();
+        for line in told.lines() {
+            let Some(answer) = line.strip_prefix("Answer: ") else {
+                asked.push(line.trim());
+                continue;
+            };
+            let asked = transcript::sanitize(&std::mem::take(&mut asked).join(" "));
+            let answer = transcript::sanitize(answer);
+            if self.accessible {
+                let entry = Entry::notice(format!("answered: {asked} {answer}"));
+                rows.extend(transcript::accessible_lines(&[entry]));
+                continue;
+            }
+            let text = format!("{}  {answer}", styled(&look.dim, &asked));
+            let room = usize::from(self.width()).saturating_sub(4).max(1);
+            for (at, part) in rune_term::width::wrap(&text, room).iter().enumerate() {
+                let mark = if at == 0 {
+                    format!("  {} ", styled(&look.ask, "?"))
+                } else {
+                    " ".repeat(4)
+                };
+                rows.push(format!("{mark}{part}"));
+            }
         }
-        KeyAction::Submit => picker.selected().map(|_| picker.cursor()),
-        KeyAction::Up => {
-            picker.up();
-            None
-        }
-        KeyAction::Down => {
-            picker.down();
-            None
-        }
-        KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => {
-            host.interrupt();
-            None
-        }
-        KeyAction::Complete
-        | KeyAction::Ignored
-        | KeyAction::CycleReasoning
-        | KeyAction::ModeCycle
-        | KeyAction::TogglePlan
-        | KeyAction::EffortCycle
-        | KeyAction::ModelCycle
-        | KeyAction::Help
-        | KeyAction::PasteImage
-        | KeyAction::ExpandChip
-        | KeyAction::PullQueued
-        | KeyAction::Agents
-        | KeyAction::Queue
-        | KeyAction::Transcript
-        | KeyAction::HistorySearch
-        | KeyAction::ExternalEditor => None,
+        rows
     }
+}
+
+/// Moves the mark, or says that Enter took the marked answer.
+fn question_key(key: KeyAction, at: &mut usize, count: usize, host: &SessionHost) -> bool {
+    match key {
+        KeyAction::Suspend => rune_term::modes::suspend(),
+        KeyAction::Submit => return true,
+        KeyAction::Up => *at = at.saturating_sub(1),
+        KeyAction::Down => *at = at.saturating_add(1).min(count.saturating_sub(1)),
+        KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => host.interrupt(),
+        _ => {}
+    }
+    false
 }
 
 #[cfg(test)]
@@ -333,41 +332,94 @@ mod tests {
         }
     }
 
+    /// The rows of a card as they stand on the screen, without colours.
+    fn drawn(card: &Card, width: usize) -> Vec<String> {
+        let (mut above, below) = card.rows(&crate::session::card::Look::default(), width);
+        above.extend(below);
+        above
+    }
+
+    #[test]
+    fn a_question_is_one_card_with_each_answer_and_what_it_means_once() {
+        let option = |label: &str, means: &str| rune_tools::ask_user::Choice {
+            label: label.to_owned(),
+            description: (!means.is_empty()).then(|| means.to_owned()),
+        };
+        let question = Question {
+            text: "Which database should the cache use?".to_owned(),
+            options: vec![
+                option("SQLite", "One file, no server; enough for one machine"),
+                option("Postgres", "Needs a server"),
+                option("None", ""),
+            ],
+        };
+        let mut card = question_card(&question, "1 of 2".to_owned(), false);
+        assert_eq!(
+            drawn(&card, 60),
+            [
+                "",
+                "\u{258c} Which database should the cache use?                1 of 2",
+                "\u{258c}",
+                "\u{258c} > SQLite     One file, no server; enough for one machine",
+                "\u{258c}   Postgres   Needs a server",
+                "\u{258c}   None",
+                "\u{258c}",
+                "\u{258c} \u{2191}\u{2193} choose   enter answer   esc cancel",
+            ]
+        );
+        card.marked = Some(1);
+        assert!(drawn(&card, 60).contains(&"\u{258c} > Postgres   Needs a server".to_owned()));
+        // On a narrow screen everything is still there, and nothing is wider.
+        for width in [40, 24, 12] {
+            let rows = drawn(&card, width);
+            let widest = rows
+                .iter()
+                .map(|row| rune_term::width::str_width(row))
+                .max();
+            assert!(widest <= Some(width), "{rows:#?}");
+            let text: String = rows.concat().replace(['\u{258c}', ' ', '>'], "");
+            for part in ["enoughforonemachine", "Needsaserver", "esccancel"] {
+                assert!(text.contains(part), "{part} at {width}: {rows:#?}");
+            }
+        }
+    }
+
     #[test]
     fn question_choices_keep_indices_and_sanitize_displayed_text() {
         let mut question = fixture_question();
         question.text.push_str("\u{1b}[2JTAIL-END");
         question.options[0].label = "Beta".to_owned();
         question.options[1].description = Some("\u{1b}]52;c;clipboard\u{7}details".to_owned());
-        let lines = question_lines(&question, 12);
-        assert!(!lines.join("").contains('\u{1b}'));
-        assert!(lines.join("").contains("TAIL-END"));
-        assert!(lines.join("").contains("details"));
+        let rows = drawn(&question_card(&question, String::new(), true), 40).join("\n");
         assert!(
-            lines
-                .iter()
-                .all(|line| rune_term::width::str_width(line) <= 12)
+            !rows.contains('\u{1b}') && rows.contains("up/down"),
+            "{rows}"
         );
-        let mut picker = rune_term::picker::Picker::new(
-            "question",
-            question
-                .options
-                .iter()
-                .map(|option| option.label.clone())
-                .collect(),
-            2,
-        );
+        assert!(rows.contains("TAIL-END") && rows.contains("details"));
         let host = test_host();
-        assert_eq!(question_key(KeyAction::Down, &mut picker, &host), None);
-        assert_eq!(question_key(KeyAction::Ignored, &mut picker, &host), None);
-        assert_eq!(question_key(KeyAction::Submit, &mut picker, &host), Some(1));
+        let mut at = 0;
+        assert!(!question_key(KeyAction::Down, &mut at, 2, &host));
+        assert!(!question_key(KeyAction::Down, &mut at, 2, &host));
+        assert!(!question_key(KeyAction::Ignored, &mut at, 2, &host));
+        assert!(question_key(KeyAction::Submit, &mut at, 2, &host));
+        assert_eq!(at, 1);
         assert!(!host.cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn an_answered_question_leaves_one_line_with_the_answer() {
+        let host = test_host();
+        let told = "Which database?\nAnswer: SQLite\nKeep the\nold file?\nAnswer: Yes";
+        assert_eq!(
+            crate::session::test_support::plain_rows(&host.answered_rows(told)),
+            ["  ? Which database?  SQLite", "  ? Keep the old file?  Yes"]
+        );
     }
 
     #[test]
     fn a_question_that_cannot_be_displayed_requires_input() {
         let host = test_host();
-        let mut reader = rune_term::input::KeyReader::new();
+        let mut reader = KeyReader::new();
         let error = collect_questions(&[fixture_question()], &host, &mut reader)
             .expect_err("cannot display the question");
         assert_eq!(error.code(), ErrorCode::InputRequired);

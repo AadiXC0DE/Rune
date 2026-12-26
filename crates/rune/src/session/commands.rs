@@ -128,6 +128,7 @@ impl Conversation<'_> {
             host.stop_warming();
         }
         let mut judge_unnamed = false;
+        let mut next = Step::Continue;
         match handled {
             Handled::Exit => return Ok(Step::Exit),
             Handled::PickModel => return Ok(Step::PickModel),
@@ -299,7 +300,7 @@ impl Conversation<'_> {
             Handled::StatusLine(requested) => {
                 note(set_statusline(host, requested.as_deref()));
             }
-            Handled::Plan(argument) => self.plan_mode(argument, keys, &mut note),
+            Handled::Plan(argument) => next = self.plan_mode(argument, &mut note),
             Handled::ClearHistory => {
                 // Forgetting is reported, because a silent success would
                 // leave the user unsure whether anything was removed.
@@ -326,7 +327,7 @@ impl Conversation<'_> {
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             host.offer_hint(crate::hints::Hint::Judge);
         }
-        Ok(Step::Continue)
+        Ok(next)
     }
 
     /// `/terminal-setup`: shows what a terminal needs for its newline key, and

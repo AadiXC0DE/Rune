@@ -517,8 +517,8 @@ fn a_session_still_asks_about_an_ignored_file_and_a_typed_removal() {
         "Remove it.\nn\n!rm tracked.bin\nn\n/quit\n",
     );
     let shown = String::from_utf8_lossy(&run.output.stdout).into_owned();
-    assert!(shown.contains("why: git ignores `secret.env`"), "{shown}");
-    assert!(shown.contains("why: undo covers"), "{shown}");
+    assert!(shown.contains("Git ignores `secret.env`"), "{shown}");
+    assert!(shown.contains("Undo covers"), "{shown}");
     assert!(project.read("secret.env").is_some());
     assert!(project.read("tracked.bin").is_some());
 }

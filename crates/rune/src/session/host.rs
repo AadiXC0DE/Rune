@@ -17,7 +17,7 @@ use rune_term::transcript::Entry;
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 use rune_tools::registry::Registry;
 
-use super::approval::{NO_CHECKPOINTS, approval_preview, denial_row, is_users_own};
+use super::approval::{NO_CHECKPOINTS, denial_row, is_users_own};
 use super::compaction::request_estimate;
 use super::doing::Doing;
 use super::models::lock_model;
@@ -554,6 +554,7 @@ impl Host for SessionHost {
                 }
             }
             Event::PlanUpdated { update } => self.plan_changed(update),
+            Event::Notice { text } if text == turn::CUT_NOTICE => self.answer_cut(),
             Event::Notice { text } => self.draw_notice(text),
             Event::ContextPruned {
                 results,
@@ -717,15 +718,14 @@ impl Host for SessionHost {
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
         let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
-        *lock_value(&self.approvals.cwd) = self.shown_cwd(arguments);
-        let decision = self.request_approval_with(
+        lock_value(&self.approvals.call).clone_from(arguments);
+        let decision = self.request_approval(
             rune_tools::shell::OUTSIDE_SANDBOX,
             command.unwrap_or_default(),
             "it can then change and delete any file of yours; this covers this one command"
                 .to_owned(),
-            Some("run this command outside the sandbox?"),
         );
-        lock_value(&self.approvals.cwd).take();
+        lock_value(&self.approvals.call).take();
         decision
     }
 
@@ -754,25 +754,9 @@ impl Host for SessionHost {
         arguments: &serde_json::Value,
     ) -> (Outcome, String) {
         let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
-        let workspace = rune_agent::acting::workspace(self.context.workspace());
-        let preview = approval_preview(
-            name,
-            arguments,
-            &workspace,
-            usize::from(self.width()),
-            self.ascii,
-        );
-        if let Ok(mut slot) = self.approvals.preview.lock() {
-            *slot = preview;
-        }
-        *lock_value(&self.approvals.cwd) = (name == "shell")
-            .then(|| self.shown_cwd(arguments))
-            .flatten();
+        lock_value(&self.approvals.call).clone_from(arguments);
         let decision = self.settle(name, target, arguments);
-        if let Ok(mut slot) = self.approvals.preview.lock() {
-            slot.clear();
-        }
-        lock_value(&self.approvals.cwd).take();
+        lock_value(&self.approvals.call).take();
         decision
     }
 
@@ -808,12 +792,13 @@ impl SessionHost {
     /// The rows for a call that was not allowed. What the user decided was
     /// already said where they decided it, except in a session of lines.
     fn refusal_rows(&self, name: &str, reason: &str) -> Vec<String> {
-        let row = match is_users_own(reason) {
-            true if self.accessible => denial_row(None),
-            true => return Vec::new(),
-            false => format!("refused {name}: {reason}"),
-        };
-        self.entry_rows(&[Entry::notice(row)])
+        if !is_users_own(reason) {
+            return self.entry_rows(&[Entry::notice(format!("refused {name}: {reason}"))]);
+        }
+        if self.accessible {
+            return self.denial_rows(&denial_row(name, None, None, self.named()));
+        }
+        Vec::new()
     }
 }
 
