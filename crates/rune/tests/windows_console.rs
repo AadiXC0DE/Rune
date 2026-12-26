@@ -736,6 +736,30 @@ fn ctrl_c_stops_a_run_that_says_so_and_can_be_continued() {
     }
 }
 
+/// `/exit` went to the model as a message, and the session stayed open.
+#[test]
+fn exit_typed_during_a_turn_leaves_and_a_mistyped_command_stays_in_the_prompt() {
+    let mut held = Turn::text("the answer");
+    held.delay_ms = 10_000;
+    let fixture = Fixture::new(vec![held, Turn::text("never asked for")]);
+    let mut console = fixture.spawn(&["--allow-unsandboxed"], 110, 30);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "go");
+    let started = Instant::now();
+    while fixture.provider.request_count() == 0 {
+        assert!(started.elapsed() < WAIT, "nothing was asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    submit(&mut console, "/udno");
+    let screen = expect_screen(&mut console, "did you mean /undo?");
+    assert!(screen.contains("> /udno"), "{screen}");
+    console.write(&[0x7f; 5]).expect("backspaces");
+    submit(&mut console, "/exit");
+    expect_screen(&mut console, "the session ends when this turn finishes");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
+    assert_eq!(fixture.provider.request_count(), 1);
+}
+
 #[test]
 fn an_accessible_turn_stops_on_slash_cancel() {
     // The turn runs a command that sleeps far longer than the test waits, so

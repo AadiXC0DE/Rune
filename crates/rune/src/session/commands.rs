@@ -476,7 +476,7 @@ impl Conversation<'_> {
 /// Classifies a command name typed during a turn. `custom` says whether a
 /// discovered command has the name.
 pub(super) fn turn_command_kind(name: &str, custom: bool) -> TurnCommandKind {
-    let builtin = rune_term::commands::find(name).is_some();
+    let builtin = rune_term::commands::is_command(name);
     if builtin && TURN_SAFE_COMMANDS.contains(&name) {
         TurnCommandKind::Run
     } else if builtin || custom {
@@ -498,6 +498,19 @@ pub(super) struct TurnCommands<'a> {
     pub(super) workspace: &'a Utf8Path,
     /// Where themes and settings are saved.
     pub(super) paths: &'a Paths,
+}
+
+/// What to say of a line that is one word with a slash and no command, but nearly one.
+/// A path that exists, and a word like no command, is a message.
+pub(super) fn turn_command_mistyped(line: &str, context: &TurnCommands<'_>) -> Option<String> {
+    let line = line.trim();
+    let name = line.strip_prefix('/')?;
+    let word = !name.is_empty() && !name.contains(char::is_whitespace);
+    if !word || Utf8Path::new(line).exists() || context.workspace.join(name).exists() {
+        return None;
+    }
+    let custom = context.commands.commands.iter();
+    rune_term::commands::nearly(name, custom.map(|command| command.name.as_str()))
 }
 
 /// The notice for a command that has to wait for the turn to end.
@@ -1466,9 +1479,40 @@ mod tests {
         assert_eq!(turn_command_kind("model", false), TurnCommandKind::Later);
         assert_eq!(turn_command_kind("compact", false), TurnCommandKind::Later);
         assert_eq!(turn_command_kind("greet", true), TurnCommandKind::Later);
+        // These work at the prompt without being listed, so they are no message.
+        for name in ["exit", "settings", "login", "models"] {
+            assert_eq!(turn_command_kind(name, false), TurnCommandKind::Later);
+        }
         // A partial name or a path is text for the model.
         assert_eq!(turn_command_kind("stat", false), TurnCommandKind::Steer);
         assert_eq!(turn_command_kind("usr/bin", false), TurnCommandKind::Steer);
+        let discovery = empty_commands();
+        let paths = Paths::resolve(Some("/tmp"), None, None, None, Some("/tmp/rune-state"));
+        let folder = tempfile::tempdir().expect("temp");
+        std::fs::create_dir(folder.path().join("udno")).expect("folder");
+        let typed = |line: &str, workspace: &str| {
+            let context = TurnCommands {
+                commands: &discovery,
+                provider: "p",
+                endpoint: "e",
+                workspace: Utf8Path::new(workspace),
+                paths: &paths,
+            };
+            turn_command_mistyped(line, &context)
+        };
+        assert_eq!(
+            typed("/udno", "/w").as_deref(),
+            Some("unknown command `/udno`; did you mean /undo?")
+        );
+        for message in ["/udno it", "/nope", "/", "udno", "/usr/bin"] {
+            assert_eq!(typed(message, "/w"), None, "{message}");
+        }
+        let folder = folder.path().to_str().expect("utf8");
+        assert_eq!(
+            typed("/udno", folder),
+            None,
+            "a folder of that name is there"
+        );
         for name in TURN_SAFE_COMMANDS {
             assert!(
                 rune_term::commands::find(name).is_none()

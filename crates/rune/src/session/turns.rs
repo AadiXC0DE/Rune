@@ -23,7 +23,7 @@ use super::approval::{ApprovalRequest, approval_lines, collect_approval};
 use super::background::choose_agent;
 use super::commands::{
     TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
-    turn_quit_queued,
+    turn_command_mistyped, turn_quit_queued,
 };
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
@@ -502,6 +502,10 @@ pub(super) fn run_steerable<T: Send>(
                             return;
                         }
                         TurnCommandKind::Steer => {}
+                    }
+                    if let Some(said) = turn_command_mistyped(&text, context) {
+                        host.draw_notice_with(&said, reader.line(), reader.column());
+                        return;
                     }
                 }
                 if let Some(words) = rune_term::commands::setting(&text) {

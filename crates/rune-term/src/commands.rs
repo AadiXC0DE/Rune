@@ -278,23 +278,40 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
     (&["q", "bye"], "/quit leaves the session"),
 ];
 
+/// Names that work and are not listed: each is another name of a command that is.
+const UNLISTED: [&str; 4] = ["exit", "settings", "login", "models"];
+
+/// Whether a command of this program has the name, listed or not.
+#[must_use]
+pub fn is_command(name: &str) -> bool {
+    find(name).is_some() || UNLISTED.contains(&name)
+}
+
 /// Says what to type instead of a command there is not: what does the same
 /// here, or the commands whose names are nearest. `custom` are the names of the
 /// commands the user added.
 #[must_use]
 pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String {
+    nearly(name, custom)
+        .or_else(|| setting(&format!("/{name}")))
+        .unwrap_or_else(|| format!("unknown command `/{name}`; try /help"))
+}
+
+/// The same, or `None` for a name that is like none: it may be no command at all.
+#[must_use]
+pub fn nearly<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> Option<String> {
     let wanted = name.to_ascii_lowercase();
     if let Some((_, instead)) = KNOWN_ELSEWHERE
         .iter()
         .find(|(names, _)| names.contains(&wanted.as_str()))
     {
-        return format!("there is no `/{name}` here; {instead}");
+        return Some(format!("there is no `/{name}` here; {instead}"));
     }
     let mut near: Vec<(usize, &str)> = BUILTINS
         .iter()
         .map(|entry| entry.name)
-        // These work and are not listed.
-        .chain(["exit", "settings", "login"])
+        // `/models` is as near as `/model`, which does the same.
+        .chain(UNLISTED.into_iter().filter(|name| *name != "models"))
         .chain(custom)
         .filter_map(|known| {
             // Two edits turn a short name into any other, so two thirds of it
@@ -311,16 +328,12 @@ pub fn unknown<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> String 
         .take(3)
         .map(|(_, known)| format!("/{known}"))
         .collect();
-    if let Some(words) = setting(&format!("/{name}")).filter(|_| names.is_empty()) {
-        words
-    } else if names.is_empty() {
-        format!("unknown command `/{name}`; try /help")
-    } else {
+    (!names.is_empty()).then(|| {
         format!(
             "unknown command `/{name}`; did you mean {}?",
             names.join(" or ")
         )
-    }
+    })
 }
 
 /// How to change the setting a line names with a slash and nothing else, such as

@@ -61,6 +61,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `rune ask` writes no escape codes to standard error in a pipe or with `TERM=dumb`.
 - `rune ask` stops when whoever reads its output has left, as after `| head`, and ends with 1
   when its answer could not be written. With `--output-file` it goes on.
+- `/exit` typed while a turn runs ends the session with the turn, as `/quit` does, and no longer
+  goes to the model. `/settings`, `/login` and `/models` say that they wait for the turn, and a
+  mistyped command is answered with the nearest one and stays in the prompt.
 
 ## 0.2.0
 
