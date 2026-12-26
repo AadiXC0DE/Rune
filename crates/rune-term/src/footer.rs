@@ -59,6 +59,34 @@ pub enum UiState {
     Review,
 }
 
+/// The arrow keys as a row of keys names them.
+#[must_use]
+pub const fn arrows(ascii: bool) -> &'static str {
+    if ascii { "up/down" } else { "\u{2191}\u{2193}" }
+}
+
+/// The row of keys under a list: how to choose, what Enter does, the keys the list
+/// has besides, and last how to get back. Where that is too wide the keys between go
+/// first, and then the arrows.
+#[must_use]
+pub fn list_keys(enter: &str, more: &[&str], back: &str, width: usize, ascii: bool) -> String {
+    let choose = format!("{} choose", arrows(ascii));
+    let mut keys = vec![choose.as_str(), enter];
+    keys.extend_from_slice(more);
+    keys.push(back);
+    loop {
+        let row = keys.join(HINT_GAP);
+        if keys.len() == 1 || str_width(&row) <= width {
+            return row;
+        }
+        keys.remove(if keys.len() > 3 {
+            keys.len().saturating_sub(2)
+        } else {
+            0
+        });
+    }
+}
+
 /// Returns the key hints that work in an interface state.
 ///
 /// A narrow screen drops them from the right, so a screen that covers the
@@ -67,10 +95,10 @@ pub enum UiState {
 pub const fn hints(ui: UiState) -> &'static str {
     match ui {
         UiState::Idle => "/ commands",
-        UiState::Running => "ctrl-c interrupt   enter steer",
-        UiState::Menu => "up/down select   tab complete   esc close",
-        UiState::Card => "",
-        UiState::Approval => "up/down select   enter confirm   esc cancel",
+        UiState::Running => "esc stop   enter tell it now",
+        // A list has its keys under it.
+        UiState::Menu | UiState::Card => "",
+        UiState::Approval => "enter confirm   esc back",
         UiState::Viewer => "q close   / search   n/N next   e expand   v pager   G follow",
         UiState::Review => {
             "q leave   c comment   enter open/close   tab next file   n/N change   / search"
@@ -216,6 +244,8 @@ pub struct FooterState {
     /// Hints after the running set, lowest priority last; each is shown only
     /// when it fits whole.
     pub running_hints: Vec<&'static str>,
+    /// What stopping means now, in place of the first hint of a running turn.
+    pub stop_hint: Option<&'static str>,
     /// A key gesture waiting for its second press, shown in place of the
     /// state's hints.
     pub gesture_hint: Option<&'static str>,
@@ -401,6 +431,11 @@ fn too_small_row(state: &FooterState, layout: &Layout, theme: &Theme, depth: Col
 /// Returns the hint row.
 fn hint_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usize) -> String {
     let mut text = state.gesture_hint.unwrap_or(hints(state.ui)).to_owned();
+    if let (UiState::Running, None, Some(stop)) = (state.ui, state.gesture_hint, state.stop_hint)
+        && let Some((_, rest)) = text.split_once(HINT_GAP)
+    {
+        text = format!("{stop}{HINT_GAP}{rest}");
+    }
     let extra: &[&str] = match state.ui {
         _ if state.gesture_hint.is_some() => &[],
         UiState::Idle => &state.idle_hints,
@@ -1073,16 +1108,37 @@ mod tests {
     }
 
     #[test]
+    fn a_list_names_its_keys_in_one_way_and_always_how_to_leave_it() {
+        let row = |width, ascii| {
+            list_keys(
+                "enter open",
+                &["tab all folders", "ctrl-x stop"],
+                "esc back",
+                width,
+                ascii,
+            )
+        };
+        assert_eq!(
+            row(80, false),
+            "\u{2191}\u{2193} choose   enter open   tab all folders   ctrl-x stop   esc back"
+        );
+        assert_eq!(
+            row(52, true),
+            "up/down choose   enter open   tab all folders   esc back"
+                .replace("tab all folders   ", "")
+        );
+        assert_eq!(row(24, false), "enter open   esc back");
+        assert_eq!(row(9, false), "esc back");
+    }
+
+    #[test]
     fn hints_follow_the_interface_state() {
         let mut state = state();
         for (ui, expected) in [
             (UiState::Idle, "/ commands"),
-            (UiState::Running, "ctrl-c interrupt   enter steer"),
-            (UiState::Menu, "up/down select   tab complete   esc close"),
-            (
-                UiState::Approval,
-                "up/down select   enter confirm   esc cancel",
-            ),
+            (UiState::Running, "esc stop   enter tell it now"),
+            (UiState::Menu, ""),
+            (UiState::Approval, "enter confirm   esc back"),
         ] {
             state.ui = ui;
             assert_eq!(hints(ui), expected);
@@ -1093,7 +1149,12 @@ mod tests {
         assert_eq!(hint_of(&state, 100), "/ commands   ctrl-j newline");
         assert_eq!(hint_of(&state, 20), "/ commands");
         state.ui = UiState::Running;
-        assert_eq!(hint_of(&state, 100), "ctrl-c interrupt   enter steer");
+        assert_eq!(hint_of(&state, 100), "esc stop   enter tell it now");
+        state.stop_hint = Some("esc stops waiting");
+        assert_eq!(
+            hint_of(&state, 100),
+            "esc stops waiting   enter tell it now"
+        );
         state.ui = UiState::Idle;
         assert_eq!(hint_of(&state, 12), "/ commands");
     }
@@ -1115,9 +1176,9 @@ mod tests {
     fn a_gesture_hint_replaces_the_state_hints() {
         let mut state = full();
         state.ui = UiState::Running;
-        state.running_hints = vec!["tab queue"];
-        state.gesture_hint = Some("esc again to interrupt");
-        assert_eq!(hint_of(&state, 100), "esc again to interrupt");
+        state.running_hints = vec!["tab send later"];
+        state.gesture_hint = Some("esc again stops");
+        assert_eq!(hint_of(&state, 100), "esc again stops");
     }
 
     #[test]
@@ -1125,16 +1186,16 @@ mod tests {
         let mut state = state();
         state.ui = UiState::Running;
         state.idle_hints = vec!["ctrl-j newline"];
-        state.running_hints = vec!["tab queue", "alt-up edit queued"];
+        state.running_hints = vec!["tab send later", "alt-up edit queued"];
         assert_eq!(
             hint_of(&state, 100),
-            "ctrl-c interrupt   enter steer   tab queue   alt-up edit queued"
+            "esc stop   enter tell it now   tab send later   alt-up edit queued"
         );
         assert_eq!(
             hint_of(&state, 50),
-            "ctrl-c interrupt   enter steer   tab queue"
+            "esc stop   enter tell it now   tab send later"
         );
-        assert_eq!(hint_of(&state, 35), "ctrl-c interrupt   enter steer");
+        assert_eq!(hint_of(&state, 35), "esc stop   enter tell it now");
         state.ui = UiState::Idle;
         assert_eq!(hint_of(&state, 100), "/ commands   ctrl-j newline");
     }

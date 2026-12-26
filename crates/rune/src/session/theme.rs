@@ -177,7 +177,7 @@ pub(super) fn choose_theme(
     };
     let chosen = loop {
         let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.menu_look(), room);
+        let below = picker_menu(&mut picker, "enter use", &host.menu_look(), room);
         draw_prompt(reader, host, out, &below, marker, None)?;
         let Some(key) = next_key(reader, host) else {
             continue;

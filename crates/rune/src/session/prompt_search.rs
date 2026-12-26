@@ -40,7 +40,7 @@ pub(super) fn search_prompt_history(
                 depth: ColorDepth::None,
                 ..host.menu_look()
             };
-            let rows = picker_menu(&mut picker, &look, host.menu_room())
+            let rows = picker_menu(&mut picker, "enter take", &look, host.menu_room())
                 .into_iter()
                 .map(|row| {
                     let preview = history_preview(&row, host.ascii);

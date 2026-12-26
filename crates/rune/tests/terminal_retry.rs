@@ -28,7 +28,8 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
     for (status, bytes) in captures {
         grid.feed(&bytes).expect("replay");
         let screen = grid.text();
-        let hints = screen.matches("/ commands").count() + screen.matches("enter steer").count();
+        let hints =
+            screen.matches("/ commands").count() + screen.matches("enter tell it now").count();
         assert_eq!(hints, 1, "{screen}");
         assert_eq!(
             screen.matches("auto · retry-fixture").count(),
@@ -49,7 +50,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
                 .find(|row| row.contains(", retrying in ") && row.contains(attempt))
                 .unwrap_or_else(|| panic!("activity row: {screen}"));
             assert!(!row.contains("auto ·"), "{screen}");
-            assert!(screen.contains("esc cancels"), "{screen}");
+            assert!(screen.contains("esc stop"), "{screen}");
         } else {
             assert_eq!(screen.matches("provider retry").count(), 1, "{screen}");
             assert!(screen.contains(&status), "{screen}");

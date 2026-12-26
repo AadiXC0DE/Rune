@@ -934,10 +934,13 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     expect_screen(&mut console, "ctrl-x subagents");
     // Ctrl-X opens the list of the turn's children.
     console.write(b"\x18").expect("ctrl-x");
-    let screen = expect_screen(&mut console, "child-1  running");
+    let screen = expect_screen(&mut console, "1  running");
     assert!(screen.contains("subagents"), "{screen}");
     assert!(screen.contains("SLOW-CHILD survey the tree"), "{screen}");
-    assert!(screen.contains("enter view   k stop   s steer"), "{screen}");
+    assert!(
+        screen.contains("enter read   s tell it something   k stop   esc back"),
+        "{screen}"
+    );
     // Enter shows the child's transcript; q comes back to the list.
     console.write(b"\r").expect("view");
     let viewer = console
@@ -950,14 +953,14 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     expect_screen(&mut console, "k stop");
     // s asks for one line and queues it for the child.
     console.write(b"s").expect("steer");
-    expect_screen(&mut console, "steer child-1: one line");
+    expect_screen(&mut console, "tell subagent 1 something: one line");
     submit(&mut console, "look only at src");
-    expect_screen(&mut console, "steering queued for child-1");
+    expect_screen(&mut console, "subagent 1 is told at its next step");
     let stopped = Instant::now();
     console.write(b"k").expect("stop");
     // The stop ends the child at once, and the list closes with the turn.
     let screen = expect_screen(&mut console, "PARENT_DONE");
-    assert!(screen.contains("the user stopped child-1"), "{screen}");
+    assert!(screen.contains("the user stopped subagent 1"), "{screen}");
     assert!(!screen.contains("k stop"), "{screen}");
     assert!(
         stopped.elapsed() < Duration::from_secs(20),
@@ -1082,7 +1085,7 @@ fn ctrl_x_in_the_session_list_stops_a_run() {
     );
     let mut console = fixture.spawn(&["-r"], 80, 20);
     expect_screen(&mut console, "working  count the files");
-    expect_screen(&mut console, "ctrl-x stops it");
+    expect_screen(&mut console, "ctrl-x stop");
     console.write(b"\t").expect("tab");
     expect_screen(&mut console, "sessions in every workspace");
     console.write(b"\x18").expect("ctrl-x");

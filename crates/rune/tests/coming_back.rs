@@ -76,7 +76,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
     evening.submit("fix the sum");
     evening.see("There is nothing to run here.");
     evening.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
     evening.submit("now a new file");
     let screen = evening.see("Nothing to run for that either.");
@@ -95,7 +95,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
         );
     }
     evening.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
     evening.submit("/quit");
     evening.see("saved; rune -c goes on here");
@@ -252,7 +252,7 @@ fn a_command_typed_before_a_message_is_shown_as_it_was() {
     let screen = first.see("I saw it.");
     let seen = rows(&screen, "! echo", "I saw it.");
     first.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
     first.submit("/quit");
     first.see("saved; rune -c goes on here");
@@ -267,7 +267,7 @@ fn a_command_typed_before_a_message_is_shown_as_it_was() {
 /// Waits until the turn on screen has ended.
 fn turn_ends(session: &mut Terminal) {
     session.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
 }
 

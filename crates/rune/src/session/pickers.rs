@@ -157,7 +157,7 @@ pub(super) fn confirm_choice(
     if !reader.is_active() {
         return Ok(false);
     }
-    let hint = [String::from("y yes   n no")];
+    let hint = [host.menu_look().dim("y yes   n no")];
     reader.with_temporary_line(|answer| {
         loop {
             {
@@ -234,7 +234,7 @@ pub(super) fn run_picker(
     reader.with_temporary_line(|reader| {
         loop {
             let room = host.menu_room();
-            let mut below = picker_menu(&mut picker, &host.menu_look(), room);
+            let mut below = picker_menu(&mut picker, "enter use", &host.menu_look(), room);
             let typed = if picker.selected().is_none() {
                 match catalog.choose(picker.query()) {
                     rune_net::catalog::ModelChoice::One(id) => Some(id),
@@ -304,6 +304,7 @@ pub(super) fn run_picker(
 /// Fits the model menu to the remaining rows before rendering its choices.
 pub(super) fn picker_menu(
     picker: &mut rune_term::picker::Picker,
+    enter: &str,
     look: &MenuLook,
     max_rows: usize,
 ) -> Vec<String> {
@@ -322,7 +323,7 @@ pub(super) fn picker_menu(
     rows.truncate(room);
     if decorated {
         rows.insert(0, picker.title().to_owned());
-        rows.push(rune_term::picker::Picker::hint().to_owned());
+        rows.push(look.keys(enter, &["type to search"]));
     }
     rows
 }
@@ -333,6 +334,7 @@ pub(super) fn pick_index(
     host: &SessionHost,
     out: &LiveSink,
     title: &str,
+    enter: &str,
     items: &[String],
 ) -> Result<Option<usize>> {
     let mut picker =
@@ -340,7 +342,7 @@ pub(super) fn pick_index(
     let marker = rune_term::shell::prompt();
     loop {
         let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.menu_look(), room);
+        let below = picker_menu(&mut picker, enter, &host.menu_look(), room);
         draw_prompt(reader, host, out, &below, marker, None)?;
         let Some(key) = next_key(reader, host) else {
             continue;

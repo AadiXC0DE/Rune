@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix="rune-image-") as directory:
             assert any("[image #1]" in text and "what is this" in text for text in texts), content
         elif scenario == "queue":
             os.write(master, b"wait\r")
-            wait_for("enter steer   tab queue", start)
+            wait_for("enter tell it now   tab send later", start)
             # Enter would send a correction, which has no place for an image.
             for number, (word, key) in enumerate([("by enter", b"\r"), ("by tab", b"\t")], 1):
                 at = len(transcript)

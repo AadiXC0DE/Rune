@@ -39,8 +39,8 @@ const STOPPING: &str = "stopping it";
 const RESET: &str = "\u{1b}[0m";
 
 /// Rows the frame needs besides the list: the title, the query, the
-/// preview, the range row and the status rows of a session.
-const FRAME_ROWS: usize = 10;
+/// preview, the range row, the keys and the status rows of a session.
+const FRAME_ROWS: usize = 11;
 
 /// Narrowest terminal that also shows turns and the model.
 const WIDE: usize = 60;
@@ -284,9 +284,7 @@ pub fn value_label(summary: &Summary) -> String {
 /// it ended, then its last exchange.
 fn details(row: &ResumeRow) -> [String; 3] {
     let [user, reply, more] = row.preview().clone();
-    let stops =
-        crate::background::can_stop(&row.summary.glance).then(|| "ctrl-x stops it".to_owned());
-    match note_of(&row.summary).or(stops) {
+    match note_of(&row.summary) {
         Some(note) => [note, user, reply],
         None => [user, reply, more],
     }
@@ -328,10 +326,10 @@ pub fn preview(state: &SessionState) -> [String; 3] {
 /// Builds the picker for one scope.
 fn picker_for(listed: &Listed, everywhere: bool, width: usize) -> Picker {
     let title = match (everywhere, listed.elsewhere) {
-        (true, _) => "sessions in every workspace (tab: this workspace)".to_owned(),
-        (false, 0) => "sessions in this workspace (tab: all workspaces)".to_owned(),
+        (true, _) => "sessions in every workspace".to_owned(),
+        (false, 0) => "sessions in this workspace".to_owned(),
         (false, count) => {
-            format!("sessions in this workspace (tab: all, {count} waiting)")
+            format!("sessions in this workspace; {count} waiting in others")
         }
     };
     let listed = &listed.rows;
@@ -388,13 +386,21 @@ pub fn pick(
     draw: &mut Draw<'_>,
     paths: &Paths,
     workspace: &Utf8Path,
+    ascii: bool,
 ) -> Result<Option<String>> {
     let depth = rune_term::theme::detect_depth(
         "auto",
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         |key| std::env::var(key).ok(),
     );
-    pick_styled(reader, draw, paths, workspace, "", (&Theme::dark(), depth))
+    pick_styled(
+        reader,
+        draw,
+        paths,
+        workspace,
+        "",
+        (&Theme::dark(), depth, ascii),
+    )
 }
 
 /// Runs the picker with the colours of a running session, searching for `query`.
@@ -404,7 +410,7 @@ pub fn pick_styled(
     paths: &Paths,
     workspace: &Utf8Path,
     query: &str,
-    (theme, depth): (&Theme, ColorDepth),
+    (theme, depth, ascii): (&Theme, ColorDepth, bool),
 ) -> Result<Option<String>> {
     // A reader that sees no keys would leave this loop waiting forever.
     if !reader.is_active() {
@@ -450,6 +456,20 @@ pub fn pick_styled(
                 .iter()
                 .map(|line| styled(&dim, &format!("    {}", fit(line, room)))),
         );
+        let mut more = vec![if everywhere {
+            "tab this workspace"
+        } else {
+            "tab all workspaces"
+        }];
+        if selected.is_some_and(|row| crate::background::can_stop(&row.summary.glance)) {
+            more.push("ctrl-x stop");
+        }
+        more.push("type to search");
+        let width = usize::from(cols).saturating_sub(1);
+        frame.push(styled(
+            &dim,
+            &rune_term::footer::list_keys("enter open", &more, "esc back", width, ascii),
+        ));
         let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
         draw(&frame, (1, column))?;
 

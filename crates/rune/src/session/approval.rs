@@ -1247,7 +1247,7 @@ pub(super) fn draw_choice(
         .and_then(|slot| slot.clone())
         .ok_or_else(|| RuneError::new(ErrorCode::InputRequired, "choice output is unavailable"))?;
     let painted = host.paint_in(
-        Some(UiState::Approval),
+        Some(UiState::Card),
         settled,
         Some(title),
         &[],

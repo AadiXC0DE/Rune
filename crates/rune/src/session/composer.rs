@@ -99,7 +99,7 @@ impl SessionHost {
             &self.drafts.escape_armed,
             rune_term::shell::ESCAPE_CANCEL_WINDOW,
         ) {
-            Some("esc again to interrupt")
+            Some("esc again stops")
         } else {
             within(&self.drafts.line_broken, LINE_BREAK_NOTICE).then_some(ENTER_WAS_PASTE)
         }
@@ -283,21 +283,9 @@ pub(super) fn await_submission(
             None
         };
         let rows = if let Some(paths) = &paths {
-            path_completion_rows(
-                paths,
-                selected,
-                &host.theme(),
-                host.depth(),
-                host.menu_room(),
-            )
+            path_completion_rows(paths, selected, &host.menu_look(), host.menu_room())
         } else if let Some(menu) = &mention {
-            mention_rows(
-                menu,
-                selected,
-                &host.theme(),
-                host.depth(),
-                host.menu_room(),
-            )
+            mention_rows(menu, selected, &host.menu_look(), host.menu_room())
         } else if let Some(rows) = value_menu.clone() {
             rows
         } else {
@@ -837,21 +825,8 @@ pub(super) fn draw_prompt_as(
         reader.column(),
         usize::from(host.width()),
     );
-    let ui = menu.last().map(|last| {
-        // One that ends with its keys needs no second line of them above it.
-        let own = [
-            ", esc ",
-            "   esc ",
-            "esc stops ",
-            "esc forget",
-            "up/down choose",
-        ];
-        if own.iter().any(|keys| last.contains(keys)) {
-            UiState::Card
-        } else {
-            UiState::Menu
-        }
-    });
+    // Whatever stands under the prompt says its keys itself.
+    let ui = (!menu.is_empty()).then_some(UiState::Card);
     let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;

@@ -1268,11 +1268,17 @@ mod tests {
     fn the_running_hints_offer_alt_up_only_while_something_waits() {
         let host = test_host();
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
-        assert!(hints.contains("enter steer   tab queue"), "{hints}");
+        assert!(
+            hints.contains("enter tell it now   tab send later"),
+            "{hints}"
+        );
         assert!(!hints.contains("alt-up edit queued"), "{hints}");
         lock_value(&host.lanes.queued).push_back("later".to_owned().into());
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
-        assert!(hints.contains("tab queue   alt-up edit queued"), "{hints}");
+        assert!(
+            hints.contains("tab send later   alt-up edit queued"),
+            "{hints}"
+        );
         assert!(hints.contains("queued 1"), "{hints}");
     }
 

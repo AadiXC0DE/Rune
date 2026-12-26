@@ -231,7 +231,7 @@ impl Conversation<'_> {
                 let stream = Arc::clone(&sink.stream);
                 let mut draw = |rows: &[String], caret: (u16, u16)| -> Result<()> {
                     let painted = host.paint_in(
-                        Some(UiState::Menu),
+                        Some(UiState::Card),
                         &[],
                         None,
                         rows,
@@ -255,7 +255,7 @@ impl Conversation<'_> {
                     &config.paths,
                     &config.workspace,
                     query.as_deref().unwrap_or_default(),
-                    (&host.theme(), host.depth),
+                    (&host.theme(), host.depth, host.ascii),
                 ) {
                     Ok(chosen) => chosen,
                     Err(err) => {

@@ -535,15 +535,16 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
             "connect a model to start; choose what you have"
         };
         rows.splice(0..0, std::iter::once(title.to_owned()).chain(problem));
+        let (enter, back) = if card.free {
+            ("enter connect", "esc back")
+        } else if card.again == Some(card.picker.cursor()) {
+            ("enter try again", "esc not now")
+        } else {
+            ("enter connect", "esc not now")
+        };
         rows.push(styled(
             &theme.sgr(Slot::Dim, host.depth),
-            if card.free {
-                "up/down choose   enter connect   esc back"
-            } else if card.again == Some(card.picker.cursor()) {
-                "up/down choose   enter try again   esc not now"
-            } else {
-                "up/down choose   enter connect   esc not now"
-            },
+            &rune_term::footer::list_keys(enter, &[], back, width, host.ascii),
         ));
     }
     fitted(rows, width, host.ascii)

@@ -193,3 +193,46 @@ fn a_row_says_what_was_done_and_a_failure_says_why() {
         assert!(!screen.contains(inner), "{inner}: {screen}");
     }
 }
+
+#[test]
+fn every_list_has_its_keys_under_it_and_they_do_what_they_say() {
+    let mut slow = Turn::text("Done at last.");
+    slow.delay_ms = 3_000;
+    let place = Place::new(vec![Turn::text("Hello."), slow]);
+    let output = place.run(&["ask", "the invoice problem"], "");
+    assert!(output.status.success(), "{output:?}");
+    let mut session = place.start(&[], 100, 40);
+    session.see("/ commands");
+    for (command, keys) in [
+        (
+            "/model",
+            "↑↓ choose   enter switch   type to search   esc back",
+        ),
+        (
+            "/theme",
+            "↑↓ choose   enter use   type to search   esc back",
+        ),
+        (
+            "/resume",
+            "↑↓ choose   enter open   tab all workspaces   type to search   esc back",
+        ),
+    ] {
+        session.submit(command);
+        let screen = session.see(keys);
+        let last = screen.lines().rfind(|line| !line.trim().is_empty());
+        assert_eq!(last.map(str::trim_end), Some(keys), "{screen}");
+        assert!(!screen.contains("/ commands"), "{screen}");
+        if command == "/resume" {
+            session.press("\t");
+            session.see("sessions in every workspace");
+            session.see("tab this workspace");
+        }
+        session.press("\u{1b}");
+        session.see("/ commands");
+    }
+    // While it works the row says how to stop, and Escape does.
+    session.submit("wait for it");
+    session.see("esc stop   enter tell it now   tab send later");
+    session.press("\u{1b}");
+    session.see("  interrupted");
+}

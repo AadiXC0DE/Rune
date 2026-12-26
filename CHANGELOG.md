@@ -30,6 +30,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   thing.
 - Tips are given after the work, never between a message and its answer, and no longer for keys
   that the row above the prompt names.
+- Every list names its keys in one row under it, in one way: `↑↓ choose   enter switch   esc
+  back`, with what else it can do between. While the model works the row says `esc stop   enter
+  tell it now   tab send later`.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
@@ -75,6 +78,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   path and was cut away.
 - The cost under a turn counts everything the turn asked for, also what a reviewer of `auto` mode
   and subagents cost. It was lower than what the session's total rose by.
+- The list of `/resume` said that Tab completes; it shows the sessions of all workspaces, and says
+  so now.
 
 ## 0.2.1
 

@@ -342,8 +342,8 @@ fn unconnected(place: &Place, cols: u16, rows: u16) -> Terminal {
 fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
     let place = Place::new(Vec::new());
     let mut session = unconnected(&place, 50, 30);
-    let screen = session.see("up/down choose   enter connect   esc not now");
-    assert!(!screen.contains("up/down select"), "{screen}");
+    let screen = session.see("↑↓ choose   enter connect   esc not now");
+    assert!(!screen.contains("up/down"), "{screen}");
     let plan = screen
         .lines()
         .find(|row| row.contains("ChatGPT"))
@@ -354,7 +354,7 @@ fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
     let mut session = place.start(&[], 100, 30);
     session.see("session ");
     session.press("/mod");
-    session.see("up/down select   tab complete   esc close");
+    session.see("↑↓ choose   enter take   esc back");
 }
 
 #[test]

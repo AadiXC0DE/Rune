@@ -182,7 +182,7 @@ fn external_editor_reloads_the_draft_and_restores_the_terminal_on_success_and_fa
             // The steering scenario edits while a turn runs, whose hints differ.
             let screen = grid.text();
             assert_eq!(
-                screen.matches("/ commands").count() + screen.matches("enter steer").count(),
+                screen.matches("/ commands").count() + screen.matches("enter tell it now").count(),
                 1,
                 "{scenario}/{stage}"
             );

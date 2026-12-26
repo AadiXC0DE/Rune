@@ -236,7 +236,7 @@ with tempfile.TemporaryDirectory(prefix="rune-interrupt-") as directory:
             os.write(master, b"abc")
             wait_for("> abc", start)
             os.write(master, b"\x1b")
-            wait_for("esc again to interrupt", start)
+            wait_for("esc again stops", start)
             assert b"[interrupted]" not in transcript[start:], transcript
             os.write(master, b"\x1b")
             wait_for("[interrupted]", start)

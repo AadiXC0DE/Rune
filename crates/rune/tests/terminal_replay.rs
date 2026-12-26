@@ -887,7 +887,7 @@ fn resizing_during_a_stream_leaves_no_ghosts() {
     for (stage, screen, caret, seen) in &stages {
         let hints = screen
             .iter()
-            .filter(|row| row.starts_with("ctrl-c interrupt") || row.starts_with("/ commands"))
+            .filter(|row| row.starts_with("esc stop") || row.starts_with("/ commands"))
             .count();
         assert_eq!(hints, 1, "{stage}: hint rows: {screen:#?}");
         let status = screen

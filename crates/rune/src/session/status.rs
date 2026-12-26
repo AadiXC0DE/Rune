@@ -127,15 +127,7 @@ impl SessionHost {
             },
             running_hints: {
                 let mut hints = Vec::new();
-                if retry_waiting {
-                    let limit = provider_retry.is_some_and(|retry| retry.kind == footer::LIMIT);
-                    hints.push(if limit {
-                        "esc stops waiting"
-                    } else {
-                        "esc cancels"
-                    });
-                }
-                hints.push("tab queue");
+                hints.push("tab send later");
                 if agents > 0 {
                     hints.push("ctrl-x subagents");
                 }
@@ -144,6 +136,9 @@ impl SessionHost {
                 }
                 hints
             },
+            stop_hint: (retry_waiting
+                && provider_retry.is_some_and(|retry| retry.kind == footer::LIMIT))
+            .then_some("esc stops waiting"),
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
                 self.gesture_hint()
             } else if matches!(ui, Some(UiState::Approval | UiState::Card)) {

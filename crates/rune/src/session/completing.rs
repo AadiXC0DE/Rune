@@ -92,6 +92,39 @@ impl SessionHost {
     }
 }
 
+impl MenuLook {
+    /// 80 columns without colours.
+    #[cfg(test)]
+    pub(super) fn plain() -> Self {
+        Self {
+            theme: Theme::no_color(),
+            depth: ColorDepth::None,
+            width: 80,
+            ascii: false,
+        }
+    }
+
+    /// This text in the grey of keys and notes.
+    pub(super) fn dim(&self, text: &str) -> String {
+        styled(&self.theme.sgr(Slot::Dim, self.depth), text)
+    }
+
+    /// The row of keys under a list, dim.
+    pub(super) fn keys(&self, enter: &str, more: &[&str]) -> String {
+        let width = self.width.saturating_sub(1);
+        let keys = rune_term::footer::list_keys(enter, more, "esc back", width, self.ascii);
+        self.dim(&keys)
+    }
+}
+
+/// Rows a list needs before its keys get one of them.
+pub(super) const KEYS_FROM: usize = 4;
+
+/// Takes the row of the keys from the room of a list, where it is there.
+pub(super) fn room_for_list(max_rows: usize) -> usize {
+    max_rows.saturating_sub(usize::from(max_rows >= KEYS_FROM))
+}
+
 /// A borrowed view of a builtin or discovered command for the idle menu.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CommandCandidate<'a> {
@@ -193,6 +226,7 @@ pub(super) fn completion_rows(
     if matches.is_empty() {
         return Vec::new();
     }
+    let (all_rows, max_rows) = (max_rows, room_for_list(max_rows));
 
     let accent = look.theme.sgr(Slot::Accent, look.depth);
     let dim = look.theme.sgr(Slot::Dim, look.depth);
@@ -255,6 +289,11 @@ pub(super) fn completion_rows(
             &dim,
             &format!("  {first}-{last} of {}", matches.len()),
         ));
+    }
+    if all_rows >= KEYS_FROM {
+        // A whole name runs; Enter writes the rest of any other first.
+        let whole = matches.get(selected).map(|entry| entry.name) == slash_word(line);
+        rows.push(look.keys(if whole { "enter run" } else { "enter take" }, &[]));
     }
     rows
 }
@@ -429,6 +468,7 @@ pub(super) fn value_rows(
     if max_rows == 0 || matches.is_empty() {
         return Vec::new();
     }
+    let (all_rows, max_rows) = (max_rows, room_for_list(max_rows));
     let accent = look.theme.sgr(Slot::Accent, look.depth);
     let dim = look.theme.sgr(Slot::Dim, look.depth);
     let window = completion_window(
@@ -464,6 +504,9 @@ pub(super) fn value_rows(
                 matches.len()
             ),
         ));
+    }
+    if all_rows >= KEYS_FROM {
+        rows.push(look.keys("enter take", &[]));
     }
     rows
 }

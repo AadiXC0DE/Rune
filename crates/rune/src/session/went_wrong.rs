@@ -79,7 +79,13 @@ pub(super) fn told(name: &str, target: &str, output: &ToolOutput) -> Told {
         }
         return Told::default();
     }
-    reason(words(target, &output.text))
+    let said = words(target, &output.text);
+    // The number is what the person knows it by.
+    reason(if name == "subagent" {
+        said.replace("child-", "subagent ")
+    } else {
+        said
+    })
 }
 
 /// Whether this is the result of a command, which then printed nothing.

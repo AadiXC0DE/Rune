@@ -662,7 +662,7 @@ fn end_what_runs() {
 /// One tip per session start, in turn. Each names a feature that exists.
 const TIPS: &[&str] = &[
     "@ mentions a file; tab completes it",
-    "tab queues a message while a turn runs; enter steers it",
+    "while it works, enter tells it something now and tab keeps it for later",
     "ctrl-o opens the full transcript; / searches it",
     "esc twice on an empty prompt rewinds to an earlier message",
     "shift-tab cycles ask, auto and plan",

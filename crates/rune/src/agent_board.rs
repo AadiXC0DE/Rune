@@ -86,7 +86,7 @@ impl AgentRow {
     pub fn text(&self, width: usize) -> String {
         let mut head = format!(
             "{}  {}  {}  {}",
-            self.name,
+            called(&self.name),
             self.state.label(),
             elapsed_text(self.elapsed),
             token_text(self.tokens)

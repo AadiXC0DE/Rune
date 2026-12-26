@@ -1212,7 +1212,7 @@ mod tests {
                     range: 0..0,
                     matches: vec!["one".to_owned(), "two".to_owned()],
                 };
-                let rows = path_completion_rows(&paths, 0, &theme, depth, 8);
+                let rows = path_completion_rows(&paths, 0, &look, 8);
                 assert!(rows.iter().all(|row| row.is_ascii()));
             }
         }

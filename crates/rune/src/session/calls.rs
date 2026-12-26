@@ -1285,9 +1285,18 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
         // The rest of that line is written for the model.
         "subagent" if goes_on(name, &output.text) => "in the background".to_owned(),
         // What it says stands under the row.
-        "subagent" => output.changes.as_ref().map_or_else(String::new, |done| {
-            format!("{} changed", plural(done.files.len(), "file"))
-        }),
+        "subagent" => {
+            // What it ran on, where that was chosen for it.
+            let runs_on = did::child(&output.text)
+                .and_then(|(name, _)| name.split_once(" (")?.1.strip_suffix(')'))
+                .map(str::to_owned);
+            let changed = output
+                .changes
+                .as_ref()
+                .map(|done| format!("{} changed", plural(done.files.len(), "file")));
+            let facts: Vec<String> = changed.into_iter().chain(runs_on).collect();
+            facts.join(if ascii { ", " } else { " \u{b7} " })
+        }
         _ => shorten(headline, 64, ascii),
     }
 }

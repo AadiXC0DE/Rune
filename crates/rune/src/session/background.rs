@@ -18,6 +18,7 @@ use super::screen::LiveSink;
 use super::text::{shorten, styled};
 use super::viewer::view_agent;
 use super::{SessionHost, lock_value};
+use crate::agent_board::called;
 
 impl SessionHost {
     /// The subagents of the current turn, when the session can start any.
@@ -123,9 +124,6 @@ const NO_AGENTS: &str = "no subagents have run in this turn";
 /// The subagent menu's title.
 const AGENTS_TITLE: &str = "subagents";
 
-/// The subagent menu's keys, shown in the hint row.
-const AGENTS_HINT: &str = "enter view   k stop   s steer   esc close";
-
 /// The subagent menu over a running turn: each child's name, state, time,
 /// tokens and task, kept current while it is open. Enter shows the chosen
 /// child's transcript, `k` stops it and `s` sends it one line of steering.
@@ -166,7 +164,6 @@ pub(super) fn choose_agent(
             break;
         };
         let menu = agent_menu(host, &rows, cursor, said.as_deref());
-        *lock_value(&host.approvals.hint) = Some(AGENTS_HINT);
         if draw_choice(host, AGENTS_TITLE, &menu, &[], paced).is_err() {
             break;
         }
@@ -186,25 +183,29 @@ pub(super) fn choose_agent(
             }
             ChoiceKey::Char('k') => {
                 said = Some(if board.stop(chosen.seq) {
-                    format!("stopping {}", chosen.name)
+                    format!("stopping subagent {}", called(&chosen.name))
                 } else {
-                    format!("{} already ended", chosen.name)
+                    format!("subagent {} has ended", called(&chosen.name))
                 });
             }
             ChoiceKey::Char('s') if chosen.state.is_live() => {
                 let title = format!(
-                    "steer {}: one line, enter sends, esc goes back",
-                    chosen.name
+                    "tell subagent {} something: one line, enter sends, esc goes back",
+                    called(&chosen.name)
                 );
                 said = read_line_field(host, reader, &title).map(|text| {
                     match board.steer(chosen.seq, &text) {
-                        Ok(()) => format!("steering queued for {}", chosen.name),
+                        Ok(()) => {
+                            format!("subagent {} is told at its next step", called(&chosen.name))
+                        }
                         Err(err) => err.message().to_owned(),
                     }
                 });
                 reader.set_context(rune_term::keys::Context::Menu);
             }
-            ChoiceKey::Char('s') => said = Some(format!("{} already ended", chosen.name)),
+            ChoiceKey::Char('s') => {
+                said = Some(format!("subagent {} has ended", called(&chosen.name)))
+            }
             ChoiceKey::Char('q')
             | ChoiceKey::Action(
                 KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt | KeyAction::Agents,
@@ -213,7 +214,6 @@ pub(super) fn choose_agent(
             ChoiceKey::Char(_) | ChoiceKey::Bound(_) | ChoiceKey::Action(_) => {}
         }
     }
-    lock_value(&host.approvals.hint).take();
     drop(hold);
 }
 
@@ -229,7 +229,7 @@ fn agent_menu(
     let items: Vec<String> = rows.iter().map(|row| row.text(width)).collect();
     let mut picker =
         rune_term::picker::Picker::new(AGENTS_TITLE, items, rune_term::picker::DEFAULT_WINDOW);
-    let room = host.menu_room().saturating_sub(1).max(1);
+    let room = host.menu_room().saturating_sub(2).max(1);
     picker.set_window(menu_window(
         rows.len(),
         rune_term::picker::DEFAULT_WINDOW,
@@ -242,6 +242,8 @@ fn agent_menu(
         let dim = host.theme().sgr(Slot::Dim, host.depth);
         menu.push(styled(&dim, &transcript::sanitize(said)));
     }
+    let more = ["s tell it something", "k stop"];
+    menu.push(host.menu_look().keys("enter read", &more));
     menu
 }
 
@@ -383,14 +385,21 @@ pub(super) fn choose_task(
     let draft = reader.line().to_owned();
     reader.clear();
     let rows = task_rows(&tasks, usize::from(host.width()), host.ascii);
-    let chosen = pick_index(reader, host, out, "running commands", &rows)?;
+    let chosen = pick_index(reader, host, out, "running commands", "enter open", &rows)?;
     let Some(task) = chosen.and_then(|index| tasks.get(index)) else {
         reader.replace(&draft);
         return Ok(Vec::new());
     };
     reader.clear();
     let actions = [String::from("show output"), String::from("stop")];
-    let action = pick_index(reader, host, out, &task.id, &actions)?;
+    let action = pick_index(
+        reader,
+        host,
+        out,
+        &super::saved::named(&task.command),
+        "enter do it",
+        &actions,
+    )?;
     reader.replace(&draft);
     match action {
         Some(0) => {

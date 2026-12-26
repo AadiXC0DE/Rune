@@ -164,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r024-") as directory:
         os.write(master, b"slow\r")
         wait_for("STREAM-03", start)
         # While the turn runs, the hint row names the keys that act on it.
-        wait_for("ctrl-c interrupt   enter steer", start)
+        wait_for("esc stop   enter tell it now", start)
         os.write(master, b"\x03")
         wait_for("[interrupted]", start)
         wait_for("/ commands", start)

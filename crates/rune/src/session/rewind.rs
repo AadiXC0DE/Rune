@@ -358,7 +358,7 @@ fn choose_rewind(
     let rows = rewind_rows(host, messages);
     loop {
         reader.clear();
-        let chosen = pick_index(reader, host, out, REWIND_TITLE, &rows)?;
+        let chosen = pick_index(reader, host, out, REWIND_TITLE, "enter open", &rows)?;
         reader.clear();
         let Some(message) = chosen.and_then(|chosen| messages.iter().rev().nth(chosen)) else {
             return Ok(None);
@@ -371,6 +371,7 @@ fn choose_rewind(
                 host,
                 out,
                 &title,
+                "enter do it",
                 &REWIND_FILE_ACTIONS.map(str::to_owned),
             )?,
             Err(why) => {
@@ -381,6 +382,7 @@ fn choose_rewind(
                     host,
                     out,
                     &title,
+                    "enter do it",
                     &REWIND_ACTIONS.map(str::to_owned),
                 )?
                 .map(|picked| picked.saturating_mul(2))

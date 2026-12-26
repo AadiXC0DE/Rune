@@ -28,7 +28,7 @@ fn a_row_of_the_dropdown_fits_and_says_where_it_was_cut() {
             ..look(&Theme::no_color())
         };
         let rows = completion_rows(&commands, "/", 0, &look, usize::MAX);
-        assert_eq!(rows.len(), COMPLETION_WINDOW + 1, "{rows:?}");
+        assert_eq!(rows.len(), COMPLETION_WINDOW + 2, "{rows:?}");
         for row in &rows {
             assert!(rune_term::width::str_width(row) < width, "{width}: {row:?}");
             assert!(
@@ -47,6 +47,11 @@ fn a_row_of_the_dropdown_fits_and_says_where_it_was_cut() {
     let rows = completion_rows(&commands, "/mcp", 0, &look(&Theme::no_color()), usize::MAX);
     assert_eq!(rows[1], "    /mcp [reconnect|login|disable <server>]");
     assert_eq!(completion_matches(&commands, "/mcp"), 1);
+    // Its keys are the last row, and say that Enter runs what is whole.
+    assert_eq!(
+        rows.last().map(String::as_str),
+        Some("\u{2191}\u{2193} choose   enter run   esc back")
+    );
 }
 
 #[test]
@@ -67,7 +72,7 @@ fn the_dropdown_offers_a_command_being_typed() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
     let rows = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows[0].starts_with("> /status "), "{rows:?}");
     assert!(rows[1].starts_with("  /statusline "), "{rows:?}");
     // Each row carries what the command does, which is what makes the list
@@ -98,7 +103,10 @@ fn discovered_custom_command_completes_and_expands_for_review() {
         reader.replace("/audit");
         let mut selected = 0;
         let rows = completion_rows(&commands, reader.line(), selected, &look(&theme), 8);
-        assert_eq!(rows, ["> /audit-command  Describe audit command files."]);
+        assert_eq!(
+            rows[..1],
+            ["> /audit-command  Describe audit command files."]
+        );
         assert_eq!(completion_matches(&commands, reader.line()), 1);
         assert!(!path_key(
             &commands,
@@ -187,7 +195,7 @@ fn custom_completion_navigation_includes_project_and_user_commands() {
     );
     let theme = Theme::no_color();
     let rows = completion_rows(&commands, "/mod", 1, &look(&theme), 8);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert!(rows[0].starts_with("  /model "));
     assert!(rows[1].starts_with("> /model-notes  Describe a model"));
     assert_eq!(
@@ -279,14 +287,20 @@ fn a_bare_slash_offers_a_window_and_says_how_many_there_are() {
     let theme = Theme::no_color();
     let rows = completion_rows(&commands, "/", 0, &look(&theme), usize::MAX);
     let total = rune_term::commands::BUILTINS.len();
-    assert_eq!(rows.len(), COMPLETION_WINDOW.saturating_add(1), "{rows:?}");
+    assert_eq!(rows.len(), COMPLETION_WINDOW.saturating_add(2), "{rows:?}");
     assert!(rows[0].starts_with("> /model"), "{rows:?}");
     assert!(
-        rows.last().is_some_and(|r| r.contains("1-8 of")),
+        rows.iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|r| r.contains("1-8 of")),
         "{rows:?}"
     );
     assert!(
-        rows.last().is_some_and(|r| r.contains(&total.to_string())),
+        rows.iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|r| r.contains(&total.to_string())),
         "{rows:?}"
     );
 }
@@ -296,7 +310,7 @@ fn a_list_that_fits_carries_no_position_row() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
     let rows = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(!rows.iter().any(|r| r.contains(" of ")), "{rows:?}");
 }
 
@@ -376,18 +390,18 @@ fn model_menus_keep_the_selection_visible_after_resizing_and_narrowing() {
     );
     picker.to(14);
     for room in [16, 4, 3, 2, 1, 16] {
-        let menu = picker_menu(&mut picker, &look(&theme), room);
+        let menu = picker_menu(&mut picker, "enter use", &look(&theme), room);
         assert!(menu.len() <= room, "{menu:?}");
         assert_eq!(picker.selected(), Some("model-15"));
         assert!(menu.iter().any(|row| row == "> model-15"), "{menu:?}");
     }
-    assert!(picker_menu(&mut picker, &look(&theme), 0).is_empty());
+    assert!(picker_menu(&mut picker, "enter use", &look(&theme), 0).is_empty());
     picker.set_query("model-03");
-    let menu = picker_menu(&mut picker, &look(&theme), 4);
+    let menu = picker_menu(&mut picker, "enter use", &look(&theme), 4);
     assert!(menu.iter().any(|row| row == "> model-03"), "{menu:?}");
     assert!(!menu.iter().any(|row| row.contains(" of ")), "{menu:?}");
     picker.set_query("missing");
-    let menu = picker_menu(&mut picker, &look(&theme), 1);
+    let menu = picker_menu(&mut picker, "enter use", &look(&theme), 1);
     assert_eq!(menu.len(), 1);
     assert!(menu[0].contains("no match"), "{menu:?}");
 }
@@ -450,7 +464,7 @@ fn the_rows_line_up_their_descriptions() {
                 .unwrap_or_else(|| panic!("no summary in {row:?}"))
         })
         .collect();
-    assert_eq!(columns.len(), rows.len(), "{rows:?}");
+    assert_eq!(columns.len(), rows.len() - 1, "{rows:?}");
     for column in &columns {
         assert_eq!(*column, columns[0], "the rows are ragged: {rows:?}");
     }
@@ -551,7 +565,7 @@ fn values_mark_the_current_permission_mode() {
         &look(&theme),
         8,
     );
-    assert_eq!(rows, ["> ask", "  auto (current)", "  full_access"]);
+    assert_eq!(rows[..3], ["> ask", "  auto (current)", "  full_access"]);
     let narrowed = matching_values(&values, "fa");
     assert_eq!(narrowed.len(), 1);
     assert_eq!(narrowed[0].value, "full_access");

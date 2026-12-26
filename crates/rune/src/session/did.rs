@@ -151,7 +151,10 @@ pub(super) fn words(
             }
             let verb = known.map_or_else(
                 || "subagent".to_owned(),
-                |(number, _)| format!("subagent {number}"),
+                |(name, _)| {
+                    let number = name.split(" (").next().unwrap_or(name);
+                    format!("subagent {number}")
+                },
             );
             return Did { verb, object };
         }
@@ -284,6 +287,13 @@ mod tests {
                 "Look",
                 "child child-2: Found.",
                 "subagent 2 Look",
+            ),
+            (
+                "subagent",
+                json!({"task": "Look"}),
+                "Look",
+                "child child-3 (small on second): Found.",
+                "subagent 3 Look",
             ),
             (
                 "subagent",

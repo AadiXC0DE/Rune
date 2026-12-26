@@ -262,7 +262,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
             wait_for(child, master, transcript, "enter try again   ctrl-s save without checking", begin)
             begin = len(transcript)
             os.write(master, bytes([0x1b]))
-            wait_for(child, master, transcript, "up/down choose   enter connect", begin)
+            wait_for(child, master, transcript, "↑↓ choose   enter connect", begin)
             begin = len(transcript)
             os.write(master, b"\x1b")
             wait_for(child, master, transcript, "\x1b[?25h", begin)

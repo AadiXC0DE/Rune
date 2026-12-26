@@ -378,7 +378,7 @@ fn a_child_goes_to_its_provider_with_that_provider_s_key_shape_and_price() {
     assert_eq!(children[0]["cost_usd"], "0.000210");
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(
-        said.contains("child-1 runs on small on anthropic"),
+        said.contains("subagent 1 runs on small on anthropic"),
         "{said}"
     );
 
@@ -708,7 +708,7 @@ fn a_child_goes_on_where_it_was_after_its_session_moved() {
     assert!(child[1].body.contains("MORE WORK"), "{}", child[1].body);
     assert!(child[1].body.contains("READ BY THE SECOND."));
     assert!(
-        shown.contains("child-1 (small on anthropic) started"),
+        shown.contains("subagent 1 (small on anthropic) started"),
         "{shown}"
     );
     assert!(shown.contains("small on anthropic   1 req"), "{shown}");

@@ -2368,9 +2368,9 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_is_bracketed() {
+    fn a_notice_is_set_in() {
         let rendered = render(&[Entry::notice("cancelled")], Display::default());
-        assert_eq!(rendered, "[cancelled]");
+        assert_eq!(rendered, "  cancelled");
     }
 
     #[test]
@@ -2726,11 +2726,11 @@ mod tests {
             &lanes,
         );
         let rows: Vec<&str> = warning.lines().collect();
-        assert_eq!(rows[0], "<warning>warning:<reset> the server did");
+        assert_eq!(rows[0], "<warning>  !<reset> the server did not");
         assert!(rows.len() > 1, "{warning}");
         for row in rows.iter().skip(1) {
-            assert!(row.starts_with(&" ".repeat(9)), "{warning}");
-            assert!(!row.starts_with(&" ".repeat(10)), "{warning}");
+            assert!(row.starts_with(&" ".repeat(4)), "{warning}");
+            assert!(!row.starts_with(&" ".repeat(5)), "{warning}");
         }
         let error = render_lanes(
             &[Entry::error("the turn failed: no route", None)],
@@ -2741,7 +2741,7 @@ mod tests {
         assert_eq!(rows[0], "<error>error:<reset> the turn failed:");
         assert_eq!(rows[1], "       no route");
         let info = render_lanes(&[Entry::notice("cancelled")], display, &lanes);
-        assert_eq!(info, "<dim>[cancelled]<reset>");
+        assert_eq!(info, "<dim>  cancelled<reset>");
         let plain = render(&[Entry::error("stopped", None)], Display::default());
         assert_eq!(
             plain, "error: stopped",
@@ -2749,7 +2749,7 @@ mod tests {
         );
         assert_eq!(
             render(&[Entry::warning("slow")], Display::default()),
-            "warning: slow"
+            "  ! slow"
         );
     }
 
