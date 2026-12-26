@@ -365,3 +365,75 @@ fn the_prompt_is_alive_while_a_server_is_connected_again() {
     session.press("\u{1b}");
     session.see("still connecting notes; /mcp says when it is there");
 }
+
+/// Adds this to the configuration file while a session is open.
+fn add_to_config(place: &Place, text: &str) {
+    let path = place.root.path().join("config/rune/config.toml");
+    let before = std::fs::read_to_string(&path).expect("config");
+    std::fs::write(&path, format!("{before}{text}")).expect("config");
+}
+
+/// A tool server that is there at once.
+const SERVES: &str = r#"
+import json, sys
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": asked["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": sys.argv[1], "version": "1"}}
+    else:
+        result = {"tools": [{"name": "add", "description": "Add", "inputSchema": {"type": "object", "properties": {}}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn a_server_or_hook_added_while_a_session_is_open_is_named() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 120, 40);
+    session.see("/ commands");
+    add_to_config(
+        &place,
+        "[mcp_servers.second]\ncommand = \"never-run\"\n\
+         [[hooks]]\nevent = \"pre_tool\"\nname = \"guard\"\nargv = [\"never-run\"]\n",
+    );
+    session.submit("/mcp");
+    session.see("second  added after this session started; start rune again for that");
+    session.submit("/reload");
+    session.see("not taken up: MCP server second, hook \"guard\"; start rune again for that");
+}
+
+#[test]
+fn a_server_added_while_a_session_is_open_connects_when_it_is_asked_for() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    with_servers(&place, SERVES, &["first"]);
+    let written =
+        std::fs::read_to_string(place.root.path().join("config/rune/config.toml")).expect("config");
+    let second = written
+        .split_once("[mcp_servers.first]")
+        .expect("a server")
+        .1
+        .replace("\"first\"", "\"second\"");
+    let config = place.root.path().join("config/rune/config.toml");
+    std::fs::write(&config, format!("mcp_tools = \"deferred\"\n{written}")).expect("config");
+    let mut session = place.start(&[], 120, 40);
+    session.see("/ commands");
+    add_to_config(&place, &format!("[mcp_servers.second]{second}"));
+    session.submit("/mcp");
+    session.see("/mcp reconnect second connects it");
+    session.submit("/mcp reconnect second");
+    session.see("reconnected MCP server second");
+    session.submit("/mcp");
+    session.see("second  connected  1 tools");
+    session.submit("use it");
+    session.see("ANSWERED");
+    let sent = place.provider.requests();
+    assert!(
+        sent[0]
+            .body
+            .contains("The user added the MCP server second"),
+        "{}",
+        sent[0].body
+    );
+}

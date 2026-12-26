@@ -3,14 +3,14 @@
 use std::sync::Mutex;
 
 use camino::Utf8Path;
-use rune_core::config::Settings;
+use rune_core::config::{Hook, Settings};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 
 use super::line::Keys;
 use super::screen::LiveSink;
 use super::viewer::TranscriptScreen;
-use super::{SessionHost, lock_value, setup};
+use super::{SessionHost, Standing, lock_value, setup};
 
 /// Shows the spend limit, or sets it from an amount in dollars, or turns it off.
 /// Shows or sets whether sandboxed shell commands may use the network.
@@ -69,15 +69,99 @@ pub(super) fn mcp_login(
     }
 }
 
-/// Connects one server again beside a prompt that stays alive: it may take as long as a
-/// server is given to start.
+/// The settings as the files have them now. A session goes on with those of its start.
+fn settings_now(config: &Standing) -> Settings {
+    let user = std::env::var("RUNE_CONFIG").ok();
+    rune_core::config::load(
+        Some(&config.workspace.join(".rune.toml")),
+        Some(&config.paths.config_file(user.as_deref())),
+        &rune_core::config::EnvironmentOverrides::from_process(),
+    )
+}
+
+/// Whether the tools of a server that comes later can be offered: the model finds them
+/// by search then, and what it is offered at the start stays as it is.
+fn takes_more(host: &SessionHost) -> bool {
+    host.mcp.is_none() && host.registry.get("mcp_call").is_some()
+}
+
+/// `/mcp` alone: the servers of the session, then those added since it began.
+pub(super) fn list(host: &SessionHost, config: &Standing) -> String {
+    let panel = lock_value(&host.mcp_panel);
+    let added = panel.added(&settings_now(config), &config.workspace);
+    let listed = (added.is_empty() || !panel.is_empty()).then(|| panel.render());
+    let added = added.iter().map(|name| {
+        let how = if takes_more(host) {
+            format!("/mcp reconnect {name} connects it")
+        } else {
+            START_AGAIN.to_owned()
+        };
+        format!("{name}  added after this session started; {how}")
+    });
+    listed
+        .into_iter()
+        .chain(added)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What of the settings `/reload` does not take up, or nothing when that is all as it was.
+pub(super) fn not_taken_up(host: &SessionHost, config: &Standing) -> Option<String> {
+    let settings = settings_now(config);
+    let mut hooks = settings.hooks.clone();
+    let project = crate::project_trust::session_hooks(&config.paths, &config.workspace);
+    hooks.extend(project.into_iter().flat_map(|project| project.hooks));
+    let differs = |these: &[Hook], those: &[Hook]| -> Vec<String> {
+        these
+            .iter()
+            .filter(|hook| !those.contains(hook))
+            .map(|hook| format!("hook \"{}\"", hook.name))
+            .collect()
+    };
+    let mut left: Vec<String> = lock_value(&host.mcp_panel)
+        .added(&settings, &config.workspace)
+        .into_iter()
+        .map(|name| format!("MCP server {name}"))
+        .collect();
+    left.extend(differs(&hooks, &host.hooks));
+    left.extend(differs(&host.hooks, &hooks));
+    left.dedup();
+    (!left.is_empty()).then(|| format!("\nnot taken up: {}; {START_AGAIN}", left.join(", ")))
+}
+
+/// What to do about something a session takes up only when it starts.
+const START_AGAIN: &str = "start rune again for that, rune -c goes on here";
+
+/// Connects one server again, or one that was added since, beside a prompt that stays
+/// alive: it may take as long as a server is given to start.
 pub(super) fn reconnect(
     host: &SessionHost,
+    config: &Standing,
     name: &str,
     out: &LiveSink,
     keys: &mut Keys<'_>,
 ) -> Result<String> {
     let said = |result: Result<String>| result.unwrap_or_else(|err| err.message().to_owned());
+    let settings = settings_now(config);
+    let is_new = lock_value(&host.mcp_panel)
+        .added(&settings, &config.workspace)
+        .iter()
+        .any(|added| added == name);
+    if is_new {
+        if !takes_more(host) {
+            return Ok(format!(
+                "MCP server {name} was added after this session started; {START_AGAIN}"
+            ));
+        }
+        let taken =
+            lock_value(&host.mcp_panel).take_up(name, &settings, &config.paths, &config.workspace);
+        if let Err(err) = taken {
+            return Ok(said(Err(err)));
+        }
+        host.queue_update(format!(
+            "The user added the MCP server {name}: capability_search finds its tools."
+        ));
+    }
     let client = match lock_value(&host.mcp_panel).to_reconnect(name) {
         Ok(client) => client,
         Err(err) => return Ok(said(Err(err))),

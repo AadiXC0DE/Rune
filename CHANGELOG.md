@@ -129,6 +129,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was on the screen for a moment only, and its words spoke of permissions.
 - `/mcp reconnect` no longer freezes the terminal while the server starts. What you type is shown
   and sent afterwards, and Escape stops waiting.
+- `/mcp` lists a server added while the session is open, and `/mcp reconnect NAME` connects it where
+  tools are found by search. `/reload` names servers and hooks it does not take up.
 
 ## 0.2.0
 

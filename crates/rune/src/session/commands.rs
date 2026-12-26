@@ -206,6 +206,9 @@ impl Conversation<'_> {
                 note(
                     "instructions reloaded; the next request rebuilds the cached prefix".to_owned(),
                 );
+                if let Some(left) = servers::not_taken_up(host, config) {
+                    note(left);
+                }
             }
             Handled::Context => {
                 for row in context_view(host, self.history)? {
@@ -290,13 +293,14 @@ impl Conversation<'_> {
                 match mcp_login(host, settings, paths, &config.workspace, name) {
                     Ok(said) => {
                         note(said);
-                        note(servers::reconnect(host, name, &sink.stream, keys)?);
+                        note(servers::reconnect(host, config, name, &sink.stream, keys)?);
                     }
                     Err(said) => note(said),
                 }
             }
             Handled::Mcp(requested) => match servers::to_reconnect(requested.as_deref()) {
-                Some(name) => note(servers::reconnect(host, name, &sink.stream, keys)?),
+                Some(name) => note(servers::reconnect(host, config, name, &sink.stream, keys)?),
+                None if requested.is_none() => note(servers::list(host, config)),
                 None => note(mcp_command(&host.mcp_panel, requested.as_deref())),
             },
             Handled::StatusLine(requested) => {

@@ -627,6 +627,21 @@ impl Client {
             .is_ok_and(|state| state.disabled.contains(server))
     }
 
+    /// Takes in one more server, which [`Client::reconnect`] or the first call connects.
+    pub fn add(&self, config: ServerConfig) -> Result<()> {
+        let mut state = self.lock()?;
+        if !state
+            .servers
+            .iter()
+            .any(|entry| entry.config.name == config.name)
+        {
+            let entry = state.entry(config);
+            state.servers.push(entry);
+        }
+        self.record_counts(&state);
+        Ok(())
+    }
+
     /// Stops one server's session and connects it again, keeping its tool names.
     ///
     /// The other servers go on meanwhile, and a call to this one waits for it, as it

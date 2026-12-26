@@ -757,6 +757,75 @@ impl Panel {
             .ok_or_else(|| unknown_server(name))
     }
 
+    /// Whether the session considered no server at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.servers.is_empty()
+    }
+
+    /// The servers `settings` and the project name that this session did not start with.
+    #[must_use]
+    pub fn added(&self, settings: &Settings, workspace: &Utf8Path) -> Vec<String> {
+        let workspace = trust::canonical_workspace(workspace);
+        let entries = all_entries(&workspace, settings, &mut Vec::new()).unwrap_or_default();
+        entries
+            .into_iter()
+            .filter(|(name, entry, _)| {
+                let transport = transport_kind(entry);
+                matches!(transport, "stdio" | "http" | "sse")
+                    && !(settings.offline && transport != "stdio")
+                    && entry.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && !self.servers.iter().any(|server| server.name == *name)
+            })
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+
+    /// Takes in a server that was added while the session runs, for it to be connected.
+    /// A server of the project has to be approved as it is at the start of one.
+    pub fn take_up(
+        &mut self,
+        name: &str,
+        settings: &Settings,
+        paths: &Paths,
+        workspace: &Utf8Path,
+    ) -> Result<()> {
+        let workspace = trust::canonical_workspace(workspace);
+        let client = self.client.clone().ok_or_else(|| unknown_server(name))?;
+        let (_, entry, source) = all_entries(&workspace, settings, &mut Vec::new())?
+            .into_iter()
+            .find(|(known, _, _)| known == name)
+            .ok_or_else(|| unknown_server(name))?;
+        if source == "project" {
+            let trust = TrustStore::load(&paths.trust_file())?;
+            let approvals = crate::project_trust::load(paths)?;
+            if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
+                return Err(RuneError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("MCP server {name} is {WAITS}"),
+                ));
+            }
+        }
+        let secrets = RefCell::new(Vec::new());
+        let config = resolve(name, &entry, &workspace, settings, &secrets).map_err(|error| {
+            RuneError::new(
+                error.code(),
+                redact(error.message(), &mut secrets.borrow_mut()),
+            )
+        })?;
+        if let Some(tools) = entry_tools(&entry) {
+            client.restrict_tools(name, tools);
+        }
+        attach_login(&client, name, &config, paths);
+        client.add(config)?;
+        self.servers.push(Configured {
+            name: name.to_owned(),
+            source,
+            state: None,
+        });
+        Ok(())
+    }
+
     /// The client that connects one server again, for [`Client::reconnect`] on a thread
     /// that may wait for it.
     pub fn to_reconnect(&mut self, name: &str) -> Result<Arc<Client>> {

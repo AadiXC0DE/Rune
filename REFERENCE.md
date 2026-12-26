@@ -691,6 +691,10 @@ file can say about a server. A name that is taken is refused. Neither command wr
 project's `.mcp.json`, and the servers it declares still start only after
 `rune projects approve`.
 
+A session connects the servers there were when it started. `/mcp` lists one that was added
+since, and where the model finds tools by search `/mcp reconnect <name>` connects it; else it
+takes a new start. The same holds for hooks, which `/reload` names when they differ.
+
 `rune mcp import claude-desktop <file>` converts Claude Desktop's local stdio
 `mcpServers` JSON into a validated Rune project configuration printed to stdout.
 Save the reviewed JSON as `.mcp.json` at the workspace root to configure those servers.
