@@ -1912,6 +1912,7 @@ the table says otherwise:
 | `narration` | what the model wrote and which tools it called, in order |
 | `verification`, `verification_facts`, `changed_files`, `tests_modified` | what the run changed and checked |
 | `notes`, `counters`, `stall_notes` | what the harness did |
+| `stopped_commands` | the commands that still ran when the run ended, and were stopped then |
 | `context` | with `--context-report`: the last request's estimated tokens by part |
 | `goal` | with `--judge`: `met`, `not_met`, `blocked` when it cannot be reached, or `unknown` when it could not be checked |
 | `limit_wait_ms` | how long the run waited for limits to reset, with `--wait-for-limit` |
@@ -1925,6 +1926,10 @@ exits 5 with `error_code` `goal_not_met`, says why on standard error and keeps i
 `rune sessions` lists it as failed with the reason. A judge whose reply cannot be read is
 asked once more, and then the goal is `unknown`, never `met`. `--trace <dir>` writes every request to the
 provider and its response to files there, with keys removed.
+
+What a run started ends with it. When the model answers while a command of its own still runs,
+it is told so once, with one more request, and can wait for the command or stop it. A command
+that runs on is stopped at the end: `rune: stopped when the run ended: npm run build`.
 
 SIGINT, SIGTERM or SIGHUP stops a run the way its limits do: the turn is
 cancelled, every command it started is asked to exit and killed after two

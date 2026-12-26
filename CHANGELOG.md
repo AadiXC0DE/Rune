@@ -42,6 +42,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   of the command it asks about.
 - One minified line no longer fills the whole answer of a search: `grep_files` shows up to 300
   bytes of a line, around the first match, with the length of the line and where the match is.
+- `rune ask` no longer ends without a word while a command it started still runs. The model is
+  told once that the command ends with the run, so that it can wait; one that runs on is named
+  on standard error and in `stopped_commands` of the JSON result.
 
 ## 0.2.0
 

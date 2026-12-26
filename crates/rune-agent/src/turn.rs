@@ -569,10 +569,10 @@ pub trait Host {
     /// the model to go on.
     fn turn_end(&self, text: &str, continues: u32) -> Option<(String, String)>;
 
-    /// Called last when a turn is about to end by itself. A note asks the
-    /// model to write its final text again. A host that asks for no
-    /// particular form takes any text.
-    fn answer_note(&self, text: &str) -> Option<String>;
+    /// Called last when a turn is about to end by itself. A note, with the kind it is
+    /// counted under, has the model go on: to write its final text in another form, which
+    /// is what [`OUTPUT_SCHEMA`] says, or to see to something it left.
+    fn answer_note(&self, text: &str) -> Option<(&'static str, String)>;
 
     /// Called after earlier turns were replaced, before the request is rebuilt.
     ///
@@ -1253,8 +1253,12 @@ pub(crate) fn shell_run_command(arguments: &str) -> Option<String> {
         .map(|command| command.trim().to_owned())
 }
 
+/// The kind of a note that asks for the whole answer again in the form a schema has.
+pub const OUTPUT_SCHEMA: &str = "output_schema";
+
 /// Ends a note that follows an answer. Without it a model thanks the user for a
 /// note they never wrote, or gives the whole answer again.
+#[macro_export]
 macro_rules! after_an_answer {
     () => {
         " This check is automatic. The user did not write it and has your answer above, so \
@@ -2095,8 +2099,11 @@ fn run_steps(history: &mut History, host: &dyn Host) -> Result<TurnOutcome> {
                     );
                     continue;
                 }
-                if let Some(note) = host.answer_note(&text) {
-                    push_user_note(history, host, "output_schema", &note);
+                if let Some((kind, note)) = host.answer_note(&text) {
+                    if kind != OUTPUT_SCHEMA {
+                        explained = with_check(&explained, &text);
+                    }
+                    push_user_note(history, host, kind, &note);
                     continue;
                 }
             }

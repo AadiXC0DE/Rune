@@ -321,6 +321,32 @@ fn warn_on_stderr(message: &str) {
     let _ = writeln!(std::io::stderr(), "warning: {message}");
 }
 
+/// A command on one line, cut where it is long.
+fn named_command(command: &str) -> String {
+    /// Most characters of it.
+    const MOST: usize = 100;
+    let line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", line.get(..end).unwrap_or(&line)),
+        None => line,
+    }
+}
+
+/// Tells the model, before its answer counts, that what still runs ends with the run.
+fn still_running_note(running: &[rune_tools::BackgroundTask]) -> String {
+    let running: Vec<String> = running
+        .iter()
+        .map(|task| format!("`{}` (session {})", named_command(&task.command), task.id))
+        .collect();
+    format!(
+        concat!(
+            "<harness_check>Still running: {}. The run ends with your answer, and this is              stopped then, finished or not. If its result is needed, wait for it with the shell              tool; if not, stop it. Then say how it ended.",
+            rune_agent::after_an_answer!()
+        ),
+        running.join(", ")
+    )
+}
+
 /// Runs a run's `session_end` hooks when it is dropped.
 struct SessionEnd<'a> {
     hooks: &'a crate::hooks::Detached,
@@ -928,6 +954,9 @@ pub struct JsonResult {
     /// Notes the harness added because a check kept failing. Absent when zero.
     #[serde(skip_serializing_if = "is_zero")]
     pub stall_notes: u32,
+    /// The commands that still ran when the run ended, and were stopped then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stopped_commands: Vec<String>,
     /// The goal judge's rounds, last verdict and token use, when a judge was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeJson>,
@@ -1153,6 +1182,7 @@ impl JsonResult {
             changed_files: None,
             counters: RunCounters::default(),
             stall_notes: 0,
+            stopped_commands: Vec::new(),
             judge: None,
             goal: None,
             error: Some(error.message().to_owned()),
@@ -1412,6 +1442,8 @@ struct AskHost<'a> {
     enforced_schema: Option<std::sync::Arc<serde_json::Value>>,
     /// Whether an answer that did not match was already sent back.
     answer_returned: std::sync::atomic::AtomicBool,
+    /// Whether the model was told that a command it left running ends with the run.
+    running_noted: std::sync::atomic::AtomicBool,
     /// How long each call ran, by its id. A provider may give an id again in a
     /// later step, so an id has its times in order.
     durations: std::sync::Mutex<rune_core::SortedMap<String, std::collections::VecDeque<u64>>>,
@@ -1519,6 +1551,12 @@ impl AskHost<'_> {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
+    }
+
+    /// The commands that run on in the background, oldest first.
+    fn running_commands(&self) -> Vec<rune_tools::BackgroundTask> {
+        let shell = self.registry.get("shell");
+        shell.map(rune_tools::Tool::background).unwrap_or_default()
     }
 
     /// The run's checkpoints, once there are any.
@@ -2468,16 +2506,26 @@ impl Host for AskHost<'_> {
         self.with_event_hooks(|hooks| hooks.turn_end(text, continues))
     }
 
-    fn answer_note(&self, text: &str) -> Option<String> {
+    fn answer_note(&self, text: &str) -> Option<(&'static str, String)> {
+        // The run ends with the answer, and what it started ends with the run.
+        let running = self.running_commands();
+        let told = || {
+            self.running_noted
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        };
+        if !running.is_empty() && !told() {
+            return Some(("still_running", still_running_note(&running)));
+        }
         let problems = self.output_schema.as_ref()?.check(text).err()?;
         let returned = self
             .answer_returned
             .swap(true, std::sync::atomic::Ordering::Relaxed);
         (!returned).then(|| {
-            format!(
+            let note = format!(
                 "<harness_check>Your last message does not match the output schema: {}. Write the whole answer again as one JSON value that matches it, with no text around it.</harness_check>",
                 problems.join("; ")
-            )
+            );
+            (turn::OUTPUT_SCHEMA, note)
         })
     }
 
@@ -3066,6 +3114,7 @@ pub fn run(
             .map(std::sync::Arc::new),
         output_schema: options.output_schema.clone(),
         answer_returned: std::sync::atomic::AtomicBool::new(false),
+        running_noted: std::sync::atomic::AtomicBool::new(false),
         durations: std::sync::Mutex::new(rune_core::SortedMap::new()),
         objective,
         judged,
@@ -3221,7 +3270,19 @@ pub fn run(
         host.subagent.as_deref(),
     );
     // Whatever ended the run, nothing it started keeps running.
+    let stopped_commands: Vec<String> = host
+        .running_commands()
+        .iter()
+        .map(|task| task.command.clone())
+        .collect();
     host.registry.shutdown();
+    for command in &stopped_commands {
+        let command = named_command(command);
+        let _ = writeln!(
+            std::io::stderr(),
+            "rune: stopped when the run ended: {command}"
+        );
+    }
     // A run has no terminal to keep responsive, and ends right after this, so
     // its notification hooks are waited for.
     let notification = match &outcome {
@@ -3462,6 +3523,7 @@ pub fn run(
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
+        stopped_commands,
         notes: lock(&host.notes).clone(),
         counters: lock(&host.counters).clone(),
         judge: outcome.judge.as_ref().map(|report| JudgeJson {
@@ -4278,6 +4340,7 @@ mod tests {
             changed_files: Some(0),
             counters: RunCounters::default(),
             stall_notes: 0,
+            stopped_commands: Vec::new(),
             judge: None,
             goal: None,
             error: None,

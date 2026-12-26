@@ -118,7 +118,7 @@ macro_rules! host_without {
         }
     };
     (@ answer_note) => {
-        fn answer_note(&self, _text: &str) -> Option<String> {
+        fn answer_note(&self, _text: &str) -> Option<(&'static str, String)> {
             None
         }
     };
