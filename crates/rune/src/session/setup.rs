@@ -32,6 +32,7 @@ use linked::{Act, Linked};
 use super::completing::menu_window;
 use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
 use super::line::typed_line;
+use super::local_models::{is_tight, with_room};
 use super::pickers::{confirm_choice, run_picker};
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
@@ -1284,7 +1285,7 @@ pub(super) fn connect(
     let choice = connect_flow::choose_model(&config.paths, &target, wanted, answer.as_ref());
     let (model, note) = match choice {
         Choice::Model { id, note } => (id, note),
-        Choice::Ask(ids) => match ask_model(host, reader, out, said, &ids)? {
+        Choice::Ask(ids) => match ask_model(host, reader, out, &target, &ids, answer.as_ref())? {
             Some(id) => (id, None),
             None => return Ok(back(None)),
         },
@@ -1309,6 +1310,22 @@ pub(super) fn connect(
         }
         Choice::Unknown(why) => return Ok(After::Card(Some(why))),
     };
+
+    let mut answer = answer;
+    let mut model = model;
+    if let Some(Answer::Listed(catalog)) = &mut answer
+        && let Some(small) = catalog.get(&model).cloned()
+    {
+        match with_room(reader, host, out, &target, &config.paths, &small)? {
+            Some(Ok(copy)) => {
+                model.clone_from(&copy.id);
+                catalog.models.retain(|model| model.id != copy.id);
+                catalog.models.push(copy);
+            }
+            Some(Err(why)) => return Ok(After::Card(Some(why))),
+            None => {}
+        }
+    }
 
     // Beside a connection that works another one is only added. Going there is a choice.
     let adds = host.can_send() && !is_in_use(host, entry);
@@ -1539,6 +1556,9 @@ fn ask_until_answered(
             Some(Ok(Answer::Silent(err))) => {
                 let mut why = plan_sign_in::words(&err);
                 let url = target.base_url.as_deref().unwrap_or_default();
+                if local && let Some(start) = connect_flow::how_to_start(entry.name) {
+                    why = format!("{name} is not running: {}. {start}", err.message());
+                }
                 let place = rune_net::transport::authority(url);
                 if !why.contains(place) {
                     why = format!("{place} was not reached: {why}");
@@ -1574,21 +1594,53 @@ fn ask_model(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     out: &LiveSink,
-    provider: &str,
+    target: &Settings,
     ids: &[String],
+    answer: Option<&Answer>,
 ) -> Result<Option<String>> {
+    let provider = connect_flow::spoken(target.provider.as_str());
     let mut catalog = rune_net::catalog::Catalog::new(provider);
     catalog.models = ids
         .iter()
-        .map(|id| ModelMetadata::new(id.clone()))
+        .map(|id| match answer {
+            Some(Answer::Listed(listed)) => listed.metadata_or_default(id),
+            _ => ModelMetadata::new(id.clone()),
+        })
         .collect();
-    let picker = Picker::new(
+    let wide = ids
+        .iter()
+        .map(String::len)
+        .max()
+        .unwrap_or_default()
+        .min(40);
+    let items: Vec<String> = catalog
+        .models
+        .iter()
+        .map(|model| {
+            let window = model
+                .context_window
+                .map(|window| format!("{} context", rune_term::footer::format_tokens(window)));
+            let tight = is_tight(target, model).then(|| "too small for Rune".to_owned());
+            let talks = (!model.capabilities.tools)
+                .then(|| "no tools: it talks, but cannot change files".to_owned());
+            let said: Vec<String> = [window, tight, talks].into_iter().flatten().collect();
+            format!("{:<wide$}  {}", model.id, said.join(", "))
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    let mut picker = Picker::new(
         format!("choose a model from {provider}"),
-        ids.to_vec(),
+        items.clone(),
         rune_term::picker::DEFAULT_WINDOW,
     )
     .with_fuzzy();
-    run_picker(reader, host, out, picker, &catalog)
+    picker.set_haystack(ids.to_vec());
+    let chosen = run_picker(reader, host, out, picker, &catalog)?;
+    Ok(chosen.map(|chosen| {
+        let at = items.iter().position(|item| *item == chosen);
+        at.and_then(|at| ids.get(at).cloned()).unwrap_or(chosen)
+    }))
 }
 
 /// Connects a provider with numbered questions, for a session that reads whole

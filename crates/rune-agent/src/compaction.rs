@@ -41,6 +41,8 @@ pub struct ServedWindow {
     pub server: rune_net::served::Server,
     /// The window in tokens, no larger than the one the user configured.
     pub tokens: u64,
+    /// Whether the user has just been told how to get a longer one.
+    pub told: bool,
 }
 
 impl ServedWindow {
@@ -66,15 +68,19 @@ impl ServedWindow {
         if err.code() != ErrorCode::TooLarge {
             return err;
         }
-        RuneError::new(
+        let err = RuneError::new(
             ErrorCode::TooLarge,
             format!(
                 "the request does not fit the {}-token window {} loaded the model with",
                 self.tokens,
                 self.server.label()
             ),
-        )
-        .with_hint(self.server.how_to_raise())
+        );
+        if self.told {
+            err
+        } else {
+            err.with_hint(self.server.how_to_raise())
+        }
     }
 }
 
@@ -2288,6 +2294,7 @@ mod tests {
         let window = |server| ServedWindow {
             server,
             tokens: 4096,
+            told: false,
         };
         let ollama = window(rune_net::served::Server::Ollama);
         assert_eq!(ollama.to_fit(), Window(3687));

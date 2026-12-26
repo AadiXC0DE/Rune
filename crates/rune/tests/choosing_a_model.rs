@@ -6,6 +6,8 @@
 
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rune_testkit::routes::{Asked, Reply, RouteServer};
@@ -35,7 +37,7 @@ fn gateway() -> RouteServer {
 struct Home(tempfile::TempDir);
 
 impl Home {
-    fn new(server: &RouteServer) -> Self {
+    fn with(config: &str) -> Self {
         let root = tempfile::tempdir().expect("home");
         // Keys are only kept where nobody else can read.
         #[cfg(unix)]
@@ -45,13 +47,16 @@ impl Home {
             std::fs::set_permissions(root.path(), own).expect("permissions");
         }
         std::fs::create_dir(root.path().join("project")).expect("project");
-        let config = format!(
-            "auto_upgrade = false\nmodel_catalog = false\nprovider = \"groq\"\n\
-             base_url = \"{}/v1\"\n[models]\ngroq = \"big-sonnet-5\"\n",
-            server.address()
-        );
+        let config = format!("auto_upgrade = false\nmodel_catalog = false\n{config}");
         std::fs::write(root.path().join("config.toml"), config).expect("config");
         Self(root)
+    }
+
+    fn new(server: &RouteServer) -> Self {
+        Self::with(&format!(
+            "provider = \"groq\"\nbase_url = \"{}/v1\"\n[models]\ngroq = \"big-sonnet-5\"\n",
+            server.address()
+        ))
     }
 
     fn config(&self) -> String {
@@ -305,4 +310,113 @@ fn a_name_in_a_line_is_compared_with_the_list_too() {
     ] {
         assert!(said.contains(part), "{part}:\n{said}");
     }
+}
+
+/// An Ollama with one model that is loaded with too little room and one that calls no
+/// tools, once it `has` them. It makes copies.
+fn ollama(has: &Arc<AtomicBool>) -> RouteServer {
+    let has = Arc::clone(has);
+    RouteServer::start(move |asked: &Asked| {
+        let body = || asked.json();
+        match asked.path.as_str() {
+            "/api/tags" if has.load(Ordering::Acquire) => Reply::json(&json!({"models": [
+                {"name": "gemma3:12b"}, {"name": "llama3.2:3b"}
+            ]})),
+            "/api/tags" => Reply::json(&json!({"models": []})),
+            "/api/show" => {
+                let tools = if body()["model"] == "gemma3:12b" {
+                    json!([])
+                } else {
+                    json!(["tools"])
+                };
+                Reply::json(&json!({
+                    "capabilities": tools,
+                    "model_info": {"general.architecture": "x", "x.context_length": 131_072},
+                }))
+            }
+            "/api/ps" => Reply::json(&json!({"models": [
+                {"name": "llama3.2:3b", "context_length": 4096},
+                {"name": "llama3.2:3b-64k", "context_length": 65_536},
+            ]})),
+            "/api/create" => Reply::json(&json!({"status": "success"})),
+            "/api/chat" => Reply::json(&json!({"done": true})),
+            "/v1/chat/completions" => Reply::chat(&["LOCAL-ANSWER"], &json!({})),
+            _ => Reply::missing(),
+        }
+    })
+}
+
+/// Everything a new user meets there: no model yet, one without tools, one without room.
+#[test]
+fn an_ollama_without_a_usable_model_is_made_usable() {
+    let has = Arc::new(AtomicBool::new(false));
+    let server = ollama(&has);
+    let home = Home::with("");
+    let mut environment = home.environment();
+    environment.retain(|(name, _)| *name != "GROQ_API_KEY");
+    environment.push(("OLLAMA_HOST", server.address().replace("http://", "")));
+    let project = home.0.path().join("project");
+    let mut terminal = Terminal::start(&[], &environment, &project, 110, 30);
+    terminal.see("connect a model to start");
+    terminal.submit("ollama");
+    terminal.see("> ollama ");
+    enter(&mut terminal);
+    terminal.see("ollama has no models yet. In another terminal: `ollama pull NAME`");
+    terminal.see("enter try again");
+
+    has.store(true, Ordering::Release);
+    enter(&mut terminal);
+    let screen = terminal.see("choose a model from ollama");
+    assert!(
+        screen.contains("> llama3.2:3b  4.0k context, too small for Rune"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("gemma3:12b   131.0k context, no tools: it talks, but cannot change files"),
+        "{screen}"
+    );
+    enter(&mut terminal);
+    let screen = terminal.see("y yes   n no, use it as it is");
+    let said = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains(
+            "llama3.2:3b has 4.0k of context here, too small for Rune. make a copy with 65.5k, \
+             called llama3.2:3b-64k?"
+        ),
+        "{screen}"
+    );
+    terminal.press("y");
+    terminal.see("connected ollama; this session uses llama3.2:3b-64k");
+    let asked = server.asked();
+    let made = asked.iter().find(|asked| asked.path == "/api/create");
+    assert_eq!(
+        made.expect("a copy").json(),
+        json!({
+            "model": "llama3.2:3b-64k", "from": "llama3.2:3b",
+            "parameters": {"num_ctx": 65_536}, "stream": false,
+        })
+    );
+    terminal.submit("hello");
+    terminal.see("LOCAL-ANSWER");
+    let asked = server.asked();
+    let sent = asked
+        .iter()
+        .find(|asked| asked.path == "/v1/chat/completions");
+    assert_eq!(sent.expect("a message").json()["model"], "llama3.2:3b-64k");
+
+    // The same is offered in the list of a session.
+    terminal.submit("/model");
+    terminal.see("type to narrow");
+    terminal.press("3.2:3b");
+    terminal.see("> 3.2:3b");
+    terminal.press("\x1b[B");
+    terminal.until("the row", |screen| {
+        screen
+            .lines()
+            .any(|row| row.starts_with("> llama3.2:3b ") && row.contains("too small for Rune"))
+    });
+    enter(&mut terminal);
+    terminal.see("make a copy with 65.5k");
+    terminal.press("n");
+    terminal.see("model set to llama3.2:3b, also for new sessions");
 }

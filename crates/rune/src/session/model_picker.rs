@@ -23,6 +23,7 @@ use rune_term::theme::Slot;
 use rune_term::{footer, transcript};
 
 use super::composer::{draw_prompt, next_key, suspend_session};
+use super::local_models::{is_tight, with_room};
 use super::models::{MODEL_PICKER_TIMEOUT, known_vision, report_model_choice, set_effort};
 use super::pickers::picker_menu;
 use super::reconnect::{After, move_to};
@@ -98,6 +99,12 @@ impl Source {
                 .as_ref()
                 .and_then(|limits| limits.get(id)?.tools)
                 == Some(false)
+    }
+
+    /// Whether a model is loaded with too little room for Rune.
+    fn is_tight(&self, id: &str) -> bool {
+        let told = self.models.iter().find(|model| model.id == id);
+        told.is_some_and(|model| is_tight(&self.settings, model))
     }
 
     /// Whether requests stay on this machine.
@@ -320,6 +327,13 @@ impl Models {
             .is_some_and(|source| source.only_talks(id));
         parts.push(match prices {
             _ if only_talks => "no tools".to_owned(),
+            _ if self
+                .sources
+                .get(source)
+                .is_some_and(|source| source.is_tight(id)) =>
+            {
+                "too small for Rune".to_owned()
+            }
             Some(prices) => format!(
                 "${} in, ${} out",
                 dollars(prices.input),
@@ -663,7 +677,29 @@ pub(super) fn choose(
         }
         break (chosen, source, id);
     };
-    let entry = models.entry(source, &id).cloned();
+    let mut entry = models.entry(source, &id).cloned();
+    let mut id = id;
+    if let Some(small) = &entry
+        && let Some(of) = models.sources.get_mut(source)
+        && let Some(made) = with_room(reader, host, out, &of.settings, &config.paths, small)?
+    {
+        match made {
+            Ok(copy) => {
+                id.clone_from(&copy.id);
+                of.models.retain(|model| model.id != copy.id);
+                of.models.push(copy.clone());
+                crate::connections::remember_models(&config.paths, &of.settings, &of.models);
+                entry = Some(copy);
+            }
+            Err(why) => {
+                let mut sink = LockedSink {
+                    stream: Arc::clone(out),
+                };
+                flush_lines(host, &mut sink, &[why])?;
+                return Ok(Picked::Nothing);
+            }
+        }
+    }
     if source == 0 {
         *lock_value(&host.model_ids) = models.sources.first().map_or_else(Vec::new, |source| {
             source.models.iter().map(|model| model.id.clone()).collect()

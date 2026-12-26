@@ -7,8 +7,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 ### Added
 - `/connect` shows what is connected, with where each key comes from, and lets you go on with one,
   give it another key or remove it. Until now nothing could be removed inside a session.
+- A model that Ollama loads with too little room for Rune is marked before you choose it, and Rune
+  offers to make a copy with 64k of context.
 
 ### Changed
+- A local server that is not running, or has no model yet, is explained with the command that helps,
+  and Enter looks again. A window that is too short is explained once, not twice.
 - Asking for the key of a provider that has one already says that the new key takes its place.
 - The list of `/model` says that Enter also changes new sessions, and Tab chooses for this session
   alone. `/model ID` says that it is for this session.

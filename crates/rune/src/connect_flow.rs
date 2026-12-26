@@ -1239,7 +1239,7 @@ pub fn establish(
     if let Some(Answer::Silent(err)) = &answer
         && !target.offline
     {
-        return Err(no_answer(&base_url, err));
+        return Err(no_answer(name, &base_url, err));
     }
     let checked = matches!(answer, Some(Answer::Listed(_) | Answer::Unlisted(_)));
     let wanted = explicit
@@ -1515,12 +1515,12 @@ pub fn target_settings(settings: &Settings, name: &str, base_url: &str) -> Setti
 }
 
 /// The error for an endpoint nothing answered at.
-fn no_answer(base_url: &str, err: &RuneError) -> RuneError {
+fn no_answer(name: &str, base_url: &str, err: &RuneError) -> RuneError {
     let known = err
         .hint()
         .filter(|hint| *hint != rune_net::transport::UNREACHED_HINT);
     let first = known.unwrap_or(if rune_net::transport::is_loopback_url(base_url) {
-        "start the server"
+        how_to_start(name).unwrap_or("start the server")
     } else {
         "check the address and the network"
     });
@@ -1538,9 +1538,12 @@ fn no_answer(base_url: &str, err: &RuneError) -> RuneError {
 
 /// The error for an endpoint whose models cannot be named.
 fn no_model(name: &str, why: &str) -> RuneError {
-    RuneError::new(ErrorCode::InvalidConfiguration, why).with_hint(format!(
-        "nothing was saved; name a model, as in `rune connect {name} --model <id>`"
-    ))
+    let hint = if why == no_models_yet(name) {
+        format!("nothing was saved; run `rune connect {name}` again after that")
+    } else {
+        format!("nothing was saved; name a model, as in `rune connect {name} --model <id>`")
+    };
+    RuneError::new(ErrorCode::InvalidConfiguration, why).with_hint(hint)
 }
 
 /// Returns the model the user already has for a provider.
@@ -1652,7 +1655,7 @@ pub fn choose_model(
                 )),
                 id,
             },
-            None => Choice::Unknown(format!("{name} answered but has no models yet.")),
+            None => Choice::Unknown(no_models_yet(name)),
         };
     };
     if let Some(default) = default {
@@ -1682,6 +1685,29 @@ pub fn choose_model(
         },
         _ => Choice::Ask(ids),
     }
+}
+
+/// Says that a server has no models, and how it gets one.
+fn no_models_yet(name: &str) -> String {
+    let how = match name {
+        "ollama" => {
+            ". In another terminal: `ollama pull NAME`, with a name from ollama.com/library"
+        }
+        "lmstudio" => ". Download one in its app",
+        _ => ". It answered with an empty list",
+    };
+    format!("{name} has no models yet{how}")
+}
+
+/// How the server of a preset on this computer is started.
+#[must_use]
+pub fn how_to_start(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ollama" => "start its app, or in another terminal: `ollama serve`",
+        "lmstudio" => "start the server in its app, or in another terminal: `lms server start`",
+        "llamacpp" => "in another terminal: `llama-server -m MODEL.gguf`",
+        _ => return None,
+    })
 }
 
 /// Asks which of an endpoint's models to start on. Enter takes the first.

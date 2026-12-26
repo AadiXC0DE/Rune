@@ -150,6 +150,8 @@ fn a_request_that_ollama_would_cut_is_never_sent() {
     let error = result["error"].as_str().unwrap_or_default().to_owned() + &said;
     assert!(error.contains("4096-token window Ollama"), "{error}");
     assert!(error.contains("OLLAMA_CONTEXT_LENGTH"), "{error}");
+    // What helps is said once.
+    assert_eq!(said.matches("OLLAMA_CONTEXT_LENGTH").count(), 1, "{said}");
     assert!(chats(&server).is_empty(), "{:?}", server.lines());
 }
 

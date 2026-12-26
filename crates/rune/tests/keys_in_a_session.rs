@@ -635,7 +635,11 @@ fn a_local_server_that_is_off_is_tried_again_with_enter() {
     enter(&mut terminal);
     let screen = terminal.see("enter try again");
     assert!(screen.contains("> ollama "), "{screen}");
-    assert!(screen.contains("nothing is listening at"), "{screen}");
+    assert!(
+        screen.contains("ollama is not running: nothing is listening at"),
+        "{screen}"
+    );
+    assert!(screen.contains("`ollama serve`"), "{screen}");
     assert!(!screen.contains("base_url"), "{screen}");
     // `more`, typed, marks the first row that was not there before.
     terminal.submit("more");

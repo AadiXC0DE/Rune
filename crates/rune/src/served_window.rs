@@ -33,7 +33,7 @@ const REMOTE_ANSWER_HOLDS: Duration = Duration::from_hours(24);
 
 /// The shortest window work with tools is comfortable in. Below it the user is
 /// told how to get a longer one.
-const COMFORTABLE_WINDOW: u64 = 32_000;
+pub const COMFORTABLE_WINDOW: u64 = 32_000;
 
 /// A request this small, in estimated tokens, fits the shortest window any of
 /// these servers starts with, 4,096 tokens. Until one is larger, a server that
@@ -164,11 +164,13 @@ pub fn before_request(
         return None;
     }
 
+    let notice = notice(&served, configured, &model).filter(|_| first);
     let window = ServedWindow {
         server: served.server,
         tokens: configured.map_or(served.tokens, |own| own.min(served.tokens)),
+        told: notice.is_some(),
     };
-    if first && let Some(text) = notice(&served, configured, &model) {
+    if let Some(text) = notice {
         host.emit(Event::Notice { text });
     }
     Some(window)

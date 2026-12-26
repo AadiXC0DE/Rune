@@ -627,6 +627,9 @@ get a longer window. For Ollama that is the context length slider in its app, or
 `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`; its OpenAI-compatible API has no field
 for it. One model alone can be given a longer window with a Modelfile holding
 `PARAMETER num_ctx 64000`. Ollama recommends at least 64,000 tokens for coding tools.
+Where the list of `/model` or the card of a new connection says `too small for Rune`, Rune
+offers to make such a copy: it is called `qwen3:8b-64k`, uses the same files on disk and
+needs more memory while it runs. `ollama rm qwen3:8b-64k` removes it.
 
 A model whose server does not separate its thinking sends it in the answer between
 `<think>` tags. Rune shows it as thinking and leaves it out of the answer, when the

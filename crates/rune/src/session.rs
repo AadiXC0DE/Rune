@@ -86,6 +86,7 @@ mod hooks;
 mod host;
 mod hosts;
 mod line;
+mod local_models;
 mod mentions;
 mod message;
 mod model_picker;
