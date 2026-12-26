@@ -1277,10 +1277,11 @@ fn separated(paths: &[String]) -> Vec<u8> {
 const READ_AT_ONCE: usize = 32 * 1024 * 1024;
 
 /// Most bytes read to compare files with a snapshot.
-const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
+pub const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The id git gives a file with this content.
-fn blob_id(bytes: &[u8]) -> String {
+/// The id git gives a file with this content, by which a snapshot knows it.
+#[must_use]
+pub fn blob_id(bytes: &[u8]) -> String {
     let mut hasher = sha1::Sha1::new();
     hasher.update(format!("blob {}\0", bytes.len()));
     hasher.update(bytes);

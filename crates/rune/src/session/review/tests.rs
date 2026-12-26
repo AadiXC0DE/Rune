@@ -325,11 +325,11 @@ fn facts(old: &Held, new: &Held) -> Option<String> {
 #[test]
 fn what_is_no_text_is_told_as_it_is() {
     let binary = |bytes: &[u8]| Held::from_bytes(bytes.to_vec());
-    let link = || Held::was(Was::Link(Ok(b"a".to_vec())));
+    let link = || Held::was(Was::Link(Ok(b"a".to_vec())), None);
     for (old, new, expected) in [
         // A log no snapshot held was cut short: it is not new.
         (
-            Held::was(Was::Large),
+            Held::was(Was::Large, None),
             text("x\n"),
             Some("|text now, was too large for a snapshot"),
         ),
@@ -441,4 +441,78 @@ fn the_way_out_is_the_first_hint_at_every_width() {
             assert!(str_width(&row) <= width, "{width}: {row}");
         }
     }
+}
+
+/// Two files of one size were taken for the same, so `/diff` said that nothing changed.
+#[test]
+fn a_change_in_a_large_file_is_in_the_review() {
+    let Some((_root, workspace, host)) = checkpointed_host() else {
+        return;
+    };
+    let body = |lines: usize, word: &str| -> String {
+        (0..lines).fold(String::new(), |mut text, line| {
+            let _ = writeln!(text, "line {line} value_{line} = {word}({})", line % 97);
+            text
+        })
+    };
+    let git = |arguments: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t.invalid"])
+            .args(arguments)
+            .current_dir(&workspace)
+            .output()
+            .expect("git");
+        assert!(done.status.success(), "{done:?}");
+    };
+    let write = |name: &str, text: &str| {
+        std::fs::write(workspace.join(name), text).expect("write");
+    };
+    let (big, huge) = (body(50_000, "compute"), body(150_000, "compute"));
+    assert!(big.len() > 1024 * 1024 && huge.len() > LARGEST);
+    write("big.py", &big);
+    write("huge.py", &huge);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+    let listed = || -> Vec<String> {
+        let files = changes(&host, None, false).unwrap_or_default().files;
+        let told = files.iter().map(|change| {
+            let note = change.note.as_deref().unwrap_or_default();
+            format!(
+                "{}|+{} -{}|{note}",
+                change.shown, change.added, change.removed
+            )
+        });
+        told.collect()
+    };
+    checkpointed_turn(&host, 1, || {
+        write("big.py", &big.replacen("value_100 ", "VALUE_100 ", 1));
+        write("huge.py", &huge.replacen("value_100 ", "VALUE_100 ", 1));
+    });
+    let large = format!(
+        "huge.py|+0 -0|too large to show, {} bytes, was too large for a snapshot",
+        huge.len()
+    );
+    assert_eq!(listed(), ["big.py|+1 -1|", large.as_str()]);
+    checkpointed_turn(&host, 2, || {
+        write("big.py", &body(50_000, "COMPUTE"));
+    });
+    let many = "big.py|+50000 -50000|too many lines to show, +50000 -50000";
+    assert_eq!(listed(), [many, large.as_str()]);
+    // Of what a file tool changes the original is kept, so it is told by its content.
+    write("other.py", &huge);
+    let named = |turn: u64, text: &str| {
+        let checkpoints = host.undo.checkpoints.as_ref().expect("checkpoints");
+        checkpoints.turn_started(turn);
+        assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
+        let change = crate::checkpoint::Change::of(vec!["other.py".to_owned()]);
+        checkpoints.before_change(false, &workspace, change, |_| {});
+        write("other.py", text);
+        checkpoints.turn_finished(turn, None);
+        assert!(checkpoints.wait_idle(Duration::from_secs(60)));
+    };
+    named(3, &huge.replacen("value_100 ", "VALUE_100 ", 1));
+    let other = format!("other.py|+0 -0|too large to show, {} bytes", huge.len());
+    assert_eq!(listed(), [many, large.as_str(), other.as_str()]);
+    named(4, &huge);
+    assert_eq!(listed(), [many, large.as_str()]);
 }

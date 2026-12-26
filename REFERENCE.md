@@ -1618,6 +1618,9 @@ as it is now, with your own changes in it. The last row names the keys, `q` to l
 | `v` | everything in your pager |
 | `q` | leave; your comments are in the prompt, each with its file, line and the line itself, for you to change and send |
 
+A file over 4 MiB is listed with its size alone, and one with more than 20,000 changed lines
+with their number.
+
 A file you closed stays closed the next time, until it changes again, and then it says so.
 Files that git ignores are listed only when a file tool changed them. Without a git
 repository, or with `checkpoints = false`, only what the file tools changed is known. The

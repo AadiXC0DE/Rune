@@ -48,6 +48,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Ctrl-C in `rune ask` on Windows stops the run instead of killing it: exit code 130, the JSON
   result, the command that goes on with it, and its requests in `rune usage`. Closing the
   window stops it the same way.
+- `/diff` shows a change in a file of up to 4 MiB, and lists one in a larger file. It said "no
+  changes" when a file over 1 MiB kept its length. Files that no checkpoint holds are in it
+  after `rune -c` too.
 
 ## 0.2.0
 

@@ -1298,6 +1298,8 @@ pub struct ChangedFile {
     pub path: String,
     /// What it was before the first of them.
     pub was: Was,
+    /// The id of what it held then, by [`rune_session::shadow::blob_id`].
+    pub object: Option<String>,
     /// Whether it can be run now, where that changed.
     pub runs: Option<bool>,
     /// The commit another repository in its place is at.
@@ -1599,6 +1601,7 @@ impl Checkpoints {
                 !(repository(&file.before) && file.before == file.after)
             })
             .map(|file| ChangedFile {
+                object: file.before.as_ref().map(|entry| entry.object.clone()),
                 was: match &file.before {
                     _ if file.was_large => Was::Large,
                     None => Was::Absent,
@@ -1623,6 +1626,33 @@ impl Checkpoints {
                 path: file.path,
             })
             .collect();
+        // The snapshots hold nothing of these.
+        let beside = self
+            .shared
+            .beside()
+            .before(|turn| !timeline.undone.contains(&turn));
+        for (path, before) in beside {
+            // One left out for its size may be told of there, by its name alone.
+            found
+                .files
+                .retain(|file| file.path != path || !matches!(file.was, Was::Absent | Was::Large));
+            if found.files.iter().any(|file| file.path == path) {
+                continue;
+            }
+            let bytes = before.as_ref().ok().and_then(Option::as_ref);
+            found.files.push(ChangedFile {
+                object: bytes.map(|bytes| rune_session::shadow::blob_id(bytes)),
+                was: match before {
+                    Ok(None) => Was::Absent,
+                    Ok(Some(bytes)) if bytes.len() > largest => Was::File(Err(bytes.len())),
+                    Ok(Some(bytes)) => Was::File(Ok(bytes)),
+                    Err(crate::beside::Lost) => Was::Large,
+                },
+                runs: None,
+                repository: None,
+                path,
+            });
+        }
         Ok(found)
     }
 
