@@ -118,7 +118,7 @@ fn a_missing_key_opens_the_session_and_says_what_is_missing() {
     let card = at(&screens, "card");
     assert!(
         card.text
-            .contains("no API key found for provider `deepseek`"),
+            .contains("DEEPSEEK_API_KEY is not set here, and no key for deepseek is saved"),
         "{}",
         card.text
     );

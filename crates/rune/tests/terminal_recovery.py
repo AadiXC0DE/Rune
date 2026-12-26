@@ -173,14 +173,18 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("interrupted", interrupted)
         else:
             wait_for("error: ", start)
-            wait_for("refused the key; /connect chat_completions takes another one", start)
-            wait_for("/ commands", transcript.index(b"/connect chat_completions", start))
+            wait_for("refused the key in RUNE_RECOVERY_TEST_KEY", start)
+            wait_for("enter gives another one", start)
+            wait_for("/ commands", transcript.index(b"enter gives another one", start))
             time.sleep(0.2)
-            # Enter on an empty draft does not retry a refused credential.
+            # Enter on an empty draft asks for another key and sends nothing before it.
             count = len(requests)
+            asked = len(transcript)
             os.write(master, b"\r")
-            time.sleep(0.5)
+            wait_for("refused the key in RUNE_RECOVERY_TEST_KEY", asked)
             assert len(requests) == count, requests
+            os.write(master, b"\x1b")
+            read_some(0.5)
         assert idle_wait(master, 10, transcript), transcript.decode(errors="replace")
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 10, transcript) == 0

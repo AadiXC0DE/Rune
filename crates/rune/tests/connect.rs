@@ -187,7 +187,11 @@ fn a_valid_anthropic_key_ends_on_a_model_and_lists_the_rest() {
     assert_eq!(connected["model"], "claude-sonnet-5-6");
     assert_eq!(connected["checked"], true);
     assert!(connected.get("next_step").is_none(), "{connected}");
-    assert!(connected.get("note").is_none(), "{connected}");
+    assert_eq!(
+        connected["note"], "the key is read from ANTHROPIC_API_KEY each time and is not saved",
+        "{connected}"
+    );
+    assert!(!home.has_credentials(), "the exported key was copied");
     let saved: toml::Table = toml::from_str(&home.config()).expect("config");
     assert_eq!(
         saved["models"]["anthropic"].as_str(),
@@ -202,6 +206,7 @@ fn a_valid_anthropic_key_ends_on_a_model_and_lists_the_rest() {
 
     let models = home
         .command(&["models", "--json"])
+        .env("ANTHROPIC_API_KEY", "fixture-key")
         .output()
         .expect("models");
     let listed: Vec<String> = report(&models)["models"]
@@ -320,7 +325,8 @@ fn an_offline_connection_is_saved_and_not_called_connected() {
         "{said}"
     );
     assert!(said.contains("model     claude-sonnet-5-6"), "{said}");
-    assert!(home.has_credentials());
+    assert!(home.config().contains("anthropic"), "{}", home.config());
+    assert!(!home.has_credentials(), "the exported key was copied");
 }
 
 const COMMENTED: &str = "\
@@ -441,9 +447,8 @@ fn a_key_variable_set_for_one_provider_is_not_used_for_the_next() {
         .expect("connect");
     assert!(connected.status.success(), "{connected:?}");
     assert!(!home.config().contains("api_key_env"), "{}", home.config());
-    let stored = std::fs::read_to_string(home.path().join("state/credentials.json"))
-        .expect("stored credential");
-    assert!(!stored.contains("openai-secret"), "{stored}");
+    let said = report(&connected)["note"].to_string();
+    assert!(said.contains("ANTHROPIC_API_KEY"), "{said}");
 }
 
 #[test]
@@ -639,7 +644,7 @@ fn no_agreement_opens_plain_http_to_the_internet() {
             .expect("connect");
         assert_eq!(refused.status.code(), Some(1), "{url}: {refused:?}");
         assert!(
-            stderr(&refused).contains("only accepted for a loopback address"),
+            stderr(&refused).contains("http:// is only accepted for this machine"),
             "{url}: {refused:?}"
         );
     }

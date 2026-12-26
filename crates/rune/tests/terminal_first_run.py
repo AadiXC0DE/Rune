@@ -165,19 +165,19 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
 
     def choose_own_service(child, master, transcript, port):
         """Chooses the row for a service of one's own and gives its address and key."""
-        wait_for(child, master, transcript, "connect a model provider to start")
+        wait_for(child, master, transcript, "connect a model to start")
         walk(child, master, transcript, "more")
         begin = len(transcript)
         os.write(master, b"\r")
         # The mark stands on it when the longer list opens.
         wait_for(child, master, transcript, "> your own server", begin)
         os.write(master, b"\r")
-        wait_for(child, master, transcript, "address of the service, as in https://host/v1")
+        wait_for(child, master, transcript, "address of the server, as in https://host/v1")
         url = f"http://127.0.0.1:{port}/v1"
         os.write(master, url.encode())
         wait_for(child, master, transcript, url)
         os.write(master, b"\r")
-        wait_for(child, master, transcript, "paste your API key for your own server")
+        wait_for(child, master, transcript, "API key for your own server")
         begin = len(transcript)
         os.write(master, b"fixture-key")
         wait_for(child, master, transcript, "(hidden, 11 characters)", begin)
@@ -190,7 +190,10 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         try:
             wait_for(child, master, transcript, "session ")
             begin = choose_own_service(child, master, transcript, server.server_port)
-            wait_for(child, master, transcript, "choose a model from your own server", begin)
+            wait_for(child, master, transcript, "name for this server", begin)
+            wait_for(child, master, transcript, "> local", begin)
+            os.write(master, b"\r")
+            wait_for(child, master, transcript, "choose a model from local", begin)
             assert b"fixture-key" not in transcript, "the key was drawn"
             os.write(master, b"\r")
             wait_for(child, master, transcript, "this session uses first-fixture", begin)
@@ -206,11 +209,14 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
     elif scenario == "ready":
         child, master, transcript = start()
         try:
-            wait_for(child, master, transcript, "> anthropic   ANTHROPIC_API_KEY is set")
+            wait_for(child, master, transcript, "> anthropic    ANTHROPIC_API_KEY is set")
             assert tunnels == [], tunnels
             os.write(master, b"\r")
-            wait_for(child, master, transcript, "this session uses claude-sonnet-5-6")
-            wait_for(child, master, transcript, "the built-in default")
+            # Nobody answered, so it is saved only when the user says so.
+            wait_for(child, master, transcript, "ctrl-s save without checking")
+            assert "anthropic" not in config_file.read_text()
+            os.write(master, bytes([0x13]))
+            wait_for(child, master, transcript, "saved anthropic without checking it; this session uses claude-sonnet-5-6")
             wait_for(child, master, transcript, "/ commands")
             assert tunnels and tunnels[0] == "api.anthropic.com:443", tunnels
             assert b"models from anthropic" not in transcript, "a model picker opened"
@@ -243,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
                 child.kill()
                 drain_wait(child, master, 10, bytearray())
     elif scenario == "again":
-        # A server that is not running leads back to the list, with the reason.
+        # A server that is not running leads back to its address, with the reason.
         closed = socket.create_server(("127.0.0.1", 0))
         port = closed.getsockname()[1]
         closed.close()
@@ -251,8 +257,11 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         before = config_file.read_text()
         try:
             begin = choose_own_service(child, master, transcript, port)
-            wait_for(child, master, transcript, "your own server did not list its models", begin)
-            wait_for(child, master, transcript, "up/down choose, enter connect", begin)
+            wait_for(child, master, transcript, "nothing is listening at", begin)
+            wait_for(child, master, transcript, "enter try again   ctrl-s save without checking", begin)
+            begin = len(transcript)
+            os.write(master, bytes([0x1b]))
+            wait_for(child, master, transcript, "up/down choose   enter connect", begin)
             begin = len(transcript)
             os.write(master, b"\x1b")
             wait_for(child, master, transcript, "\x1b[?25h", begin)

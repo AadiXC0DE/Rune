@@ -196,6 +196,13 @@ fn give_key(console: &mut ConPty, key: &str) {
     enter(console);
 }
 
+/// Takes the name that is proposed for a server.
+fn take_name(console: &mut ConPty) {
+    expect(console, "name for this server");
+    expect(console, "> local");
+    enter(console);
+}
+
 /// Moves down the card to the row that starts with `target` and takes it.
 fn take_row(console: &mut ConPty, target: &str) {
     for _ in 0..30 {
@@ -260,19 +267,12 @@ fn a_refused_variable_is_replaced_by_another_key_for_good() {
     expect(&mut console, "/ commands");
     submit(&mut console, "hello there");
     // The hint is followed to the letter.
-    expect(
-        &mut console,
-        "groq refused the key; /connect groq takes another one",
-    );
-    submit(&mut console, "/connect groq");
     expect(&mut console, "groq refused the key in GROQ_API_KEY");
-    expect(
-        &mut console,
-        "paste another API key for groq, to use instead of GROQ_API_KEY",
-    );
+    expect(&mut console, "enter gives another one");
+    enter(&mut console);
+    expect(&mut console, "groq refused the key in GROQ_API_KEY");
+    expect(&mut console, "API key for groq, in place of GROQ_API_KEY");
     give_key(&mut console, GOOD_KEY);
-    expect(&mut console, "retry the failed message now?");
-    console.write(b"y").expect("yes");
     expect(
         &mut console,
         "groq uses this key from now on, not GROQ_API_KEY",
@@ -313,7 +313,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             })
             .unwrap_or_else(|message| panic!("{message}"));
         take_row(&mut console, "your own server");
-        expect(&mut console, "address of the service");
+        expect(&mut console, "address of the server");
         submit(&mut console, &format!("localhost:{}", service.port));
         expect(
             &mut console,
@@ -327,10 +327,11 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             console.write(b"y").expect("yes");
         } else {
             console.write(b"n").expect("no");
-            let screen = expect(&mut console, "paste your API key for your own server");
+            let screen = expect(&mut console, "API key for your own server");
             assert!(!screen.contains("works too"), "{screen}");
             give_key(&mut console, GOOD_KEY);
         }
+        take_name(&mut console);
         expect(&mut console, "this session uses house-model");
         assert!(
             service.keys().iter().all(|key| key == GOOD_KEY),
@@ -346,11 +347,11 @@ fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
     let home = Home::new("offline = true\n");
     let key = key_like("sk-ant-api03-");
     let mut console = home.spawn(&[], &[]);
-    expect(&mut console, "connect a model provider to start");
+    expect(&mut console, "connect a model to start");
     console.write(key.as_bytes()).expect("paste");
     let screen = expect(&mut console, "enter connects anthropic with it");
     assert!(
-        screen.contains("> anthropic   with the key you gave"),
+        screen.contains("> anthropic    with the key you gave"),
         "{screen}"
     );
     assert!(screen.contains("not connected"), "{screen}");
@@ -362,7 +363,7 @@ fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     submit(&mut console, "/connect anthropic");
-    expect(&mut console, "paste your API key for anthropic");
+    expect(&mut console, "API key for anthropic");
     console.write(b"\x1b").expect("escape");
     expect(&mut console, "esc not now");
     assert_eq!(home.holding(&key), Vec::<String>::new());
@@ -383,7 +384,7 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
     let home = Home::new("");
     let key = key_like("sk-");
     let mut console = home.spawn(&[], &[]);
-    expect(&mut console, "connect a model provider to start");
+    expect(&mut console, "connect a model to start");
     console.write(key.as_bytes()).expect("paste");
     let screen = expect(&mut console, "choose whose it is");
     assert!(!screen.contains("your message is kept"), "{screen}");
@@ -403,10 +404,11 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     take_row(&mut console, "your own server");
-    expect(&mut console, "address of the service");
+    expect(&mut console, "address of the server");
     submit(&mut console, &service.url());
-    expect(&mut console, "paste your API key");
+    expect(&mut console, "API key for");
     give_key(&mut console, GOOD_KEY);
+    take_name(&mut console);
     expect(&mut console, "HOUSE-ANSWER");
     let seen = service.seen.lock().expect("seen").clone();
     assert!(
@@ -428,7 +430,7 @@ fn a_key_that_could_be_anybodys_goes_to_the_provider_that_is_chosen_for_it() {
         // Offline, so the made-up key goes nowhere.
         let home = Home::new("offline = true\n");
         let mut console = home.spawn(&[], &[]);
-        expect(&mut console, "connect a model provider to start");
+        expect(&mut console, "connect a model to start");
         console.write(key.as_bytes()).expect("paste");
         if !key.starts_with("sk-") {
             expect(&mut console, &key);
@@ -439,7 +441,7 @@ fn a_key_that_could_be_anybodys_goes_to_the_provider_that_is_chosen_for_it() {
         assert_eq!(home.holding(&key), Vec::<String>::new());
         take_row(&mut console, "deepseek");
         let screen = expect(&mut console, "saved deepseek without checking it");
-        assert!(!screen.contains("paste your API key"), "{screen}");
+        assert!(!screen.contains("API key for"), "{screen}");
         submit(&mut console, "/quit");
         assert_eq!(console.wait_exit(WAIT), Some(0));
         assert_eq!(home.holding(&key), ["credentials.json"]);
@@ -506,19 +508,20 @@ fn a_server_of_ones_own_is_connected_without_v1_and_without_a_key() {
     let (port, seen) = open_server();
     let home = Home::new("");
     let mut console = home.spawn(&[], &[]);
-    expect(&mut console, "connect a model provider to start");
+    expect(&mut console, "connect a model to start");
     // Its name in the list is typed instead of looked for.
     submit(&mut console, "your own server");
     let screen = expect(&mut console, "> your own server");
     assert!(!screen.contains("your message is kept"), "{screen}");
     enter(&mut console);
-    expect(&mut console, "address of the service");
+    expect(&mut console, "address of the server");
     submit(&mut console, &format!("http://127.0.0.1:{port}"));
     expect(&mut console, "enter alone if the server needs none");
     enter(&mut console);
+    take_name(&mut console);
     expect(
         &mut console,
-        "connected your own server; this session uses house-model",
+        "connected local; this session uses house-model",
     );
     submit(&mut console, "/quit");
     assert_eq!(console.wait_exit(WAIT), Some(0));
@@ -533,7 +536,7 @@ fn a_server_of_ones_own_is_connected_without_v1_and_without_a_key() {
 fn the_name_of_a_provider_marks_its_row_and_is_no_message() {
     let home = Home::new("offline = true\n");
     let mut console = home.spawn(&[], &[]);
-    expect(&mut console, "connect a model provider to start");
+    expect(&mut console, "connect a model to start");
     // One of the first rows, and one that is further down.
     for name in ["openrouter", "mistral"] {
         submit(&mut console, name);

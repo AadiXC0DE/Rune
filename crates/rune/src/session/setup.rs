@@ -5,6 +5,8 @@
 //! A message sent before there is anywhere to send it stays in the draft and is
 //! sent once there is.
 
+mod asking;
+
 use std::sync::Mutex;
 
 use camino::Utf8Path;
@@ -13,26 +15,25 @@ use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
-use rune_core::secrets::{begins_like_token, may_be_key, token_kind};
+use rune_core::secrets::{begins_like_token, key_among, key_in, may_be_key, token_kind};
 use rune_net::catalog::ModelMetadata;
 use rune_net::providers::{self, KnownProvider};
 use rune_net::transport::Endpoint;
-use rune_term::footer::UiState;
 use rune_term::input::KeyAction;
 use rune_term::picker::Picker;
 use rune_term::shell::{Input, InputSource};
 use rune_term::theme::Slot;
-use rune_term::transcript;
+
+use asking::{Address, Field, Keys, Wanted, ask, ask_address, ask_key, ask_name, decide};
 
 use super::completing::menu_window;
-use super::composer::{
-    draft_images, draw_prompt, next_key, prompt_marker, suspend_session, take_submission,
-};
+use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
 use super::line::typed_line;
 use super::pickers::{confirm_choice, run_picker};
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
 use super::text::{RESET, error_note, styled};
+use super::turn_report::Recovery;
 use super::{
     CONNECTION_UNCHANGED, SessionConfig, SessionHost, Standing, assemble, lock_value, plan_sign_in,
 };
@@ -65,6 +66,11 @@ pub(super) struct Setup {
     looking: Mutex<Option<channel::Receiver<Vec<Ready>>>>,
     /// What the next card says went wrong.
     problem: Mutex<Option<String>>,
+    /// The provider the next card marks, which is what was tried last or is configured,
+    /// and whether it was tried.
+    tried: Mutex<Option<(String, bool)>>,
+    /// The address of a server that was typed last.
+    address: Mutex<String>,
     /// A key given before its provider was chosen, and the one provider that
     /// issues such keys, where there is one: it goes to no other then. It is gone with
     /// the card.
@@ -89,6 +95,8 @@ impl Setup {
             ready: Mutex::new(None),
             looking: Mutex::new(None),
             problem: Mutex::new(None),
+            tried: Mutex::new(None),
+            address: Mutex::new(String::new()),
             key: Mutex::new(None),
         }
     }
@@ -103,6 +111,13 @@ impl Setup {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         *lock_value(&self.card) = None;
         *lock_value(&self.looking) = None;
+        *lock_value(&self.tried) = None;
+        lock_value(&self.address).clear();
+    }
+
+    /// Marks this provider in the next card.
+    pub(super) fn mark(&self, name: &str, tried: bool) {
+        *lock_value(&self.tried) = Some((name.to_owned(), tried));
     }
 
     /// Keeps what the next card says went wrong.
@@ -183,7 +198,25 @@ impl Setup {
             None => {}
         }
         let problem = lock_value(&self.problem).take();
-        *lock_value(&self.card) = Some(Card::new(ready, problem));
+        let mut card = Card::new(ready, problem);
+        if lock_value(&self.key).is_none()
+            && let Some((name, tried)) = &*lock_value(&self.tried)
+            && card.mark(name)
+            && *tried
+        {
+            card.again = card.problem.is_some().then(|| card.picker.cursor());
+        }
+        *lock_value(&self.card) = Some(card);
+    }
+
+    /// Asks one thing of a session that has a connection: whether this provider
+    /// gets the key that was given as a message.
+    fn ask_about(&self, entry: &'static KnownProvider, words: String) {
+        *lock_value(&self.looking) = None;
+        *lock_value(&self.card) = Some(Card {
+            offer: Some(entry),
+            ..Card::new(Vec::new(), Some(words))
+        });
     }
 
     /// How long the prompt may wait for a key while a look is under way.
@@ -197,23 +230,6 @@ impl Setup {
         *lock_value(&self.looking) = None;
         *lock_value(&self.key) = None;
         self.release();
-    }
-
-    /// Opens the card for a key that was given as a message: on the provider
-    /// that issues such keys when only one does. `kind` is its shape, when it has one.
-    fn offer_key(&self, kind: Option<&str>, key: String) {
-        let issuer = kind.and_then(providers::issuer);
-        let what = if kind.is_some() {
-            "that is an API key, not a message, so it was not kept or sent"
-        } else {
-            "that looks like an API key, so it was not kept or sent"
-        };
-        let next = match issuer {
-            Some(entry) => format!("enter connects {} with it", entry.name),
-            None => "choose whose it is, and only that provider gets it".to_owned(),
-        };
-        *lock_value(&self.key) = Some((issuer, key));
-        self.open(Some(format!("{what}; {next}")));
     }
 
     /// Takes the key given before a provider was chosen, for the one chosen.
@@ -262,6 +278,8 @@ enum Row {
     Provider(&'static KnownProvider),
     /// Shows the providers that are not among the common ones.
     More,
+    /// Shows what there is for people who have none of them.
+    Nothing,
 }
 
 /// The list of providers under the prompt.
@@ -270,7 +288,17 @@ struct Card {
     rows: Vec<Row>,
     picker: Picker,
     problem: Option<String>,
+    /// The one provider this is about, in place of the list: it is offered the key
+    /// that was given as a message.
+    offer: Option<&'static KnownProvider>,
+    /// The row that was tried and failed.
+    again: Option<usize>,
+    /// Whether the rows are the ways to a model without a bill.
+    free: bool,
 }
+
+/// How the row for people with none of it is called.
+const NOTHING_YET: &str = "nothing yet";
 
 impl Card {
     fn new(ready: Vec<Ready>, problem: Option<String>) -> Self {
@@ -280,6 +308,9 @@ impl Card {
             rows,
             picker,
             problem,
+            offer: None,
+            again: None,
+            free: false,
         }
     }
 
@@ -303,7 +334,8 @@ impl Card {
             .iter()
             .map(|entry| connect_flow::spoken(entry.name).len())
             .max()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .max(NOTHING_YET.len());
         let mut rows: Vec<Row> = Vec::new();
         let mut items: Vec<String> = Vec::new();
         for entry in entries {
@@ -324,6 +356,10 @@ impl Card {
             ));
             rows.push(Row::More);
         }
+        items.push(format!(
+            "{NOTHING_YET:<width$}  how to get a model, also without paying"
+        ));
+        rows.push(Row::Nothing);
         let picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
         (rows, picker)
     }
@@ -335,10 +371,21 @@ impl Card {
                 self.show_all();
                 return true;
             }
+            NOTHING_YET => {
+                let nothing = |row: &Row| matches!(row, Row::Nothing);
+                let at = self.rows.iter().position(nothing).unwrap_or_default();
+                self.picker.to(at);
+                return true;
+            }
             "your own server" => connect_flow::OWN_SERVER,
             line => line,
         };
-        let Some(entry) = providers::lookup(wanted).filter(|_| !wanted.contains('@')) else {
+        !wanted.contains('@') && self.mark(wanted)
+    }
+
+    /// Puts the mark on a provider. Returns whether it is one of the list.
+    fn mark(&mut self, name: &str) -> bool {
+        let Some(entry) = providers::lookup(name) else {
             return false;
         };
         let place = |rows: &[Row]| {
@@ -351,20 +398,54 @@ impl Card {
         place(&self.rows).is_some_and(|at| self.picker.to(at) || self.picker.cursor() == at)
     }
 
-    /// Opens the rest of the list, on the row that stands where the mark was.
+    /// Opens the rest of the list, on the first row that was not there before.
     fn show_all(&mut self) {
-        let at = self.picker.cursor();
+        let more = |row: &Row| matches!(row, Row::More);
+        let at = self.rows.iter().position(more).unwrap_or_default();
         (self.rows, self.picker) = Self::list(&self.ready, true);
         self.picker.to(at);
     }
 
+    /// Shows what costs nothing: a model on this machine, and one at a gateway.
+    fn show_free(&mut self) {
+        let ways = [
+            (
+                "ollama",
+                "on this computer: install it from ollama.com and start it",
+            ),
+            (
+                "openrouter",
+                "an account and a key; models ending in :free cost nothing",
+            ),
+        ];
+        self.rows.clear();
+        let mut items = Vec::new();
+        for (name, how) in ways {
+            if let Some(entry) = providers::lookup(name) {
+                self.rows.push(Row::Provider(entry));
+                items.push(format!("{name:<10}  {how}"));
+            }
+        }
+        self.picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
+        self.problem = None;
+        self.again = None;
+        self.free = true;
+    }
+
     /// Takes the highlighted row: the provider it names, or `None` after it
-    /// opened the rest of the list.
+    /// opened another list.
     fn choose(&mut self) -> Option<&'static KnownProvider> {
+        if self.offer.is_some() {
+            return self.offer;
+        }
         match self.rows.get(self.picker.cursor()).copied()? {
             Row::Provider(entry) => Some(entry),
             Row::More => {
                 self.show_all();
+                None
+            }
+            Row::Nothing => {
+                self.show_free();
                 None
             }
         }
@@ -411,9 +492,23 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         .problem
         .iter()
         .flat_map(|problem| rune_term::width::wrap(problem, width))
-        .take(3)
+        .take(5)
         .map(|line| styled(&warning, &line))
         .collect();
+    if let Some(entry) = card.offer {
+        let name = connect_flow::spoken(entry.name);
+        let used = if host.setup.is_connected() && is_in_use(host, entry) {
+            format!("enter use it for {name}, in place of the one there")
+        } else {
+            format!("enter connect {name} with it")
+        };
+        let dim = theme.sgr(Slot::Dim, host.depth);
+        let keys = asking::key_rows(&format!("{used}   esc forget it"), width);
+        return problem
+            .into_iter()
+            .chain(keys.iter().map(|row| styled(&dim, row)))
+            .collect();
+    }
     // A choice stays visible even where the words around it do not fit.
     let decorated = room >= 6;
     let around = if decorated {
@@ -430,20 +525,170 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     let mut rows = card.picker.rows(&theme, host.depth);
     rows.truncate(room);
     if decorated {
-        let title = if holding {
-            "your message is kept; choose a provider to send it"
+        let title = if card.free {
+            "two ways to a model without a bill"
+        } else if holding {
+            "your message is kept; choose who answers it"
         } else if host.setup.is_connected() {
             "add a provider"
         } else {
-            "connect a model provider to start; choose what you have"
+            "connect a model to start; choose what you have"
         };
         rows.splice(0..0, std::iter::once(title.to_owned()).chain(problem));
         rows.push(styled(
             &theme.sgr(Slot::Dim, host.depth),
-            "up/down choose, enter connect, esc not now",
+            if card.free {
+                "up/down choose   enter connect   esc back"
+            } else if card.again == Some(card.picker.cursor()) {
+                "up/down choose   enter try again   esc not now"
+            } else {
+                "up/down choose   enter connect   esc not now"
+            },
         ));
     }
     fitted(rows, width, host.ascii)
+}
+
+/// Whether a provider is the one the session is on.
+fn is_in_use(host: &SessionHost, entry: &KnownProvider) -> bool {
+    rune_core::config::is_same(&host.permission_settings.provider, &entry.provider())
+}
+
+/// A key found where a message is typed.
+struct Pasted {
+    /// What it is, when it has the shape of one.
+    kind: Option<&'static str>,
+    key: String,
+    /// The provider it was typed behind, in `/connect openai <key>`.
+    named: Option<&'static KnownProvider>,
+}
+
+/// The provider named before the rest of a `/connect` line, and that rest. Any other
+/// line is all rest.
+fn behind_connect(line: &str) -> (Option<&'static KnownProvider>, &str) {
+    let line = line.trim();
+    let rest = line
+        .strip_prefix("/connect ")
+        .or_else(|| line.strip_prefix("/login "));
+    let Some(rest) = rest else {
+        return (None, line);
+    };
+    let rest = rest.trim_start();
+    match rest.split_once(' ') {
+        Some((name, key)) => match connect_flow::resolve_choice(name) {
+            Some(entry) => (Some(entry), key.trim_start()),
+            None => (None, rest),
+        },
+        None => (None, rest),
+    }
+}
+
+/// Finds out whether what is typed is a key and no message. One without a shape is
+/// taken for one only when it is `sent`, and only while there is no connection: it
+/// may be a word still being typed, or the name of a commit.
+fn pasted_key(line: &str, sent: bool, connected: bool) -> Option<Pasted> {
+    let (named, rest) = behind_connect(line);
+    let made = |kind, key: &str| Pasted {
+        kind,
+        key: key.to_owned(),
+        named,
+    };
+    if let Some((kind, key)) = key_in(rest) {
+        return Some(made(Some(kind), key));
+    }
+    if rest != line.trim()
+        && let Some(key) = key_among(rest)
+    {
+        return Some(made(token_kind(key), key));
+    }
+    (sent && !connected && may_be_key(rest)).then(|| made(None, rest))
+}
+
+/// Takes a key out of the prompt, where a message was expected, and offers it to the
+/// provider it is for. It is not kept, not sent and not drawn. Returns whether there
+/// was one, with what to say where the offer cannot be shown yet.
+pub(super) fn take_pasted_key(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    sent: bool,
+) -> Option<String> {
+    let found = pasted_key(&reader.expanded_line(), sent, host.setup.is_connected())?;
+    reader.forget();
+    host.clear_draft();
+    Some(offer_key(host, found))
+}
+
+/// Said of a key that was typed where a message belongs.
+pub(super) const KEY_NOT_SENT: &str = "that is an API key, so it was not sent or kept";
+
+/// Opens the card for a key that was given as a message: on the provider that gets
+/// it when that is clear, and on the list when it is not.
+fn offer_key(host: &SessionHost, found: Pasted) -> String {
+    let Pasted { kind, key, named } = found;
+    let what = match kind {
+        Some(kind) if !providers::is_provider_key(kind) => {
+            // Nothing Rune connects takes it.
+            let what = format!("that is a secret ({kind}), so it was not sent or kept");
+            host.commit_lines(std::slice::from_ref(&what));
+            return what;
+        }
+        Some(_) => KEY_NOT_SENT,
+        None => "that looks like an API key, so it was not sent or kept",
+    };
+    let connected = host.setup.is_connected();
+    let receiver = named
+        .or_else(|| receiver(host, kind).filter(|_| connected))
+        .or_else(|| kind.and_then(providers::issuer));
+    *lock_value(&host.setup.key) = Some((receiver, key));
+    match receiver {
+        Some(entry) if connected => host.setup.ask_about(entry, what.to_owned()),
+        Some(entry) => host.setup.open(Some(format!(
+            "{what}; enter connects {} with it",
+            entry.name
+        ))),
+        None => host.setup.open(Some(format!(
+            "{what}; choose whose it is, and only that provider gets it"
+        ))),
+    }
+    what.to_owned()
+}
+
+/// The provider a key is for in a session that has one: the one whose key was
+/// refused just now, or the one in use, when it may take such a key.
+fn receiver(host: &SessionHost, kind: Option<&str>) -> Option<&'static KnownProvider> {
+    let refused = match &*lock_value(&host.last_failed) {
+        Some((_, Recovery::Connect(provider))) => Some(provider.clone()),
+        _ => None,
+    };
+    let settings = &host.permission_settings;
+    let name = refused
+        .clone()
+        .unwrap_or_else(|| settings.provider.to_string());
+    let entry = known_entry(host, &name)?;
+    let its_own = match kind {
+        Some(kind) => providers::may_issue(entry, kind),
+        None => entry.credential == providers::CredentialKind::ApiKey,
+    };
+    let any = refused.is_some() && entry.base_url.is_none();
+    (its_own || any).then_some(entry)
+}
+
+impl SessionHost {
+    /// The key of the provider in use, with the variable it was read from.
+    pub(super) fn key_in_use(&self) -> Key {
+        let settings = &self.permission_settings;
+        let paths = self.usage_paths.clone().unwrap_or_else(Paths::from_process);
+        connect_flow::exported_key(&paths, settings, false).map_or_else(
+            || Key::given(lock_value(&self.endpoint).credential.clone()),
+            |(key, _)| key,
+        )
+    }
+}
+
+/// The entry of a provider in the table, or of a server the user named.
+fn known_entry(host: &SessionHost, name: &str) -> Option<&'static KnownProvider> {
+    let paths = host.usage_paths.clone().unwrap_or_else(Paths::from_process);
+    connect_flow::known_entry(&paths, &host.permission_settings, name)
 }
 
 /// What a key did at a prompt that may have the card under it.
@@ -465,18 +710,9 @@ pub(super) fn card_key(
     key: KeyAction,
     menu: bool,
 ) -> CardKey {
-    let mut key = key;
-    if !host.setup.is_connected() {
-        key = whole_key(reader, key);
-        let text = reader.expanded_line();
-        let kind = token_kind(text.trim());
-        // One without a shape may be a word still being typed, until it is sent.
-        if kind.is_some() || key == KeyAction::Submit && may_be_key(text.trim()) {
-            reader.forget();
-            host.clear_draft();
-            host.setup.offer_key(kind, text.trim().to_owned());
-            return CardKey::Used;
-        }
+    let key = whole_key(reader, key);
+    if take_pasted_key(host, reader, key == KeyAction::Submit).is_some() {
+        return CardKey::Used;
     }
     if menu {
         return CardKey::Unused;
@@ -501,6 +737,10 @@ pub(super) fn card_key(
             }
             (KeyAction::Down, Some(card)) => {
                 card.picker.down();
+                return CardKey::Used;
+            }
+            (KeyAction::Escape, Some(shown)) if shown.free => {
+                *shown = Card::new(shown.ready.clone(), None);
                 return CardKey::Used;
             }
             (KeyAction::Escape, Some(_)) => None,
@@ -538,12 +778,12 @@ pub(super) fn card_key(
 /// Reads on while the draft may be the beginning of an API key, and returns the
 /// last key read. A console gives a paste as single keys, and nothing of a key
 /// is drawn or saved before the whole of it is known.
-fn whole_key(reader: &mut rune_term::input::KeyReader, key: KeyAction) -> KeyAction {
+pub(super) fn whole_key(reader: &mut rune_term::input::KeyReader, key: KeyAction) -> KeyAction {
     let mut last = key;
     let mut line = reader.expanded_line();
     let mut changed = std::time::Instant::now();
     // Typing is reported as `Ignored`; any other key acts on what is there.
-    while last == KeyAction::Ignored && begins_like_token(line.trim()) {
+    while last == KeyAction::Ignored && begins_like_token(behind_connect(&line).1) {
         let left = SETTLED.saturating_sub(changed.elapsed());
         if left.is_zero() {
             break;
@@ -658,96 +898,6 @@ pub(super) fn held_line(host: &SessionHost) -> Option<String> {
     lock_value(&host.setup.held).take().map(|held| held.draft)
 }
 
-/// Draws a prompt that is not the draft, with rows under it.
-fn draw(
-    host: &SessionHost,
-    out: &LiveSink,
-    shown: &str,
-    column: usize,
-    menu: &[String],
-) -> Result<()> {
-    host.refresh_size();
-    let mut sink = out
-        .lock()
-        .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (rows, caret) = transcript::render_draft_at(
-        rune_term::shell::prompt(),
-        shown,
-        column,
-        usize::from(host.width()),
-    );
-    let ui = Some(UiState::Card);
-    let painted = host.paint_in(ui, &[], None, &rows, &[], menu, caret, false)?;
-    if !painted.is_empty() {
-        sink.write_all(&painted)?;
-        sink.flush()?;
-    }
-    Ok(())
-}
-
-/// A one-line question under the prompt.
-struct Field<'a> {
-    title: String,
-    note: Option<String>,
-    /// Whether the answer is a secret, which is counted and never drawn.
-    hidden: bool,
-    /// Turns the answer into what is used, or says what is wrong with it.
-    check: &'a dyn Fn(&str) -> std::result::Result<String, String>,
-}
-
-/// Asks a one-line question, with the draft set aside. `None` on Escape.
-fn ask(
-    host: &SessionHost,
-    reader: &mut rune_term::input::KeyReader,
-    out: &LiveSink,
-    field: &Field<'_>,
-    mut problem: Option<String>,
-) -> Result<Option<String>> {
-    reader.with_temporary_line(|answer| {
-        loop {
-            let text = answer.expanded_line().trim().to_owned();
-            let width = usize::from(host.width()).saturating_sub(1).max(1);
-            let theme = host.theme();
-            let mut menu = vec![field.title.clone()];
-            if let Some(problem) = &problem {
-                let warning = theme.sgr(Slot::Warning, host.depth);
-                menu.extend(
-                    rune_term::width::wrap(problem, width)
-                        .iter()
-                        .take(3)
-                        .map(|line| styled(&warning, line)),
-                );
-            }
-            let dim = theme.sgr(Slot::Dim, host.depth);
-            menu.extend(field.note.as_ref().map(|note| styled(&dim, note)));
-            menu.push(styled(&dim, "enter continue, esc back"));
-            let menu = fitted(menu, width, host.ascii);
-            if field.hidden {
-                let shown = match text.chars().count() {
-                    0 => String::new(),
-                    1 => "(hidden, 1 character)".to_owned(),
-                    count => format!("(hidden, {count} characters)"),
-                };
-                draw(host, out, &shown, shown.len(), &menu)?;
-            } else {
-                draw(host, out, answer.line(), answer.column(), &menu)?;
-            }
-            let Some(key) = next_key(answer, host) else {
-                continue;
-            };
-            match key {
-                KeyAction::Submit => match (field.check)(&text) {
-                    Ok(value) => return Ok(Some(value)),
-                    Err(message) => problem = Some(message),
-                },
-                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => return Ok(None),
-                KeyAction::Suspend => suspend_session(host, out)?,
-                _ => {}
-            }
-        }
-    })
-}
-
 /// Runs `work` beside a prompt that stays alive. `None` when the user did not
 /// wait for it: what it would have said is dropped.
 pub(super) fn meanwhile<T: Send + 'static>(
@@ -804,45 +954,23 @@ pub(super) fn meanwhile<T: Send + 'static>(
     }
 }
 
-/// The settings to try a provider with, and whether its address was typed just
-/// now. `None` when the user left the question for it.
-fn target_for(
-    host: &SessionHost,
-    reader: &mut rune_term::input::KeyReader,
-    out: &LiveSink,
-    config: &Standing,
-    entry: &KnownProvider,
-) -> Result<Option<(Settings, bool)>> {
-    let (settings, paths) = (&config.settings, &config.paths);
-    let endpoint = if let Some(url) = entry.base_url {
+/// Where a provider is reached, when nobody has to be asked.
+fn known_place(host: &SessionHost, config: &Standing, entry: &KnownProvider) -> Option<String> {
+    let settings = config.to_connect();
+    if let Some(url) = entry.base_url {
         // Connecting the provider in use again keeps an address set for it.
-        provider_setup::inherited_endpoint(
+        let inherited = provider_setup::inherited_endpoint(
             &settings.provider,
             settings.base_url.as_deref(),
             entry.name,
-        )
-        .unwrap_or_else(|| provider_setup::own_address(entry.name, url))
-    } else {
-        let field = Field {
-            title: "address of the service, as in https://host/v1".to_owned(),
-            note: None,
-            hidden: false,
-            check: &|value| {
-                let address = provider_setup::typed_address(value);
-                rune_net::transport::validate_url(&address)
-                    .map(|()| address)
-                    .map_err(|err| err.message().to_owned())
-            },
-        };
-        match ask(host, reader, out, &field, None)? {
-            Some(url) => url,
-            None => return Ok(None),
-        }
-    };
-    let typed =
-        entry.base_url.is_none() && !connect_flow::is_known(paths, settings, entry.name, &endpoint);
-    let target = connect_flow::target_settings(settings, entry.name, &endpoint);
-    Ok(Some((target, typed)))
+        );
+        return Some(inherited.unwrap_or_else(|| provider_setup::own_address(entry.name, url)));
+    }
+    connect_flow::known_address(&config.paths, settings, entry.name).or_else(|| {
+        // It is connected already, and what it lacks is a key.
+        let same = host.wanted_key_of(&entry.provider());
+        settings.base_url.clone().filter(|_| same)
+    })
 }
 
 /// Connects a provider by its name, asking under the prompt for what is not
@@ -860,66 +988,165 @@ pub(super) fn connect(
     if token_kind(named).is_some() {
         return Ok(After::Card(Some(connect_flow::KEY_TOO_EARLY.to_owned())));
     }
-    let Some(entry) = connect_flow::resolve_choice(named) else {
+    let entry = connect_flow::known_entry(&config.paths, config.to_connect(), named);
+    let Some(entry) = entry else {
         return Ok(After::Stay(vec![
             error_note(&connect_flow::unknown_provider(named)),
             CONNECTION_UNCHANGED.to_owned(),
         ]));
     };
-    *lock_value(&host.setup.card) = None;
+    // Leaving the questions leads back to the list only where the list led to them.
+    let listed = lock_value(&host.setup.card)
+        .take()
+        .is_some_and(|card| card.offer.is_none());
+    let back = |problem: Option<String>| {
+        if problem.is_none() && !listed && host.setup.is_connected() {
+            After::Stay(Vec::new())
+        } else {
+            After::Card(problem)
+        }
+    };
+    host.setup.mark(entry.name, true);
     let name = entry.name;
-    let said = connect_flow::spoken(name);
-    let given = host.setup.take_key(entry);
-    let Some((mut target, typed)) = target_for(host, reader, out, config, entry)? else {
-        return Ok(After::Card(None));
+    let settings = config.to_connect();
+    let mut given = host.setup.take_key(entry);
+    let place = known_place(host, config, entry);
+    let mut address: Option<Address> = None;
+    let mut problem = None;
+    let (target, asked) = loop {
+        let url = if let Some(url) = &place {
+            url.clone()
+        } else {
+            let before = address.as_ref();
+            address = ask_address(host, reader, out, settings, before, problem.take())?;
+            match &address {
+                Some(address) => address.url.clone(),
+                None => return Ok(back(None)),
+            }
+        };
+        let typed = place.is_none() && !connect_flow::is_known(&config.paths, settings, name, &url);
+        let mut target = connect_flow::target_settings(settings, name, &url);
+        if let Some(agreed) = address.as_ref().and_then(|address| address.agreed.clone()) {
+            connect_flow::allow_plain_http(&mut target, agreed);
+        }
+        let first = match given.take() {
+            Some(key) => Some(key),
+            // The one there was refused just now. A list of models may be open to anybody,
+            // so asking for it once more would prove nothing.
+            None if host.wanted_key_of(&entry.provider()) => None,
+            None => first_key(reader, host, out, config, &target, typed)?,
+        };
+        let unchecked = address.as_ref().is_some_and(|address| address.unchecked);
+        let asked = ask_until_answered(
+            reader,
+            host,
+            out,
+            config,
+            entry,
+            &mut target,
+            first,
+            unchecked,
+        )?;
+        match asked {
+            // The address may be the mistake, so it is asked for again. The key stays.
+            Asked::Unreached(key, why) if place.is_none() => {
+                given = key;
+                problem = Some(why);
+            }
+            Asked::Unreached(_, why) => return Ok(After::Card(Some(why))),
+            asked => break (target, asked),
+        }
     };
-    let first = match given {
-        Some(key) => Some(key),
-        None => first_key(reader, host, out, config, &target, typed)?,
-    };
-    let asked = ask_until_answered(reader, host, out, config, entry, &mut target, first)?;
     let (key, answer) = match asked {
-        Ok(found) => found,
-        Err(problem) => return Ok(After::Card(problem)),
+        Asked::Answered(key, answer) => (key, answer),
+        Asked::Unreached(..) => return Ok(back(None)),
+        Asked::Back(problem) => {
+            // The key was one of another provider, which gets it now.
+            let other = match &*lock_value(&host.setup.key) {
+                Some((Some(other), _)) => Some(other.name),
+                _ => None,
+            };
+            return match other {
+                Some(other) => connect(reader, host, out, config, other),
+                None => Ok(back(problem)),
+            };
+        }
     };
-    let wanted = connect_flow::chosen_before(&config.settings, name);
+    // A server of the user's own gets a name, so that the next one does not take its place.
+    let (entry, target) = if place.is_none() && entry.name == connect_flow::OWN_SERVER {
+        let url = target.base_url.clone().unwrap_or_default();
+        let known = crate::connections::Connections::load(&config.paths);
+        let name = match known.server_at(&url) {
+            Some(name) => name.to_owned(),
+            None => match ask_name(host, reader, out, config, &url)? {
+                Some(name) => name,
+                None => return Ok(back(None)),
+            },
+        };
+        let mut named = connect_flow::target_settings(settings, &name, &url);
+        if let Some(agreed) = address.and_then(|address| address.agreed) {
+            connect_flow::allow_plain_http(&mut named, agreed);
+        }
+        if name == entry.name {
+            (entry, named)
+        } else {
+            // It has no variable of its own, so the one its key came from is named.
+            named.api_key_env = key.as_ref().and_then(Key::variable).map(str::to_owned);
+            (providers::own_server(&name), named)
+        }
+    } else {
+        (entry, target)
+    };
+    let (name, said) = (entry.name, connect_flow::spoken(entry.name));
+    let url = target.base_url.clone().unwrap_or_default();
+    let wanted = connect_flow::chosen_before(&config.paths, settings, name, &url);
     let choice = connect_flow::choose_model(&config.paths, &target, wanted, answer.as_ref());
     let (model, note) = match choice {
         Choice::Model { id, note } => (id, note),
         Choice::Ask(ids) => match ask_model(host, reader, out, said, &ids)? {
             Some(id) => (id, None),
-            None => return Ok(After::Card(None)),
+            None => return Ok(back(None)),
         },
-        Choice::Unknown(why) if matches!(answer, Some(Answer::Unlisted(_))) => {
-            let field = Field {
-                title: format!("id of the model to use on {said}"),
-                note: None,
-                hidden: false,
-                check: &|value| {
-                    if value.is_empty() {
-                        Err("type a model id".to_owned())
-                    } else if token_kind(value).is_some() {
-                        Err(connect_flow::KEY_AS_MODEL.to_owned())
-                    } else {
-                        Ok(value.to_owned())
-                    }
-                },
+        Choice::Unknown(why) if matches!(answer, None | Some(Answer::Unlisted(_))) => {
+            let check = |value: &str| {
+                if value.is_empty() {
+                    Err("type a model id".to_owned())
+                } else if token_kind(value).is_some() {
+                    Err(connect_flow::KEY_AS_MODEL.to_owned())
+                } else {
+                    Ok(value.to_owned())
+                }
             };
-            match ask(host, reader, out, &field, Some(why))? {
-                Some(id) => (id, None),
-                None => return Ok(After::Card(None)),
+            let field = Field {
+                problem: Some(why),
+                ..Field::new(format!("id of the model to use on {said}"), &check)
+            };
+            match ask(host, reader, out, field)? {
+                Some(filled) => (filled.text, None),
+                None => return Ok(back(None)),
             }
         }
         Choice::Unknown(why) => return Ok(After::Card(Some(why))),
     };
 
-    let saved = connect_flow::save(
-        &target,
-        &config.paths,
-        key.as_ref(),
-        None,
-        Some(model.clone()),
-    );
+    // Beside a connection that works another one is only added. Going there is a choice.
+    let adds = host.can_send() && !is_in_use(host, entry);
+    let variable = target
+        .api_key_env
+        .as_deref()
+        .filter(|_| providers::lookup(name).is_none());
+    let chosen = Some(model.clone());
+    let saved = if adds {
+        connect_flow::add(&target, &config.paths, key.as_ref(), chosen.clone())
+    } else {
+        connect_flow::save(
+            &target,
+            &config.paths,
+            key.as_ref(),
+            variable,
+            chosen.clone(),
+        )
+    };
     let used = match saved {
         Ok(used) => used,
         Err(err) => {
@@ -938,10 +1165,24 @@ pub(super) fn connect(
         }
         _ => None,
     };
+    if adds {
+        let stays = format!("added {said}. this session stays on {}", host.model_name());
+        let goes_on = format!("use {model} from {said} now");
+        let keys = Keys::Enter(&goes_on, "stay here");
+        if !decide(host, reader, out, &stays, false, &keys)? {
+            let mut lines = vec![format!("{stays}; /model goes there")];
+            lines.extend(note.into_iter().chain(used));
+            return Ok(After::Stay(lines));
+        }
+        if let Err(err) = connect_flow::select(&target, &config.paths, variable, chosen) {
+            return Ok(After::Stay(vec![error_note(&err)]));
+        }
+    }
     let mut lines = vec![if answer.is_some() {
         format!("connected {said}; this session uses {model}, and /model changes it")
     } else {
-        format!("saved {said} without checking it (offline); this session uses {model}")
+        let offline = if target.offline { " (offline)" } else { "" };
+        format!("saved {said} without checking it{offline}; this session uses {model}")
     }];
     lines.extend(note);
     lines.extend(used);
@@ -952,8 +1193,15 @@ pub(super) fn connect(
     Ok(move_to(host, config, &chosen, listed.as_ref(), None, lines))
 }
 
-/// A key and what the provider said to it, or why to go back to the card.
-pub(super) type Asked = std::result::Result<(Option<Key>, Option<Answer>), Option<String>>;
+/// What became of asking a provider.
+pub(super) enum Asked {
+    /// It answered to this key, or is to be saved without an answer.
+    Answered(Option<Key>, Option<Answer>),
+    /// Nothing answered at an address that was typed or is on this machine, for this reason.
+    Unreached(Option<Key>, String),
+    /// Back to the list, with what went wrong.
+    Back(Option<String>),
+}
 
 /// The exported key to try a provider with. Its host has to be OpenAI's, or one
 /// the user agreed to, before it gets a key that was exported for OpenAI.
@@ -982,11 +1230,12 @@ fn first_key(
 }
 
 /// Asks a provider for its models, with the key in hand or one the user
-/// pastes, until it does not refuse the key.
+/// pastes, until it answers and does not refuse the key, or the user saves it as it is.
 ///
 /// A refused key is worth saying now rather than after the first message. An
 /// endpoint that answers without a list is not a refusal: some keys may not
 /// list models.
+#[allow(clippy::too_many_arguments)]
 fn ask_until_answered(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
@@ -995,18 +1244,29 @@ fn ask_until_answered(
     entry: &KnownProvider,
     target: &mut Settings,
     first: Option<Key>,
+    unchecked: bool,
 ) -> Result<Asked> {
     let name = connect_flow::spoken(entry.name);
     if crate::chatgpt::signs_in(name) {
         return plan_sign_in::ask(reader, host, out, config, target);
     }
     let mut first = first;
-    let mut instead_of: Option<String> = None;
+    let mut unchecked = unchecked;
+    // The key nothing answered to.
+    let mut tried: Option<Key> = None;
+    let (mut instead_of, mut refused) = (None, None);
+    if first.is_none() && host.wanted_key_of(&entry.provider()) {
+        let key = connect_flow::exported_key(&config.paths, target, false).map(|(key, _)| key);
+        instead_of = key.as_ref().and_then(Key::variable).map(str::to_owned);
+        refused = Some(match &instead_of {
+            Some(variable) => format!("{name} refused the key in {variable}"),
+            None => format!("{name} refused the key it was given"),
+        });
+    }
     let local = target
         .base_url
         .as_deref()
         .is_some_and(rune_net::transport::is_loopback_url);
-    let mut refused: Option<String> = None;
     loop {
         let key = if target.anonymous {
             None
@@ -1015,24 +1275,45 @@ fn ask_until_answered(
         } else {
             let offer = connect_flow::unset_variable(&config.paths, target);
             let title = match &instead_of {
-                Some(variable) => format!(
-                    "paste another {} for {name}, to use instead of {variable} (it is not shown)",
-                    entry.credential_label()
-                ),
-                None => format!(
-                    "paste your {} for {name} (it is not shown)",
-                    entry.credential_label()
-                ),
+                Some(variable) => format!("API key for {name}, in place of {variable}"),
+                None => format!("API key for {name}"),
             };
-            let without = connect_flow::may_need_no_key(entry.name);
-            match ask_key(host, reader, out, title, offer, without, refused.take())? {
-                Some(value) if value.is_empty() => Some(Key::none()),
-                Some(value) => Some(Key::given(value)),
-                None => return Ok(Err(None)),
+            let wanted = Wanted {
+                title,
+                variable: offer,
+                without: connect_flow::may_need_no_key(entry.name),
+                problem: refused.take(),
+                tried: tried.as_ref(),
+                page: entry.key_page,
+            };
+            let Some(filled) = ask_key(host, reader, out, wanted)? else {
+                return Ok(Asked::Back(None));
+            };
+            unchecked = filled.unchecked;
+            if filled.text.is_empty() {
+                Some(tried.take().unwrap_or_else(Key::none))
+            } else {
+                Some(Key::typed(&filled.text))
             }
         };
-        if target.offline && !local {
-            return Ok(Ok((key, None)));
+        if let Some(found) = &key
+            && let Some(not) = connect_flow::not_sent(target, found)
+        {
+            if let Some(issuer) = not.issuer.filter(|_| found.variable().is_none()) {
+                let goes_on = format!("connect {} with it", issuer.name);
+                let keys = Keys::Enter(&goes_on, "back");
+                if decide(host, reader, out, &not.why, true, &keys)? {
+                    *lock_value(&host.setup.key) = Some((Some(issuer), found.value.clone()));
+                    return Ok(Asked::Back(None));
+                }
+            } else {
+                refused = Some(not.why);
+            }
+            instead_of = found.variable().map(str::to_owned).or(instead_of);
+            continue;
+        }
+        if unchecked || target.offline && !local {
+            return Ok(Asked::Answered(key, None));
         }
         let (mut asked, paths) = (target.clone(), config.paths.clone());
         let value = key.as_ref().map(|key| key.value.clone());
@@ -1047,51 +1328,35 @@ fn ask_until_answered(
             answer
         });
         match answer {
-            None => return Ok(Err(None)),
-            Some(Err(err)) => return Ok(Err(Some(err.message().to_owned()))),
+            None => return Ok(Asked::Back(None)),
+            Some(Err(err)) => return Ok(Asked::Back(Some(err.message().to_owned()))),
             Some(Ok(Answer::Refused(err))) => {
                 let why = connect_flow::refused_words(name, key.as_ref(), &err);
                 let Some(key) = key else {
-                    return Ok(Err(Some(format!(
+                    return Ok(Asked::Back(Some(format!(
                         "{why}; choose your own server to connect its address with a key"
                     ))));
                 };
                 instead_of = key.variable().map(str::to_owned).or(instead_of);
                 refused = Some(why);
             }
-            Some(Ok(answer)) => return Ok(Ok((key, Some(answer)))),
+            // Nothing is called connected that has not answered.
+            Some(Ok(Answer::Silent(err))) => {
+                let mut why = plan_sign_in::words(&err);
+                let url = target.base_url.as_deref().unwrap_or_default();
+                let place = rune_net::transport::authority(url);
+                if !why.contains(place) {
+                    why = format!("{place} was not reached: {why}");
+                }
+                if key.is_none() || entry.base_url.is_none() {
+                    return Ok(Asked::Unreached(key, why));
+                }
+                refused = Some(why);
+                tried = key;
+            }
+            Some(Ok(answer)) => return Ok(Asked::Answered(key, Some(answer))),
         }
     }
-}
-
-/// Asks for a key without showing it. `variable` is one that could hold it, and
-/// `without` says that there may be none, which an empty answer means then.
-fn ask_key(
-    host: &SessionHost,
-    reader: &mut rune_term::input::KeyReader,
-    out: &LiveSink,
-    title: String,
-    variable: Option<&str>,
-    without: bool,
-    problem: Option<String>,
-) -> Result<Option<String>> {
-    let field = Field {
-        title,
-        note: Some(match variable {
-            _ if without => "enter alone if the server needs none".to_owned(),
-            Some(variable) => format!("kept privately on this machine; {variable} works too"),
-            None => "kept privately on this machine".to_owned(),
-        }),
-        hidden: true,
-        check: &|value| {
-            if value.is_empty() && !without {
-                Err("paste the key, or press esc to go back".to_owned())
-            } else {
-                Ok(value.to_owned())
-            }
-        },
-    };
-    ask(host, reader, out, &field, problem)
 }
 
 /// Asks a provider for its models, then fetches the published sizes and prices
@@ -1159,8 +1424,11 @@ pub(super) fn connect_by_number(
         Ok(None) => return After::Stay(vec![left_unconnected(host)]),
         Err(err) => return After::Stay(vec![error_note(&err), left_unconnected(host)]),
     };
-    let target =
-        connect_flow::target_settings(&config.settings, &connected.provider, &connected.base_url);
+    let target = connect_flow::target_settings(
+        config.to_connect(),
+        &connected.provider,
+        &connected.base_url,
+    );
     let listed = connected.model.as_ref().and_then(|model| {
         crate::connections::Connections::load(&config.paths)
             .models(&rune_core::config::provider_key(&target.provider))
@@ -1168,6 +1436,27 @@ pub(super) fn connect_by_number(
             .find(|listed| listed.id == *model)
             .cloned()
     });
+    if connected.added {
+        let model = connected.model.as_deref().unwrap_or(NO_MODEL);
+        let stays = format!("this session stays on {}", host.model_name());
+        let question = format!("Use {model} from {} now? [Y/n] ", connected.provider);
+        let answer =
+            connect_flow::Answers::line(&mut connect_flow::SessionLines(source), &question);
+        let answer = answer.ok().flatten();
+        match answer.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("" | "y" | "yes") => {}
+            None | Some("n" | "no") => return After::Stay(vec![stays]),
+            // A message or a command, which is not lost for having been typed here.
+            Some(_) => {
+                source.put_back(answer.unwrap_or_default());
+                return After::Stay(vec![stays]);
+            }
+        }
+        let chosen = connected.model.clone();
+        if let Err(err) = connect_flow::select(&target, &config.paths, None, chosen) {
+            return After::Stay(vec![error_note(&err)]);
+        }
+    }
     let line = format!(
         "this session uses {}",
         connected.model.as_deref().unwrap_or(NO_MODEL)
@@ -1195,7 +1484,8 @@ fn number_flow(
     answers: &mut Lines<'_>,
 ) -> Result<Option<connect_flow::Connected>> {
     let entry = if let Some(named) = named {
-        connect_flow::resolve_choice(named).ok_or_else(|| connect_flow::unknown_provider(named))?
+        connect_flow::known_entry(&config.paths, config.to_connect(), named)
+            .ok_or_else(|| connect_flow::unknown_provider(named))?
     } else {
         if let Some(problem) = lock_value(&host.setup.problem).take() {
             println!();
@@ -1219,7 +1509,10 @@ fn number_flow(
             println!();
         }
     };
-    connect_flow::run(&config.paths, &config.settings, entry, answers).map(Some)
+    let in_use = host
+        .can_send()
+        .then_some(&host.permission_settings.provider);
+    connect_flow::run(&config.paths, config.to_connect(), entry, in_use, answers).map(Some)
 }
 
 /// The lines of a session, in which a command ends the questions.
@@ -1274,7 +1567,8 @@ pub fn prepare_unconnected(
     config.problem = settings
         .provider
         .is_configured()
-        .then(|| err.message().to_owned());
+        .then(|| connect_flow::missing_key_words(settings, err));
+    config.wanted = Some(Box::new(settings.clone()));
     Ok(config)
 }
 
@@ -1292,15 +1586,15 @@ mod tests {
     #[test]
     fn the_card_offers_seven_providers_and_then_the_rest() {
         let mut card = Card::new(Vec::new(), None);
-        assert_eq!(card.rows.len(), 8);
+        assert_eq!(card.rows.len(), 9);
         let shown = card.picker.items().join("\n");
         assert!(shown.contains("a Claude API key"), "{shown}");
         for jargon in ["compatible", "Generate Content", "dialect", "loopback"] {
             assert!(!shown.contains(jargon), "{shown}");
         }
-        while card.picker.down() {}
+        assert!(card.mark_named("nothing yet") && card.picker.to(7));
         assert!(card.choose().is_none(), "more is not a provider");
-        assert_eq!(card.rows.len(), providers::KNOWN_PROVIDERS.len());
+        assert_eq!(card.rows.len(), providers::KNOWN_PROVIDERS.len() + 1);
         // The highlight is on the first row that was not there before.
         assert!(
             card.choose()
@@ -1318,8 +1612,7 @@ mod tests {
                 && first.ends_with("GROQ_API_KEY is set, starts on openai/gpt-oss-120b"),
             "{first}"
         );
-        while card.picker.down() {}
-        card.choose();
+        card.show_all();
         let groq = card
             .picker
             .items()

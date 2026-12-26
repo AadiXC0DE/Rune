@@ -169,6 +169,8 @@ pub struct SessionConfig {
     connected: bool,
     /// Why there is no connection, when there was meant to be one.
     problem: Option<String>,
+    /// What was configured, where the session could not be opened on it.
+    wanted: Option<Box<Settings>>,
     /// How to load the settings for another connection; without it they are
     /// read from the files and the environment.
     pub reload: Option<Reload>,
@@ -438,9 +440,19 @@ struct Standing {
     connected: bool,
     /// The settings of the connection in use.
     settings: Settings,
+    /// Those of the one that was configured and is not in use, for want of a key.
+    wanted: Option<Box<Settings>>,
     paths: Paths,
     workspace: Utf8PathBuf,
     reload: Option<Reload>,
+}
+
+impl Standing {
+    /// The settings a new connection starts from: the address and the model that were
+    /// set for a provider are for its key, also while there is none.
+    fn to_connect(&self) -> &Settings {
+        self.wanted.as_deref().unwrap_or(&self.settings)
+    }
 }
 
 /// How a conversation came to stop reading input.
@@ -625,15 +637,17 @@ fn converse(live: Live) -> Result<Ended> {
                 Step::Connect(Some(name)) => {
                     let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
                     moving = follow(&host, &mut sink, after)?;
-                    if moving.is_some()
+                    if let Some(to) = &moving
                         && !host.setup.is_holding()
                         && let Some(text) = host.failed_message()
-                        && confirm_choice(
-                            &mut reader,
-                            &host,
-                            &out,
-                            "retry the failed message now?",
-                        )?
+                        // A key given in place of a refused one was given for this.
+                        && (host.wanted_key_of(to.provider())
+                            || confirm_choice(
+                                &mut reader,
+                                &host,
+                                &out,
+                                "retry the failed message now?",
+                            )?)
                     {
                         retry_next = Some(text);
                     }
@@ -968,6 +982,7 @@ fn assemble(
         late,
         connected: true,
         problem: None,
+        wanted: None,
         reload: None,
     })
 }

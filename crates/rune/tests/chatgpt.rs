@@ -960,7 +960,7 @@ fn a_session_moves_to_the_plan_once_the_browser_is_done() {
     ));
     let (mut waiting, mut input) = Waiting::with_input(home.command(&["--accessible"]));
     input
-        .write_all(b"/connect chatgpt\nwhat is new\n")
+        .write_all(b"/connect chatgpt\ny\nwhat is new\n")
         .expect("typed");
     let address = waiting.address();
     service.browser(&address);
@@ -1050,10 +1050,10 @@ mod console {
         let service = Service::greeting();
         let home = Home::new(&service);
         let mut console = start(&home);
-        see(&mut console, "connect a model provider to start");
+        see(&mut console, "connect a model to start");
         see(
             &mut console,
-            "chatgpt     a ChatGPT Plus or Pro plan: Continue with ChatGPT",
+            "chatgpt      a ChatGPT Plus or Pro plan: Continue with ChatGPT",
         );
         submit(&mut console, "what is new");
         see(&mut console, "your message is kept");
@@ -1080,7 +1080,9 @@ mod console {
         }
         assert!(!home.path("state/chatgpt.json").exists());
 
-        choose(&mut console);
+        // The mark is still on what was left.
+        see(&mut console, "> chatgpt");
+        console.write(b"\r").expect("enter");
         see(&mut console, "esc stops waiting");
         let screen = see(&mut console, "http://127.0.0.1:");
         service.browser(&address(&screen));

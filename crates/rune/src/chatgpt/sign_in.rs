@@ -410,6 +410,12 @@ fn reply(stream: &mut TcpStream, status: &str, headers: &str, line: &str) {
     );
 }
 
+/// Whether the user is on this machine over SSH, where no browser of theirs is.
+#[must_use]
+pub fn is_remote() -> bool {
+    remote().is_some()
+}
+
 /// How to reach this machine, when the user is on it over SSH.
 fn remote() -> Option<String> {
     let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());

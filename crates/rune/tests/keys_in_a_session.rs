@@ -1,0 +1,975 @@
+//! What a session does with an API key: one pasted where a message belongs, one
+//! in place of a refused one, one with something around it, and one that is only
+//! exported. A key is in no request but its own, and in no file but the one for keys.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rune_testkit::routes::{Asked, Reply, RouteServer};
+use serde_json::json;
+use support::terminal::Terminal;
+
+/// A text of the shape of a real key, built here so that none stands in the file.
+fn key_like(prefix: &str) -> String {
+    format!("{prefix}{}", "k3Vx9Qm2Tz7Lp4Wb8Rn5".repeat(3))
+}
+
+/// The part of a key that is looked for: enough to be no chance.
+fn part(key: &str) -> &str {
+    &key[key.len().saturating_sub(24)..]
+}
+
+/// A service that takes one key, and answers messages once it is let go.
+struct Service {
+    server: RouteServer,
+    held: Arc<AtomicBool>,
+    /// Whether a message has arrived, answered or not.
+    asked: Arc<AtomicBool>,
+}
+
+impl Service {
+    fn taking(good: &str) -> Self {
+        Self::serving(good, "house-model")
+    }
+
+    /// An empty key stands for a service that looks at none.
+    fn serving(good: &str, model: &'static str) -> Self {
+        let any = good.is_empty();
+        let good = format!("Bearer {good}");
+        let held = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicBool::new(false));
+        let (waits, arrived) = (Arc::clone(&held), Arc::clone(&asked));
+        let server = RouteServer::start(move |asked: &Asked| {
+            if !any && asked.header("authorization") != Some(good.as_str()) {
+                let why = json!({"error": {"message": "Incorrect API key provided."}});
+                return Reply::error(401, &why);
+            }
+            if asked.method == "GET" {
+                return Reply::json(&json!({"data": [{"id": model}]}));
+            }
+            arrived.store(true, Ordering::Release);
+            while waits.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Reply::chat(&["HOUSE-ANSWER"], &json!({}))
+        });
+        Self {
+            server,
+            held,
+            asked,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("{}/v1", self.server.address())
+    }
+
+    /// The bodies of the messages it was sent with a key it takes.
+    fn messages(&self) -> Vec<String> {
+        self.server
+            .asked()
+            .into_iter()
+            .filter(|asked| asked.method == "POST")
+            .map(|asked| asked.body)
+            .collect()
+    }
+
+    fn keys(&self) -> Vec<String> {
+        let sent = |asked: &Asked| {
+            asked
+                .header("authorization")
+                .unwrap_or_default()
+                .trim_start_matches("Bearer ")
+                .to_owned()
+        };
+        self.server.asked().iter().map(sent).collect()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.held.store(false, Ordering::Release);
+    }
+}
+
+/// A home with a configuration and nothing else.
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new(config: &str) -> Self {
+        let root = tempfile::tempdir().expect("home");
+        std::fs::create_dir(root.path().join("project")).expect("project");
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!("auto_upgrade = false\nmodel_catalog = false\n{config}"),
+        )
+        .expect("config");
+        Self(root)
+    }
+
+    /// On this service, under a name whose keys have a shape of their own.
+    fn on(service: &Service) -> Self {
+        Self::new(&format!(
+            "provider = \"groq\"\nbase_url = \"{}\"\n[models]\ngroq = \"house-model\"\n",
+            service.url()
+        ))
+    }
+
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.0.path().join("config.toml")).expect("config")
+    }
+
+    fn environment(&self, more: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        let text = |name: &str| self.0.path().join(name).to_string_lossy().into_owned();
+        let mut all = vec![
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", text("")),
+            ("USERPROFILE", text("")),
+            ("XDG_CONFIG_HOME", text("config")),
+            ("XDG_DATA_HOME", text("data")),
+            ("XDG_STATE_HOME", text("xdg-state")),
+            ("RUNE_HOME", text("state")),
+            ("RUNE_CONFIG", text("config.toml")),
+            // Nothing listens there, so no vendor hears of a test.
+            ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+            ("RUNE_ALLOW_UNSANDBOXED", "1".to_owned()),
+            ("NO_COLOR", "1".to_owned()),
+            ("TERM", "xterm-256color".to_owned()),
+        ];
+        if cfg!(windows) {
+            all.push(("SystemRoot", std::env::var("SystemRoot").expect("system")));
+        }
+        all.extend(
+            more.iter()
+                .map(|(name, value)| (*name, (*value).to_owned())),
+        );
+        all
+    }
+
+    fn start(&self, more: &[(&'static str, &str)]) -> Terminal {
+        let project = self.0.path().join("project");
+        Terminal::start(&[], &self.environment(more), &project, 110, 30)
+    }
+
+    /// Runs the binary to its end, without a terminal.
+    fn run(&self, args: &[&str], more: &[(&'static str, &str)]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(args)
+            .env_clear()
+            .envs(self.environment(more))
+            .current_dir(self.0.path().join("project"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run")
+    }
+
+    /// The files of this home that hold `text`: requests, history, sessions and
+    /// drafts are all among them.
+    fn holding(&self, text: &str) -> Vec<String> {
+        fn look(folder: &Path, text: &str, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(folder).expect("folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    look(&path, text, found);
+                } else if std::fs::read(&path)
+                    .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(text))
+                {
+                    found.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        look(self.0.path(), text, &mut found);
+        found
+    }
+}
+
+/// An address nothing listens at.
+fn closed() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("address").to_string()
+}
+
+/// Presses Enter once what was typed no longer looks like a paste.
+fn enter(terminal: &mut Terminal) {
+    std::thread::sleep(Duration::from_millis(300));
+    terminal.press("\r");
+}
+
+/// A fault nobody sees until the key is replaced: the old one was good when the
+/// session began.
+#[test]
+fn a_key_pasted_as_a_message_replaces_the_refused_one_and_is_no_message() {
+    let new = key_like("gsk_");
+    let service = Service::taking(&new);
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "revoked-key")]);
+    terminal.see("/ commands");
+    terminal.submit("fix the sum");
+    let screen = terminal.see("enter gives another one and sends the message");
+    assert!(
+        screen.contains("groq refused the key in GROQ_API_KEY: Incorrect API key provided."),
+        "{screen}"
+    );
+
+    terminal.press(&new);
+    let screen = terminal.see("enter use it for groq, in place of the one there");
+    assert!(
+        screen.contains("that is an API key, so it was not sent or kept"),
+        "{screen}"
+    );
+    assert_eq!(home.holding(part(&new)), Vec::<String>::new());
+    enter(&mut terminal);
+    // The message that failed goes out again without a question.
+    let screen = terminal.see("HOUSE-ANSWER");
+    assert!(!screen.contains("retry the failed message"), "{screen}");
+    assert!(!screen.contains(part(&new)), "it was drawn: {screen}");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+
+    let messages = service.messages();
+    assert!(messages.len() >= 2, "{messages:?}");
+    assert!(
+        messages.iter().all(|body| !body.contains(part(&new))),
+        "{messages:?}"
+    );
+    assert_eq!(home.holding(part(&new)), ["credentials.json"]);
+}
+
+#[test]
+fn enter_after_a_refused_key_asks_for_another_and_sends_the_message_again() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "revoked-key")]);
+    terminal.see("/ commands");
+    terminal.submit("fix the sum");
+    terminal.see("enter gives another one and sends the message");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    // Escape leads back to the prompt, not to a list nobody opened.
+    terminal.press("\x1b");
+    let screen = terminal.until("the prompt", |screen| !screen.contains("API key for"));
+    assert!(!screen.contains("add a provider"), "{screen}");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    terminal.press("good-fixture-key");
+    terminal.see("(hidden, 16 characters)");
+    enter(&mut terminal);
+    let screen = terminal.see("HOUSE-ANSWER");
+    assert!(!screen.contains("retry the failed message"), "{screen}");
+    let last = service.messages().pop().expect("a message");
+    assert!(last.contains("fix the sum"), "{last}");
+}
+
+/// The same while a turn runs, where a message would steer it, and with what a
+/// shell wants around a key.
+#[test]
+fn a_key_pasted_while_a_turn_runs_waits_for_a_decision_and_is_no_correction() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "good-fixture-key")]);
+    terminal.see("/ commands");
+    service.held.store(true, Ordering::Release);
+    terminal.submit("take your time");
+    terminal.until("a request", |_| service.asked.load(Ordering::Acquire));
+
+    let key = key_like("gsk_");
+    terminal.press(&format!("export GROQ_API_KEY=\"{key}\""));
+    terminal.see("that is an API key, so it was not sent or kept");
+    service.held.store(false, Ordering::Release);
+    terminal.see("HOUSE-ANSWER");
+    terminal.see("enter use it for groq, in place of the one there");
+    terminal.press("\x1b");
+    let screen = terminal.until("no offer", |screen| !screen.contains("esc forget it"));
+    assert!(!screen.contains(part(&key)), "it was drawn: {screen}");
+    // Nor does undoing bring it back.
+    terminal.press("\x1f");
+    terminal.submit("and now?");
+    terminal.until("the next request", |_| service.messages().len() == 2);
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    let messages = service.messages();
+    assert!(
+        messages.iter().all(|body| !body.contains(part(&key))),
+        "{messages:?}"
+    );
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+    assert!(!service.keys().contains(&key), "{:?}", service.keys());
+}
+
+/// A token of something else is no message either, and there is nothing to use it for.
+#[test]
+fn a_token_that_no_provider_issues_is_only_kept_out() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "good-fixture-key")]);
+    terminal.see("/ commands");
+    let token = key_like("ghp_");
+    terminal.press(&token);
+    let screen = terminal.see("that is a secret (GitHub token), so it was not sent or kept");
+    assert!(!screen.contains("enter use it"), "{screen}");
+    // Named behind the command it goes no other way.
+    let key = key_like("sk-ant-api03-");
+    terminal.press(&format!("/connect anthropic {key}"));
+    let screen = terminal.see("enter connect anthropic with it");
+    assert!(!screen.contains(part(&key)), "it was drawn: {screen}");
+    terminal.press("\x1b");
+    terminal.until("no offer", |screen| !screen.contains("esc forget it"));
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    for secret in [&token, &key] {
+        assert_eq!(home.holding(part(secret)), Vec::<String>::new());
+    }
+    assert_eq!(service.messages(), Vec::<String>::new());
+}
+
+/// Lines from a pipe or a screen reader are messages by the same rule.
+#[test]
+fn a_key_given_as_a_line_to_a_connected_session_is_not_sent() {
+    use std::io::Write as _;
+
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let key = key_like("gsk_");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+        .arg("--accessible")
+        .env_clear()
+        .envs(home.environment(&[("GROQ_API_KEY", "good-fixture-key")]))
+        .current_dir(home.0.path().join("project"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("rune");
+    child
+        .stdin
+        .take()
+        .expect("input")
+        .write_all(format!("{key}\nhello\n/quit\n").as_bytes())
+        .expect("typed");
+    let output = child.wait_with_output().expect("output");
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        said.contains("so it was not sent or kept; /connect groq asks for one"),
+        "{said}"
+    );
+    assert!(said.contains("HOUSE-ANSWER"), "{said}");
+    let messages = service.messages();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(!messages.concat().contains(part(&key)), "{messages:?}");
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+}
+
+#[test]
+fn an_exported_key_is_used_and_never_written_down() {
+    let key = key_like("gsk_");
+    let service = Service::taking(&key);
+    let home = Home::on(&service);
+    let exported = [("GROQ_API_KEY", key.as_str())];
+    let connected = home.run(&["connect", "groq", "--json"], &exported);
+    assert!(connected.status.success(), "{connected:?}");
+    let said = String::from_utf8_lossy(&connected.stdout).into_owned();
+    assert!(
+        said.contains("the key is read from GROQ_API_KEY each time and is not saved"),
+        "{said}"
+    );
+    // The same from inside a session.
+    let mut terminal = home.start(&exported);
+    terminal.see("/ commands");
+    terminal.submit("/connect groq");
+    terminal.see("the key is read from GROQ_API_KEY each time and is not saved");
+    terminal.submit("hello");
+    terminal.see("HOUSE-ANSWER");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+
+    // A shell without the variable is told which one.
+    let mut terminal = home.start(&[]);
+    terminal.see("GROQ_API_KEY is not set here, and no key for groq is saved");
+}
+
+/// A copy an earlier version made is named where it still is.
+#[test]
+fn a_key_saved_before_is_named_when_the_variable_is_used() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let state = home.0.path().join("state");
+    let state = state.to_str();
+    let paths = rune_core::paths::Paths::resolve(state, None, None, None, state);
+    rune_net::auth::store(&paths, "groq", "old-copy").expect("stored");
+    let exported = [("GROQ_API_KEY", "good-fixture-key")];
+    let connected = home.run(&["connect", "groq", "--json"], &exported);
+    let said = String::from_utf8_lossy(&connected.stdout).into_owned();
+    assert!(
+        said.contains("one saved earlier is still here, and `rune auth logout groq` removes it"),
+        "{said}"
+    );
+    assert!(
+        home.run(&["auth", "logout", "groq"], &[]).status.success(),
+        "removed"
+    );
+    assert_eq!(home.holding("old-copy"), Vec::<String>::new());
+}
+
+/// The key exported for OpenAI is no stand-in for one that is missing.
+#[test]
+fn a_service_with_its_own_variable_never_gets_the_openai_key() {
+    let service = Service::taking("gateway-secret");
+    let home = Home::new("");
+    let url = service.url();
+    let connect = ["connect", "chat_completions", "--url", &url, "--json"];
+    let connected = home.run(
+        &[&connect[..], &["--key-env", "GATEWAY_KEY"]].concat(),
+        &[
+            ("GATEWAY_KEY", "gateway-secret"),
+            ("OPENAI_API_KEY", "openai-secret"),
+        ],
+    );
+    assert!(connected.status.success(), "{connected:?}");
+    let asked = home.run(&["ask", "hello"], &[("OPENAI_API_KEY", "openai-secret")]);
+    assert_eq!(asked.status.code(), Some(1), "{asked:?}");
+    assert!(
+        !service.keys().contains(&"openai-secret".to_owned()),
+        "{:?}",
+        service.keys()
+    );
+    assert_eq!(home.holding("gateway-secret"), Vec::<String>::new());
+}
+
+#[test]
+fn a_key_is_taken_out_of_the_line_it_was_copied_from() {
+    let key = key_like("gsk_");
+    let service = Service::taking(&key);
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[]);
+    terminal.see("GROQ_API_KEY is not set here");
+    terminal.submit("groq");
+    terminal.see("> groq ");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    let line = format!("export GROQ_API_KEY=\"{key}\"");
+    terminal.press(&line);
+    terminal.see(&format!("(hidden, {} characters)", line.len()));
+    enter(&mut terminal);
+    let screen = terminal.see("took the key out of `export GROQ_API_KEY=\"...\"`");
+    assert!(!screen.contains(part(&key)), "it was drawn: {screen}");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    assert_eq!(home.holding(part(&key)), ["credentials.json"]);
+    assert_eq!(home.holding(&format!("\\\"{key}")), Vec::<String>::new());
+    assert!(
+        service.keys().iter().all(|sent| *sent == key),
+        "{:?}",
+        service.keys()
+    );
+
+    // `set NAME="value"` leaves the quotes in the variable on Windows.
+    let quoted = format!("\"{key}\"");
+    let home = Home::on(&service);
+    let connected = home.run(
+        &["connect", "groq", "--json"],
+        &[("GROQ_API_KEY", quoted.as_str())],
+    );
+    assert!(connected.status.success(), "{connected:?}");
+}
+
+#[test]
+fn a_key_of_another_provider_is_not_sent_and_connects_that_one() {
+    // Everything that leaves would pass here.
+    let outside = RouteServer::start(|_: &Asked| Reply::missing());
+    let address = outside.address();
+    let proxied = [("HTTPS_PROXY", address.as_str())];
+    let key = key_like("sk-ant-api03-");
+    let home = Home::new("");
+    let exported = [&proxied[..], &[("OPENAI_API_KEY", key.as_str())]].concat();
+    let refused = home.run(&["connect", "openai", "--json"], &exported);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned()
+        + &String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        said.contains(
+            "the key in OPENAI_API_KEY is a key of anthropic, not of openai, so it was not sent"
+        ),
+        "{said}"
+    );
+    assert!(said.contains("`rune connect anthropic` takes it"), "{said}");
+
+    // Offline, so that what is accepted goes nowhere either.
+    let home = Home::new("offline = true\n");
+    let mut terminal = home.start(&proxied);
+    terminal.see("connect a model to start");
+    terminal.submit("openai");
+    terminal.see("> openai ");
+    enter(&mut terminal);
+    terminal.see("API key for openai");
+    terminal.press(&key);
+    terminal.see(&format!("(hidden, {} characters)", key.len()));
+    enter(&mut terminal);
+    let screen = terminal.see("enter connect anthropic with it   esc back");
+    assert!(
+        screen.contains("that is a key of anthropic, not of openai, so it was not sent"),
+        "{screen}"
+    );
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+    // Escape leads back to the field.
+    terminal.press("\x1b");
+    terminal.see("API key for openai");
+    terminal.press(&key);
+    terminal.see(&format!("(hidden, {} characters)", key.len()));
+    enter(&mut terminal);
+    terminal.see("enter connect anthropic with it");
+    enter(&mut terminal);
+    terminal.see("saved anthropic without checking it");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    assert_eq!(home.holding(part(&key)), ["credentials.json"]);
+    assert_eq!(outside.lines(), Vec::<String>::new());
+}
+
+/// A key nothing answered to is kept in the field, not in a file, until something does
+/// or the user says to save it.
+#[test]
+fn nothing_is_called_connected_that_has_not_answered() {
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    terminal.submit("groq");
+    terminal.see("> groq ");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    let key = key_like("gsk_");
+    terminal.press(&key);
+    terminal.see(&format!("(hidden, {} characters)", key.len()));
+    enter(&mut terminal);
+    let screen = terminal.see("enter try again   ctrl-s save without checking   esc back");
+    assert!(screen.contains("api.groq.com"), "no reason: {screen}");
+    assert!(
+        screen.contains(&format!("(hidden, {} characters)", key.len())),
+        "the key is gone: {screen}"
+    );
+    assert!(!screen.contains("connected groq"), "{screen}");
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+    // Saved only when the user says so, and then not called connected.
+    terminal.press("\x13");
+    let screen = terminal.see("saved groq without checking it; this session uses");
+    assert!(!screen.contains("connected groq"), "{screen}");
+    assert_eq!(home.holding(part(&key)), ["credentials.json"]);
+}
+
+/// A key that was pasted with more than itself, and is not found in it.
+#[test]
+fn what_cannot_be_a_key_is_not_sent() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "good-fixture-key")]);
+    terminal.see("/ commands");
+    terminal.submit("hello");
+    terminal.see("HOUSE-ANSWER");
+    let before = service.server.lines().len();
+    let mut terminal = home.start(&[]);
+    terminal.see("GROQ_API_KEY is not set here");
+    // The mark is on what is configured, though it is not the first of the list.
+    terminal.see("> groq ");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    terminal.press("good-fixture-key and a word");
+    terminal.see("(hidden, 27 characters)");
+    enter(&mut terminal);
+    terminal.see("a key is one word of letters, digits and signs. It was not sent");
+    assert_eq!(service.server.lines().len(), before);
+}
+
+#[test]
+fn a_failed_address_comes_back_to_be_corrected_and_the_key_with_it() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(&mut terminal);
+    terminal.see("address of the server");
+    let wrong = closed();
+    terminal.submit(&wrong);
+    terminal.see("API key for your own server");
+    terminal.press("good-fixture-key");
+    terminal.see("(hidden, 16 characters)");
+    enter(&mut terminal);
+    let screen = terminal.see("enter try again   ctrl-s save without checking   esc back");
+    assert!(screen.contains("nothing is listening at"), "{screen}");
+    assert!(screen.contains(&format!("> http://{wrong}/v1")), "{screen}");
+    // Control-U empties the line. The key is not asked for again.
+    terminal.press("\x15");
+    terminal.until("an empty field", |screen| {
+        !screen.contains(&format!("> http://{wrong}"))
+    });
+    terminal.submit(&service.url());
+    terminal.see("name for this server");
+    enter(&mut terminal);
+    terminal.see("connected local; this session uses house-model");
+}
+
+/// The mark stays on what was tried, and Enter tries it again.
+#[test]
+fn a_local_server_that_is_off_is_tried_again_with_enter() {
+    let home = Home::new("");
+    let place = closed();
+    let mut terminal = home.start(&[("OLLAMA_HOST", &place)]);
+    terminal.see("connect a model to start");
+    terminal.submit("ollama");
+    terminal.see("> ollama ");
+    enter(&mut terminal);
+    let screen = terminal.see("enter try again");
+    assert!(screen.contains("> ollama "), "{screen}");
+    assert!(screen.contains("nothing is listening at"), "{screen}");
+    assert!(!screen.contains("base_url"), "{screen}");
+    // `more`, typed, marks the first row that was not there before.
+    terminal.submit("more");
+    terminal.see("> your own server");
+}
+
+#[test]
+fn an_address_in_the_house_is_used_after_a_yes() {
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(&mut terminal);
+    terminal.see("address of the server");
+    terminal.submit("http://homeserver.local:8000");
+    terminal.see("needs the number of the server and not its name");
+    terminal.press("\x15");
+    // Without a scheme, and of a range nobody answers in here.
+    terminal.see(">\n");
+    terminal.submit("10.255.255.1:8000");
+    terminal.see("this address is not encrypted");
+    terminal.press("n");
+    terminal.see("enter continue   esc back");
+    terminal.see("> http://10.255.255.1:8000/v1");
+    enter(&mut terminal);
+    terminal.see("y yes   n no, change the address");
+    terminal.press("y");
+    terminal.see("enter alone if the server needs none");
+    assert!(
+        !std::fs::read_to_string(home.0.path().join("config.toml"))
+            .expect("config")
+            .contains("plain_http")
+    );
+}
+
+/// Somebody without a key is told where one is made, and somebody with nothing at all what
+/// there is without a bill.
+#[test]
+fn a_person_without_a_key_is_told_where_to_get_one() {
+    let home = Home::new("");
+    // Over SSH there is no browser to open.
+    let mut terminal = home.start(&[("SSH_CONNECTION", "203.0.113.5 5 198.51.100.7 22")]);
+    terminal.see("connect a model to start");
+    enter(&mut terminal);
+    let screen = terminal.see("make one at https://platform.claude.com/settings/keys");
+    assert!(!screen.contains("ctrl-o"), "{screen}");
+
+    let mut terminal = home.start(&[]);
+    terminal.see("nothing yet");
+    terminal.submit("nothing yet");
+    terminal.see("> nothing yet");
+    enter(&mut terminal);
+    let screen = terminal.see("two ways to a model without a bill");
+    assert!(screen.contains("> ollama"), "{screen}");
+    assert!(screen.contains(":free"), "{screen}");
+    // Escape leads back to the list.
+    terminal.press("\x1b");
+    terminal.see("connect a model to start");
+    terminal.submit("nothing yet");
+    terminal.see("> nothing yet");
+    enter(&mut terminal);
+    terminal.see("two ways to a model without a bill");
+    terminal.press("\x1b[B");
+    terminal.see("> openrouter");
+    enter(&mut terminal);
+    terminal.see("make one at https://openrouter.ai/settings/keys   ctrl-o opens it");
+}
+
+/// Opens the question for the address of a server of one's own and answers it.
+fn give_address(terminal: &mut Terminal, url: &str) {
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(terminal);
+    terminal.see("address of the server");
+    terminal.submit(url);
+}
+
+/// Each server keeps its address, its key and its model, and adding one is not going there.
+#[test]
+fn a_second_server_does_not_take_the_place_of_the_first() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    give_address(&mut terminal, &corp.url());
+    terminal.see("API key for your own server");
+    terminal.press("corp-secret-key");
+    terminal.see("(hidden, 15 characters)");
+    enter(&mut terminal);
+    // The name that is proposed can be changed.
+    terminal.see("> local");
+    terminal.press("\x15ollama");
+    terminal.see("> ollama");
+    enter(&mut terminal);
+    terminal.see("ollama is the name of a provider; choose another");
+    terminal.press("\x15corp");
+    terminal.see("> corp");
+    enter(&mut terminal);
+    terminal.see("connected corp; this session uses corp-large");
+
+    terminal.submit("/connect");
+    terminal.see("add a provider");
+    give_address(&mut terminal, &lab.url());
+    terminal.see("enter alone if the server needs none");
+    enter(&mut terminal);
+    terminal.see("> local");
+    enter(&mut terminal);
+    let screen = terminal.see("enter use lab-coder from local now   esc stay here");
+    assert!(
+        screen.contains("added local. this session stays on corp-large"),
+        "{screen}"
+    );
+    terminal.press("\x1b");
+    terminal.see("this session stays on corp-large; /model goes there");
+    assert!(
+        home.config().contains("provider = \"corp\""),
+        "{}",
+        home.config()
+    );
+    terminal.submit("hello corp");
+    terminal.see("HOUSE-ANSWER");
+    assert_eq!((corp.messages().len(), lab.messages().len()), (1, 0));
+
+    // It is there when it is wanted, also without a restart.
+    terminal.submit("/model local::lab-coder");
+    terminal.see("model set to lab-coder on local");
+    terminal.submit("hello lab");
+    terminal.until("the lab is asked", |_| lab.messages().len() == 1);
+    // And the first one is where it was, with its key.
+    terminal.submit("/model corp::corp-large");
+    terminal.see("model set to corp-large on corp");
+    terminal.submit("hello again");
+    terminal.until("corp is asked", |_| corp.messages().len() == 2);
+    assert!(
+        corp.keys().iter().all(|key| key == "corp-secret-key"),
+        "{:?}",
+        corp.keys()
+    );
+    assert!(!lab.keys().contains(&"corp-secret-key".to_owned()));
+}
+
+/// Enter goes there, for this session and for new ones.
+#[test]
+fn enter_goes_on_with_the_provider_that_was_added() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::on(&corp);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "corp-secret-key")]);
+    terminal.see("/ commands");
+    terminal.submit("/connect");
+    terminal.see("add a provider");
+    give_address(&mut terminal, &lab.url());
+    terminal.see("enter alone if the server needs none");
+    enter(&mut terminal);
+    terminal.see("> local");
+    enter(&mut terminal);
+    terminal.see("enter use lab-coder from local now");
+    enter(&mut terminal);
+    terminal.see("connected local; this session uses lab-coder");
+    assert!(
+        home.config().contains("provider = \"local\""),
+        "{}",
+        home.config()
+    );
+    terminal.submit("hello lab");
+    terminal.until("the lab is asked", |_| lab.messages().len() == 1);
+}
+
+/// `rune connect`, with a name of one's own, and with the numbered questions.
+#[test]
+fn a_named_server_may_need_no_key() {
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let url = lab.url();
+    let connected = home.run(&["connect", "gpu-box", "--url", &url, "--json"], &[]);
+    assert!(connected.status.success(), "{connected:?}");
+    let said = String::from_utf8_lossy(&connected.stdout).into_owned();
+    assert!(said.contains("gpu-box is used without a key"), "{said}");
+    let asked = home.run(&["ask", "hello"], &[]);
+    assert!(asked.status.success(), "{asked:?}");
+
+    // One that wants a key says so, and nothing is saved.
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let before = home.config();
+    let url = corp.url();
+    let refused = home.run(&["connect", "corp", "--url", &url, "--json"], &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(home.config(), before);
+}
+
+/// The questions of a shell keep the first server too.
+#[test]
+fn a_second_server_is_named_in_the_numbered_questions() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let connect = |answers: String| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .arg("connect")
+            .env_clear()
+            .envs(home.environment(&[]))
+            .current_dir(home.0.path().join("project"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("rune");
+        let mut typed = child.stdin.take().expect("input");
+        std::io::Write::write_all(&mut typed, answers.as_bytes()).expect("typed");
+        drop(typed);
+        let output = child.wait_with_output().expect("output");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let said = connect(format!(
+        "chat_completions\n{}\ncorp-secret-key\n",
+        corp.url()
+    ));
+    assert!(said.contains("connected chat_completions"), "{said}");
+    let said = connect(format!("chat_completions\n{}\nlab\n\n", lab.url()));
+    assert!(said.contains("name (press Enter for local)"), "{said}");
+    assert!(said.contains("connected lab"), "{said}");
+    assert!(said.contains("model     lab-coder"), "{said}");
+    let asked = home.run(&["ask", "--provider", "chat_completions", "hello"], &[]);
+    assert!(asked.status.success(), "{asked:?}");
+    assert_eq!(corp.messages().len(), 1);
+
+    // Naming the first one with another address says what that does.
+    let url = lab.url();
+    let args = ["connect", "chat_completions", "--url", &url, "--json"];
+    let said = String::from_utf8_lossy(&home.run(&args, &[]).stdout).into_owned();
+    assert!(
+        said.contains(&format!("it takes the place of {}", corp.url())),
+        "{said}"
+    );
+}
+
+/// Every other tool asks for the variable and nothing more, so a run says what is missing.
+#[test]
+fn a_run_with_only_an_exported_key_is_told_how_to_use_it() {
+    let home = Home::new("");
+    let exported = [
+        ("ANTHROPIC_API_KEY", "good-fixture-key"),
+        ("GROQ_API_KEY", "good-fixture-key"),
+    ];
+    let asked = home.run(&["ask", "hi"], &exported);
+    assert_eq!(asked.status.code(), Some(1), "{asked:?}");
+    let said = String::from_utf8_lossy(&asked.stderr).into_owned();
+    assert!(
+        said.contains(
+            "hint: ANTHROPIC_API_KEY is set: add --provider anthropic, or set \
+             RUNE_PROVIDER=anthropic, or --provider groq for GROQ_API_KEY"
+        ),
+        "{said}"
+    );
+    let shown = home.run(&["auth"], &exported);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown.contains("GROQ_API_KEY, for `--provider groq`"),
+        "{shown}"
+    );
+
+    // A model that is written with its provider names it.
+    let home = Home::new(
+        "[limits]
+provider_max_attempts = 1
+",
+    );
+    let asked = home.run(&["ask", "--model", "groq::some-model", "hi"], &exported);
+    let said = String::from_utf8_lossy(&asked.stderr).into_owned();
+    assert!(said.contains("cannot reach api.groq.com"), "{said}");
+}
+
+#[test]
+fn what_people_call_a_provider_finds_it() {
+    let home = Home::new("offline = true\n");
+    let exported = [("ANTHROPIC_API_KEY", "good-fixture-key")];
+    let connected = home.run(&["connect", "claude", "--json"], &exported);
+    assert!(connected.status.success(), "{connected:?}");
+    assert!(
+        home.config().contains("provider = \"anthropic\""),
+        "{}",
+        home.config()
+    );
+    for (name, words) in [("aws", "clouds have no entry"), ("copilot", "Copilot plan")] {
+        let refused = home.run(&["connect", name, "--json"], &[]);
+        let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(said.contains(words), "{said}");
+    }
+}
+
+/// Looked up as the name of a host, a key would be told to the network.
+#[test]
+fn a_key_pasted_as_an_address_goes_nowhere() {
+    let outside = RouteServer::start(|_: &Asked| Reply::missing());
+    let address = outside.address();
+    let home = Home::new("");
+    let mut terminal = home.start(&[("HTTPS_PROXY", address.as_str())]);
+    terminal.see("connect a model to start");
+    let key = key_like("sk-ant-api03-");
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(&mut terminal);
+    terminal.see("address of the server");
+    terminal.press(&key);
+    terminal.see(part(&key));
+    enter(&mut terminal);
+    terminal.see("that looks like an API key, not an address");
+    assert_eq!(outside.lines(), Vec::<String>::new());
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+}
+
+/// Without keys to press the question is a line, and a message typed there is none.
+#[test]
+fn a_message_typed_at_the_question_of_an_added_server_is_kept() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::on(&corp);
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+        .arg("--accessible")
+        .env_clear()
+        .envs(home.environment(&[("GROQ_API_KEY", "corp-secret-key")]))
+        .current_dir(home.0.path().join("project"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("rune");
+    let typed = format!(
+        "/connect chat_completions@@{}@@@@hello there@@/quit@@",
+        lab.url()
+    );
+    let output = support::answered(child, &typed.replace("@@", "\n"));
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        said.contains("Use lab-coder from chat_completions now? [Y/n]"),
+        "{said}"
+    );
+    assert!(said.contains("this session stays on"), "{said}");
+    assert!(corp.messages().concat().contains("hello there"), "{said}");
+    assert_eq!(lab.messages(), Vec::<String>::new());
+}

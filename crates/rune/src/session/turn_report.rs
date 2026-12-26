@@ -413,15 +413,25 @@ pub(super) fn report_failed_turn(
         }
         // The row below says it, and says how here.
         let hint = err.hint().filter(|hint| *hint != turn::OVERFLOW_HINT);
+        // What it means comes first, and the vendor's words behind it.
+        let said = match &recovery {
+            Recovery::Connect(provider) if !crate::chatgpt::signs_in(provider) => {
+                let key = host.key_in_use();
+                crate::connect_flow::refused_words(provider, Some(&key), err)
+            }
+            _ => err.message().to_owned(),
+        };
         after.push(Entry::error(
-            err.message().to_owned(),
+            said,
             hint.and_then(rune_net::error::hint_in_session),
         ));
         // A line-mode session has no empty prompt for Enter to retry from.
-        if host.accessible && recovery == Recovery::Retry {
-            Some("/retry sends the message again".to_owned())
-        } else {
-            recovery_row(&recovery, &host.model_name())
+        match &recovery {
+            Recovery::Retry if host.accessible => Some("/retry sends the message again".to_owned()),
+            Recovery::Connect(provider) if host.accessible => {
+                Some(format!("/connect {provider} takes another one"))
+            }
+            recovery => recovery_row(recovery, &host.model_name()),
         }
     };
     if host.accessible
@@ -475,7 +485,7 @@ pub(super) fn retry_on_enter(draft: &str, last: Option<&(String, Recovery)>) -> 
 pub(super) enum Recovery {
     /// Sending the message again may work.
     Retry,
-    /// The credential was refused; `/connect` replaces it.
+    /// The credential was refused; Enter asks for another.
     Connect(String),
     /// The credential was accepted and what it asked for was not allowed.
     Account(String),
@@ -529,20 +539,12 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
     match recovery {
         Recovery::Retry => Some("enter retries".to_owned()),
         Recovery::Connect(provider) if crate::chatgpt::signs_in(provider) => {
-            Some(format!(
-                "/connect {provider} signs in again; enter sends the message again"
-            ))
+            Some("enter signs in again and sends the message".to_owned())
         }
         Recovery::Account(provider) if crate::chatgpt::signs_in(provider) => {
             Some("/model picks a model of another provider; /connect adds one".to_owned())
         }
-        Recovery::Connect(provider) if rune_net::providers::lookup(provider).is_some() => Some(
-            format!("{provider} refused the key; /connect {provider} takes another one"),
-        ),
-        // `/connect` knows the providers it lists and no others.
-        Recovery::Connect(provider) => Some(format!(
-            "{provider} refused the key; `rune connect {provider}` in a shell takes another one"
-        )),
+        Recovery::Connect(_) => Some("enter gives another one and sends the message".to_owned()),
         Recovery::Account(provider) => Some(format!(
             "{provider} did not allow this; /connect adds another provider"
         )),

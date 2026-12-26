@@ -30,7 +30,7 @@ use super::questions::{collect_accessible_questions, collect_questions, question
 use super::screen::{LockedSink, sync_layout};
 use super::text::output_lines;
 use super::viewer::view_transcript;
-use super::{SessionHost, lock_value};
+use super::{SessionHost, lock_value, setup};
 
 /// Messages typed while a turn runs, not yet part of it.
 #[derive(Default)]
@@ -420,6 +420,7 @@ pub(super) fn run_steerable<T: Send>(
         reader.set_context(rune_term::keys::Context::Turn);
         let polled = reader.poll_key(rune_term::shell::POLL_INTERVAL);
         reader.set_context(rune_term::keys::Context::Menu);
+        let polled = polled.map(|key| setup::whole_key(reader, key));
         let Some(key) = polled else {
             if host.show_asides() {
                 host.draw_stream_with(reader.line(), reader.column());
@@ -431,6 +432,13 @@ pub(super) fn run_steerable<T: Send>(
             }
             return;
         };
+        // A key is no correction either. What to do with it is asked after the turn.
+        let sent = matches!(key, KeyAction::Submit | KeyAction::Queue);
+        if let Some(words) = setup::take_pasted_key(host, reader, sent) {
+            gesture.disarm();
+            host.draw_notice_with(&words, "", 0);
+            return;
+        }
         match key {
             KeyAction::ExternalEditor => {
                 gesture.disarm();

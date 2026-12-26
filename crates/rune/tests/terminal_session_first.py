@@ -270,12 +270,12 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         return terminal
 
     def connected(name, url, key):
-        """Connects a provider the way a script does, at a scripted address."""
+        """Connects a provider at a scripted address, with a key that is saved."""
         text = f'auto_upgrade = false\nmodel_catalog = false\nprovider = "{name}"\n'
         config_file.write_text(text + f'base_url = "{url}"\n')
         result = subprocess.run(
-            [sys.argv[1], "connect", name, "--json"], cwd=workspace, capture_output=True,
-            env={**base, f"{name.upper()}_API_KEY": key}, stdin=subprocess.DEVNULL, text=True,
+            [sys.argv[1], "connect", name], cwd=workspace, capture_output=True,
+            env=base, input=key + "\n", text=True,
         )
         assert result.returncode == 0, result.stderr
 
@@ -291,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         terminal.expect("\x1b[?25h")
         terminal.walk("your own server")
         terminal.enter()
-        terminal.expect("address of the service")
+        terminal.expect("address of the server")
         terminal.type(url)
         terminal.enter()
         if stranger is not None:
@@ -300,14 +300,19 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.send(stranger)
             if stranger == "y":
                 return
-        terminal.expect("paste your API key for your own server")
+        terminal.expect("API key for your own server")
         terminal.send(key)
         terminal.expect(f"(hidden, {len(key)} characters)")
+
+    def take_name():
+        """Takes the name that is proposed for the server."""
+        terminal.expect("name for this server", "> local")
+        terminal.enter()
 
     try:
         if scenario == "question":
             start()
-            terminal.expect("session ", "not connected", "connect a model provider to start")
+            terminal.expect("session ", "not connected", "connect a model to start")
             terminal.type(QUESTION)
             terminal.enter()
             terminal.expect("your message is kept")
@@ -318,9 +323,10 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             assert alpha.listings == [], alpha.listings
             assert not credentials.exists()
             terminal.enter()
-            terminal.expect("choose a model from your own server", "> alpha-1")
+            take_name()
+            terminal.expect("choose a model from local", "> alpha-1")
             terminal.enter()
-            terminal.expect("connected your own server", "ANSWER-ALPHA")
+            terminal.expect("connected local", "ANSWER-ALPHA")
             terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
             sent = [request["messages"][-1]["content"] for request in alpha.requests]
             assert sent == [QUESTION], sent
@@ -328,10 +334,10 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             assert GOOD_KEY not in terminal.text(), "the key was drawn"
             assert not re.search(r"\x1b\[[0-9;]*(3[0-9]|38|9[0-7])m", terminal.text()), "colour"
             terminal.send(b"/status\r")
-            terminal.expect("alpha-1", "chat_completions")
+            terminal.expect("alpha-1", "local")
             terminal.quit()
             saved = config_file.read_text()
-            assert 'chat_completions = "alpha-1"' in saved, saved
+            assert 'local = "alpha-1"' in saved, saved
             # The next start needs nothing.
             start()
             terminal.expect("session ", "alpha-1")
@@ -343,6 +349,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("your message is kept")
             connect_with_card(alpha.url)
             terminal.enter()
+            take_name()
             terminal.expect("> alpha-1")
             terminal.enter()
             terminal.expect("ANSWER-ALPHA")
@@ -391,13 +398,14 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.enter()
             terminal.expect("your own server refused the key")
             assert not credentials.exists(), "a refused key was saved"
-            assert "chat_completions" not in config_file.read_text()
+            assert "provider" not in config_file.read_text()
             terminal.send(GOOD_KEY)
             terminal.expect(f"(hidden, {len(GOOD_KEY)} characters)")
             terminal.enter()
+            take_name()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected your own server")
+            terminal.expect("connected local")
             assert "wrong-key-1" not in credentials.read_text()
             terminal.quit()
         elif scenario == "refused-command":
@@ -422,16 +430,14 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("/ commands")
             terminal.type("hello there")
             terminal.enter()
-            terminal.expect("groq refused the key; /connect groq takes another one")
-            terminal.type("/connect groq")
+            terminal.expect("groq refused the key in GROQ_API_KEY", "enter gives another one")
+            assert idle_wait(terminal.master, 20, terminal.seen), terminal.text()
             terminal.enter()
             terminal.expect("groq refused the key in GROQ_API_KEY",
-                            "paste another API key for groq, to use instead of GROQ_API_KEY")
+                            "API key for groq, in place of GROQ_API_KEY")
             terminal.send(GOOD_KEY)
             terminal.expect(f"(hidden, {len(GOOD_KEY)} characters)")
             terminal.enter()
-            terminal.expect("retry the failed message now?")
-            terminal.send("y")
             terminal.expect("groq uses this key from now on, not GROQ_API_KEY", "ANSWER-ALPHA")
             terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
             terminal.quit()
@@ -447,9 +453,10 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             connect_with_card(alpha.url, stranger="n")
             assert "works too" not in terminal.text(), "a variable was named for it"
             terminal.enter()
+            take_name()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected your own server")
+            terminal.expect("connected local")
             terminal.quit()
             assert set(alpha.listings) == {f"Bearer {GOOD_KEY}"}, alpha.listings
             # A yes is for this host, and is kept.
@@ -460,9 +467,10 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             start(OPENAI_API_KEY=GOOD_KEY)
             terminal.expect("OPENAI_API_KEY is set")
             connect_with_card(alpha.url, stranger="y")
+            take_name()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected your own server")
+            terminal.expect("connected local")
             terminal.quit()
             assert json.loads((root / "state" / "connections.json").read_text())["key_hosts"] == [
                 alpha.url.split("/")[2]]
@@ -471,12 +479,13 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("esc not now")
             # Offered to the one provider that issues such keys, and to no other.
             terminal.send(f"\x1b[200~{ANTHROPIC_SHAPED}\x1b[201~")
-            terminal.expect("so it was not kept or sent", "> anthropic   with the key you gave")
+            terminal.expect("so it was not sent or kept", "> anthropic    with the key you gave")
             connect_with_card(alpha.url)
             terminal.enter()
+            take_name()
             terminal.expect("> alpha-1")
             terminal.enter()
-            terminal.expect("connected your own server")
+            terminal.expect("connected local")
             terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
             # Nor does undoing bring it back.
             terminal.send(b"\x1f")
@@ -671,7 +680,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
                 terminal.expect("asking groq for its models", "beta-2", "alpha-1")
                 terminal.capture("waiting")
                 alpha.release.set()
-                terminal.expect("could not list models from groq")
+                terminal.expect("groq: the endpoint returned HTTP 503")
                 terminal.capture("failed")
                 terminal.step(b"\x1b")
                 terminal.quit()

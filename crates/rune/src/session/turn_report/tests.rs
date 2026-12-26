@@ -142,7 +142,7 @@ fn recovery_follows_the_error_code() {
     );
     assert_eq!(
         recovery_row(&Recovery::Connect("openai".to_owned()), "m").as_deref(),
-        Some("openai refused the key; /connect openai takes another one")
+        Some("enter gives another one and sends the message")
     );
     assert_eq!(
         recovery_row(&Recovery::Model, "gpt-x").as_deref(),

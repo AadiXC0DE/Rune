@@ -296,11 +296,24 @@ fn a_connected_service_is_used_without_the_variable_and_can_be_removed() {
         {"title": "Rust", "url": "https://rust-lang.org/", "content": "A language."},
     ]});
     let search = FakeSearch::start("200 OK", &answer.to_string());
+    // An exported key stays where it is.
     let output = rune(root.path(), &search)
         .env("TAVILY_API_KEY", key)
         .args(["connect", "tavily"])
         .output()
         .expect("run rune");
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout(&output).contains("is not saved"), "{output:?}");
+    assert!(!root.path().join("state/credentials.json").exists());
+
+    let child = rune(root.path(), &search)
+        .args(["connect", "tavily"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run rune");
+    let output = support::answered(child, &format!("{key}\n"));
     assert!(output.status.success(), "{output:?}");
     assert!(!stdout(&output).contains(key), "{output:?}");
 

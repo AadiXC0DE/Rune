@@ -17,7 +17,7 @@ use std::time::Duration;
 use rune_core::config::{ACCOUNT_SEPARATOR, Layer, Settings, is_account};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_core::secrets::token_kind;
+use rune_core::secrets::{key_among, token_kind, unwrapped};
 use rune_net::chatgpt::USAGE_PAGE;
 use rune_net::providers::{self, CredentialKind, KnownProvider};
 
@@ -192,6 +192,9 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
     println!("{}", providers::render_common());
     println!("     {MORE:<10}  every other provider, and the address of your own");
     println!();
+    println!("Nothing yet? Ollama (ollama.com) runs models on this computer, and OpenRouter");
+    println!("(openrouter.ai) has some that cost nothing; their names end in :free.");
+    println!();
 
     // A number is one of the list that was shown last.
     let mut short = true;
@@ -252,21 +255,97 @@ const NO_KEY: &str = "none";
 /// Whether a server may need no key, so that an empty answer is one.
 #[must_use]
 pub fn may_need_no_key(name: &str) -> bool {
-    providers::lookup(name).is_some_and(|entry| entry.base_url.is_none())
+    providers::lookup(name).is_none_or(|entry| entry.base_url.is_none())
+}
+
+/// Proposes a name for a server from its address: `corp` for `llm.corp.example`, the
+/// number for one that has no name, `local` for this machine. `taken` says that another
+/// server has it.
+#[must_use]
+pub fn propose_name(base_url: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let place = rune_net::transport::authority(base_url);
+    let host = place.rsplit_once(':').map_or(place, |(host, _)| host);
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    let name = if rune_net::transport::is_loopback_url(base_url) {
+        "local"
+    } else if host.parse::<std::net::IpAddr>().is_ok() {
+        &host
+    } else {
+        // The name before the ending, which can have two parts, as in `corp.co.uk`.
+        let mut before = labels.iter().rev().skip(1);
+        let name = before.next().copied().unwrap_or(&host);
+        match before.next() {
+            Some(longer) if name.len() <= 3 && labels.last().is_some_and(|end| end.len() == 2) => {
+                longer
+            }
+            _ => name,
+        }
+    };
+    let name: String = name
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .take(24)
+        .collect();
+    let mut proposed = name.clone();
+    for at in 2..100 {
+        if own_name(&proposed).is_ok() && !taken(&proposed) {
+            break;
+        }
+        proposed = format!("{name}-{at}");
+    }
+    proposed
+}
+
+/// The name of a server of the user's own, or why it cannot be one: a provider of the
+/// table is found by its name, and an account has an `@`.
+pub fn own_name(typed: &str) -> std::result::Result<String, String> {
+    let name = typed.trim().to_ascii_lowercase();
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+    if name.is_empty() || name.len() > providers::MAX_ACCOUNT_NAME || !name.bytes().all(plain) {
+        return Err("use letters, digits, - and _, at most 32 of them".to_owned());
+    }
+    if token_kind(typed.trim()).is_some() {
+        return Err("that looks like an API key, not a name".to_owned());
+    }
+    if providers::lookup(&name).is_some() {
+        return Err(format!("{name} is the name of a provider; choose another"));
+    }
+    Ok(name)
+}
+
+/// Whether another server than the one at this address has a name already.
+#[must_use]
+pub fn is_taken(paths: &Paths, settings: &Settings, name: &str, base_url: &str) -> bool {
+    let known = crate::connections::Connections::load(paths);
+    (known.has(name) || settings.provider.as_str() == name)
+        && !is_known(paths, settings, name, base_url)
 }
 
 /// The error for a name that is neither a preset nor a configured provider.
 pub fn unknown_provider(name: &str) -> RuneError {
-    let similar: Vec<String> = providers::similar(name)
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .collect();
-    let hint = if similar.is_empty() {
-        "run `rune connect` to see the list, or `rune connect chat_completions` for any other \
-         OpenAI-compatible service"
-            .to_owned()
-    } else {
-        format!("did you mean {}?", similar.join(" or "))
+    let hint = match name.trim().to_ascii_lowercase().as_str() {
+        "aws" | "bedrock" | "azure" | "foundry" | "vertex" => {
+            "clouds have no entry of their own; an address there that speaks the protocol of \
+             OpenAI connects as `rune connect <name> --url <address>`"
+                .to_owned()
+        }
+        "copilot" => {
+            "Rune cannot use a Copilot plan; `rune connect` shows what it can use".to_owned()
+        }
+        name => {
+            let similar: Vec<String> = providers::similar(name)
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect();
+            if similar.is_empty() {
+                "run `rune connect` to see the list, or `rune connect chat_completions` for any \
+                 other OpenAI-compatible service"
+                    .to_owned()
+            } else {
+                format!("did you mean {}?", similar.join(" or "))
+            }
+        }
     };
     RuneError::new(
         ErrorCode::InvalidConfiguration,
@@ -295,7 +374,51 @@ pub fn resolve_choice(answer: &str) -> Option<&'static KnownProvider> {
             .checked_sub(1)
             .and_then(|position| providers::KNOWN_PROVIDERS.get(position));
     }
-    providers::lookup(answer)
+    providers::lookup(answer).or_else(|| {
+        // What people call them, which is no name of theirs in the settings.
+        providers::lookup(match answer.to_ascii_lowercase().as_str() {
+            "claude" => "anthropic",
+            "gpt" => "openai",
+            _ => return None,
+        })
+    })
+}
+
+/// Returns the entry of a provider named inside a session: one of the table, one of
+/// its accounts, or a server the user gave a name of its own.
+#[must_use]
+pub fn known_entry(
+    paths: &Paths,
+    settings: &Settings,
+    name: &str,
+) -> Option<&'static KnownProvider> {
+    let name = name.trim();
+    // A server the user called so comes first.
+    let own = || {
+        let own = matches!(
+            rune_core::config::parse_provider(name),
+            rune_core::config::Provider::Named(_)
+        ) && !is_account(name);
+        let known = settings.provider.as_str() == name
+            || crate::connections::Connections::load(paths)
+                .address(name)
+                .is_some();
+        (own && known && providers::lookup(name).is_none()).then(|| providers::own_server(name))
+    };
+    own().or_else(|| resolve_choice(name))
+}
+
+/// Where a server the user gave a name of its own is, when it was connected before.
+#[must_use]
+pub fn known_address(paths: &Paths, settings: &Settings, name: &str) -> Option<String> {
+    if providers::lookup(name).is_some() {
+        return None;
+    }
+    provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), name)
+        .or_else(|| {
+            let known = crate::connections::Connections::load(paths);
+            known.address(name).map(str::to_owned)
+        })
 }
 
 /// Returns the entry the account the user calls `account` at a provider is
@@ -359,11 +482,14 @@ pub fn connection_name(named: &str) -> String {
 /// `variable` is one that could supply it and is not set, so it is named as the
 /// other way to connect rather than as something to fall back on. A provider
 /// the table does not describe is asked for an API key.
-fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers) -> Result<String> {
+fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers) -> Result<Key> {
     let label = credential_label(name);
 
     println!();
     println!("Paste your {label} for {name}.");
+    if let Some(page) = key_page(name) {
+        println!("Make one at {page}");
+    }
     println!("It is stored privately and never printed again.");
     if let Some(why) = rune_net::auth::exported_for_another(name) {
         println!("{why}.");
@@ -378,7 +504,7 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
 
     let value = answers.secret(&format!("{label}: "))?;
     if value.is_empty() && may_need_no_key(name) {
-        return Ok(NO_KEY.to_owned());
+        return Ok(Key::none());
     }
     if value.is_empty() {
         // An empty answer is only an answer when a variable can supply the
@@ -398,7 +524,12 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
                 .with_hint("run this again and paste the key"),
         );
     }
-    Ok(value)
+    Ok(Key::typed(&value))
+}
+
+/// Where a key of a provider is made.
+fn key_page(name: &str) -> Option<&'static str> {
+    providers::lookup(name)?.key_page
 }
 
 /// How the credential of a provider is called when it is asked for.
@@ -411,6 +542,8 @@ fn credential_label(name: &str) -> &'static str {
 pub struct Key {
     pub value: String,
     pub from: KeyFrom,
+    /// What it was pasted with, when that was more than the key.
+    pub around: Option<String>,
 }
 
 /// Where a key was found.
@@ -437,7 +570,44 @@ impl Key {
         Self {
             value,
             from: KeyFrom::Given,
+            around: None,
         }
+    }
+
+    /// The key in what the user typed or pasted where one is asked for: a line of a
+    /// shell or of a file has more around it, and nobody sees that in a hidden field.
+    #[must_use]
+    pub fn typed(text: &str) -> Self {
+        let text = text.trim();
+        let value = Some(text)
+            .filter(|text| text.contains(char::is_whitespace))
+            .and_then(key_among)
+            .unwrap_or_else(|| unwrapped(text));
+        // Only what is known to be no secret of its own is shown.
+        let around = (value != text && !value.is_empty()).then(|| {
+            if unwrapped(text) == value {
+                format!("`{}`", text.replace(value, "..."))
+            } else {
+                "the text it was in".to_owned()
+            }
+        });
+        Self {
+            around,
+            ..Self::given(value.to_owned())
+        }
+    }
+
+    /// Whether it stands for no key at all.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        self.value == NO_KEY
+    }
+
+    /// Says what the key was taken out of.
+    fn taken_out(&self) -> Option<String> {
+        self.around
+            .as_ref()
+            .map(|around| format!("took the key out of {around}"))
     }
 
     /// The variable the key was read from.
@@ -448,6 +618,49 @@ impl Key {
             KeyFrom::Stored | KeyFrom::Given => None,
         }
     }
+}
+
+/// Why a key was not sent.
+#[derive(Debug)]
+pub struct NotSent {
+    pub why: String,
+    /// The provider it is a key of.
+    pub issuer: Option<&'static KnownProvider>,
+}
+
+/// Looks at a key before it goes anywhere: one that can only be another provider's is
+/// not sent, and one that no request can carry is not either. A server or a gateway of
+/// the user's own takes any key.
+#[must_use]
+pub fn not_sent(target: &Settings, key: &Key) -> Option<NotSent> {
+    let source = key
+        .variable()
+        .map_or_else(|| "that".to_owned(), |name| format!("the key in {name}"));
+    if !key.value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Some(NotSent {
+            why: format!(
+                "{source} is no key: a key is one word of letters, digits and signs. It was not sent"
+            ),
+            issuer: None,
+        });
+    }
+    let name = target.provider.as_str();
+    let kind = token_kind(&key.value)?;
+    let entry = providers::lookup(name)?;
+    let hosted =
+        provider_setup::configured_base_url(target).is_some_and(|url| providers::is_hosted(&url));
+    if !hosted || kind == providers::PLAIN_KEY || providers::may_issue(entry, kind) {
+        return None;
+    }
+    let issuer = providers::issuer(kind);
+    let what = issuer.map_or_else(
+        || format!("a secret of another kind ({kind})"),
+        |issuer| format!("a key of {}", issuer.name),
+    );
+    Some(NotSent {
+        why: format!("{source} is {what}, not of {name}, so it was not sent"),
+        issuer,
+    })
 }
 
 /// OpenAI's own variable. Services that speak the same dialect are set up with
@@ -496,8 +709,8 @@ pub fn exported_key(
     })?;
     let host = host.filter(|_| name == OPENAI_KEY).map(str::to_owned);
     let key = Key {
-        value: found.expose().to_owned(),
         from: KeyFrom::Variable(name),
+        ..Key::given(found.expose().to_owned())
     };
     Some((key, host))
 }
@@ -547,14 +760,15 @@ fn first_key(
         return match exported_key(paths, target, typed) {
             Some((key, None)) => Ok(key),
             Some((_, Some(host))) => Err(no_yes(name, base_url, &host)),
-            None => {
-                let found = rune_net::auth::resolve(paths, name, variable)?
-                    .ok_or_else(|| rune_net::auth::missing_credential_error(name, variable))?;
-                Ok(Key {
-                    value: found.expose().to_owned(),
+            None => match rune_net::auth::resolve(paths, name, variable)? {
+                Some(found) => Ok(Key {
                     from: KeyFrom::Stored,
-                })
-            }
+                    ..Key::given(found.expose().to_owned())
+                }),
+                // The server says itself whether it needs one.
+                None if variable.is_none() && may_need_no_key(name) => Ok(Key::none()),
+                None => Err(rune_net::auth::missing_credential_error(name, variable)),
+            },
         };
     };
     if let Some((key, host)) = exported_key(paths, target, typed) {
@@ -578,7 +792,7 @@ fn first_key(
              `rune auth logout {name}` goes back to it."
         );
     }
-    ask_credential(name, unset_variable(paths, target), answers).map(Key::given)
+    ask_credential(name, unset_variable(paths, target), answers)
 }
 
 /// The exported variable that the stored key of a provider is used in place of.
@@ -606,33 +820,45 @@ fn no_yes(name: &str, base_url: &str, host: &str) -> RuneError {
     ))
 }
 
+/// What the vendor said, without the status before it: that is said in words.
+#[must_use]
+pub fn vendor_words(err: &RuneError) -> &str {
+    err.message()
+        .strip_prefix("the endpoint returned HTTP ")
+        .and_then(|said| said.split_once(": "))
+        .map_or(err.message(), |(_, said)| said)
+}
+
 /// Says that a provider refused a key, and which.
 #[must_use]
 pub fn refused_words(name: &str, key: Option<&Key>, err: &RuneError) -> String {
-    match key.and_then(Key::variable) {
-        Some(variable) => format!("{name} refused the key in {variable}: {}", err.message()),
-        None if key.is_none() => format!("{name} asked for a key: {}", err.message()),
-        None => format!("{name} refused the key: {}", err.message()),
+    let why = vendor_words(err);
+    let said = match key.and_then(Key::variable) {
+        Some(variable) => format!("{name} refused the key in {variable}: {why}"),
+        None if key.is_none() => format!("{name} asked for a key: {why}"),
+        None => format!("{name} refused the key: {why}"),
+    };
+    match key.and_then(Key::taken_out) {
+        Some(out) => format!("{said} (Rune {out})"),
+        None => said,
     }
 }
 
-/// Asks for a key in place of one that was refused.
-fn ask_again(
-    name: &str,
-    key: &Key,
-    err: &RuneError,
-    answers: &mut dyn Answers,
-) -> Result<Option<Key>> {
+/// Asks for a key in place of one that was refused, or not even sent.
+fn ask_again(name: &str, key: &Key, why: &str, answers: &mut dyn Answers) -> Result<Option<Key>> {
     println!();
-    println!("{}", refused_words(name, Some(key), err));
+    println!("{why}");
     match key.variable() {
         Some(variable) => println!(
             "Paste another key and Rune uses it for {name} instead of {variable}. Enter alone stops."
         ),
         None => println!("Paste another key. Enter alone stops."),
     }
+    if let Some(page) = key_page(name) {
+        println!("Make one at {page}");
+    }
     let value = answers.secret(&format!("{}: ", credential_label(name)))?;
-    Ok((!value.is_empty()).then(|| Key::given(value)))
+    Ok((!value.is_empty()).then(|| Key::typed(&value)))
 }
 
 /// The error for a key that was refused, where nobody gives another.
@@ -720,12 +946,16 @@ pub fn agree_to_plain_http(
             ));
         }
     }
-    settings
-        .providers
-        .entry(name.to_owned())
-        .or_default()
-        .plain_http = Some(host);
+    settings.provider = rune_core::config::parse_provider(name);
+    allow_plain_http(&mut settings, host);
     Ok(settings)
+}
+
+/// Lets the provider of these settings be reached at this host without encryption, which
+/// the user said yes to.
+pub fn allow_plain_http(settings: &mut Settings, host: String) {
+    let name = settings.provider.to_string();
+    settings.providers.entry(name).or_default().plain_http = Some(host);
 }
 
 /// How long an endpoint has to list its models before the way in goes on
@@ -748,19 +978,23 @@ pub struct Connected {
     pub note: Option<String>,
     /// Whether the endpoint answered. An offline connection was not checked.
     pub checked: bool,
+    /// Whether it was only added beside the one in use.
+    pub added: bool,
 }
 
 /// Connects a provider in one flow and reports what was written.
 ///
 /// Returns what was connected, so the caller can act on it without deciding
-/// again which provider that was.
+/// again which provider that was. Beside the provider that is `in_use` another one is only
+/// added, and new sessions go on starting where they did.
 pub fn run(
     paths: &Paths,
     settings: &Settings,
     entry: &KnownProvider,
+    in_use: Option<&rune_core::config::Provider>,
     answers: &mut dyn Answers,
 ) -> Result<Connected> {
-    let name = entry.name.to_owned();
+    let mut name = entry.name.to_owned();
     let base_url = match entry.base_url {
         Some(_) if crate::chatgpt::signs_in(&name) => crate::chatgpt::api_url(),
         // Connecting the provider in use again, to replace its key, keeps an
@@ -771,10 +1005,24 @@ pub fn run(
             &name,
         )
         .unwrap_or_else(|| provider_setup::own_address(&name, url)),
-        None => ask_endpoint(&name, answers)?,
+        None => match known_address(paths, settings, &name) {
+            Some(url) => url,
+            None => ask_endpoint(&name, answers)?,
+        },
     };
+    // The first one keeps its address and its key.
+    if name == OWN_SERVER && is_taken(paths, settings, &name, &base_url) {
+        name = match crate::connections::Connections::load(paths).server_at(&base_url) {
+            Some(known) => known.to_owned(),
+            None => ask_name(paths, settings, &base_url, answers)?,
+        };
+    }
     let settings = &agree_to_plain_http(settings, &name, &base_url, false, Some(&mut *answers))?;
+    let adds = in_use.is_some_and(|in_use| {
+        !rune_core::config::is_same(in_use, &rune_core::config::parse_provider(&name))
+    });
     let place = Place {
+        adds,
         typed: entry.base_url.is_none() && !is_known(paths, settings, &name, &base_url),
         base_url,
         key_env: None,
@@ -785,11 +1033,43 @@ pub fn run(
     Ok(connected)
 }
 
+/// Asks for the name of a second server. Enter takes the one that is proposed.
+fn ask_name(
+    paths: &Paths,
+    settings: &Settings,
+    base_url: &str,
+    answers: &mut dyn Answers,
+) -> Result<String> {
+    let taken = |name: &str| is_taken(paths, settings, name, base_url);
+    let proposed = propose_name(base_url, &taken);
+    println!();
+    println!("Another server is connected already, so this one needs a name.");
+    let typed = answers
+        .line(&format!("name (press Enter for {proposed}): "))?
+        .unwrap_or_default();
+    if typed.is_empty() {
+        return Ok(proposed);
+    }
+    let name = own_name(&typed).map_err(|why| RuneError::invalid_field("name", why))?;
+    if taken(&name) {
+        return Err(RuneError::invalid_field(
+            "name",
+            format!("{name} is another server; choose another name"),
+        ));
+    }
+    Ok(name)
+}
+
 /// Says what was connected and which model it starts on.
 pub fn report(connected: &Connected) {
     let provider = &connected.provider;
     if connected.checked {
-        println!("connected {provider}");
+        let done = if connected.added {
+            "added"
+        } else {
+            "connected"
+        };
+        println!("{done} {provider}");
     } else {
         println!("saved {provider} without checking it (offline)");
     }
@@ -800,7 +1080,7 @@ pub fn report(connected: &Connected) {
     if let Some(note) = &connected.note {
         println!("{note}");
     }
-    if crate::chatgpt::signs_in(provider) {
+    if crate::chatgpt::signs_in(provider) && !connected.added {
         println!("requests now use your ChatGPT plan; manage usage at {USAGE_PAGE}");
     }
     if connected.model.is_some() {
@@ -828,6 +1108,8 @@ pub struct Place<'a> {
     pub typed: bool,
     /// The variable they named for its key.
     pub key_env: Option<&'a str>,
+    /// Whether it is only added, and the one that is selected stays.
+    pub adds: bool,
 }
 
 /// Whether a provider is or was connected at an address already.
@@ -870,6 +1152,7 @@ pub fn establish(
         mut base_url,
         typed,
         key_env,
+        adds,
     } = place;
     let mut target = target_settings(settings, name, &base_url);
     if let Some(variable) = key_env {
@@ -892,14 +1175,39 @@ pub fn establish(
         && let Some(found) = rune_net::auth::from_env(variable)
     {
         Some(Key {
-            value: found.expose().to_owned(),
             from: KeyFrom::Variable(variable.to_owned()),
+            ..Key::given(found.expose().to_owned())
         })
     } else {
         Some(first_key(paths, &target, typed, answers.as_deref_mut())?)
     };
 
     let answer = loop {
+        // Told before it goes anywhere.
+        if let Some(found) = &key
+            && let Some(not) = not_sent(&target, found)
+        {
+            let another = match answers.as_deref_mut() {
+                Some(answers) if answers.can_try_again() => {
+                    ask_again(name, found, &not.why, answers)?
+                }
+                _ => None,
+            };
+            if another.is_none() {
+                let hint = match (not.issuer, found.variable()) {
+                    (Some(issuer), _) => {
+                        format!("nothing was saved; `rune connect {}` takes it", issuer.name)
+                    }
+                    (None, Some(variable)) => format!("nothing was saved; correct {variable}"),
+                    (None, None) => "nothing was saved; paste the key alone".to_owned(),
+                };
+                return Err(
+                    RuneError::new(ErrorCode::AuthenticationRequired, not.why).with_hint(hint)
+                );
+            }
+            key = another;
+            continue;
+        }
         let answer = if signs_in {
             crate::chatgpt::models(paths, &target, answers.is_some())?
         } else if target.offline && !rune_net::transport::is_loopback_url(&base_url) {
@@ -919,7 +1227,7 @@ pub fn establish(
         };
         let another = match (&key, answers.as_deref_mut()) {
             (Some(key), Some(answers)) if answers.can_try_again() => {
-                ask_again(name, key, err, answers)?
+                ask_again(name, key, &refused_words(name, Some(key), err), answers)?
             }
             _ => None,
         };
@@ -936,7 +1244,7 @@ pub fn establish(
     let checked = matches!(answer, Some(Answer::Listed(_) | Answer::Unlisted(_)));
     let wanted = explicit
         .map(str::to_owned)
-        .or_else(|| chosen_before(settings, name));
+        .or_else(|| chosen_before(paths, settings, name, &base_url));
     let choice = choose_model(paths, &target, wanted, answer.as_ref());
     let (model, note) = match (choice, answers) {
         (Choice::Model { id, note }, _) => (Some(id), note),
@@ -956,12 +1264,17 @@ pub fn establish(
         }
         (Choice::Unknown(why), _) => return Err(no_model(name, &why)),
     };
-    let used = save(&target, paths, key.as_ref(), key_env, model.clone())?;
-    let note = [note, used]
+    let replaced = replaced(paths, settings, name, &base_url);
+    let used = if adds {
+        add(&target, paths, key.as_ref(), model.clone())?
+    } else {
+        save(&target, paths, key.as_ref(), key_env, model.clone())?
+    };
+    let note = note
         .into_iter()
-        .flatten()
+        .chain(used)
+        .chain(replaced)
         .reduce(|note, used| format!("{note}\n{used}"));
-    save_plain_http(paths, name, agreed.as_deref())?;
     if let Some(Answer::Listed(catalog)) = &answer {
         crate::connections::remember_models(paths, &target, &catalog.models);
     }
@@ -972,53 +1285,130 @@ pub fn establish(
         anonymous: target.anonymous,
         note,
         checked,
+        added: adds,
     })
 }
 
 /// Said to a key given where a model is asked for.
 pub const KEY_AS_MODEL: &str = "that looks like an API key, not the id of a model";
 
-/// The variables a key is stored in place of.
+/// The variables a key that was given is stored in place of.
 ///
-/// A key the user gave while one is set was given because of what that one
-/// holds. And a service that OpenAI's key is not meant for does not get it later
-/// either, when it is exported for something else.
-fn in_place_of<'a>(paths: &Paths, target: &'a Settings, key: &Key) -> Vec<&'a str> {
+/// One given while a variable is set was given because of what that one holds. And a
+/// service that OpenAI's key is not meant for does not get it later either, when it is
+/// exported for something else.
+fn in_place_of<'a>(paths: &Paths, target: &'a Settings) -> Vec<&'a str> {
     let own = rune_net::auth::default_variables(target.provider.as_str());
     let names = target.api_key_env.as_deref().into_iter();
     let all: Vec<&str> = names.chain(own.iter().copied()).collect();
-    let set = all
-        .iter()
-        .any(|name| rune_net::auth::from_env(name).is_some());
-    if key.from == KeyFrom::Given && set {
+    let set = |name: &&str| rune_net::auth::from_env(name).is_some();
+    if all.iter().any(set) {
         all
-    } else if key.variable() != Some(OPENAI_KEY) && stranger_to_openai_key(paths, target).is_some()
-    {
+    } else if stranger_to_openai_key(paths, target).is_some() {
         own.to_vec()
     } else {
         Vec::new()
     }
 }
 
+/// Makes a provider read its key from a variable, and says so. The key is not written
+/// down: whoever exports it keeps it somewhere else, and may change it there.
+fn read_from(paths: &Paths, name: &str, variable: &str) -> Result<String> {
+    // A key that was given in place of the variable would be used before it.
+    if rune_net::auth::overruled(paths, name)
+        .iter()
+        .any(|other| other == variable)
+    {
+        provider_setup::disconnect(paths, name)?;
+    }
+    let copy = rune_net::auth::stored_providers(paths)?
+        .iter()
+        .any(|stored| stored == name)
+        .then(|| {
+            format!("; one saved earlier is still here, and `rune auth logout {name}` removes it")
+        });
+    Ok(format!(
+        "the key is read from {variable} each time and is not saved{}",
+        copy.unwrap_or_default()
+    ))
+}
+
+/// Says that the key of a provider is missing: first the variable it would be read from,
+/// since that was set where it was connected.
+#[must_use]
+pub fn missing_key_words(settings: &Settings, err: &RuneError) -> String {
+    let name = settings.provider.as_str();
+    settings
+        .api_key_env
+        .as_deref()
+        .or_else(|| providers::key_variable(name))
+        .filter(|variable| {
+            err.code() == ErrorCode::AuthenticationRequired
+                && rune_net::auth::from_env(variable).is_none()
+        })
+        .map_or_else(
+            || err.message().to_owned(),
+            |variable| format!("{variable} is not set here, and no key for {name} is saved"),
+        )
+}
+
+/// Says that a server takes the place of another one of the same name.
+fn replaced(paths: &Paths, settings: &Settings, name: &str, base_url: &str) -> Option<String> {
+    let own = providers::lookup(name).is_none_or(|entry| entry.base_url.is_none());
+    let known = crate::connections::Connections::load(paths);
+    let before = known.address(name).filter(|_| own)?;
+    (!is_known(paths, settings, name, base_url)).then(|| {
+        format!(
+            "it takes the place of {before}. To keep both, give one a name of its own: \
+             `rune connect <name> --url <address>`"
+        )
+    })
+}
+
 /// Stores a connection that was tried with `target`: its key, then its
 /// selection. `key_env` is a variable the user named for this connection.
 ///
-/// Returns what to say when the key is used in place of one that is exported.
+/// Returns what to say about where the key comes from from now on.
 pub fn save(
     target: &Settings,
     paths: &Paths,
     key: Option<&Key>,
     key_env: Option<&str>,
     model: Option<String>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
+    let said = store(target, paths, key)?;
+    select(target, paths, key_env, model)?;
+    Ok(said)
+}
+
+/// Stores a connection beside the one that is selected: it can be chosen from now on, and
+/// nothing goes to it before that.
+pub fn add(
+    target: &Settings,
+    paths: &Paths,
+    key: Option<&Key>,
+    model: Option<String>,
+) -> Result<Vec<String>> {
+    let said = store(target, paths, key)?;
+    provider_setup::save_model(paths, &selection(target, model))?;
+    let mut place = target.clone();
+    place.model.clear();
+    crate::connections::remember(paths, &place);
+    Ok(said)
+}
+
+/// Stores the key of a connection and what was agreed about its address.
+fn store(target: &Settings, paths: &Paths, key: Option<&Key>) -> Result<Vec<String>> {
     let name = target.provider.as_str();
-    let mut said = None;
-    if let Some(key) = key.filter(|key| key.from != KeyFrom::Stored) {
-        let variables = in_place_of(paths, target, key);
+    let mut said: Vec<String> = key.and_then(Key::taken_out).into_iter().collect();
+    if let Some(variable) = key.and_then(Key::variable) {
+        said.push(read_from(paths, name, variable)?);
+    } else if let Some(key) = key.filter(|key| key.from == KeyFrom::Given) {
+        let variables = in_place_of(paths, target);
         provider_setup::connect_instead_of(paths, name, &key.value, &variables)?;
-        said = variables
+        let instead = variables
             .iter()
-            .find(|name| key.from == KeyFrom::Given && rune_net::auth::from_env(name).is_some())
+            .find(|name| rune_net::auth::from_env(name).is_some())
             .map(|variable| {
                 let back = if stranger_to_openai_key(paths, target).is_none() {
                     format!("; `rune auth logout {name}` in a shell goes back to it")
@@ -1027,7 +1417,26 @@ pub fn save(
                 };
                 format!("{name} uses this key from now on, not {variable}{back}")
             });
+        said.extend(instead);
+        if key.is_none() {
+            said.push(format!("{name} is used without a key"));
+        }
     }
+    let agreed = target
+        .base_url
+        .as_deref()
+        .and_then(|url| provider_setup::agreed_plain_http(target, url));
+    save_plain_http(paths, name, agreed.as_deref())?;
+    Ok(said)
+}
+
+/// Makes a stored connection the one new sessions start on.
+pub fn select(
+    target: &Settings,
+    paths: &Paths,
+    key_env: Option<&str>,
+    model: Option<String>,
+) -> Result<()> {
     // A variable or an anonymous connection the user set stays as they set it,
     // wherever that was, so neither is written down here.
     provider_setup::save_selection(
@@ -1041,7 +1450,7 @@ pub fn save(
     let mut saved = target.clone();
     saved.model = model.unwrap_or_default();
     crate::connections::remember(paths, &saved);
-    Ok(said)
+    Ok(())
 }
 
 /// What selecting the connection `target` describes writes, with a model.
@@ -1125,8 +1534,18 @@ fn no_model(name: &str, why: &str) -> RuneError {
 
 /// Returns the model the user already has for a provider.
 ///
-/// Another provider's model is never an answer: the endpoint does not serve it.
-pub fn chosen_before(settings: &Settings, name: &str) -> Option<String> {
+/// Another provider's model is never an answer: the endpoint does not serve it. Nor is the
+/// one that was chosen for another server of the same name.
+pub fn chosen_before(
+    paths: &Paths,
+    settings: &Settings,
+    name: &str,
+    base_url: &str,
+) -> Option<String> {
+    let own = providers::lookup(name).is_none_or(|entry| entry.base_url.is_none());
+    if own && is_taken(paths, settings, name, base_url) {
+        return None;
+    }
     let provider = rune_core::config::parse_provider(name);
     if settings.provider == provider && !settings.model.trim().is_empty() {
         return Some(settings.model.clone());
@@ -1164,6 +1583,9 @@ pub fn choose_model(
 ) -> Choice {
     let name = target.provider.as_str();
     let default = provider_setup::default_model(name).map(str::to_owned);
+    // A server of the user's own has no accounts.
+    let own = providers::lookup(name).is_none_or(|entry| entry.base_url.is_none());
+    let account = if own { "" } else { " for this account" };
     let name = spoken(name);
     // `models.default` is the user's own choice for whatever has none of its
     // own, but only an endpoint that lists it can serve it.
@@ -1202,7 +1624,7 @@ pub fn choose_model(
             .is_some()
     };
     if let Some(id) = wanted {
-        let note = (!listed(&id)).then(|| format!("{name} does not list {id} for this account."));
+        let note = (!listed(&id)).then(|| format!("{name} does not list {id}{account}."));
         return Choice::Model { id, note };
     }
     if let Some(id) = any
@@ -1227,7 +1649,7 @@ pub fn choose_model(
             .unwrap_or_else(|| first.id.clone());
         return Choice::Model {
             note: Some(format!(
-                "{name} does not list {default} for this account, so {id} was chosen."
+                "{name} does not list {default}{account}, so {id} was chosen."
             )),
             id,
         };
@@ -1332,6 +1754,30 @@ mod tests {
         let entry = providers::lookup("chat_completions").expect("known");
         assert!(entry.base_url.is_none());
         assert!(entry.key_variable.is_some());
+    }
+
+    #[test]
+    fn a_server_is_named_after_its_address() {
+        for (url, name) in [
+            ("https://llm.corp.example/v1", "corp"),
+            ("https://corp.example", "corp"),
+            ("https://ai.corp.co.uk/v1", "corp"),
+            ("https://gateway.big-corp.de", "big-corp"),
+            ("http://192.168.77.20:8000/v1", "192-168-77-20"),
+            ("http://127.0.0.1:1234/v1", "local"),
+            // The names of the table find what is in it.
+            ("https://proxy.openai.example", "openai-2"),
+        ] {
+            assert_eq!(propose_name(url, &|_| false), name, "{url}");
+        }
+        assert_eq!(
+            propose_name("https://corp.example", &|name| name == "corp"),
+            "corp-2"
+        );
+        assert_eq!(own_name(" Lab_2 ").as_deref(), Ok("lab_2"));
+        for wrong in ["", "a b", "me@work", "ollama", "x/y"] {
+            assert!(own_name(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

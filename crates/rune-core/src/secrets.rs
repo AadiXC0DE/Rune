@@ -644,6 +644,61 @@ pub fn token_kind(text: &str) -> Option<&'static str> {
         .then_some("API key")
 }
 
+/// What is left of a pasted key without what it was copied with: quotes, the
+/// variable a shell or a file gives it to, the name of a header, `Bearer`.
+#[must_use]
+pub fn unwrapped(text: &str) -> &str {
+    const AROUND: [char; 6] = ['"', '\'', '`', ';', ',', ' '];
+    let named = |name: &str| {
+        let name = name.trim_matches(AROUND).to_ascii_lowercase();
+        name.bytes().all(is_token_byte)
+            && ["key", "token", "auth", "secret"]
+                .iter()
+                .any(|word| name.contains(word))
+    };
+    let mut rest = text.trim();
+    loop {
+        let before = rest;
+        for word in ["export ", "set ", "$env:", "bearer "] {
+            rest = match rest.split_at_checked(word.len()) {
+                Some((start, value)) if start.eq_ignore_ascii_case(word) => value.trim_start(),
+                _ => rest,
+            };
+        }
+        // A colon alone can be part of a key.
+        if let Some((name, value)) = rest.split_once('=').or_else(|| {
+            rest.split_once(':')
+                .filter(|(_, value)| value.starts_with([' ', '"']))
+        }) && named(name)
+            && !value.trim_matches(['=', ' ']).is_empty()
+        {
+            rest = value;
+        }
+        rest = rest.trim().trim_matches(AROUND);
+        if rest == before {
+            return rest;
+        }
+    }
+}
+
+/// The token a text is, and what it is, when there is nothing else in it but
+/// what [`unwrapped`] takes off.
+#[must_use]
+pub fn key_in(text: &str) -> Option<(&'static str, &str)> {
+    let key = unwrapped(text);
+    Some((token_kind(key)?, key))
+}
+
+/// The one token that stands somewhere in a text. `None` when there are several.
+#[must_use]
+pub fn key_among(text: &str) -> Option<&str> {
+    let mut keys = text
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))
+        .filter(|word| token_kind(word).is_some());
+    let key = keys.next()?;
+    keys.all(|other| other == key).then_some(key)
+}
+
 /// Whether the whole of a text may be a key of a service that gives its keys no shape
 /// of their own: letters and digits that nobody typed, in one part or in two with a dot
 /// between them.
@@ -664,6 +719,7 @@ pub fn may_be_key(text: &str) -> bool {
 /// Whether a text begins as such a token does, and may still become one.
 #[must_use]
 pub fn begins_like_token(text: &str) -> bool {
+    let text = unwrapped(text);
     SHAPES.iter().any(|shape| text.starts_with(shape.prefix)) && text.bytes().all(is_token_byte)
 }
 
@@ -1115,6 +1171,46 @@ mod tests {
         for text in ["", "s", "sk", "sketch", "sk-learn is slow"] {
             assert!(!begins_like_token(text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_key_is_taken_out_of_what_it_was_copied_with() {
+        let key = format!("sk-ant-api03-{}", body(ALNUM, 93));
+        for around in [
+            "~",
+            "\"~\"",
+            "  '~' ",
+            "ANTHROPIC_API_KEY=~",
+            "export ANTHROPIC_API_KEY=\"~\"",
+            "$env:ANTHROPIC_API_KEY = \"~\"",
+            "set ANTHROPIC_API_KEY=~",
+            "\"apiKey\": \"~\",",
+            "Authorization: Bearer ~",
+            "x-api-key: ~",
+        ] {
+            let text = around.replace('~', &key);
+            assert_eq!(
+                key_in(&text),
+                Some(("Anthropic key", key.as_str())),
+                "{text}"
+            );
+            // While it is still arriving.
+            assert!(
+                begins_like_token(&around.replace('~', "sk-ant-api03-k3V")),
+                "{text}"
+            );
+        }
+        // One without a shape, and one that ends as base64 does.
+        assert_eq!(unwrapped("MY_TOKEN=abc123"), "abc123");
+        assert_eq!(unwrapped("aGtleQ=="), "aGtleQ==");
+        assert_eq!(unwrapped("my-token:abc123"), "my-token:abc123");
+        for around in ["what is ~?", "~\nand more"] {
+            let text = around.replace('~', &key);
+            assert_eq!(key_in(&text), None, "{text}");
+            assert_eq!(key_among(&text), Some(key.as_str()), "{text}");
+        }
+        let other = format!("gsk_{}", body(ALNUM, 52));
+        assert_eq!(key_among(&format!("{key} {other}")), None);
     }
 
     #[test]

@@ -273,14 +273,17 @@ pub fn overruled(paths: &Paths, provider: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Reads a credential from an environment variable.
+/// Reads a credential from an environment variable. The quotes `set NAME="value"`
+/// leaves in it on Windows are no part of a key, nor is the space around it.
 #[must_use]
 pub fn from_env(name: &str) -> Option<Credential> {
     let value = std::env::var(name).ok()?;
-    if value.trim().is_empty() {
-        return None;
-    }
-    Some(Credential::new(value, CredentialSource::Environment))
+    let value = value.trim();
+    let value = ['"', '\'']
+        .iter()
+        .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(value);
+    (!value.is_empty()).then(|| Credential::new(value, CredentialSource::Environment))
 }
 
 /// The variable a provider's key is read from now, and the key in it: the one
@@ -299,7 +302,7 @@ fn exported_unless(
     provider: &str,
     configured_variable: Option<&str>,
 ) -> Option<(String, Credential)> {
-    let own = default_variables(provider)
+    let own = own_variables(provider, configured_variable)
         .iter()
         .map(|name| (*name, CredentialSource::Environment));
     configured_variable
@@ -311,6 +314,16 @@ fn exported_unless(
             let found = from_env(name)?;
             Some((name.to_owned(), Credential::new(found.expose(), source)))
         })
+}
+
+/// The well-known variables a key may come from beside the one the configuration
+/// names. `OPENAI_API_KEY` is exported for many programs, so a service whose own variable
+/// is named and happens not to be set does not get it instead.
+fn own_variables(provider: &str, configured: Option<&str>) -> &'static [&'static str] {
+    match provider {
+        "chat_completions" if configured.is_some() => &[],
+        _ => default_variables(provider),
+    }
 }
 
 /// Well-known environment variables for a provider.
@@ -539,7 +552,7 @@ pub fn missing_credential_error(provider: &str, configured_variable: Option<&str
     if let Some(name) = configured_variable {
         tried.push(format!("`{name}`"));
     }
-    for name in default_variables(provider) {
+    for name in own_variables(provider, configured_variable) {
         tried.push(format!("`{name}`"));
     }
     tried.push("the platform credential store".to_owned());
