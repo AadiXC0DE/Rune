@@ -521,15 +521,20 @@ pub(super) fn run_steerable<T: Send>(
                         }
                         TurnCommandKind::Run => {
                             reader.clear();
-                            let mut lines = turn_command(host, context, &name, &arguments);
-                            if name == "help" {
-                                lines.push(String::new());
-                                lines.extend(
-                                    rune_term::input::render_bindings_help(true, reader.keymap())
-                                        .lines()
-                                        .map(str::to_owned),
+                            if name == "help" && !host.accessible {
+                                let shown = super::commands::show_help(
+                                    reader,
+                                    host,
+                                    context.commands,
+                                    false,
                                 );
+                                match shown {
+                                    Ok(()) => host.draw_stream_with("", 0),
+                                    Err(err) => host.draw_notice_with(err.message(), "", 0),
+                                }
+                                return;
                             }
+                            let lines = turn_command(host, context, &name, &arguments);
                             host.answers(Some(super::line::typed_command(&name, &arguments)));
                             let rows = if host.accessible {
                                 lines

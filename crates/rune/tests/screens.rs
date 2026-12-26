@@ -236,3 +236,25 @@ fn every_list_has_its_keys_under_it_and_they_do_what_they_say() {
     session.press("\u{1b}");
     session.see("  interrupted");
 }
+
+#[test]
+fn help_is_one_page_and_a_question_mark_opens_it_at_the_keys() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 80, 40);
+    session.see("/ commands");
+    session.submit("/help");
+    let screen = session.see("This conversation");
+    assert!(screen.starts_with("First steps"), "{screen}");
+    assert!(screen.contains("\nFiles"), "{screen}");
+    session.press("q");
+    session.see("/ commands");
+    session.press("?");
+    let screen = session.see("Keys while it works");
+    assert!(screen.starts_with("Keys"), "{screen}");
+    assert!(screen.contains("  shift-tab             "), "{screen}");
+    // The commands stand above on the same page.
+    session.press("g");
+    session.see("First steps");
+    session.press("q");
+    session.see("/ commands");
+}

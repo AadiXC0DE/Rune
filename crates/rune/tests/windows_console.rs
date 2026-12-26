@@ -539,14 +539,14 @@ fn the_list_of_keys_stays_until_it_is_closed() {
     expect_screen(&mut console, "session ");
     // The console's own form of a key: down, and then up.
     console.write(b"\x1b[191;53;63;1;16;1_").expect("down");
-    expect_screen(&mut console, "every key; /help has the commands");
+    expect_screen(&mut console, "Keys while it works");
     console.write(b"\x1b[191;53;63;0;16;1_").expect("up");
     std::thread::sleep(Duration::from_millis(700));
-    let screen = expect_screen(&mut console, "every key; /help has the commands");
+    let screen = expect_screen(&mut console, "Keys while it works");
     assert!(!screen.contains("> ?"), "{screen}");
     console.write(b"q").expect("close");
     let gone = Instant::now();
-    while console.screen().contains("every key; /help") {
+    while console.screen().contains("Keys while it works") {
         assert!(gone.elapsed() < Duration::from_secs(10), "still open");
         std::thread::sleep(Duration::from_millis(50));
     }

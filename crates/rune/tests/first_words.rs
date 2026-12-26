@@ -147,14 +147,14 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
         let mut session = place.start(&[], cols, 40);
         session.see("/ commands");
         session.submit("/help");
-        let screen = session.see("Every command:");
+        let screen = session.see("This conversation");
         let steps = ["any text", "esc", "/undo", "/model", "shift-tab", "/quit"];
         let first = row_of(&screen, "any text");
         for (at, step) in steps.iter().enumerate() {
             let row = screen
                 .lines()
                 .skip(first)
-                .find(|row| row.starts_with(step))
+                .find(|row| row.starts_with(&format!("  {step} ")))
                 .unwrap_or_else(|| panic!("no {step:?} after {at} in:\n{screen}"));
             // Two columns, with room for the second at 60 columns too.
             assert!(
@@ -163,7 +163,7 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
             );
         }
         assert!(
-            first < row_of(&screen, "Every command:"),
+            first < row_of(&screen, "This conversation"),
             "the steps come first:\n{screen}"
         );
         for row in screen.lines() {
@@ -172,7 +172,7 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
         // What does not fit goes on under its own column.
         for row in screen.lines().skip(first).take_while(|row| !row.is_empty()) {
             let indent = row.len() - row.trim_start().len();
-            assert!(indent == 0 || indent == 24, "{row:?} at {cols}");
+            assert!(indent == 2 || indent == 24, "{row:?} at {cols}");
         }
     }
 }
@@ -406,7 +406,7 @@ fn every_key_can_be_reached_on_a_small_screen() {
     let mut session = place.start(&[], 80, 24);
     session.see("/ commands");
     session.press("?");
-    let screen = session.see("first of all");
+    let screen = session.see("Keys while it works");
     let stop = screen
         .lines()
         .find(|row| row.contains("stop the running turn; with text, press twice"))

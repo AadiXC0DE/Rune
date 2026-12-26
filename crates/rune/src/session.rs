@@ -572,6 +572,7 @@ fn converse(live: Live) -> Result<Ended> {
             } else {
                 match await_submission(
                     &completions,
+                    &commands,
                     &mut reader,
                     &host,
                     &out,

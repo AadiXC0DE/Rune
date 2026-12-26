@@ -668,7 +668,7 @@ const TIPS: &[&str] = &[
     "shift-tab cycles ask, auto and plan",
     "! runs a shell command; # adds a note to AGENTS.md",
     "/copy code copies the last code block",
-    "? on an empty prompt shows every key",
+    "? on an empty prompt shows the keys, and /help everything",
 ];
 
 /// Says what a session in the home folder or at the root of a drive takes for

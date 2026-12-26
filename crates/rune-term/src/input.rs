@@ -188,135 +188,8 @@ fn without_url_slash(path: &str) -> &str {
     }
 }
 
-/// Describes the bindings used by this reader and the session's input modes.
-/// Line input leaves editing to the terminal instead of the Rune composer.
-/// The rebindable keys come from the action table and the keymap in use.
-#[must_use]
-pub fn render_bindings_help(active: bool, keymap: &Keymap) -> String {
-    if !active {
-        return "Input: terminal line mode\nEnter submits one line; end of input leaves the session.\nComposer shortcuts, menus, and live steering require interactive key input."
-            .to_owned();
-    }
-    let rows = |contexts: &[Context]| {
-        ACTIONS
-            .iter()
-            .filter(|info| contexts.contains(&info.context))
-            .map(|info| {
-                let keys: Vec<String> = keymap
-                    .keys(info.id)
-                    .iter()
-                    .map(|name| key_label(name))
-                    .collect();
-                let keys = if keys.is_empty() {
-                    "(none)".to_owned()
-                } else {
-                    keys.join(" / ")
-                };
-                format!("  {keys:<32} {}  ({})", info.summary, info.id)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "Keyboard bindings (interactive key input)
-Actions are rebound by id in keys.toml; `rune keys` lists them.
-
-Composer:
-{}
-  Left / Right  move by one grapheme, including across newlines
-  Up / Down     move between rows of a long or multiline draft
-  Backspace     delete the grapheme before the caret
-  Delete        delete the grapheme at the caret
-  Ctrl-D        delete at the caret; empty idle draft leaves the session
-  Alt-T         cycle how reasoning is shown
-
-While a turn runs (composer keys also apply):
-{}
-
-Idle prompt and menus:
-  Up / Down     recall prompts from the first / last draft row;
-                select a menu row when a menu is open
-  Enter         accept an incomplete command; run a complete command
-  Tab / Enter   accept a path, model, or history selection
-                Ctrl-R again in history search switches to all workspaces
-  Esc / Ctrl-C / Ctrl-D  cancel model/history menus (Ctrl-D: empty query)
-                cancelling preserves the draft and caret
-  Esc           close a path menu first; otherwise clear the idle draft
-
-Permission and question menus:
-{}
-  Up / Down     select an option without editing the draft
-  Enter         confirm the selected option
-  Esc           cancel the turn at a question; at a permission it denies
-  Ctrl-C / Ctrl-D  cancel the turn, preserving the draft and caret
-
-Interrupting:
-  Esc           with an empty draft, stop the running turn now;
-                with text, press twice within {} ms
-  Ctrl-C        clear the draft (Up brings it back); with an empty
-                draft, stop the turn, or press twice to leave when idle
-
-Transcript:
-{}
-  Up / Down / k / j  scroll one row
-  PageUp / PageDown  scroll one page
-  Home / End    jump to the beginning / end; the end follows new output
-  g / G         the same as Home / End
-  Enter         run a search while one is typed
-  Tab / Shift-Tab  select the next / previous entry
-  Space         collapse or expand the selected entry
-  Ctrl-C        close and restore the draft and caret
-
-Paste:
-  Bracketed paste inserts at the caret without submitting or completing.
-  Newlines and tabs stay in the draft; CR/CRLF become LF; other controls
-  are removed. Terminals without bracketed paste send ordinary keys.{}",
-        rows(&[Context::Editor]),
-        rows(&[Context::Turn]),
-        rows(&[Context::Approval]),
-        crate::shell::ESCAPE_CANCEL_WINDOW.as_millis(),
-        rows(&[Context::Viewer]),
-        WINDOWS_QUIRKS,
-    )
-}
-
-/// What Windows Terminal does with keys Rune also uses.
-#[cfg(windows)]
-const WINDOWS_QUIRKS: &str = "
-
-Windows Terminal:
-  alt-enter  Windows Terminal uses it for full screen; unbind it there or use ctrl-g
-  ctrl-v     Windows Terminal pastes with it; alt-v attaches a clipboard image";
-
-#[cfg(not(windows))]
-const WINDOWS_QUIRKS: &str = "";
-
-/// Spells a key file name the way help writes keys: `ctrl+r` is `Ctrl-R`.
-fn key_label(name: &str) -> String {
-    let parts: Vec<&str> = name.split('+').collect();
-    let parts = if name.ends_with("++") || name == "+" {
-        let mut parts: Vec<&str> = name.trim_end_matches('+').split('+').collect();
-        parts.retain(|part| !part.is_empty());
-        parts.push("+");
-        parts
-    } else {
-        parts
-    };
-    parts
-        .iter()
-        .map(|part| match *part {
-            "pageup" => "PageUp".to_owned(),
-            "pagedown" => "PageDown".to_owned(),
-            part => {
-                let mut chars = part.chars();
-                chars.next().map_or_else(String::new, |first| {
-                    first.to_uppercase().chain(chars).collect()
-                })
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("-")
-}
+/// What there is of keys where whole lines are read: editing is left to the terminal.
+pub const LINE_INPUT_HELP: &str = "Input: terminal line mode\nEnter submits one line; end of input leaves the session.\nComposer shortcuts, menus, and live steering require interactive key input.";
 
 /// What a key asks the session to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2154,14 +2027,6 @@ mod tests {
         assert_eq!(reader.line(), "ab");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_help_names_the_terminal_quirks() {
-        let help = render_bindings_help(true, &Keymap::default());
-        assert!(help.contains("alt-enter  Windows Terminal uses it for full screen"));
-        assert!(help.contains("ctrl-v     Windows Terminal pastes with it"));
-    }
-
     #[test]
     fn focus_events_update_focus_and_are_not_keys() {
         let mut reader = reader();
@@ -3148,10 +3013,6 @@ mod tests {
         let action = reader.apply(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
         assert_eq!(action, KeyAction::CycleReasoning);
         assert_eq!(reader.line(), "draft");
-        assert!(
-            render_bindings_help(true, &Keymap::defaults())
-                .contains("Alt-T         cycle how reasoning is shown")
-        );
     }
 
     #[test]
@@ -3194,22 +3055,6 @@ mod tests {
         assert_eq!(reader.apply(control('n')), KeyAction::Escape);
         assert_eq!(reader.apply(control('l')), KeyAction::Ignored);
         assert_eq!(reader.line(), "");
-    }
-
-    #[test]
-    fn the_bindings_help_shows_the_keys_in_use() {
-        let help = render_bindings_help(true, &Keymap::defaults());
-        assert!(help.contains("Shift-Tab"), "{help}");
-        assert!(help.contains("Home / Ctrl-A"), "{help}");
-        assert!(help.contains("(mode_cycle)"), "{help}");
-        let mut file = rune_core::SortedMap::new();
-        file.insert("transcript".to_owned(), vec!["ctrl+s".to_owned()]);
-        let help = render_bindings_help(true, &Keymap::with_overrides(&file).expect("valid"));
-        let row = help
-            .lines()
-            .find(|line| line.ends_with("(transcript)"))
-            .expect("a transcript row");
-        assert!(row.contains("Ctrl-S") && !row.contains("Ctrl-O"), "{row}");
     }
 
     #[test]

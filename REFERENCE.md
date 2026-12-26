@@ -1634,7 +1634,8 @@ can follow a name is shown once the name is complete. `/help` has the list with 
 
 ### Keys
 
-`?` on an empty prompt lists every key, and `rune keys` lists them with the name of the
+`/help` opens one page with the first steps, the commands by what they are about, and every
+key; `?` on an empty prompt opens it at the keys. `rune keys` lists them with the name of the
 action each belongs to. Those used most:
 
 | Key | What it does |

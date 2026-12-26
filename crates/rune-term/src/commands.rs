@@ -467,21 +467,38 @@ pub fn render_first_steps(keys: bool, mode_key: &str) -> String {
             "leave; the conversation is kept, and `rune -c` goes on",
         ),
     ]
-    .map(|(left, summary)| help_row(left, summary))
+    .map(|(left, summary)| help_row(&format!("  {left}"), summary))
     .join("\n")
 }
 
-/// Renders the table as the help text, every description at the same column.
+/// The groups help lists the commands in, each under its heading.
+const GROUPS: [(Group, &str); 5] = [
+    (Group::Conversation, "This conversation"),
+    (Group::Files, "Files"),
+    (Group::Model, "Model and cost"),
+    (Group::Permissions, "Permissions"),
+    (Group::Rune, "Rune"),
+];
+
+/// Renders the table as the help text: a heading for each group, and every
+/// description at the same column.
 #[must_use]
 pub fn render_help() -> String {
-    BUILTINS
+    GROUPS
         .iter()
-        .map(|entry| {
-            let left = format!("/{} {}", entry.name, entry.arguments);
-            help_row(left.trim_end(), entry.summary)
+        .map(|(group, heading)| {
+            let rows = BUILTINS.iter().filter(|entry| entry.group == *group);
+            let rows = rows.map(|entry| {
+                let left = format!("  /{} {}", entry.name, entry.arguments);
+                help_row(left.trim_end(), entry.summary)
+            });
+            std::iter::once((*heading).to_owned())
+                .chain(rows)
+                .collect::<Vec<_>>()
+                .join("\n")
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n\n")
 }
 
 /// Returns the indexes of `names` that match `word`, best first.
@@ -692,7 +709,7 @@ mod tests {
             let steps = render_first_steps(keys, "shift-tab");
             assert_eq!(steps.lines().count(), 6, "{steps}");
             for line in steps.lines() {
-                let typed = line.split("  ").next().unwrap_or_default();
+                let typed = line.trim_start().split("  ").next().unwrap_or_default();
                 if let Some(name) = typed.strip_prefix('/') {
                     // `/cancel` is read by a session of lines while a turn runs.
                     assert!(name == "cancel" || find(name).is_some(), "{line}");

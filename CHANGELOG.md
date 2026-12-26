@@ -33,6 +33,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Every list names its keys in one row under it, in one way: `↑↓ choose   enter switch   esc
   back`, with what else it can do between. While the model works the row says `esc stop   enter
   tell it now   tab send later`.
+- `/help` and `?` open one page: the first steps, the commands in five groups, then the keys,
+  where `?` begins. Headings stand out, explanations are grey, and keys are written as the row
+  above the prompt has them (`shift-tab`). `/help` while the model works opens the page too, where
+  it filled the conversation.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

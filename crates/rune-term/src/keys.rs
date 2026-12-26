@@ -74,20 +74,85 @@ const FIRST: [&str; 8] = [
 
 /// The other groups of the list of keys, in order, with the context each lists.
 const HELP_GROUPS: [(&str, Context); 4] = [
-    ("when Rune asks about an action", Context::Approval),
-    ("during a turn", Context::Turn),
-    ("editing", Context::Editor),
-    ("in the transcript and on this page", Context::Viewer),
+    ("Keys when Rune asks you", Context::Approval),
+    ("Keys while it works", Context::Turn),
+    ("Keys for writing", Context::Editor),
+    ("Keys on this page and in the transcript", Context::Viewer),
 ];
 
+/// The heading the list of keys begins with.
+pub const KEYS_HEADING: &str = "Keys";
+
+/// Keys nobody can move, under the heading they belong to.
+const FIXED: &[(&str, &str, &str)] = &[
+    (
+        "Keys for writing",
+        "up, down",
+        "earlier messages, or the rows of a longer draft",
+    ),
+    (
+        "Keys for writing",
+        "ctrl-c",
+        "clear the draft; twice on an empty one leaves",
+    ),
+    ("Keys for writing", "ctrl-d", "leave, on an empty draft"),
+    (
+        "Keys for writing",
+        "alt-t",
+        "show the thinking in full, in short or not at all",
+    ),
+    (
+        "Keys on this page and in the transcript",
+        "up, down",
+        "one row; pageup and pagedown a page, home and end all the way",
+    ),
+    (
+        "Keys on this page and in the transcript",
+        "tab",
+        "the next step; space opens or closes it",
+    ),
+    ("Keys in every list", "up, down", "choose; letters search"),
+    ("Keys in every list", "enter", "take what is marked"),
+    ("Keys in every list", "esc", "go back"),
+    #[cfg(windows)]
+    (
+        "Keys Windows Terminal keeps for itself",
+        "alt-enter",
+        "full screen; take it out there, or write in ctrl-g",
+    ),
+    #[cfg(windows)]
+    (
+        "Keys Windows Terminal keeps for itself",
+        "ctrl-v",
+        "pastes text; alt-v attaches a picture",
+    ),
+];
+
+/// How a key is written for people: `shift-tab`.
+fn shown(key: &str) -> String {
+    match key.strip_suffix("++") {
+        Some(with) => format!("{}-+", with.replace('+', "-")),
+        None if key == "+" => key.to_owned(),
+        None => key.replace('+', "-"),
+    }
+}
+
+/// Adds the fixed keys that belong under a heading.
+fn fixed(out: &mut String, heading: &str) {
+    for (_, key, summary) in FIXED.iter().filter(|(under, _, _)| *under == heading) {
+        out.push_str(&crate::commands::help_row(&format!("  {key}"), summary));
+        out.push('\n');
+    }
+}
+
 /// Renders the list of keys, one to a row: the ones that are needed first, then the
-/// rest by where they work. Keys of one action are joined by `/`.
+/// rest by where they work. Other keys of an action follow what it does.
 #[must_use]
 pub fn help_text(keymap: &Keymap) -> String {
     let first = FIRST
         .iter()
         .filter_map(|id| ACTIONS.iter().find(|info| info.id == *id));
-    let first = ("first of all", first.collect::<Vec<_>>());
+    let first = (KEYS_HEADING, first.collect::<Vec<_>>());
     let rest = HELP_GROUPS.iter().map(|(heading, context)| {
         let listed = ACTIONS
             .iter()
@@ -103,11 +168,25 @@ pub fn help_text(keymap: &Keymap) -> String {
         out.push('\n');
         for info in actions {
             let keys = keymap.keys(info.id);
-            if !keys.is_empty() {
-                out.push_str("  ");
-                out.push_str(&crate::commands::help_row(&keys.join("/"), info.summary));
-                out.push('\n');
+            let Some((first, others)) = keys.split_first() else {
+                continue;
+            };
+            let mut summary = info.summary.to_owned();
+            if !others.is_empty() {
+                let others: Vec<String> = others.iter().map(|key| shown(key)).collect();
+                summary.push_str(&format!(" (also {})", others.join(", ")));
             }
+            let key = format!("  {}", shown(first));
+            out.push_str(&crate::commands::help_row(&key, &summary));
+            out.push('\n');
+        }
+        fixed(&mut out, heading);
+    }
+    // The groups that have no other keys.
+    for (heading, _, _) in FIXED {
+        if !out.contains(&format!("\n{heading}\n")) {
+            out.push_str(&format!("\n{heading}\n"));
+            fixed(&mut out, heading);
         }
     }
     out.trim_end().to_owned()
@@ -696,19 +775,33 @@ mod tests {
         let keymap = Keymap::defaults();
         let text = help_text(&keymap);
         let rows: Vec<&str> = text.lines().collect();
-        assert_eq!(rows[0], "first of all");
+        assert_eq!(rows[0], KEYS_HEADING);
         assert!(rows[1].trim_start().starts_with("esc "), "{text}");
         assert!(rows[1].contains("stop the running turn"), "{text}");
         for info in ACTIONS {
-            let keys = keymap.keys(info.id).join("/");
-            assert!(text.contains(&keys), "{}: {text}", info.id);
+            for key in &keymap.keys(info.id) {
+                assert!(text.contains(&shown(key)), "{}: {text}", info.id);
+            }
             assert_eq!(text.matches(info.summary).count(), 1, "{}: {text}", info.id);
         }
+        // Written as the row above the prompt has them, one in the first column.
+        assert!(
+            text.contains("  shift-enter           insert a newline (also ctrl-j, alt-enter)"),
+            "{text}"
+        );
+        assert!(!text.contains("shift+"), "{text}");
+        for row in rows.iter().filter(|row| row.starts_with("  ")) {
+            assert!(row.get(22..24) == Some("  "), "{row:?} breaks the column");
+        }
+        assert_eq!(
+            cfg!(windows),
+            text.contains("Keys Windows Terminal keeps for itself")
+        );
         // Rebound keys are what it names.
         let mut file = SortedMap::new();
         file.insert("queue".to_owned(), vec!["ctrl+q".to_owned()]);
         let rebound = Keymap::with_overrides(&file).expect("valid");
-        assert!(help_text(&rebound).contains("\n  ctrl+q "), "{text}");
+        assert!(help_text(&rebound).contains("\n  ctrl-q "), "{text}");
     }
 
     fn overrides(pairs: &[(&str, &[&str])]) -> SortedMap<String, Vec<String>> {

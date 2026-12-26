@@ -219,6 +219,7 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
 /// recorded history wants.
 pub(super) fn await_submission(
     commands: &[CommandCandidate<'_>],
+    discovered: &rune_context::commands::Discovery,
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
@@ -367,7 +368,7 @@ pub(super) fn await_submission(
             continue;
         }
         if key == KeyAction::Help {
-            show_keys(reader, host)?;
+            super::commands::show_help(reader, host, discovered, true)?;
             continue;
         }
         if key == KeyAction::PasteImage {
@@ -620,13 +621,6 @@ const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long that is said.
 const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Opens the list of keys in the viewer, where all of it can be reached and searched.
-fn show_keys(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {
-    let text = rune_term::keys::help_text(reader.keymap());
-    let page = transcript::Entry::page(format!("every key; /help has the commands\n\n{text}"));
-    super::viewer::view_text(reader, host, vec![page])
-}
 
 /// What a key pressed at the idle prompt leads to.
 pub(super) enum Idle {
