@@ -3,33 +3,55 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Documentation · Rune</title>
+<title>Rune documentation</title>
 <meta name="description" content="Reference pages generated from the binary, and guides.">
-<link rel="canonical" href="https://rune.heyaadi.com/docs/index.html">
+<link rel="canonical" href="https://rune.heyaadi.com/docs/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Rune">
+<meta property="og:title" content="Rune documentation">
+<meta property="og:description" content="Reference pages generated from the binary, and guides.">
+<meta property="og:url" content="https://rune.heyaadi.com/docs/">
+<meta property="og:image" content="https://rune.heyaadi.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="docs.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Rune","item":"https://rune.heyaadi.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://rune.heyaadi.com/docs/"},{"@type":"ListItem","position":3,"name":"Documentation","item":"https://rune.heyaadi.com/docs/"}]}</script>
 </head>
 <body>
 
 <header class="top">
   <div class="wrap">
-    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
-    <nav>
-      <a href="index.html" aria-current="page">documentation</a>
-      <a href="commands.html">commands</a>
-      <a href="configuration.html">configuration</a>
-      <a href="providers.html">providers</a>
-      <a href="keys.html">key bindings</a>
-      <a href="troubleshooting.html">troubleshooting</a>
-      <a href="embedding.html">embedding</a>
-      <a href="apps.html">apps and editors</a>
-      <a href="use-cases.html">use cases</a>
-      <a href="trust.html">trust</a>
-      <a href="network.html">network</a>
+    <a class="brand" href="/" aria-label="Rune home"><svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H27"/></svg> Rune</a>
+    <nav aria-label="Main">
+      <a class="far" href="/#demo">Demo</a>
+      <a class="far" href="/#features">Features</a>
+      <a href="../benchmarks.html">Benchmarks</a>
+      <a href="./" aria-current="true">Docs</a>
+      <a href="https://github.com/AadiXC0DE/Rune">GitHub</a>
     </nav>
   </div>
 </header>
 
-<main class="wrap">
+<div class="wrap docs">
+<nav class="pages" aria-label="Documentation">
+<ul>
+  <li><a href="./" aria-current="page">Documentation</a>
+</li>
+  <li><a href="commands.html">Commands</a></li>
+  <li><a href="configuration.html">Configuration</a></li>
+  <li><a href="providers.html">Providers</a></li>
+  <li><a href="keys.html">Key bindings</a></li>
+  <li><a href="troubleshooting.html">Troubleshooting</a></li>
+  <li><a href="embedding.html">Embedding</a></li>
+  <li><a href="apps.html">Apps and editors</a></li>
+  <li><a href="use-cases.html">Use cases</a></li>
+  <li><a href="trust.html">Trust</a></li>
+  <li><a href="network.html">Network</a></li>
+</ul>
+</nav>
+
+<main>
 <h1>Documentation</h1>
 <p>The reference pages are generated from <code>rune reference --json</code> of rune 0.2.0, so they describe what the binary does. The guides are written by hand in <code>site/pages</code>.</p>
 <ul>
@@ -45,6 +67,7 @@
   <li><a href="network.html">Network</a>: Every host Rune can contact, when, what it sends, and how to turn it off.</li>
 </ul>
 </main>
+</div>
 
 </body>
 </html>

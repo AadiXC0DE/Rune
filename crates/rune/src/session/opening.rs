@@ -485,7 +485,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let about = settings.banner.then(|| {
             version_row(
                 crate::version::VERSION,
-                &host.shown_model(),
+                // It stays on the screen, so it does not say what will soon be different.
+                &if config.connected {
+                    host.shown_model()
+                } else {
+                    String::new()
+                },
                 host.mode().label(),
                 &config.workspace,
                 rune_core::paths::home_directory().as_deref(),
@@ -515,6 +520,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 )
             })
             .flatten();
+        // Somebody without a provider has enough to read; it comes later then.
+        let unsandboxed = ((keyed || config.accessible) && config.connected)
+            .then(|| crate::sandbox::windows_notice_at_start(&settings, &config.paths.state_root))
+            .flatten();
         let limit_note = host.new_limit_note().filter(|note| !notices.contains(note));
         let notices: Vec<Entry> = theme_warning
             .iter()
@@ -522,6 +531,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(limit_note.iter())
             .map(Entry::warning)
             .chain(place.iter().map(Entry::notice))
+            .chain(unsandboxed.iter().map(|text| Entry::notice(*text)))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
             .chain(unlisted.iter().map(Entry::notice))
@@ -595,6 +605,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // means nothing.
     let first = config.first_prompt.take();
     host.setup.explain(config.problem.take());
+    if let Some(wanted) = &config.wanted {
+        host.setup.mark(wanted.provider.as_str(), false);
+    }
     let mut live = Live {
         reader,
         source,
@@ -611,6 +624,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         config: Standing {
             accessible: config.accessible,
             connected: config.connected,
+            wanted: config.wanted,
             settings,
             paths: config.paths,
             workspace: config.workspace,
@@ -698,7 +712,12 @@ fn version_row(
             },
         );
     let dot = if ascii { "-" } else { "\u{b7}" };
-    format!("rune {version} {dot} {model} {dot} {mode} {dot} {place}")
+    let model = if model.is_empty() {
+        String::new()
+    } else {
+        format!("{model} {dot} ")
+    };
+    format!("rune {version} {dot} {model}{mode} {dot} {place}")
 }
 
 /// The opening rows in `dim`: with the banner on the version line and a tip, then

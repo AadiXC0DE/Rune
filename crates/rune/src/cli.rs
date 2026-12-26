@@ -821,15 +821,33 @@ fn to_strings(args: Vec<OsString>) -> Result<Vec<String>> {
 }
 
 /// Applies parsed flags to settings, recording the command line as the source.
+/// Whether a word before `::` is a provider: one of the table, an account there, or a
+/// server that has a model in the settings.
+fn names_provider(settings: &rune_core::config::Settings, name: &str) -> bool {
+    rune_net::providers::lookup(name).is_some() || settings.configured_models.contains_key(name)
+}
+
 pub fn apply_to_settings(launch: &Launch, settings: &mut rune_core::config::Settings) {
     let layer = Layer::CommandLine;
 
-    if let Some(provider) = &launch.provider {
+    // A model written with its provider names both.
+    let (of_model, model) = match launch.model.as_deref().map(rune_core::config::split_model) {
+        Some((Some(provider), model)) if names_provider(settings, provider) => {
+            (Some(provider), Some(model.to_owned()))
+        }
+        _ => (None, launch.model.clone()),
+    };
+    if let Some(provider) = launch.provider.as_deref().or(of_model) {
         let provider = rune_core::config::parse_provider(provider);
         // The model declarations stay, so the new provider finds its own.
         settings.go_to(provider, layer, true);
     }
-    if let Some(model) = &launch.model {
+    // With another one named beside it, it stays as it was written, and is refused.
+    let model = match (&launch.provider, of_model) {
+        (Some(named), Some(other)) if !named.eq_ignore_ascii_case(other) => &launch.model,
+        _ => &model,
+    };
+    if let Some(model) = model {
         if settings.model != *model {
             settings.context_window = None;
             settings.sources.sources.remove("context_window");

@@ -196,7 +196,7 @@ def options(words):
     return dict(zip(named[::2], named[1::2])), command
 
 
-with tempfile.TemporaryDirectory(prefix="rune-state-") as directory:
+with tempfile.TemporaryDirectory(prefix="rune-state-", ignore_cleanup_errors=True) as directory:
     root = pathlib.Path(directory).resolve()
     workspace = root / "work"
     workspace.mkdir()

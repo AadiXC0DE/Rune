@@ -17,6 +17,8 @@ pub(super) struct PlanBlock {
     pub(super) update: Mutex<Option<rune_tools::PlanUpdate>>,
     /// Whether the pinned plan is drawn; Ctrl+T flips it.
     visible: std::sync::atomic::AtomicBool,
+    /// Whether the last turn ended with a plan that nothing was said to yet.
+    pub(super) finished: std::sync::atomic::AtomicBool,
 }
 
 impl PlanBlock {
@@ -24,6 +26,7 @@ impl PlanBlock {
         Self {
             update: Mutex::new(None),
             visible: std::sync::atomic::AtomicBool::new(visible),
+            finished: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }

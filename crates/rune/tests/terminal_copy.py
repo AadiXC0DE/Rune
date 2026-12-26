@@ -171,7 +171,8 @@ with tempfile.TemporaryDirectory(prefix="rune-copy-") as directory:
         else:
             os.write(master, b"/diff\r")
             wait_for("\x1b[?1049h", start)
-            opened = len(transcript)
+            # The whole screen may come at once with the sequence that opens it.
+            opened = transcript.index(b"\x1b[?1049h", start)
             wait_for("app.txt", start)
             wait_for("comment", opened)
             # To the line that was added, with a word on it, and out again.

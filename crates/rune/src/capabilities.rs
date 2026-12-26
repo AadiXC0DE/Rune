@@ -38,7 +38,7 @@ pub struct Check {
 
 /// Checks controls first, then resolves the effective context window and its source.
 pub fn check(settings: &Settings, paths: &Paths, launch: &Launch) -> Result<Check> {
-    settings.require_model()?;
+    provider_setup::require_model(settings)?;
     let dialect = provider_setup::dialect_for(&settings.provider);
     let expressible = dialect.capabilities();
     let compat = provider_setup::compat_for(settings, &settings.model)?;

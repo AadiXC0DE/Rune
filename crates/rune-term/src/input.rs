@@ -519,6 +519,8 @@ pub struct KeyReader {
     side_keys: bool,
     /// The side arrow pressed since the last look, while they are reported.
     side: Option<Side>,
+    /// Whether Ctrl-S was pressed since the last look.
+    save: bool,
     burst: Burst,
     /// An Escape still to be reported: the second of two read as one.
     escape_owed: bool,
@@ -590,6 +592,7 @@ impl KeyReader {
             image_refused: false,
             side_keys: false,
             side: None,
+            save: false,
             burst: Burst::default(),
             escape_owed: false,
             typed_at: None,
@@ -617,6 +620,7 @@ impl KeyReader {
             image_refused: false,
             side_keys: false,
             side: None,
+            save: false,
             burst: Burst::default(),
             escape_owed: false,
             typed_at: None,
@@ -731,6 +735,14 @@ impl KeyReader {
     /// Returns the side arrow pressed since the last call, once.
     pub const fn take_side(&mut self) -> Option<Side> {
         self.side.take()
+    }
+
+    /// Returns whether Ctrl-S was pressed since the last call, once. Only a question
+    /// that offers it asks.
+    pub const fn take_save(&mut self) -> bool {
+        let save = self.save;
+        self.save = false;
+        save
     }
 
     /// Replaces the paste chip at or before the caret with its text, as one
@@ -1585,6 +1597,10 @@ impl KeyReader {
                     KeyAction::Down
                 }
             }
+            (KeyCode::Char('s'), true, false) => {
+                self.save = true;
+                KeyAction::Ignored
+            }
             // A control combination that is not a known binding must not insert
             // its letter, which is what a naive fallthrough would do.
             (KeyCode::Char(_), true, _) => KeyAction::Ignored,
@@ -2222,6 +2238,7 @@ mod tests {
             image_refused: false,
             side_keys: false,
             side: None,
+            save: false,
             burst: Burst::default(),
             escape_owed: false,
             typed_at: None,

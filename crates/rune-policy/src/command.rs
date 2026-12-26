@@ -87,9 +87,13 @@ pub const REASON_DESTRUCTIVE_PROGRAM: &str = "the program destroys data or the m
 /// The reason for a subcommand that destroys something or publishes it.
 pub const REASON_DESTRUCTIVE_SUBCOMMAND: &str =
     "the subcommand destroys state or publishes an artifact";
-const REASON_FILESYSTEM_ROOT: &str = "an argument names a filesystem root";
-const REASON_SHELL_SCRIPT: &str = "the shell script names a destructive program";
-const REASON_ENCODED_SCRIPT: &str = "the shell was handed an encoded command that cannot be read";
+/// The reason for an argument that is the root of a file system.
+pub const REASON_FILESYSTEM_ROOT: &str = "an argument names a filesystem root";
+/// The reason for a script handed to a shell that destroys data.
+pub const REASON_SHELL_SCRIPT: &str = "the shell script names a destructive program";
+/// The reason for a script nobody can read.
+pub const REASON_ENCODED_SCRIPT: &str =
+    "the shell was handed an encoded command that cannot be read";
 const REASON_SPLIT_STRING: &str = "the command splits a string into a command of its own";
 const REASON_GIT_OPTION: &str = "a git option can run a configured program";
 const REASON_CREATES_BRANCH: &str = "a name without a listing option creates a branch";

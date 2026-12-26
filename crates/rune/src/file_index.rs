@@ -137,16 +137,18 @@ impl SharedIndex {
         }
     }
 
-    /// Rebuilds in the background. `named` are files that were worked on.
-    pub fn refresh(&self, named: &SortedSet<String>) {
+    /// Rebuilds in the background and says whether a walk follows, which may
+    /// be over by the time the caller looks. `named` are files that were
+    /// worked on.
+    pub fn refresh(&self, named: &SortedSet<String>) -> bool {
         let mut state = self.state();
         let Some(root) = state.root.clone() else {
-            return;
+            return false;
         };
         state.named.clone_from(named);
         if state.building {
             state.again = true;
-            return;
+            return true;
         }
         state.building = true;
         drop(state);
@@ -156,7 +158,9 @@ impl SharedIndex {
             .spawn(move || shared.build(&root));
         if spawned.is_err() {
             self.state().building = false;
+            return false;
         }
+        true
     }
 
     /// Walks the folder until nothing asked for another walk meanwhile.
@@ -467,7 +471,7 @@ mod tests {
         // A walk that has begun and has not come back yet.
         index.state().root = Some(root.clone());
         index.state().building = true;
-        index.refresh(&SortedSet::new());
+        assert!(index.refresh(&SortedSet::new()));
         assert_eq!(*index.snapshot().expect("still readable"), ["old.txt"]);
         assert!(index.building() && index.state().again);
         std::fs::write(root.join("new.txt"), "").expect("file");
@@ -481,7 +485,7 @@ mod tests {
         let index = SharedIndex::default();
         index.note_change();
         index.refresh_if_changed(&SortedSet::new());
-        index.refresh(&SortedSet::new());
+        assert!(!index.refresh(&SortedSet::new()));
         index.wait();
         assert!(index.snapshot().is_none());
     }

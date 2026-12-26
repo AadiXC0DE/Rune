@@ -69,6 +69,9 @@ pub(super) struct Screen {
     /// Rows committed while the transcript or editor held the screen, put in
     /// scrollback once it is given back.
     pub(super) withheld: Mutex<Vec<String>>,
+    /// The rows of the card that is open, drawn above the status row of every
+    /// frame, whichever thread draws it.
+    pub(super) card: Mutex<Vec<String>>,
     /// What the last rows committed to scrollback were.
     pub(super) last_kind: Mutex<RowKind>,
     /// Whether the stream changed since the last frame was written.
@@ -106,6 +109,7 @@ impl Screen {
             frame: Mutex::new(()),
             transcript_open: std::sync::atomic::AtomicBool::new(false),
             withheld: Mutex::default(),
+            card: Mutex::default(),
             last_kind: Mutex::new(RowKind::Start),
             frame_dirty: std::sync::atomic::AtomicBool::new(false),
             last_frame: Mutex::new(None),
@@ -358,6 +362,14 @@ impl SessionHost {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Ok(Vec::new());
         }
+        // A card stands directly above the status row and says its keys itself.
+        let card = lock_value(&self.screen.card).clone();
+        let ui = if card.is_empty() {
+            ui
+        } else {
+            Some(UiState::Card)
+        };
+        let arriving = &[arriving, card.as_slice()].concat();
         let footer_rows = self.status_rows(ui);
         let overflow_style = self.theme().sgr(Slot::Dim, self.depth);
         let mut inline =

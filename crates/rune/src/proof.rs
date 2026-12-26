@@ -122,7 +122,8 @@ pub fn line(verdict: Verification, facts: &VerificationFacts) -> Option<String> 
             "changes unknown: a command may have changed files that were not seen".to_owned()
         }
         (Verification::Checked, _) => {
-            "not verified: no test ran after the last change, though a command exited 0".to_owned()
+            "not verified: no separate test run after the last change, though what ran exited 0"
+                .to_owned()
         }
         _ if facts.unchecked_files.is_empty() => {
             "not verified: nothing checked the last change".to_owned()
@@ -197,7 +198,7 @@ mod tests {
         );
         assert_eq!(
             shown(Verification::Checked, None, &["a.py"]),
-            "not verified: no test ran after the last change, though a command exited 0"
+            "not verified: no separate test run after the last change, though what ran exited 0"
         );
         assert_eq!(
             shown(

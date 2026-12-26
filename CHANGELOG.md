@@ -4,6 +4,72 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+- A finished plan asks whether to carry it out: Enter does, `a` and Enter does with a
+  question before each command, Escape keeps planning, and what you type is what should be
+  different.
+
+### Changed
+- An exported key is no longer copied into `credentials.json`. Rune reads it from its variable
+  each time. If you connected a provider with an exported key before, the copy is still there:
+  `rune auth logout NAME` removes it.
+- After a refused key, Enter on the empty prompt asks for another one, and the message goes
+  out again by itself.
+- A key is found in what it was copied with: quotes, `export NAME=...`, `Bearer`.
+- A session no longer says `connected` when nobody answered. It says why, keeps the key or the
+  address you typed, and Enter tries again; Ctrl-S saves without a check.
+- A server in your own network, such as `http://192.168.1.20:8000`, can be connected from
+  inside a session, after a yes to a connection without encryption. `https://` may be left out.
+- Adding a second provider with `/connect` no longer moves the session. Enter goes on with
+  it, Escape stays.
+- A server of your own gets a name, proposed from its address and changeable, so a second one
+  no longer takes the place of the first with its address, key and model.
+- `rune ask` with only an exported key says how to use it, `rune auth` lists such keys, and
+  `--model provider::model` names the provider too.
+- `rune connect claude` and `gpt` find their provider; for `aws`, `azure`, `vertex` and
+  `copilot` there is a sentence on what works.
+- A refused key is explained first and the provider's own words follow. Notes under the list of
+  models are wrapped instead of cut.
+- After a failure the mark in the list of providers stays on what you tried, and at the start it
+  is on the provider that is configured.
+- Where a key is asked for stands the page where one is made, and Ctrl-O opens it. A last row,
+  `nothing yet`, names two ways to a model without a bill.
+- What Rune asks you stands on a card with a coloured bar, above the status row: permissions,
+  questions of the model and finished plans look alike and like nothing else. The first line
+  says what would be done, a subagent's task and the whole address of a page are shown, and
+  there is one set of keys.
+- For a command with a dangerous part that part gives the reason and is marked, wherever it
+  stands in the line.
+- After an answer one line stays: the row of the call with `allowed by you`, or what was not
+  done and what you said instead.
+- A question of the model shows each answer with its meaning once, and afterwards the answer
+  you chose.
+- `/plan <task>` sends the task at once.
+- That commands run without a sandbox on Windows is said once at the start, with the command
+  that turns one on, and no longer in the middle of the work. `no sandbox` in the status row
+  is no longer in the colour of a warning.
+
+### Fixed
+- An API key pasted at the prompt of a connected session was sent to the model as a message
+  and written into the history and the session. It is now kept out, also while a turn runs, and
+  Enter uses it for the provider.
+- `rune ask` and a session in an editor sent a prompt that is an API key and nothing else to
+  the model. They refuse it now, and say how to connect with it.
+- A key of one provider pasted where another's is asked for was sent to the other one. It is
+  not sent any more, and Enter connects the provider it belongs to.
+- With `api_key_env` set for `chat_completions` and that variable missing, `OPENAI_API_KEY` was
+  sent to the service instead.
+- `rune connect NAME --url ADDRESS` asked for a key although the server needs none.
+- A provider with an address of your own whose key was missing at the start was asked at its
+  public address once you gave the key.
+- In `ask` mode the model's question to you no longer asks first whether it may be asked.
+- Where the connection was lost in the middle of an answer, a line says so instead of the two
+  parts being glued together.
+- The `@` menu finds a file made a moment ago in a small folder too. It sometimes said that
+  nothing matched and looked again only after the next key.
+- A turn that changed a file and ran the tests in one command is no longer told that no test
+  ran.
+
 ## 0.2.0
 
 `rune` opens a session at once and lets you connect a provider from inside it: a key in your

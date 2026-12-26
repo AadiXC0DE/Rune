@@ -51,6 +51,12 @@ hosts:
 | `chat_completions` | The `base_url` you set |
 | `ollama`, `lmstudio`, `llamacpp`, `vllm`, `sglang`, `jan` | `127.0.0.1` on the server's usual port, for `ollama` the one in `OLLAMA_HOST` |
 
+Where Rune asks for a key it names the page that makes one, and Ctrl-O opens that page in your
+browser. Rune itself sends nothing there. The pages are at `platform.claude.com`,
+`platform.openai.com`, `aistudio.google.com`, `platform.deepseek.com`, `z.ai`, `platform.kimi.ai`,
+`platform.minimax.io`, `console.x.ai`, `console.groq.com`, `console.mistral.ai`, `openrouter.ai`
+and `opencode.ai`.
+
 A `base_url` in the configuration replaces the preset's host. Rune also recognizes a few regional
 hosts (`open.bigmodel.cn`, `api.moonshot.cn`, `dashscope.aliyuncs.com`,
 `dashscope-intl.aliyuncs.com`) to adjust the request format when you set one as `base_url`; it never

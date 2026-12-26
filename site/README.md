@@ -16,14 +16,18 @@ the checkout, with no build.
 
 | Path | What it is |
 |---|---|
-| `index.html` | The page: markup, styles, and the small scripts for the install tabs, the cards and the mark |
-| `benchmarks.html` | The measured rounds: hand-written, with the numbers and rows put in by `scripts/benchmark_page.py` from `bench/rounds` |
+| `index.html` | The page: markup, styles, and the small script for the install tabs and the copy buttons. The numbers between marks come from `scripts/benchmark_page.py` |
+| `page.js` | What moves on the page: the feature pictures, the start race, the model names, and loading the demo |
+| `dots.js` | The field of dots that draws the mark, the pictures and the word at the end |
+| `404.html` | The page for an address that does not exist |
+| `favicon.svg`, `apple-touch-icon.png` | The mark on its dark ground |
+| `benchmarks.html` | The measured rounds: hand-written, with the numbers and rows put in by `scripts/benchmark_page.py` from `bench/rounds`; the size, start and memory table is measured by `bench/start.py` |
 | `pages/` | The hand-written documentation pages in Markdown; `cargo xtask site` renders them into `docs/` with the generated ones |
 | `og.png` | The share image, 1200 by 630, with the mark drawn in dots |
 | `robots.txt` | Crawler access and the canonical sitemap URL |
-| `sitemap.xml` | The site's single canonical page; demo and install are sections on it |
+| `sitemap.xml` | Every page, written by `cargo xtask site` |
 | `llms.txt` | A short overview linking the page's sections and repository documentation |
-| `fonts/` | IBM Plex Mono, three weights, latin subset, self-hosted (SIL OFL, see `fonts/OFL.txt`) |
+| `fonts/` | Geologica (weights 300 to 800, its sharpness axis kept) and IBM Plex Mono, latin subsets, self-hosted (SIL OFL, see the `OFL` files) |
 | `demo/rune.wasm` | The harness, compiled to WebAssembly by `cargo xtask web`; `cargo xtask verify-web` fails if it drifts |
 | `demo/rune.wasm.source` | The digests of the module's inputs and of the module, written beside it |
 | `demo/demo.js` | The terminal: draws events, reads keys, and holds the model picker |
@@ -111,22 +115,22 @@ that needs it.
 
 ## Editing
 
-Colours are custom properties at the top of the stylesheet, with a light set
-under `prefers-color-scheme`. The terminal stays dark in both. One accent,
-square corners throughout, and motion that stops under
-`prefers-reduced-motion`: the mark is drawn once and left still, and sections
-appear without rising.
+Colours are custom properties at the top of the stylesheet, with a dark set
+under `prefers-color-scheme`. The terminal stays dark in both. Everything that
+is not text is a square dot: the mark, the charts, the bars, the markers.
+There is one accent and there are no round corners. Motion stops under
+`prefers-reduced-motion`: the dots are drawn once and left still.
+
+Write as one would tell a colleague what the tool is: short sentences, facts
+and numbers, no slogans.
 
 The mark is the rune thurisaz, a stave and a thorn that also reads as a run
-arrow, followed by a cursor. One path draws it everywhere, on a 32 unit grid:
-`M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5`, stroked 3 units wide in
-`#ffb454`. The favicon, the header, the dot field in the hero and `og.png` all
-use it; change them together. The hero draws it as 37 by 37 dots, and the
-cursor blinks once the mark is drawn.
+arrow, followed by a cursor. The favicon, the header, the dots in the hero and
+`og.png` all use it; change them together.
 
 Every number on the page is one the build checks or that can be reproduced:
-the binary and startup figures come from the budget audit, and the prompt
-gauge is `rune prompt --show` in a fresh git repository.
+the limits come from the budget audit, the runs from `bench/rounds`, and size,
+start and memory beside other agents from `bench/start.py`.
 
 Run the demo's permission/composer UI regressions from the repository root:
 

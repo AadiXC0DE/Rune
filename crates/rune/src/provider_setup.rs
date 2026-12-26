@@ -148,6 +148,14 @@ pub fn agreed_plain_http(settings: &Settings, base_url: &str) -> Option<String> 
     rune_net::transport::private_http_host(base_url).filter(|host| *host == agreed)
 }
 
+/// The address the user's file says a provider may be reached at over plain HTTP.
+pub fn saved_plain_http(paths: &Paths, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_edit::user_file(paths)).ok()?;
+    let document = crate::config_lines::parse(&text).ok()?;
+    let provider = document.get("providers")?.get(name)?;
+    provider.get("plain_http")?.as_str().map(str::to_owned)
+}
+
 /// The headers the active provider's `[providers.<name>.headers]` table adds.
 fn configured_headers(settings: &Settings) -> Vec<(String, String)> {
     let canonical = rune_net::compat::canonical_preset(settings.provider.as_str());
@@ -304,22 +312,35 @@ fn ready_among(
     ready
 }
 
-/// The address a user typed, with what may be left out for a server on this
-/// machine: `localhost:11434` is `http://localhost:11434/v1`.
+/// The address a user typed, with what may be left out: `localhost:11434` is
+/// `http://localhost:11434/v1`, and so is a number of the user's own network, which hardly
+/// ever has a certificate. A name is reached with encryption.
 #[must_use]
 pub fn typed_address(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
     if typed.contains("://") {
         return typed.to_owned();
     }
-    let local = format!("http://{typed}");
-    if !rune_net::transport::is_loopback_url(&local) {
-        return typed.to_owned();
+    if typed.is_empty() {
+        return String::new();
+    }
+    let plain = format!("http://{typed}");
+    if !rune_net::transport::is_loopback_url(&plain)
+        && rune_net::transport::private_http_host(&plain).is_none()
+    {
+        // A key pasted here is no name: looking it up would tell it to the network.
+        if rune_core::secrets::key_among(typed).is_some()
+            || rune_core::secrets::may_be_key(typed)
+            || !typed.contains('.')
+        {
+            return typed.to_owned();
+        }
+        return format!("https://{typed}");
     }
     if typed.contains('/') {
-        local
+        plain
     } else {
-        format!("{local}/v1")
+        format!("{plain}/v1")
     }
 }
 
@@ -352,6 +373,13 @@ pub fn save_key(paths: &Paths, key: &str, value: Option<toml::Value>) -> Result<
 pub fn save_selection(paths: &Paths, selection: &Selection) -> Result<()> {
     config_edit::change(&config_edit::user_file(paths), |document| {
         selection_edits(document, selection)
+    })
+}
+
+/// Writes the model of a provider that is not selected with it.
+pub fn save_model(paths: &Paths, selection: &Selection) -> Result<()> {
+    config_edit::change(&config_edit::user_file(paths), |document| {
+        model_edit(document, selection).into_iter().collect()
     })
 }
 
@@ -564,6 +592,13 @@ pub fn render_connection(settings: &Settings, paths: &Paths) -> String {
             let _ = writeln!(out, "  {name:width$}  {credential}");
         }
     }
+    let unused = unused_keys(settings, paths);
+    if !unused.is_empty() {
+        let _ = writeln!(out, "\nset in this shell and not connected:");
+        for (variable, name) in unused {
+            let _ = writeln!(out, "  {variable}, for `--provider {name}`");
+        }
+    }
     out.trim_end().to_owned()
 }
 
@@ -600,8 +635,54 @@ pub fn catalog_for(settings: &Settings) -> Catalog {
 
 /// Checks configured controls without creating a conversation or using credentials.
 pub fn validate_selection(settings: &Settings) -> Result<()> {
-    settings.require_model()?;
+    require_model(settings)?;
     validate_controls(settings)
+}
+
+/// Refuses a run without a provider or a model. Where a key is exported it says how to use
+/// it: two keys are common, so none is taken without being named.
+pub fn require_model(settings: &Settings) -> Result<()> {
+    settings.require_model().map_err(|err| {
+        if settings.provider.is_configured() {
+            return err;
+        }
+        let keys = exported_keys();
+        let [(variable, first), rest @ ..] = keys.as_slice() else {
+            return err;
+        };
+        let mut hint =
+            format!("{variable} is set: add --provider {first}, or set RUNE_PROVIDER={first}");
+        for (variable, name) in rest {
+            let _ = write!(hint, ", or --provider {name} for {variable}");
+        }
+        err.with_hint(hint)
+    })
+}
+
+/// The keys that are exported and the provider each is for, in the order of the table. One
+/// key that two providers take is named once.
+fn exported_keys() -> Vec<(&'static str, &'static str)> {
+    let mut keys: Vec<(&'static str, &'static str)> = Vec::new();
+    for entry in providers::KNOWN_PROVIDERS {
+        let set = |name: &&&str| auth::from_env(name).is_some();
+        let variable = auth::default_variables(entry.name).iter().find(set);
+        if let Some(variable) = variable.filter(|_| entry.base_url.is_some())
+            && !keys.iter().any(|(known, _)| known == variable)
+        {
+            keys.push((variable, entry.name));
+        }
+    }
+    keys
+}
+
+/// The exported keys of providers that are not connected, which a run can use.
+#[must_use]
+pub fn unused_keys(settings: &Settings, paths: &Paths) -> Vec<(&'static str, &'static str)> {
+    let current = rune_core::config::provider_key(&settings.provider);
+    let known = crate::connections::Connections::load(paths);
+    let mut keys = exported_keys();
+    keys.retain(|(_, name)| *name != current && !known.has(name));
+    keys
 }
 
 /// Validates controls even when an interactive model picker has yet to run.
@@ -801,7 +882,7 @@ pub enum Answer {
     /// It answered, but not with a list: this key may not have it, or there is
     /// none.
     Unlisted(RuneError),
-    /// Nothing answered at its address.
+    /// Nothing answered at its address, or only something on the way to it.
     Silent(RuneError),
 }
 
@@ -835,11 +916,12 @@ pub fn ask_for_models(
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
         Ok(catalog) => Answer::Listed(catalog),
         Err(err)
-            if err.status().is_none()
-                && matches!(
-                    err.kind(),
-                    FailureKind::Timeout | FailureKind::Network | FailureKind::Unreachable
-                ) =>
+            if matches!(err.status(), Some(407 | 502..=504))
+                || err.status().is_none()
+                    && matches!(
+                        err.kind(),
+                        FailureKind::Timeout | FailureKind::Network | FailureKind::Unreachable
+                    ) =>
         {
             Answer::Silent(err.to_rune_error())
         }
@@ -1421,9 +1503,18 @@ mod tests {
             ("localhost:4000/api", "http://localhost:4000/api"),
             ("http://localhost:4000", "http://localhost:4000"),
             ("https://host.example/v1/", "https://host.example/v1"),
-            // Anywhere else plain HTTP is never assumed.
-            ("host.example/v1", "host.example/v1"),
-            ("192.168.1.20:11434", "192.168.1.20:11434"),
+            // A name is reached with encryption. A number of the user's own network is
+            // asked about before anything goes there without.
+            ("host.example/v1", "https://host.example/v1"),
+            ("192.168.1.20:11434", "http://192.168.1.20:11434/v1"),
+            ("8.8.8.8", "https://8.8.8.8"),
+            ("", ""),
+            // What cannot be the name of a host stays as it is, and is refused.
+            ("gateway", "gateway"),
+            (
+                "k3Vx9Qm2Tz7Lp4Wb8Rn5Hd6Jc1Fg0Sa",
+                "k3Vx9Qm2Tz7Lp4Wb8Rn5Hd6Jc1Fg0Sa",
+            ),
         ] {
             assert_eq!(typed_address(typed), address, "{typed}");
         }

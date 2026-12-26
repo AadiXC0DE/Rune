@@ -145,7 +145,7 @@ impl SessionHost {
             },
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
                 self.escape_hint()
-            } else if ui == Some(UiState::Approval) {
+            } else if matches!(ui, Some(UiState::Approval | UiState::Card)) {
                 approval_hint
             } else {
                 None
@@ -182,7 +182,9 @@ impl SessionHost {
             .lines()
             .map(str::to_owned)
             .collect();
-        rows.extend(self.pinned_plan(width));
+        if !self.card_is_open() {
+            rows.extend(self.pinned_plan(width));
+        }
         rows.extend(self.lane_rows(width));
         rows
     }
@@ -195,8 +197,8 @@ impl SessionHost {
 
 /// What `no sandbox` in the status row means, and what can be done about it.
 const NO_SANDBOX: &str = if cfg!(windows) {
-    "none: commands run as you, held back only by the permissions above; sandbox = \"windows\" \
-     in config.toml changes that on a recent Windows 11"
+    "none: commands run as you, held back only by the permissions above; \
+     `rune config set sandbox windows` changes that on a recent Windows 11"
 } else {
     "none: commands run as you, held back only by the permissions above; `rune doctor` says \
      what is missing"

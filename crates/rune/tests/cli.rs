@@ -2480,6 +2480,16 @@ fn an_alias_or_a_number_connects_under_the_preset_name() {
     }
 }
 
+/// Types a key into a `rune connect` that asks for one, which is then stored.
+fn give_key(child: &mut std::process::Child, key: &str) {
+    use std::io::Write as _;
+
+    let mut input = child.stdin.take().expect("input");
+    input
+        .write_all(format!("{key}\n").as_bytes())
+        .expect("typed");
+}
+
 #[test]
 fn concurrent_connect_processes_preserve_both_credentials_after_reopening() {
     use rune_core::paths::{self, Paths};
@@ -2500,26 +2510,25 @@ fn concurrent_connect_processes_preserve_both_credentials_after_reopening() {
     let lock = paths::lock_private(&resolved.credentials_lock()).expect("hold lock");
 
     let mut children = Vec::new();
-    for (provider, variable, value) in [
-        ("anthropic", "ANTHROPIC_API_KEY", "scratch-anthropic"),
-        ("opencode", "OPENCODE_API_KEY", "scratch-opencode"),
+    for (provider, value) in [
+        ("anthropic", "scratch-anthropic"),
+        ("opencode", "scratch-opencode"),
     ] {
         // Each profile has its own selection config; credentials share the
         // state root. This isolates credential concurrency from config writes.
-        children.push(
-            Command::new(binary())
-                .args(["--offline", "connect", provider, "--json"])
-                .isolated_env()
-                .env("HOME", dir.path())
-                .env("RUNE_HOME", &state)
-                .env("XDG_CONFIG_HOME", dir.path().join(provider))
-                .env(variable, value)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("connect process"),
-        );
+        let mut child = Command::new(binary())
+            .args(["--offline", "connect", provider])
+            .isolated_env()
+            .env("HOME", dir.path())
+            .env("RUNE_HOME", &state)
+            .env("XDG_CONFIG_HOME", dir.path().join(provider))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("connect process");
+        give_key(&mut child, value);
+        children.push(child);
     }
     std::thread::sleep(Duration::from_millis(200));
     let blocked: Vec<_> = children
@@ -2604,11 +2613,15 @@ fn connecting_in_a_fresh_home_creates_private_state_and_opens_a_session() {
             };
             assert!(!state.exists(), "the home already has Rune state");
 
-            let connected = command()
-                .args(["--offline", "connect", "anthropic", "--json"])
-                .env("ANTHROPIC_API_KEY", "sk-ant-test")
-                .output()
+            let mut child = command()
+                .args(["--offline", "connect", "anthropic"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .expect("connect");
+            give_key(&mut child, "sk-ant-test");
+            let connected = child.wait_with_output().expect("connect");
             assert!(
                 connected.status.success(),
                 "umask {mask}, xdg {xdg}: {}",

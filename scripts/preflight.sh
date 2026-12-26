@@ -70,7 +70,7 @@ if [[ "${1:-}" != "--quick" ]]; then
     "$python" -m unittest discover -s bench/overhead -p 'test_*.py'
 
     step "sizes, restore and a short soak without a model (against the debug binary)"
-    "$python" -m unittest discover -s bench -p 'test_nomodel.py'
+    "$python" -m unittest discover -s bench -p 'test_*.py'
     "$python" -m unittest discover -s bench/soak -p 'test_*.py'
 
     step "recording of the first fix (with the debug binary; drawn when Pillow is there)"

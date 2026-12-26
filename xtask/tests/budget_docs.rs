@@ -84,7 +84,7 @@ fn landing_page_size_claims_and_work_ceilings_match_the_audit() {
         .expect("landing page size claim");
     let size = format!(">{}<small>MiB</small>", stated_mib());
     assert!(claim.contains(&size), "{claim}");
-    assert!(claim.contains("ceiling 8 MiB"), "{claim}");
+    assert!(claim.contains("limit 8 MiB"), "{claim}");
     assert!(!page.contains("5.45"), "a stale size claim remains");
     assert!(page.contains("8 MiB size ceiling"));
     assert!(page.contains("2 ms for <code>--version</code> and <code>--help</code>"));

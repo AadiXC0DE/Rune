@@ -276,8 +276,15 @@ without one and shows a list of providers under the prompt:
   alone takes the first. To build the list Rune looks for the variables and opens a
   loopback connection to each local port; nothing is sent, and no provider is
   contacted before you pick it.
-- Then come seven common providers, and `more` for the rest. Choosing one asks for its
-  key under the prompt, without showing it, and lists its models to check the key.
+- Then come seven common providers, `more` for the rest, and `nothing yet` for two ways to
+  a model without a bill. Choosing a provider asks for its key under the prompt, without
+  showing it, and lists its models to check the key. The page where a key is made stands
+  beside the question, and Ctrl-O opens it, except over SSH.
+- If nothing answers, Rune says why and keeps what you typed: Enter tries again, and Ctrl-S
+  saves the connection without checking it. The mark in the list stays on what you tried.
+- For a server of your own you give its address. `https://` and `/v1` may be left out. A
+  number of your own network, such as `192.168.1.20:8000`, is reached without encryption
+  after you said yes to that.
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.
@@ -286,6 +293,10 @@ without one and shows a list of providers under the prompt:
   offers it with the key, and Enter connects it; otherwise you choose whose it is, and that
   provider alone gets it. A key without a shape of its own, one word of 24 letters and digits
   or more, is recognized when you press Enter. Escape forgets the key.
+- The same holds in a session that has a provider, also while a turn runs, for every key
+  whose shape is known. Enter then uses it for the provider in use, in place of the key that
+  is there, or connects the provider it belongs to. While a turn runs the question waits for
+  its end.
 - The name of a provider, typed and entered, marks its row.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
@@ -295,9 +306,17 @@ above the list. With `--accessible` the choice is a numbered question that start
 itself; an empty answer or `/cancel` leaves it, and any other command is run. A run
 without a terminal is asked nothing: it says what is missing and exits 1.
 
-`/connect NAME` connects a provider from inside a session, or replaces its key. The
-session then goes on with it: the conversation, approvals, undo, running commands
-and MCP servers stay, and no restart is needed.
+`/connect NAME` connects a provider from inside a session, or replaces its key. A session
+that has a provider stays on it when another one is added: Enter goes on with the new one,
+here and in new sessions, and Escape leaves it for later, when `/model` goes there. The
+conversation, approvals, undo, running commands and MCP servers stay either way, and no
+restart is needed.
+
+A server of your own gets a name, which is proposed from its address: `corp` for
+`llm.corp.example`. It stands in `/model` and in the settings, and each server keeps its
+address, its key and its model. The same address again replaces its key. In a shell,
+`rune connect NAME --url ADDRESS` gives the name. Such a server may need no key: leave the
+question empty, and with `--json` the server is asked without one.
 
 ```sh
 rune connect                # the same choice, without starting a session
@@ -321,7 +340,8 @@ rune connect chatgpt        # sign in with a ChatGPT plan, without a key
 A connection always ends with a model, and says which. It is the first of these
 that applies:
 
-1. the model named with `--model`, or the one already saved for that provider;
+1. the model named with `--model`, or the one already saved for that provider at that
+   address;
 2. the preset's default model, when the account lists it;
 3. the first listed model that can call tools.
 
@@ -329,6 +349,18 @@ The endpoint gets about five seconds to list its models. If it answers without a
 list, for example because the key may not read it, the connection starts on the
 preset's default and says so. A server with no preset default, such as
 `chat_completions` or a local one, starts on its only model or asks which one.
+
+A key may be pasted with what it was copied with: quotes, `export NAME=`, `NAME=` or
+`Bearer`. Rune takes the key out and says so. A key that can only be another provider's is not
+sent; in a session Enter connects that provider with it. At an address of your own, any key is
+sent as it is.
+
+When a provider refuses the key in the middle of a session, Enter on the empty prompt asks
+for another one, and the message that failed is sent again once it is accepted.
+
+A run without a provider says which exported key it could use, and `rune auth` lists them.
+`--provider NAME` or `RUNE_PROVIDER` names it for one run, and so does a model written with
+its provider, as in `--model anthropic::claude-haiku-5-5`.
 
 A key the provider refuses is not a connection. In a terminal Rune asks for another
 one; elsewhere `rune connect` says what to do and exits 1. Nothing is saved until a key
@@ -341,13 +373,16 @@ name that is not a preset is refused with the closest ones suggested; use
 report also carries `checked` (whether the endpoint answered) and, when there is
 something to say about the choice, `note`.
 
-An exported key is used before a stored one, until it is refused and you give another
-in its place, in `rune connect` or with `/connect NAME`. The stored key is then used for
+An exported key is read from its variable each time and is never written to a file. In a
+shell where the variable is not set Rune says which one is missing. It is used before a stored
+one, until it is refused and you give another in its place, in `rune connect` or with
+`/connect NAME`. The stored key is then used for
 that provider while the variable is still set, in every session and run, and
 `rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable. Stored
 keys are in `credentials.json` in the state folder, which only you can read.
-`--key-env VARIABLE` names the variable to read the key from, and keeps it as
-`api_key_env`.
+`--key-env VARIABLE` names the variable to read the key from, and keeps its name as
+`api_key_env`. Where `chat_completions` has such a variable, `OPENAI_API_KEY` is not used
+when it is missing.
 
 `OPENAI_API_KEY` is exported for many programs, so Rune asks before it sends that key to
 an address you type that is not OpenAI's:
@@ -1151,7 +1186,8 @@ change when there is none.
 ### Windows sandbox
 
 On Windows commands run as you, under the permission mode alone, until you choose
-the sandbox in the user configuration:
+the sandbox, with `rune config set sandbox windows` or in the user configuration. Rune
+says so once, when a session starts, and `no sandbox` in the status row says it after that:
 
 ```toml
 sandbox = "windows"
@@ -1547,7 +1583,7 @@ with the keys.
 | `/model [id]`, `/models` | choose a model, of any connected provider |
 | `/connect [provider]` | connect a provider or replace its key |
 | `/effort [level]` | show or set the reasoning effort |
-| `/plan [task\|off]` | plan read-only before acting, or leave plan mode |
+| `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
 | `/permissions [mode\|delete <n>]` | show the mode and the rules, switch the mode, delete a saved rule |
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
@@ -2210,8 +2246,12 @@ cap. Ordinary prompts and `/goal <objective>` have no token budget.
 row: only reads and plan updates run, and every write, edit, rename or command
 is refused at the session layer whatever the permission mode or a remembered
 approval says. Each prompt sent in plan mode tells the model it is planning.
-`/plan <task>` enters plan mode and places the task in the composer to send;
-`/plan off` leaves it so the plan can be carried out.
+`/plan <task>` enters plan mode and sends the task at once; `/plan off` leaves it.
+
+When a turn in plan mode ends with an answer, a card asks whether to carry the plan out.
+Enter, or a plain `yes`, does, in the permission mode you were in. `a` and then Enter does
+in `ask`. Escape keeps planning, and anything else you type is sent as what should be
+different. An Enter pressed as the card appears answers nothing.
 
 With `plan_model` set, what you send in plan mode goes to that model and everything
 after it to the one you were on:
@@ -3110,7 +3150,7 @@ elapsed time, tokens, model when that is not the session's, and task. Enter show
 chosen child's transcript, kept
 current while it works; `k` stops that child alone, and the parent hears that
 it was stopped; `s` sends it one line of steering, read at its next step. An
-approval a child raises names it in the prompt. Accessible output has no chip
+approval a child raises names it on its card. Accessible output has no chip
 or list; it prints `Notice: agent <name> started: <task>` and a line when the
 child finishes, fails or is stopped, with its time and tokens.
 
@@ -3227,6 +3267,27 @@ The permission mode says what happens to an action no rule decides:
 | `ask` | runs | asks you | asks you, except for a web search |
 | `auto`, the default | runs | known reading, test and build commands run; the rest is [reviewed](#safety-review) by a model, and only what that does not clear asks you | reviewed likewise |
 | `full-access` | runs | runs | runs |
+
+A question of the model with its `ask_user_question` tool needs no approval in any mode; a
+`deny` or `ask` rule for it holds.
+
+**What Rune asks you stands on a card**, with a coloured bar at the left, above the status
+row. A permission, a question of the model and a [finished plan](#objectives-plans-and-approvals)
+look alike, and nothing else has that look.
+
+- The first line says what would be done. For a command that destroys something, publishes
+  it or changes the machine it also says what the command does, and that part is marked in
+  the command (named under the question where there are no colours). The line breaks before
+  `&&` and `||` are only for the eye.
+- `y` runs it once, `a` allows it for the session, `p` always in this project, `n` or
+  Escape does not, and Tab says what to do instead. Nothing is chosen for you: Enter does
+  nothing until an arrow has marked an answer. What cannot be remembered, such as a push or
+  a deletion, runs with `y` and then Enter.
+- Keys typed as a card appears answer nothing. They stay in your message.
+- Afterwards one line stays: the row of what was done, with `allowed by you`, or
+  `not run: ...` with what you said instead.
+- A request taller than the screen leaves its text in the scrollback, whole, and keeps the
+  answers in view.
 
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
@@ -3445,7 +3506,7 @@ A clear covers exactly the call that was reviewed; one changed argument is
 another call. Arguments over 64 KiB are shown without their middle, and such a
 call is never cleared by the reviewer.
 
-In a terminal session a held action shows the usual approval prompt with the
+In a terminal session a held action shows the usual card with the
 reviewer's reason, and you decide. So does a command that destroys data, changes
 the machine or publishes (`sudo`, `git push`, `docker push`, `kubectl delete`, `rm` of
 a file no checkpoint holds), which is never sent to the reviewer. After several holds in one turn the session says once that

@@ -539,15 +539,15 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
             capture("failure-reported", expected="")
         elif scenario == "approval":
             # The turn's ticker keeps repainting an empty frame under the prompt.
-            capture("approval-open", b"approve\r", "permission required",
-                    repaint=b"\x1b[?25l\r\x1b[1G\x1b[?25h")
+            capture("approval-open", b"approve\r", "say what to do instead",
+                    repaint=b"\x1b[?25l\r\x1b[3G\x1b[?25h")
             time.sleep(0.4)
             cancelled_at = len(transcript)
             capture("approval-cancelled", b"\x03", "[interrupted]")
             # The interrupted turn ends before the next prompt is typed.
             wait_for("/ commands", cancelled_at)
-            capture("approval-write", b"write\r", "+ second note",
-                    repaint=b"\x1b[?25l\r\x1b[1G\x1b[?25h")
+            capture("approval-write", b"write\r", "say what to do instead",
+                    repaint=b"\x1b[?25l\r\x1b[3G\x1b[?25h")
             time.sleep(0.4)
             interrupted_at = len(transcript)
             os.write(master, b"\x03")

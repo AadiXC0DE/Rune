@@ -68,7 +68,7 @@ fn asked(command: &str) -> (Place, Terminal, String) {
     let mut session = place.start(&["--permission-mode", "ask"], 100, 40);
     session.see("session ");
     session.submit("go on");
-    let screen = session.see("deny and say what to do instead");
+    let screen = session.see("do not, and say what to do instead");
     (place, session, screen)
 }
 
@@ -80,14 +80,15 @@ fn a_question_about_a_command_is_in_words_a_person_understands() {
     assert!(screen.contains(r"  echo 'C:\Users\me\new app'"), "{screen}");
     assert!(!screen.contains("  in "), "{screen}");
     // That it is asked about needs no reason in a mode that asks about all.
-    assert!(!screen.contains("why:"), "{screen}");
-    assert!(screen.contains("y  run once"), "{screen}");
-    assert!(!screen.contains("then enter)"), "{screen}");
+    assert!(!screen.contains("No rule"), "{screen}");
+    assert!(screen.contains("y     run it once"), "{screen}");
+    assert!(!screen.contains("then enter"), "{screen}");
     std::thread::sleep(std::time::Duration::from_millis(1000));
     session.press("n");
     let screen = session.see("I left it.");
     // The user knows what they just did.
-    assert!(screen.lines().any(|row| row.trim() == "denied"), "{screen}");
+    let row = r"- not run: echo 'C:\Users\me\new app'";
+    assert!(screen.lines().any(|line| line.trim() == row), "{screen}");
     for never in ["refused shell", "the user denied"] {
         assert!(!screen.contains(never), "{never} in:\n{screen}");
     }
@@ -104,19 +105,23 @@ fn what_cannot_be_undone_says_why_and_how_to_run_it() {
     let mut session = place.start(&["--permission-mode", "auto"], 100, 40);
     session.see("session ");
     session.submit("go on");
-    let screen = session.see("deny and say what to do instead");
+    let screen = session.see("do not, and say what to do instead");
     assert!(
-        screen.contains("why: cannot be undone here: this folder is not a git repository"),
+        screen.contains("Run this? It deletes files and cannot be undone here")
+            && screen.contains("Undo needs a git repository, and this folder is none"),
         "{screen}"
     );
-    assert!(screen.contains("  y  run once (then enter)"), "{screen}");
+    assert!(screen.contains("  y then enter   run it once"), "{screen}");
     std::thread::sleep(std::time::Duration::from_millis(1000));
     session.press("y");
-    session.see("> y  run once (then enter)");
+    session.see("> enter          run it once");
     session.press("n");
-    session.see("denied");
+    session.see("- not run: rm old.txt");
     let screen = session.see("  git push");
-    assert!(screen.contains("why: publishes your commits"), "{screen}");
+    assert!(
+        screen.contains("It publishes your commits and cannot be undone here"),
+        "{screen}"
+    );
     assert!(!screen.contains("needs a person"), "{screen}");
     std::thread::sleep(std::time::Duration::from_millis(1000));
     session.press("n");
@@ -337,7 +342,7 @@ fn unconnected(place: &Place, cols: u16, rows: u16) -> Terminal {
 fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
     let place = Place::new(Vec::new());
     let mut session = unconnected(&place, 50, 30);
-    let screen = session.see("up/down choose, enter connect, esc not now");
+    let screen = session.see("up/down choose   enter connect   esc not now");
     assert!(!screen.contains("up/down select"), "{screen}");
     let plan = screen
         .lines()

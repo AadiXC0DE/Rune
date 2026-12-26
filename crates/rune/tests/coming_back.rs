@@ -357,10 +357,10 @@ fn the_next_day_says_what_was_denied() {
     let mut first = place.start(&["--permission-mode", "ask"], 100, 50);
     first.see("session ");
     first.submit("install it");
-    first.see("deny and say what to do instead");
+    first.see("do not, and say what to do instead");
     std::thread::sleep(std::time::Duration::from_millis(1000));
     first.press("\t");
-    first.see("tell the model");
+    first.see("say no, and send it");
     first.press("use no packages");
     first.see("use no packages");
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -374,7 +374,7 @@ fn the_next_day_says_what_was_denied() {
     let mut again = place.start(&["-c"], 100, 50);
     let screen = again.see("Not installed.");
     assert!(
-        screen.contains("[denied: npm install left-pad (use no packages)]"),
+        screen.contains("- not run: npm install left-pad. You said: use no packages"),
         "{screen}"
     );
 }

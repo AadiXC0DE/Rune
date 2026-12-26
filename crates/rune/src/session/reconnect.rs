@@ -63,6 +63,11 @@ impl Destination {
         )
     }
 
+    /// The provider the session goes on with.
+    pub(super) const fn provider(&self) -> &rune_core::config::Provider {
+        &self.config.parts.settings.provider
+    }
+
     /// The same as `provider::model`.
     pub(super) fn place(&self) -> String {
         let settings = &self.config.parts.settings;
@@ -295,6 +300,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
 
     live.config.settings = settings;
     live.config.connected = true;
+    live.config.wanted = None;
     live.looks_for_upgrades = false;
     let mut sink = LockedSink {
         stream: Arc::clone(&live.out),

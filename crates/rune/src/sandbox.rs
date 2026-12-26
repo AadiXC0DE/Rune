@@ -177,9 +177,9 @@ pub fn choose(settings: &Settings, paths: &rune_core::paths::Paths) -> Result<()
     Ok(())
 }
 
-/// Shown once per machine, the first time a Windows command runs without a
-/// sandbox because the user chose none.
-pub const WINDOWS_NOTICE: &str = "note: commands on Windows run as you and are limited only by the permission mode. Set sandbox = \"windows\" in the user configuration to run them in a sandbox (a recent Windows 11 is needed), or allow_unsandboxed = false to refuse every command.";
+/// Shown once to each user of a Windows machine whose commands run without a
+/// sandbox because nobody chose one.
+pub const WINDOWS_NOTICE: &str = "commands run without a sandbox on this PC; `rune config set sandbox windows` turns one on from the next start (Windows 11)";
 
 /// The file under the state root that records the Windows notice was shown.
 const WINDOWS_NOTICE_MARKER: &str = "windows-sandbox-notice";
@@ -198,6 +198,16 @@ pub fn windows_notice(settings: &Settings, state_root: &Utf8Path) -> Option<&'st
     }
     if windows_container(settings) {
         return rune_exec::sandbox::windows_container_shell_note();
+    }
+    windows_notice_with(settings, state_root)
+}
+
+/// The Windows notice for a session that begins: said there, it does not come in
+/// between the work. Where it was said already, or a sandbox is on, nothing is.
+#[must_use]
+pub fn windows_notice_at_start(settings: &Settings, state_root: &Utf8Path) -> Option<&'static str> {
+    if !cfg!(windows) || windows_container(settings) {
+        return None;
     }
     windows_notice_with(settings, state_root)
 }

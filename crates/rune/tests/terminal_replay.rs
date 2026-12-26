@@ -556,20 +556,16 @@ fn approval_prompt_grids() {
     let actual = event_replay("approval");
     compare_grid("approval.grid", &actual);
     let open = stage_rows(&actual, "approval-open").join("\n");
-    assert!(open.contains("permission required"), "{actual}");
-    assert!(open.contains("shell wants to run:"), "{actual}");
+    assert!(open.contains("Run this command?"), "{actual}");
     assert!(open.contains("  echo GRID-APPROVAL"), "{actual}");
-    assert!(open.contains("  y  run once"), "{actual}");
-    assert!(open.contains("  n  deny"), "{actual}");
+    assert!(open.contains("  y     run it once"), "{actual}");
+    assert!(open.contains("  n     do not run it"), "{actual}");
     let cancelled = stage_rows(&actual, "approval-cancelled").join("\n");
     // What the user stopped is said once.
     assert!(cancelled.contains("[interrupted]"), "{actual}");
     assert!(!cancelled.contains("refused"), "{actual}");
     let write = stage_rows(&actual, "approval-write").join("\n");
-    assert!(
-        write.contains("wants to change grid-notes.dat:"),
-        "{actual}"
-    );
+    assert!(write.contains("Create grid-notes.dat?"), "{actual}");
     assert!(write.contains("new file, 2 lines"), "{actual}");
     assert!(write.contains("+ first note"), "{actual}");
 }

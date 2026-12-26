@@ -102,7 +102,7 @@ def configuration_names(root):
     """The names of the site's configuration page: settings, their variables, limits."""
     page = read(root, "site/docs/configuration.html")
     rows = re.findall(r"<tr><td><code>([^<]+)</code></td>(.*?)</tr>", page)
-    limits = page.partition("<h2>Limits</h2>")[2]
+    limits = page.partition(">Limits</a></h2>")[2]
     names = {"setting": [], "limit": [], "variable": []}
     for name, cells in rows:
         kind = "limit" if f"<tr><td><code>{name}</code>" in limits else "setting"

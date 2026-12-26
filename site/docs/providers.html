@@ -3,42 +3,88 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Providers · Rune</title>
+<title>Providers - Rune docs</title>
 <meta name="description" content="How to connect each provider preset.">
 <link rel="canonical" href="https://rune.heyaadi.com/docs/providers.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Rune">
+<meta property="og:title" content="Providers - Rune docs">
+<meta property="og:description" content="How to connect each provider preset.">
+<meta property="og:url" content="https://rune.heyaadi.com/docs/providers.html">
+<meta property="og:image" content="https://rune.heyaadi.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="docs.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Rune","item":"https://rune.heyaadi.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://rune.heyaadi.com/docs/"},{"@type":"ListItem","position":3,"name":"Providers","item":"https://rune.heyaadi.com/docs/providers.html"}]}</script>
 </head>
 <body>
 
 <header class="top">
   <div class="wrap">
-    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
-    <nav>
-      <a href="index.html">documentation</a>
-      <a href="commands.html">commands</a>
-      <a href="configuration.html">configuration</a>
-      <a href="providers.html" aria-current="page">providers</a>
-      <a href="keys.html">key bindings</a>
-      <a href="troubleshooting.html">troubleshooting</a>
-      <a href="embedding.html">embedding</a>
-      <a href="apps.html">apps and editors</a>
-      <a href="use-cases.html">use cases</a>
-      <a href="trust.html">trust</a>
-      <a href="network.html">network</a>
+    <a class="brand" href="/" aria-label="Rune home"><svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H27"/></svg> Rune</a>
+    <nav aria-label="Main">
+      <a class="far" href="/#demo">Demo</a>
+      <a class="far" href="/#features">Features</a>
+      <a href="../benchmarks.html">Benchmarks</a>
+      <a href="./" aria-current="true">Docs</a>
+      <a href="https://github.com/AadiXC0DE/Rune">GitHub</a>
     </nav>
   </div>
 </header>
 
-<main class="wrap">
+<div class="wrap docs">
+<nav class="pages" aria-label="Documentation">
+<ul>
+  <li><a href="./">Documentation</a></li>
+  <li><a href="commands.html">Commands</a></li>
+  <li><a href="configuration.html">Configuration</a></li>
+  <li><a href="providers.html" aria-current="page">Providers</a>
+  <ul>
+    <li><a href="#several-accounts">Several accounts</a></li>
+    <li><a href="#anthropic">anthropic</a></li>
+    <li><a href="#openai">openai</a></li>
+    <li><a href="#chatgpt">chatgpt</a></li>
+    <li><a href="#gemini">gemini</a></li>
+    <li><a href="#deepseek">deepseek</a></li>
+    <li><a href="#zai">zai</a></li>
+    <li><a href="#moonshot">moonshot</a></li>
+    <li><a href="#minimax">minimax</a></li>
+    <li><a href="#xai">xai</a></li>
+    <li><a href="#groq">groq</a></li>
+    <li><a href="#mistral">mistral</a></li>
+    <li><a href="#openrouter">openrouter</a></li>
+    <li><a href="#vercel">vercel</a></li>
+    <li><a href="#opencode">opencode</a></li>
+    <li><a href="#opencode-go">opencode-go</a></li>
+    <li><a href="#chat-completions">chat_completions</a></li>
+    <li><a href="#ollama">ollama</a></li>
+    <li><a href="#lmstudio">lmstudio</a></li>
+    <li><a href="#llamacpp">llamacpp</a></li>
+    <li><a href="#vllm">vllm</a></li>
+    <li><a href="#sglang">sglang</a></li>
+    <li><a href="#jan">jan</a></li>
+  </ul></li>
+  <li><a href="keys.html">Key bindings</a></li>
+  <li><a href="troubleshooting.html">Troubleshooting</a></li>
+  <li><a href="embedding.html">Embedding</a></li>
+  <li><a href="apps.html">Apps and editors</a></li>
+  <li><a href="use-cases.html">Use cases</a></li>
+  <li><a href="trust.html">Trust</a></li>
+  <li><a href="network.html">Network</a></li>
+</ul>
+</nav>
+
+<main>
 <h1>Providers</h1>
 <p>Each preset names an endpoint and the variable its key is read from. <code>rune connect &lt;name&gt;</code> connects one; <code>rune connect</code> alone chooses from a list. The configuration shown is the smallest file that selects the preset.</p>
-<h2>Several accounts</h2>
+<h2 id="several-accounts"><a href="#several-accounts">Several accounts</a></h2>
 <p><code>--as &lt;name&gt;</code> keeps a second key at a provider under a name of its own, such as the one from work. It is used like the first: the same protocol, prices and models. <code>chatgpt</code> can be signed in to more than once in the same way. An exported key is that of the account without a name.</p>
 <pre>rune connect anthropic --as work
 rune --provider anthropic@work</pre>
 <p><code>/model</code> lists the accounts beside each other, and <code>rune usage</code> says what each cost. A project can ask for one in its <code>.rune.toml</code>; you are asked once whether it may, and it can bring neither a key nor an address.</p>
 <pre>account = &quot;anthropic@work&quot;</pre>
-<h2>anthropic</h2>
+<h2 id="anthropic"><a href="#anthropic">anthropic</a></h2>
 <p>You need a Claude API key, from Anthropic. Dialect: <code>anthropic</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect anthropic</pre>
 <ul>
@@ -50,7 +96,7 @@ rune --provider anthropic@work</pre>
 
 [models]
 anthropic = &quot;&lt;model id&gt;&quot;</pre>
-<h2>openai</h2>
+<h2 id="openai"><a href="#openai">openai</a></h2>
 <p>You need an OpenAI API key (GPT models). Dialect: <code>responses</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect openai</pre>
 <ul>
@@ -62,7 +108,7 @@ anthropic = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 openai = &quot;&lt;model id&gt;&quot;</pre>
-<h2>chatgpt</h2>
+<h2 id="chatgpt"><a href="#chatgpt">chatgpt</a></h2>
 <p>You need a ChatGPT Plus or Pro plan: Continue with ChatGPT. Dialect: <code>responses</code>. Direct from the model vendor; sign-in in the browser.</p>
 <pre>rune connect chatgpt</pre>
 <ul>
@@ -73,7 +119,7 @@ openai = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 chatgpt = &quot;&lt;model id&gt;&quot;</pre>
-<h2>gemini</h2>
+<h2 id="gemini"><a href="#gemini">gemini</a></h2>
 <p>You need a Google Gemini API key. Dialect: <code>gemini</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect gemini</pre>
 <ul>
@@ -85,7 +131,7 @@ chatgpt = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 gemini = &quot;&lt;model id&gt;&quot;</pre>
-<h2>deepseek</h2>
+<h2 id="deepseek"><a href="#deepseek">deepseek</a></h2>
 <p>You need a DeepSeek API key. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect deepseek</pre>
 <ul>
@@ -97,7 +143,7 @@ gemini = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 deepseek = &quot;&lt;model id&gt;&quot;</pre>
-<h2>zai</h2>
+<h2 id="zai"><a href="#zai">zai</a></h2>
 <p>You need a Z.ai API key (GLM models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect zai</pre>
 <ul>
@@ -109,7 +155,7 @@ deepseek = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 zai = &quot;&lt;model id&gt;&quot;</pre>
-<h2>moonshot</h2>
+<h2 id="moonshot"><a href="#moonshot">moonshot</a></h2>
 <p>You need a Moonshot AI API key (Kimi models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect moonshot</pre>
 <ul>
@@ -121,7 +167,7 @@ zai = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 moonshot = &quot;&lt;model id&gt;&quot;</pre>
-<h2>minimax</h2>
+<h2 id="minimax"><a href="#minimax">minimax</a></h2>
 <p>You need a MiniMax API key. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect minimax</pre>
 <ul>
@@ -133,7 +179,7 @@ moonshot = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 minimax = &quot;&lt;model id&gt;&quot;</pre>
-<h2>xai</h2>
+<h2 id="xai"><a href="#xai">xai</a></h2>
 <p>You need an xAI API key (Grok models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect xai</pre>
 <ul>
@@ -145,7 +191,7 @@ minimax = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 xai = &quot;&lt;model id&gt;&quot;</pre>
-<h2>groq</h2>
+<h2 id="groq"><a href="#groq">groq</a></h2>
 <p>You need a Groq API key (open models). Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect groq</pre>
 <ul>
@@ -157,7 +203,7 @@ xai = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 groq = &quot;&lt;model id&gt;&quot;</pre>
-<h2>mistral</h2>
+<h2 id="mistral"><a href="#mistral">mistral</a></h2>
 <p>You need a Mistral API key. Dialect: <code>chat_completions</code>. Direct from the model vendor; API key.</p>
 <pre>rune connect mistral</pre>
 <ul>
@@ -169,7 +215,7 @@ groq = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 mistral = &quot;&lt;model id&gt;&quot;</pre>
-<h2>openrouter</h2>
+<h2 id="openrouter"><a href="#openrouter">openrouter</a></h2>
 <p>You need an OpenRouter API key (models from many vendors). Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect openrouter</pre>
 <ul>
@@ -181,7 +227,7 @@ mistral = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 openrouter = &quot;&lt;model id&gt;&quot;</pre>
-<h2>vercel</h2>
+<h2 id="vercel"><a href="#vercel">vercel</a></h2>
 <p>You need a Vercel AI Gateway API key (models from many vendors). Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect vercel</pre>
 <ul>
@@ -193,7 +239,7 @@ openrouter = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 vercel = &quot;&lt;model id&gt;&quot;</pre>
-<h2>opencode</h2>
+<h2 id="opencode"><a href="#opencode">opencode</a></h2>
 <p>You need an OpenCode Zen API key, paid per use. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect opencode</pre>
 <ul>
@@ -205,7 +251,7 @@ vercel = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 opencode = &quot;&lt;model id&gt;&quot;</pre>
-<h2>opencode-go</h2>
+<h2 id="opencode-go"><a href="#opencode-go">opencode-go</a></h2>
 <p>You need an OpenCode Go subscription and its API key. Dialect: <code>chat_completions</code>. Gateways; API key.</p>
 <pre>rune connect opencode-go</pre>
 <ul>
@@ -217,7 +263,7 @@ opencode = &quot;&lt;model id&gt;&quot;</pre>
 
 [models]
 opencode-go = &quot;&lt;model id&gt;&quot;</pre>
-<h2>chat_completions</h2>
+<h2 id="chat-completions"><a href="#chat-completions">chat_completions</a></h2>
 <p>You need the address of any other OpenAI-compatible service. Dialect: <code>chat_completions</code>. Any compatible endpoint; API key.</p>
 <pre>rune connect chat_completions</pre>
 <ul>
@@ -229,7 +275,7 @@ base_url = &quot;&lt;endpoint&gt;&quot;
 
 [models]
 chat_completions = &quot;&lt;model id&gt;&quot;</pre>
-<h2>ollama</h2>
+<h2 id="ollama"><a href="#ollama">ollama</a></h2>
 <p>You need models on this machine, with Ollama. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect ollama</pre>
 <ul>
@@ -241,7 +287,7 @@ anonymous = true
 
 [models]
 ollama = &quot;&lt;model id&gt;&quot;</pre>
-<h2>lmstudio</h2>
+<h2 id="lmstudio"><a href="#lmstudio">lmstudio</a></h2>
 <p>You need models on this machine, with LM Studio. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect lmstudio</pre>
 <ul>
@@ -253,7 +299,7 @@ anonymous = true
 
 [models]
 lmstudio = &quot;&lt;model id&gt;&quot;</pre>
-<h2>llamacpp</h2>
+<h2 id="llamacpp"><a href="#llamacpp">llamacpp</a></h2>
 <p>You need models on this machine, with llama.cpp (llama-server). Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect llamacpp</pre>
 <ul>
@@ -265,7 +311,7 @@ anonymous = true
 
 [models]
 llamacpp = &quot;&lt;model id&gt;&quot;</pre>
-<h2>vllm</h2>
+<h2 id="vllm"><a href="#vllm">vllm</a></h2>
 <p>You need models on this machine, with vLLM. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect vllm</pre>
 <ul>
@@ -277,7 +323,7 @@ anonymous = true
 
 [models]
 vllm = &quot;&lt;model id&gt;&quot;</pre>
-<h2>sglang</h2>
+<h2 id="sglang"><a href="#sglang">sglang</a></h2>
 <p>You need models on this machine, with SGLang. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect sglang</pre>
 <ul>
@@ -289,7 +335,7 @@ anonymous = true
 
 [models]
 sglang = &quot;&lt;model id&gt;&quot;</pre>
-<h2>jan</h2>
+<h2 id="jan"><a href="#jan">jan</a></h2>
 <p>You need models on this machine, with Jan. Dialect: <code>chat_completions</code>. Local servers; no credential (loopback only).</p>
 <pre>rune connect jan</pre>
 <ul>
@@ -302,6 +348,7 @@ anonymous = true
 [models]
 jan = &quot;&lt;model id&gt;&quot;</pre>
 </main>
+</div>
 
 </body>
 </html>

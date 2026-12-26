@@ -864,6 +864,7 @@ fn run_ask(
             )
             .with_hint("`rune session output <id>` prints what it said"));
         };
+        rune_core::secrets::refuse_as_prompt(&submitted)?;
         return background::start(paths, &id, output.json);
     }
     if jsonl {
@@ -890,9 +891,15 @@ fn run_ask(
         submitted
     };
 
-    if prompt.trim().is_empty() && continue_turn.is_none() {
-        let err = RuneError::missing_field("prompt")
-            .with_hint("pass the prompt as an argument, or pipe it on standard input");
+    let unfit = if prompt.trim().is_empty() && continue_turn.is_none() {
+        Some(
+            RuneError::missing_field("prompt")
+                .with_hint("pass the prompt as an argument, or pipe it on standard input"),
+        )
+    } else {
+        rune_core::secrets::refuse_as_prompt(&prompt).err()
+    };
+    if let Some(err) = unfit {
         if jsonl || output.json {
             let result = ask::JsonResult::failure(
                 &settings.model,
@@ -1249,7 +1256,7 @@ fn run_interactive(
         // come before the session.
         let answers = &mut connect_flow::StandardInput;
         let entry = connect_flow::choose_first_provider(paths, answers)?;
-        let connected = connect_flow::run(paths, &settings, entry, answers)?;
+        let connected = connect_flow::run(paths, &settings, entry, None, answers)?;
         // Read back rather than patched in by hand: the session then runs on
         // exactly what a later run would load.
         settings = settings_for(
@@ -1480,6 +1487,12 @@ fn run_auth(
                             serde_json::json!({ "name": name, "credential": credential })
                         })
                         .collect::<Vec<_>>(),
+                    "exported": provider_setup::unused_keys(settings, paths)
+                        .into_iter()
+                        .map(|(variable, name)| {
+                            serde_json::json!({ "name": name, "variable": variable })
+                        })
+                        .collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -1564,10 +1577,15 @@ fn run_connect(
         return Ok(ExitCode::from(EXIT_OK));
     }
     let answers = &mut connect_flow::StandardInput;
-    let mut named = launch
-        .args
-        .first()
-        .map(|value| connect_flow::connection_name(value));
+    let mut named = launch.args.first().map(|value| {
+        // A server the user gave this name keeps it.
+        let known = connections::Connections::load(paths);
+        if known.address(value).is_some() {
+            value.clone()
+        } else {
+            connect_flow::connection_name(value)
+        }
+    });
     if let Some(account) = launch.flag("--as") {
         let provider = named.ok_or_else(|| {
             RuneError::missing_field("provider")
@@ -1585,7 +1603,7 @@ fn run_connect(
         } else {
             connect_flow::choose_first_provider(paths, answers)?
         };
-        connect_flow::run(paths, settings, entry, answers)?;
+        connect_flow::run(paths, settings, entry, None, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
 
@@ -1706,6 +1724,7 @@ fn run_connect(
             base_url,
             typed,
             key_env: launch.flag("--key-env"),
+            adds: false,
         },
         launch.model.as_deref(),
         asked,
@@ -3611,7 +3630,7 @@ fn run_acp(
         settings.require_valid_user_config()?;
         let answers = &mut connect_flow::StandardInput;
         let entry = connect_flow::choose_provider(answers)?;
-        connect_flow::run(paths, settings, entry, answers)?;
+        connect_flow::run(paths, settings, entry, None, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     // A broken configuration or a setting the dialect cannot honour fails
@@ -3637,7 +3656,7 @@ fn run_acp(
         })
     };
     let usable = |settings: &Settings| {
-        settings.require_model()?;
+        provider_setup::require_model(settings)?;
         provider_setup::validate_controls(settings)?;
         provider_setup::configured_endpoint(settings, paths).map(drop)
     };

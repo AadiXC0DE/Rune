@@ -1,41 +1,41 @@
-approval-open: 80x24, caret 0,11
+approval-open: 80x24, caret 2,17
 00|rune <version> · replay-fixture · ask · <workspace>|
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03||
 04|▌ approve|
 05||
-06|shell wants to run:|
-07|  echo GRID-APPROVAL|
-08|permission required|
-09|y once   a session   n deny   tab comment|
-10|replay-fixture | ask | ctx ###k|
-11||
-12|  y  run once|
-13|  a  allow for this session|
-14|  p  always allow in this project|
-15|  n  deny|
-16|  tab  deny and say what to do instead|
-17||
+06|▌ Run this command?|
+07|▌|
+08|▌   echo GRID-APPROVAL|
+09|▌|
+10|▌   y     run it once|
+11|▌   a     allow this command for this session|
+12|▌   p     always allow echo * in this project|
+13|▌   n     do not run it|
+14|▌   tab   do not, and say what to do instead|
+15||
+16|replay-fixture | ask | ctx ###k|
+17|>|
 18||
 19||
 20||
 21||
 22||
 23||
-approval-cancelled: 80x24, caret 2,11
+approval-cancelled: 80x24, caret 2,9
 00|rune <version> · replay-fixture · ask · <workspace>|
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03||
 04|▌ approve|
 05||
-06|shell wants to run:|
-07|  echo GRID-APPROVAL|
-08|[interrupted]|
-09|/ commands   @ files   shift-tab mode   ctrl-j newline|
-10|replay-fixture | ask | ctx ###k|
-11|>|
+06|[interrupted]|
+07|/ commands   @ files   shift-tab mode   ctrl-j newline|
+08|replay-fixture | ask | ctx ###k|
+09|>|
+10||
+11||
 12||
 13||
 14||
@@ -48,28 +48,28 @@ approval-cancelled: 80x24, caret 2,11
 21||
 22||
 23||
-approval-write: 80x24, caret 0,18
-00|session ************|
-01||
-02|▌ approve|
-03||
-04|shell wants to run:|
-05|  echo GRID-APPROVAL|
-06|[interrupted]|
-07||
-08|▌ write|
-09||
-10|write_file wants to change grid-notes.dat:|
-11|  why: your rule `write_file *` asks about it|
-12|new file, 2 lines|
-13|+ first note|
-14|+ second note|
-15|permission required|
-16|y once   a session   n deny   tab comment|
-17|replay-fixture | ask | ctx ###k|
-18||
-19|  y  run once|
-20|  a  allow for this session|
-21|  p  always allow in this project|
-22|  n  deny|
-23|  tab  deny and say what to do instead|
+approval-write: 80x24, caret 2,23
+00|tip: @ mentions a file; tab completes it|
+01|session ************|
+02||
+03|▌ approve|
+04||
+05|[interrupted]|
+06||
+07|▌ write|
+08||
+09|▌ Create grid-notes.dat?|
+10|▌ Your rule `write_file *` asks about it|
+11|▌|
+12|▌   new file, 2 lines|
+13|▌   + first note|
+14|▌   + second note|
+15|▌|
+16|▌   y     yes, this once|
+17|▌   a     yes, and for the rest of this session|
+18|▌   p     always allow this in this project|
+19|▌   n     no|
+20|▌   tab   no, and say what to do instead|
+21||
+22|replay-fixture | ask | ctx ###k|
+23|>|

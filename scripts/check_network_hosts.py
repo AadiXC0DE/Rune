@@ -40,6 +40,8 @@ ALLOWED = {
     "0.0.0.0",
     # Placeholder in help text such as "as in `https://host/v1`".
     "host",
+    # The example of a server in one's own network, in a hint about addresses.
+    "192.168.1.20",
 }
 
 # Reserved names (RFC 2606 and RFC 6761) that never resolve to a real service.

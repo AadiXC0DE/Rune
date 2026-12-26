@@ -35,73 +35,13 @@ pub const SITE_COPIES: &[(&str, &str)] = &[
     ("scripts/install.ps1", "site/install.ps1"),
 ];
 
-/// The colour tokens and type of the landing page, so the pages match it.
-const DOCS_CSS: &str = r#"@font-face { font-family: "Plex Mono"; font-style: normal; font-weight: 400; font-display: swap; src: url(../fonts/plex-mono-400.woff2) format("woff2"); }
-@font-face { font-family: "Plex Mono"; font-style: normal; font-weight: 600; font-display: swap; src: url(../fonts/plex-mono-600.woff2) format("woff2"); }
+/// The stylesheet of the documentation pages.
+const DOCS_CSS: &str = include_str!("docs.css");
 
-:root {
-  --bg: #0b0b0a;
-  --bg-raised: #121210;
-  --line: #23221e;
-  --text: #ece8df;
-  --dim: #a39d90;
-  --accent-ink: #ffb454;
-  --gutter: clamp(1.25rem, 4vw, 3rem);
-  --width: 1180px;
-  color-scheme: dark;
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f6f6f3;
-    --bg-raised: #ffffff;
-    --line: #e3e2dc;
-    --text: #1a1916;
-    --dim: #57544c;
-    --accent-ink: #9a5b00;
-    color-scheme: light;
-  }
-}
-
-*, *::before, *::after { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: "Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 15px;
-  line-height: 1.65;
-  -webkit-font-smoothing: antialiased;
-}
-a { color: var(--accent-ink); text-decoration: none; }
-a:hover { text-decoration: underline; }
-:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 3px; }
-code, pre { font-family: inherit; }
-code { color: var(--accent-ink); }
-.wrap { max-width: var(--width); margin: 0 auto; padding: 0 var(--gutter); }
-.top { border-bottom: 1px solid var(--line); background: var(--bg); }
-.top .wrap { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 3.5rem; flex-wrap: wrap; }
-.brand { display: inline-flex; align-items: center; gap: .55rem; color: var(--text); font-weight: 600; }
-nav { display: flex; flex-wrap: wrap; gap: .25rem 1.1rem; font-size: .85rem; }
-nav a { color: var(--dim); }
-nav a:hover, nav a[aria-current="page"] { color: var(--text); }
-main { padding-top: 2rem; padding-bottom: 4rem; }
-h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 1rem; }
-h2 { font-size: 1.15rem; margin: 2.5rem 0 .75rem; padding-top: 1rem; border-top: 1px solid var(--line); }
-h3 { font-size: 1rem; margin: 1.75rem 0 .5rem; }
-p, ul { color: var(--dim); max-width: 80ch; }
-ul { padding-left: 1.25rem; }
-pre { background: var(--bg-raised); border: 1px solid var(--line); padding: .85rem 1rem; overflow-x: auto; font-size: .85rem; }
-.table { overflow-x: auto; margin: .75rem 0 1.25rem; }
-table { border-collapse: collapse; font-size: .85rem; min-width: 100%; }
-th, td { text-align: left; vertical-align: top; padding: .45rem .75rem; border-bottom: 1px solid var(--line); }
-th { color: var(--text); font-weight: 600; white-space: nowrap; }
-td { color: var(--dim); }
-"#;
-
-/// The mark the landing page shows beside the name.
-const MARK: &str = r##"<svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg>"##;
+/// The mark: a stave, a thorn and a cursor.
+const MARK: &str = "<svg viewBox=\"0 0 32 32\" aria-hidden=\"true\" fill=\"none\" \
+     stroke=\"currentColor\" stroke-width=\"3.2\"><path d=\"M8 5V27M8 10L19 16L8 22M21 25.5H27\"/>\
+     </svg>";
 
 /// One generated file: where it goes under the repository root, and its bytes.
 #[derive(Debug, PartialEq, Eq)]
@@ -823,44 +763,139 @@ fn list_item_html(item: &str) -> String {
     inline(item)
 }
 
+/// How the other pages link to a page: the overview is the folder itself.
+fn link_to(file: &str) -> &str {
+    if file == "index.html" { "./" } else { file }
+}
+
+/// The address of a page, the same in its canonical link and in the sitemap.
+fn address(file: &str) -> String {
+    format!("{SITE_URL}/docs/{}", link_to(file).trim_start_matches("./"))
+}
+
+/// Gives each heading of a page an id of its own.
+#[derive(Default)]
+struct Anchors(Vec<String>);
+
+impl Anchors {
+    fn of(&mut self, heading: &str) -> String {
+        let mut id = String::new();
+        for character in heading.to_lowercase().chars() {
+            if character.is_alphanumeric() {
+                id.push(character);
+            } else if !id.is_empty() && !id.ends_with('-') {
+                id.push('-');
+            }
+        }
+        let id = id.trim_end_matches('-').to_owned();
+        let same = self.0.iter().filter(|other| **other == id).count();
+        self.0.push(id.clone());
+        if same == 0 {
+            id
+        } else {
+            format!("{id}-{}", same.saturating_add(1))
+        }
+    }
+}
+
+/// The head of a page: what a search engine and a shared link show of it.
+fn head_html(page: &Page) -> String {
+    let title = if page.file == "index.html" {
+        "Rune documentation".to_owned()
+    } else {
+        format!("{} - Rune docs", page.title)
+    };
+    let title = escape(&title);
+    let summary = escape(&page.summary.replace('`', ""));
+    let url = address(page.file);
+    let crumb = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+            {"@type": "ListItem", "position": 1, "name": "Rune", "item": format!("{SITE_URL}/")},
+            {"@type": "ListItem", "position": 2, "name": "Docs", "item": address("index.html")},
+            {"@type": "ListItem", "position": 3, "name": page.title, "item": url},
+        ],
+    });
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>{title}</title>\n\
+         <meta name=\"description\" content=\"{summary}\">\n\
+         <link rel=\"canonical\" href=\"{url}\">\n\
+         <meta property=\"og:type\" content=\"article\">\n\
+         <meta property=\"og:site_name\" content=\"Rune\">\n\
+         <meta property=\"og:title\" content=\"{title}\">\n\
+         <meta property=\"og:description\" content=\"{summary}\">\n\
+         <meta property=\"og:url\" content=\"{url}\">\n\
+         <meta property=\"og:image\" content=\"{SITE_URL}/og.png\">\n\
+         <meta name=\"twitter:card\" content=\"summary_large_image\">\n\
+         <link rel=\"icon\" href=\"../favicon.svg\" type=\"image/svg+xml\">\n\
+         <link rel=\"preload\" href=\"../fonts/geologica.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\n\
+         <link rel=\"stylesheet\" href=\"docs.css\">\n\
+         <script type=\"application/ld+json\">{}</script>\n</head>\n",
+        crumb.to_string().replace("</", "<\\/")
+    )
+}
+
 /// Renders a page as HTML with the site's header.
 ///
 /// `released` is the release to name when the page is about a later version.
 fn page_html(page: &Page, pages: &[(&str, &str)], released: Option<&str>) -> String {
     let mut out = String::new();
-    out.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    let _ = writeln!(out, "<title>{} · Rune</title>", escape(page.title));
+    out.push_str(&head_html(page));
+    out.push_str("<body>\n\n<header class=\"top\">\n  <div class=\"wrap\">\n");
     let _ = writeln!(
         out,
-        "<meta name=\"description\" content=\"{}\">",
-        escape(&page.summary.replace('`', ""))
+        "    <a class=\"brand\" href=\"/\" aria-label=\"Rune home\">{MARK} Rune</a>"
     );
     let _ = writeln!(
         out,
-        "<link rel=\"canonical\" href=\"{SITE_URL}/docs/{}\">",
-        page.file
+        "    <nav aria-label=\"Main\">\n      <a class=\"far\" href=\"/#demo\">Demo</a>\n      \
+         <a class=\"far\" href=\"/#features\">Features</a>\n      \
+         <a href=\"../benchmarks.html\">Benchmarks</a>\n      \
+         <a href=\"./\" aria-current=\"true\">Docs</a>\n      \
+         <a href=\"{REPOSITORY}\">GitHub</a>\n    </nav>\n  </div>\n</header>\n"
     );
-    out.push_str("<link rel=\"stylesheet\" href=\"docs.css\">\n</head>\n<body>\n\n");
-    out.push_str("<header class=\"top\">\n  <div class=\"wrap\">\n");
-    let _ = writeln!(
-        out,
-        "    <a class=\"brand\" href=\"/\" aria-label=\"Rune home\">{MARK} rune</a>"
+    out.push_str(
+        "<div class=\"wrap docs\">\n<nav class=\"pages\" aria-label=\"Documentation\">\n<ul>\n",
     );
-    out.push_str("    <nav>\n");
     for (file, title) in pages {
-        let current = if *file == page.file {
-            " aria-current=\"page\""
-        } else {
-            ""
-        };
+        if *file != page.file {
+            let _ = writeln!(
+                out,
+                "  <li><a href=\"{}\">{}</a></li>",
+                link_to(file),
+                escape(title)
+            );
+            continue;
+        }
         let _ = writeln!(
             out,
-            "      <a href=\"{file}\"{current}>{}</a>",
-            escape(&title.to_lowercase())
+            "  <li><a href=\"{}\" aria-current=\"page\">{}</a>",
+            link_to(file),
+            escape(title)
         );
+        let mut anchors = Anchors::default();
+        let parts: Vec<String> = page
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Heading(level, text) => {
+                    let id = anchors.of(text);
+                    (*level == 2)
+                        .then(|| format!("    <li><a href=\"#{id}\">{}</a></li>\n", inline(text)))
+                }
+                _ => None,
+            })
+            .collect();
+        if !parts.is_empty() {
+            let _ = write!(out, "  <ul>\n{}  </ul>", parts.concat());
+        }
+        out.push_str("</li>\n");
     }
-    out.push_str("    </nav>\n  </div>\n</header>\n\n<main class=\"wrap\">\n");
+    out.push_str("</ul>\n</nav>\n\n<main>\n");
+    let mut anchors = Anchors::default();
     if let Some(version) = released {
         let _ = writeln!(
             out,
@@ -870,8 +905,17 @@ fn page_html(page: &Page, pages: &[(&str, &str)], released: Option<&str>) -> Str
     }
     for block in &page.blocks {
         match block {
+            Block::Heading(1, text) => {
+                anchors.of(text);
+                let _ = writeln!(out, "<h1>{}</h1>", inline(text));
+            }
             Block::Heading(level, text) => {
-                let _ = writeln!(out, "<h{level}>{}</h{level}>", inline(text));
+                let id = anchors.of(text);
+                let _ = writeln!(
+                    out,
+                    "<h{level} id=\"{id}\"><a href=\"#{id}\">{}</a></h{level}>",
+                    inline(text)
+                );
             }
             Block::Para(text) => {
                 let _ = writeln!(out, "<p>{}</p>", inline(text));
@@ -903,7 +947,7 @@ fn page_html(page: &Page, pages: &[(&str, &str)], released: Option<&str>) -> Str
             }
         }
     }
-    out.push_str("</main>\n\n</body>\n</html>\n");
+    out.push_str("</main>\n</div>\n\n</body>\n</html>\n");
     out
 }
 
@@ -954,9 +998,9 @@ fn llms_index(current: &str, pages: &[Page]) -> String {
     for page in pages {
         let _ = writeln!(
             out,
-            "- [{}]({SITE_URL}/docs/{}): {}",
+            "- [{}]({}): {}",
             page.title,
-            page.file,
+            address(page.file),
             page.summary.replace('`', "")
         );
     }
@@ -980,8 +1024,8 @@ fn sitemap(pages: &[Page]) -> String {
     for page in pages {
         let _ = writeln!(
             out,
-            "  <url>\n    <loc>{SITE_URL}/docs/{}</loc>\n  </url>",
-            page.file
+            "  <url>\n    <loc>{}</loc>\n  </url>",
+            address(page.file)
         );
     }
     out.push_str("</urlset>\n");
@@ -1333,6 +1377,21 @@ In an app.
     }
 
     #[test]
+    fn every_heading_can_be_linked_to() {
+        let mut anchors = Anchors::default();
+        assert_eq!(anchors.of("`rune ask`, once"), "rune-ask-once");
+        assert_eq!(anchors.of("Rune ask once"), "rune-ask-once-2");
+        let root = root();
+        let files = generate(root.path(), &reference()).expect("generate");
+        let page = file(&files, "site/docs/providers.html");
+        assert!(
+            page.contains("<h2 id=\"example\"><a href=\"#example\">"),
+            "{page}"
+        );
+        assert!(page.contains("<li><a href=\"#example\">"), "{page}");
+    }
+
+    #[test]
     fn pages_are_deterministic() {
         let first = root();
         let second = root();
@@ -1368,7 +1427,21 @@ In an app.
             let html = std::str::from_utf8(&page.bytes).expect("utf8");
             assert!(html.contains("<header class=\"top\">"), "{}", page.path);
             assert!(html.contains("href=\"/\""), "{}", page.path);
-            assert!(!html.contains("<script"), "{}", page.path);
+            // Data for search engines is no code: a page runs nothing.
+            let run = html.replace("<script type=\"application/ld+json\">", "");
+            assert!(!run.contains("<script"), "{}", page.path);
+            let data = html
+                .split_once("ld+json\">")
+                .and_then(|(_, rest)| rest.split_once("</script>"))
+                .map(|(data, _)| data)
+                .expect("data");
+            let data: Value = serde_json::from_str(data).expect("JSON");
+            let last = &data["itemListElement"][2]["item"];
+            assert!(
+                html.contains(&format!("rel=\"canonical\" href={last}")),
+                "{}",
+                page.path
+            );
         }
         let sitemap = file(&files, "site/sitemap.xml");
         assert!(sitemap.contains("/docs/providers.html"), "{sitemap}");
@@ -1498,7 +1571,7 @@ In an app.
         std::fs::write(run.join("report.json"), report.to_string()).expect("write");
         let files = generate(root.path(), &reference()).expect("generate");
         let page = file(&files, "site/docs/benchmarks.html");
-        assert!(page.contains("<h2>2026-11-30-suite</h2>"), "{page}");
+        assert!(page.contains(">2026-11-30-suite</a></h2>"), "{page}");
         assert!(
             page.contains("<td>50.0%</td><td>60.0%</td><td>0.13</td>"),
             "{page}"

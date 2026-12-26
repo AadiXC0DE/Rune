@@ -220,7 +220,7 @@ fn a_first_start_takes_an_exported_key_on_enter() {
     environment.push(("ANTHROPIC_API_KEY", String::from("fixture-key")));
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_in(&[binary], &environment, 100, 24);
-    let screen = expect_screen(&mut console, "> anthropic   ANTHROPIC_API_KEY is set");
+    let screen = expect_screen(&mut console, "> anthropic    ANTHROPIC_API_KEY is set");
     assert!(
         screen.contains("session "),
         "no session behind it:\n{screen}"
@@ -240,7 +240,7 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
     let fixture = Fixture::new(vec![Turn::text("ANSWERED-AFTER-CONNECTING")]);
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_in(&[binary], &unconnected(&fixture), 100, 30);
-    expect_screen(&mut console, "connect a model provider to start");
+    expect_screen(&mut console, "connect a model to start");
     submit(&mut console, "what does this do?");
     expect_screen(&mut console, "your message is kept");
     // Escape puts the card away, never the message or the session.
@@ -259,18 +259,39 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     take_row(&mut console, "your own server");
-    expect_screen(&mut console, "address of the service");
+    expect_screen(&mut console, "address of the server");
     submit(&mut console, &fixture.provider.base_url());
-    expect_screen(&mut console, "paste your API key");
+    expect_screen(&mut console, "API key for your own server");
     console.write(b"fixture-key").expect("key");
     expect_screen(&mut console, "(hidden, 11 characters)");
     // Enter right behind the key would be taken for the end of a paste.
     std::thread::sleep(Duration::from_millis(300));
     console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "name for this server");
+    console.write(b"\r").expect("enter");
     let screen = expect_screen(&mut console, "ANSWERED-AFTER-CONNECTING");
     assert!(!screen.contains("fixture-key"), "{screen}");
     submit(&mut console, "/quit");
     assert_eq!(console.wait_exit(WAIT), Some(0));
+}
+
+/// Said at the start and not in between the work, and once for each user.
+#[test]
+fn that_commands_run_without_a_sandbox_is_said_once_at_the_start() {
+    let fixture = Fixture::new(Vec::new());
+    let mut first = fixture.spawn(&[], 80, 30);
+    let screen = expect_screen(&mut first, "/ commands");
+    let said = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains("`rune config set sandbox windows` turns one on"),
+        "{screen}"
+    );
+    submit(&mut first, "/quit");
+    assert_eq!(first.wait_exit(WAIT), Some(0));
+    let mut second = fixture.spawn(&[], 80, 30);
+    let screen = expect_screen(&mut second, "/ commands");
+    assert!(!screen.contains("without a sandbox"), "{screen}");
+    assert!(screen.contains("| no sandbox |"), "{screen}");
 }
 
 #[test]
@@ -331,9 +352,9 @@ fn an_approval_can_be_answered() {
     );
     expect_screen(&mut console, "session ");
     submit(&mut console, "run it");
-    expect_screen(&mut console, "permission required");
+    expect_screen(&mut console, "Run this command?");
     expect_screen(&mut console, "echo APPROVAL_RAN");
-    expect_screen(&mut console, "y  run once");
+    expect_screen(&mut console, "y     run it once");
     // Keys in the first moments of a question do not answer it.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(fixture.provider.request_count(), 1, "ran before approval");
@@ -381,7 +402,7 @@ fn a_message_being_typed_approves_nothing() {
         }
     };
     type_on(&mut console, message);
-    expect_screen(&mut console, "y  run once");
+    expect_screen(&mut console, "y     run it once");
     // A longer pause, and then on again: the first letter would answer.
     std::thread::sleep(Duration::from_millis(1_500));
     type_on(&mut console, " and always");
@@ -389,7 +410,7 @@ fn a_message_being_typed_approves_nothing() {
     assert_eq!(fixture.provider.request_count(), 1, "typing approved it");
     console.write(b"y").expect("approve");
     let screen = expect_screen(&mut console, "APPROVAL_DONE");
-    assert!(screen.contains("allowed once"), "{screen}");
+    assert!(screen.contains("allowed by you"), "{screen}");
     // Every letter is in the message.
     let whole = format!("{message} and always");
     expect_screen(&mut console, &whole);
@@ -421,7 +442,7 @@ fn a_command_leaves_the_sandbox_only_with_a_yes() {
     let mut console = fixture.spawn_in(&argv, &environment, 100, 30);
     expect_screen(&mut console, "session ");
     submit(&mut console, "run it");
-    expect_screen(&mut console, "run this command outside the sandbox?");
+    expect_screen(&mut console, "Run this outside the sandbox?");
     std::thread::sleep(Duration::from_millis(400));
     assert!(!written.exists(), "ran before the answer");
     console.write(b"y").expect("yes");

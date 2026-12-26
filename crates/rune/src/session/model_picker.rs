@@ -103,16 +103,14 @@ impl Source {
         } else {
             "showing what it listed before"
         };
-        // The reason comes last: it is the part that can be long.
+        // The reason comes first, and what is long is wrapped.
         match &self.state {
             State::Asked if slow || self.models.is_empty() => {
                 Some(format!("asking {name} for its models..."))
             }
             State::Asked => None,
             State::Listed => None,
-            State::Failed(why) => {
-                Some(format!("could not list models from {name}, {shown}: {why}"))
-            }
+            State::Failed(why) => Some(format!("{name}: {why}; {shown}")),
             State::Offline => Some(format!("offline, so {name} was not asked; {shown}")),
         }
     }
@@ -762,6 +760,10 @@ fn menu(
     }
     // The list needs at least three rows of its own beside its title and keys.
     let spare = room.saturating_sub(5);
+    let mut notes: Vec<String> = notes
+        .iter()
+        .flat_map(|note| rune_term::width::wrap(note, width))
+        .collect();
     notes.truncate(spare);
     let mut rows = picker_menu(picker, &theme, host.depth, room.saturating_sub(notes.len()));
     if let Some((id, asked)) = typed
@@ -1122,9 +1124,7 @@ mod tests {
             source("groq", &["a"], failed.clone())
                 .note(false)
                 .as_deref(),
-            Some(
-                "could not list models from groq, showing what it listed before: connection refused"
-            )
+            Some("groq: connection refused; showing what it listed before")
         );
         assert!(source("groq", &["a"], State::Listed).note(true).is_none());
         // One that has just been asked is not worth a line yet.

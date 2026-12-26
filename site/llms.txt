@@ -1,31 +1,42 @@
 # Rune
 
-> A tiny, native coding agent harness in Rust. One binary for interactive terminal sessions, scripts, and embedding.
+> Rune is a fast, open source coding agent for the terminal. It is one 8 MB native binary for macOS, Linux and Windows, written in Rust, and it works with any model.
 
-Rune connects to the model provider you choose. Permission rules, configuration,
-and limits report their sources. Shell commands use the platform sandbox where
-available. The landing page includes a WebAssembly demo of the harness.
+You tell Rune what you want in a terminal. It reads the project, edits files, runs commands and
+tests, and shows the result. It works with Claude, GPT, Gemini, DeepSeek, Kimi, GLM, MiniMax, Grok,
+Mistral, OpenRouter, any OpenAI-compatible API, a ChatGPT plan, and local models through Ollama,
+llama.cpp, LM Studio, vLLM and SGLang. It is free under the Apache 2.0 license, has no account and
+sends no telemetry.
+
+Other projects are called Rune too, among them a scripting language. This one is the coding agent
+at https://github.com/AadiXC0DE/Rune.
+
+## Install
+
+- macOS and Linux: `curl -fsSL https://rune.heyaadi.com/install.sh | sh`
+- Windows, in PowerShell: `irm https://rune.heyaadi.com/install.ps1 | iex`
+- Homebrew: `brew install aadixc0de/tap/rune` (the full name, `brew install rune` is another program)
+- Then run `rune` in a project and pick a model provider from the list.
 
 ## Website
 
-- [Home](https://rune.heyaadi.com/): Overview of Rune.
-- [Demo](https://rune.heyaadi.com/#demo): Run the harness in the page.
-- [Features](https://rune.heyaadi.com/#why): Build budgets, sandboxing, permissions, and supported hosts.
-- [Install](https://rune.heyaadi.com/#start): Install and connect a provider.
-- [Benchmarks](https://rune.heyaadi.com/benchmarks.html): Rune beside three other agents, every run, and where Rune loses.
+- [Home](https://rune.heyaadi.com/): What Rune is, its size, start time and memory, and common questions.
+- [Demo](https://rune.heyaadi.com/#demo): Rune running in the page, compiled to WebAssembly.
+- [Features](https://rune.heyaadi.com/#features): Undo, permissions, sandbox, sessions, CI and editors.
+- [Models](https://rune.heyaadi.com/#models): The providers and the command to connect each.
+- [Benchmarks](https://rune.heyaadi.com/benchmarks.html): Rune, Claude Code, opencode and pi on the same tasks, with every run.
 
-## Repository documentation
+## Repository
 
-- [README](https://github.com/AadiXC0DE/Rune/blob/main/README.md): What Rune does, installation, and the first start.
-- [Reference](https://github.com/AadiXC0DE/Rune/blob/main/REFERENCE.md): Configuration, permissions, sandbox, sessions, hooks, skills, and embedding.
-- [Security](https://github.com/AadiXC0DE/Rune/blob/main/SECURITY.md): What the sandbox and the rules defend against, and what they do not.
-- [Command reference](https://github.com/AadiXC0DE/Rune/blob/main/COMMANDS.md): Generated command, flag, and limit documentation.
-- [Source](https://github.com/AadiXC0DE/Rune): Rust workspace and development instructions.
-- [Releases](https://github.com/AadiXC0DE/Rune/releases): Native release artifacts.
+- [README](https://github.com/AadiXC0DE/Rune/blob/main/README.md): Installation and the first start.
+- [Reference](https://github.com/AadiXC0DE/Rune/blob/main/REFERENCE.md): Everything in detail: configuration, permissions, sandbox, sessions, hooks, skills and embedding.
+- [Security](https://github.com/AadiXC0DE/Rune/blob/main/SECURITY.md): What the sandbox and the rules protect against, and what they do not.
+- [Changelog](https://github.com/AadiXC0DE/Rune/blob/main/CHANGELOG.md): What changed in each release.
+- [Releases](https://github.com/AadiXC0DE/Rune/releases): Downloads for every platform.
 
 ## Reference pages
 
-- [Documentation](https://rune.heyaadi.com/docs/index.html): Reference pages generated from the binary, and guides.
+- [Documentation](https://rune.heyaadi.com/docs/): Reference pages generated from the binary, and guides.
 - [Commands](https://rune.heyaadi.com/docs/commands.html): Every command and flag the binary accepts.
 - [Configuration](https://rune.heyaadi.com/docs/configuration.html): Every setting with its type, default and variable, and every limit.
 - [Providers](https://rune.heyaadi.com/docs/providers.html): How to connect each provider preset.

@@ -358,14 +358,14 @@ fn an_editor_goes_on_with_the_mode_too() {
     let id = id.to_str().expect("text").to_owned();
     let (mut editor, opened) = loaded(&home, &id);
     assert_eq!(opened["modes"]["currentModeId"], "plan", "{opened}");
-    // What there is to say comes after the answer, and before the next.
-    editor.call(3, "session/list", &json!({}));
+    // Leaving plan mode in the editor holds the next time as well.
+    let mode = json!({"sessionId": id, "modeId": "auto"});
+    editor.call(3, "session/set_mode", &mode);
+    // What there is to say comes after the answer, and before the next answer about
+    // this session. One about something else may come first.
     let told = editor.text("agent_message_chunk");
     let line = "goes on with m-small, plan mode";
     assert!(told.contains(line), "{told}");
-    // Leaving plan mode in the editor holds the next time as well.
-    let mode = json!({"sessionId": id, "modeId": "auto"});
-    editor.call(4, "session/set_mode", &mode);
     editor.kill();
     let shown = home.session(&["-c"], &["two"]);
     assert!(shown.contains("goes on with m-small, auto"), "{shown}");

@@ -272,6 +272,11 @@ pub fn set_window(path: &Utf8Path, provider: &str, raw: Option<&str>) -> Result<
 /// `edits` is given the file as it stands once no other process is writing it.
 /// The file is created when there is none.
 pub fn change(path: &Utf8Path, edits: impl Fn(&toml::Table) -> Vec<Edit>) -> Result<()> {
+    change_with(path, &edits)
+}
+
+/// Compiled once, whatever the edits are.
+fn change_with(path: &Utf8Path, edits: &dyn Fn(&toml::Table) -> Vec<Edit>) -> Result<()> {
     create_parent(path)?;
     rune_policy::settings::update(path, |previous| {
         let text = previous.unwrap_or("");

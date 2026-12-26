@@ -1,0 +1,759 @@
+//! What a permission is asked for, in words for the person who gives it.
+//!
+//! A title is a question that begins with the act and never names a tool of
+//! Rune's. The reason is that of the most dangerous part of a command, which is
+//! also the part that is marked in it. None of this decides anything: the policy
+//! has settled what is asked before these words are looked for.
+
+use camino::Utf8Path;
+use rune_policy::command;
+use rune_term::transcript;
+use rune_tools::apply_patch::Section;
+
+use super::approval::{NO_CHECKPOINTS, PLAIN_APPROVAL_REASON, names_command};
+use super::text::{RESET, show_hidden};
+use super::{SessionHost, hosts, lock_value};
+
+/// The most of a task or a message that a card shows, about six rows of it.
+const TASK_SHOWN: usize = 420;
+
+/// The most arguments of a server's tool that a card shows, and of each one.
+const ARGUMENTS_SHOWN: usize = 6;
+const ARGUMENT_SHOWN: usize = 160;
+
+/// What would be done.
+#[derive(Default)]
+pub(super) struct Act {
+    /// The question.
+    pub(super) title: String,
+    /// What it is about, one line each, with hidden characters shown.
+    pub(super) about: Vec<String>,
+}
+
+/// What there is to know before deciding.
+#[derive(Default)]
+pub(super) struct Why {
+    /// What a dangerous command does, as the sentence after the question.
+    pub(super) does: String,
+    /// The parts of the command that do it.
+    pub(super) parts: Vec<String>,
+    /// Whatever else is worth knowing, a sentence each.
+    pub(super) notes: Vec<String>,
+}
+
+/// The first letter as a capital, for a reason that becomes a sentence.
+fn sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
+}
+
+/// At most `limit` characters of `text`, with a mark where it was cut.
+fn cut(text: &str, limit: usize, ascii: bool) -> String {
+    let mut shown: String = text.chars().take(limit).collect();
+    if shown.len() < text.len() {
+        shown.push_str(if ascii { "..." } else { "\u{2026}" });
+    }
+    shown
+}
+
+/// A text of the model for a card, a line each, without its empty lines.
+fn told(text: &str, ascii: bool) -> Vec<String> {
+    let text = rune_term::width::expand_tabs(&transcript::sanitize(text.trim()));
+    cut(&text, TASK_SHOWN, ascii)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What a program does that destroys data or changes the machine.
+fn what_a_program_does(part: &str) -> &'static str {
+    let names = part.split_whitespace().map(|word| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        name.trim_end_matches(".exe").to_ascii_lowercase()
+    });
+    for name in names {
+        return match name.as_str() {
+            "rm" | "rmdir" | "unlink" | "shred" | "del" | "erase" | "rd" | "remove-item"
+            | "clear-item" => "deletes files",
+            "truncate" | "clear-content" => "empties files",
+            "mv" | "move" | "move-item" => "moves files, over others of the same name",
+            "sudo" | "doas" | "su" => "runs as the administrator",
+            "kill" | "killall" | "pkill" | "stop-process" => "ends running programs",
+            "chmod" | "chown" | "chgrp" | "setfacl" => "changes who may use files",
+            _ => continue,
+        };
+    }
+    "deletes data or changes this machine"
+}
+
+/// What a command does whose subcommand destroys something or publishes it.
+fn what_a_subcommand_does(command: &str) -> &'static str {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or_default();
+    let program = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let has = |wanted: &str| words.clone().any(|word| word == wanted);
+    match program.trim_end_matches(".exe") {
+        "git" if has("push") => "publishes your commits",
+        "git" if has("clean") => "deletes files that git does not keep",
+        "git" if has("reset") => "throws away changes that are not committed",
+        "git" => "rewrites the history",
+        "docker" | "podman" => "publishes an image",
+        "kubectl" => "deletes what runs in your cluster",
+        _ => "publishes a package",
+    }
+}
+
+/// What a part of a command does that only a person may approve, to go on with
+/// after "It".
+fn what_it_does(part: &str, why: &str) -> &'static str {
+    match why {
+        command::REASON_DESTRUCTIVE_PROGRAM => what_a_program_does(part),
+        command::REASON_DESTRUCTIVE_SUBCOMMAND => what_a_subcommand_does(part),
+        command::REASON_FILESYSTEM_ROOT => "reaches for the root of a disk",
+        command::REASON_SHELL_SCRIPT => "runs a script that deletes data or changes this machine",
+        command::REASON_ENCODED_SCRIPT => "hides what it runs",
+        _ => "is written so that Rune cannot tell what it runs",
+    }
+}
+
+/// Why the rules left a request to the person. That no rule covers it is what
+/// the mode is for, so it needs no reason, unless it is only a part of the line.
+fn rule_for_a_person(tool: &str, target: &str, why: &str) -> Option<String> {
+    if let Some((part, _)) = why
+        .strip_prefix("no rule matched `")
+        .and_then(|rest| rest.rsplit_once("`, so "))
+    {
+        return (part.trim() != target.trim()).then(|| format!("No rule covers `{part}`"));
+    }
+    if why.starts_with("no rule matched") {
+        return None;
+    }
+    let rule = why
+        .strip_prefix("matched ")
+        .and_then(|rest| rest.strip_suffix(" layer")?.rsplit_once(" at the "));
+    Some(match rule {
+        Some((rule, "user")) => format!("Your rule {rule} asks about it"),
+        Some((rule, "project")) => format!("This project's rule {rule} asks about it"),
+        Some((_, "default")) if tool == "web_fetch" => return None,
+        Some((rule, "default")) => {
+            let pattern = rule
+                .trim_matches('`')
+                .split_once(' ')
+                .map_or(rule, |rule| rule.1);
+            if tool == "shell" {
+                "It may show keys or passwords".to_owned()
+            } else if !crate::permissions::runs_by_itself(pattern) {
+                "It may hold keys or passwords".to_owned()
+            } else if pattern.contains("git/") || pattern.contains("gitconfig") {
+                "Git runs what is in this file by itself".to_owned()
+            } else {
+                "Another program runs what is in this file by itself".to_owned()
+            }
+        }
+        Some((rule, _)) => format!("The rule {rule} asks about it"),
+        None => sentence(why),
+    })
+}
+
+/// Joins what a command does: `a`, `a and b`, `a, b and c`.
+fn listed(does: &[&str]) -> String {
+    match does {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// The lines a command is shown in: its own, or a line for each part where `&&`
+/// or `||` joins whole commands. A line that cannot be split for certain stays
+/// as it is. The breaks are for the eye, and change nothing that runs.
+fn command_lines(line: &str) -> Vec<&str> {
+    if line.contains('\n') {
+        return line.split_inclusive('\n').collect();
+    }
+    let mut lines = Vec::new();
+    let (mut from, mut at) = (0, 0);
+    for command in rune_policy::command_line::split(line) {
+        let Some(found) = line
+            .get(at..)
+            .and_then(|rest| rest.find(command.raw.as_str()))
+            .map(|found| at.saturating_add(found))
+        else {
+            continue;
+        };
+        let between = line.get(at..found).unwrap_or_default();
+        let joined = between.trim();
+        // A command inside another one, as in `$(...)` or a script for a shell.
+        if !joined.is_empty() && (at == 0 || !matches!(joined, "&&" | "||" | ";" | "|")) {
+            continue;
+        }
+        if matches!(joined, "&&" | "||") {
+            lines.push(line.get(from..at).unwrap_or_default().trim_end());
+            let space = between.len().saturating_sub(between.trim_start().len());
+            from = at.saturating_add(space);
+        }
+        at = found.saturating_add(command.raw.len());
+    }
+    lines.push(line.get(from..).unwrap_or_default());
+    lines
+}
+
+/// Draws the dangerous parts of a line in `style`.
+pub(super) fn marked(line: &str, parts: &[String], style: &str) -> String {
+    if style.is_empty() {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    // The next part to begin, the longest one where several do.
+    while let Some((at, part)) = parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| Some((rest.find(part.as_str())?, part)))
+        .min_by_key(|(at, part)| (*at, std::cmp::Reverse(part.len())))
+    {
+        let end = at.saturating_add(part.len());
+        out.push_str(rest.get(..at).unwrap_or_default());
+        out.push_str(style);
+        out.push_str(part);
+        out.push_str(RESET);
+        rest = rest.get(end..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a tool of a connected server would be told, an argument to a line.
+fn arguments_of(call: &serde_json::Value, ascii: bool) -> Vec<String> {
+    let Some(fields) = call.as_object() else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = fields
+        .iter()
+        .take(ARGUMENTS_SHOWN)
+        .map(|(name, value)| {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            show_hidden(&cut(&format!("{name}: {value}"), ARGUMENT_SHOWN, ascii))
+        })
+        .collect();
+    let more = fields.len().saturating_sub(lines.len());
+    if more > 0 {
+        lines.push(format!("and {more} more"));
+    }
+    lines
+}
+
+/// The question about a patch: what it does to its file, or to its first one.
+fn patch_title(input: &str, target: &str) -> String {
+    let sections = rune_tools::apply_patch::parse(input)
+        .map(|patch| patch.sections)
+        .unwrap_or_default();
+    let verb = if sections.is_empty() {
+        "Change"
+    } else if sections
+        .iter()
+        .all(|part| matches!(part, Section::Add { .. }))
+    {
+        "Create"
+    } else if sections
+        .iter()
+        .all(|part| matches!(part, Section::Delete { .. }))
+    {
+        "Delete"
+    } else {
+        "Change"
+    };
+    let more = match sections.len().saturating_sub(1) {
+        0 => String::new(),
+        1 => " and 1 more file".to_owned(),
+        more => format!(" and {more} more files"),
+    };
+    format!("{verb} {}{more}?", show_hidden(target))
+}
+
+impl SessionHost {
+    /// What a request would do, from the call it is about. `call` is null where
+    /// only the target is known.
+    pub(super) fn act(&self, tool: &str, target: &str, call: &serde_json::Value) -> Act {
+        let text = |name: &str| call.get(name).and_then(serde_json::Value::as_str);
+        let shown = show_hidden(target);
+        let host = shown.strip_prefix("domain:").unwrap_or(&shown).to_owned();
+        let command = || {
+            let lines = command_lines(target).into_iter().map(show_hidden);
+            lines.collect::<Vec<_>>()
+        };
+        let act = |title: &str, about: Vec<String>| Act {
+            title: title.to_owned(),
+            about,
+        };
+        match tool {
+            "shell" if text("action") == Some("interact") => {
+                act("Type this into a running command?", command())
+            }
+            "shell" => act("Run this command?", command()),
+            rune_tools::shell::OUTSIDE_SANDBOX => act("Run this outside the sandbox?", command()),
+            "network" => act(
+                "Let the commands of this session use the network?",
+                Vec::new(),
+            ),
+            hosts::TOOL => act("Let commands reach this address?", vec![shown]),
+            "web_fetch" => act(
+                "Fetch this page?",
+                vec![text("url").map_or(host, show_hidden)],
+            ),
+            "web_fetch_private" => act("Fetch from your own network?", vec![host]),
+            "web_search" => act("Search the web for this?", vec![shown]),
+            "subagent" if text("message").is_some() => {
+                let name = show_hidden(text("agent").unwrap_or_default());
+                act(
+                    &format!("Write to subagent {name}?"),
+                    told(text("message").unwrap_or_default(), self.ascii),
+                )
+            }
+            "subagent" => {
+                let title = match (
+                    call.get("write").and_then(serde_json::Value::as_bool),
+                    text("agent"),
+                ) {
+                    (Some(true), _) => "Start a subagent that may change files?".to_owned(),
+                    (None, Some(name)) => format!("Start the subagent {}?", show_hidden(name)),
+                    _ => "Start a subagent (read only)?".to_owned(),
+                };
+                act(&title, told(text("task").unwrap_or_default(), self.ascii))
+            }
+            "write_file" => {
+                let there = Utf8Path::new(&self.shown_workspace()).join(target).exists();
+                let verb = if there { "Change" } else { "Create" };
+                act(&format!("{verb} {shown}?"), Vec::new())
+            }
+            "edit_file" => act(&format!("Change {shown}?"), Vec::new()),
+            "apply_patch" => act(
+                &patch_title(text("input").unwrap_or_default(), target),
+                Vec::new(),
+            ),
+            "rename_file" => {
+                let to = text("new_path")
+                    .map_or_else(String::new, |to| format!(" to {}", show_hidden(to)));
+                act(&format!("Rename {shown}{to}?"), Vec::new())
+            }
+            "create_directory" => act(&format!("Create the folder {shown}?"), Vec::new()),
+            "read_file" | "vision" | "syntax_diagnostics" => {
+                act(&format!("Read {shown}?"), Vec::new())
+            }
+            "grep_files" | "glob_files" => act(&format!("Search {shown}?"), Vec::new()),
+            "mcp_call" => {
+                let named = target
+                    .strip_prefix("mcp:")
+                    .and_then(|name| name.split_once('/'));
+                let (server, name) = named.unwrap_or(("a connected server", target));
+                act(
+                    &format!("Let {} do {}?", show_hidden(server), show_hidden(name)),
+                    arguments_of(call.get("arguments").unwrap_or_default(), self.ascii),
+                )
+            }
+            _ => {
+                let known = self.mcp.as_ref().and_then(|client| {
+                    let tools = client.tools();
+                    tools.iter().find(|known| known.name == tool).cloned()
+                });
+                let title = known.map_or_else(
+                    || format!("Let Rune do {}?", show_hidden(tool)),
+                    |known| {
+                        let (server, name) = (&known.server, &known.server_tool);
+                        format!("Let {} do {}?", show_hidden(server), show_hidden(name))
+                    },
+                );
+                act(&title, arguments_of(call, self.ascii))
+            }
+        }
+    }
+
+    /// Why a request is put to the person. What the model is told stays as the
+    /// policy wrote it.
+    pub(super) fn why(&self, tool: &str, target: &str, reason: &str) -> Why {
+        let mut why = Why::default();
+        let mut does: Vec<&str> = Vec::new();
+        let mut for_good = false;
+        if names_command(tool) {
+            for (part, reason) in crate::auto_review::parts_for_a_person(target) {
+                let what = what_it_does(&part, reason);
+                for_good |= what.starts_with("publishes");
+                if !does.contains(&what) {
+                    does.push(what);
+                }
+                why.parts.push(part);
+            }
+        }
+        let held = reason
+            .split_once(rune_policy::review::NEEDS_A_PERSON)
+            .and_then(|(part, held)| {
+                let part = part.strip_prefix('`')?.strip_suffix('`')?;
+                Some((part, held.strip_prefix(": ")?))
+            });
+        if let Some((part, held)) = held {
+            if !why.parts.iter().any(|known| known == part) {
+                why.parts.insert(0, part.to_owned());
+            }
+            match held {
+                NO_CHECKPOINTS => {
+                    for_good = true;
+                    let no_repository = lock_value(&self.undo.preimage_dir).is_some();
+                    why.notes.push(if no_repository {
+                        "Undo needs a git repository, and this folder is none".to_owned()
+                    } else {
+                        "Checkpoints are turned off, so undo cannot help".to_owned()
+                    });
+                }
+                // Said by what the command does.
+                _ if does.contains(&what_it_does(part, held)) => {}
+                _ => why.notes.push(sentence(held)),
+            }
+        } else if let Some(said) = reason.strip_prefix(crate::auto_review::HELD) {
+            why.notes
+                .push(format!("A second model looked at it: {said}"));
+        } else if tool == "web_fetch_private" {
+            why.notes.push(
+                "The page is on this machine or in your own network, and so may be what it \
+                 leads to"
+                    .to_owned(),
+            );
+        } else if tool == rune_tools::shell::OUTSIDE_SANDBOX {
+            // What it does by itself comes after what leaving the sandbox allows.
+            if !does.is_empty() {
+                why.notes.push(format!("It {}", listed(&does)));
+            }
+            does = vec!["can then change and delete any file of yours"];
+            for_good = false;
+        } else if let Some(said) = reason.strip_prefix("ask: ") {
+            let said = rule_for_a_person(tool, target, said);
+            // The dangerous part is the reason, not one no rule covers.
+            why.notes
+                .extend(said.filter(|said| does.is_empty() || !said.starts_with("No rule covers")));
+        } else if reason.trim() != PLAIN_APPROVAL_REASON {
+            why.notes.push(sentence(reason));
+        }
+        if for_good {
+            does.push("cannot be undone here");
+        }
+        if !does.is_empty() {
+            why.does = format!("It {}", listed(&does));
+        }
+        why.does = show_hidden(&why.does);
+        for line in why.parts.iter_mut().chain(&mut why.notes) {
+            *line = show_hidden(line);
+        }
+        why
+    }
+}
+
+/// What was not done, for the line that stays after a no.
+pub(super) fn not_done(tool: &str, target: Option<&str>) -> String {
+    let (said, what) = match tool {
+        _ if names_command(tool) => ("not run", target.unwrap_or_default()),
+        "write_file" | "edit_file" | "apply_patch" | "rename_file" | "create_directory" => {
+            ("not changed", target.unwrap_or_default())
+        }
+        "web_fetch" | "web_fetch_private" => {
+            let host = target.unwrap_or_default();
+            ("not fetched", host.strip_prefix("domain:").unwrap_or(host))
+        }
+        "subagent" => ("no subagent started", ""),
+        "network" => ("no network for the commands of this session", ""),
+        hosts::TOOL => ("not reached", target.unwrap_or_default()),
+        _ => ("not done", target.unwrap_or(tool)),
+    };
+    if what.trim().is_empty() {
+        said.to_owned()
+    } else {
+        format!("{said}: {}", show_hidden(what.trim()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use camino::Utf8PathBuf;
+    use serde_json::json;
+
+    use super::*;
+    use crate::session::test_support::test_host;
+
+    #[test]
+    fn a_title_begins_with_the_act_and_names_no_tool() {
+        let host = test_host();
+        let task = "Find every place where the parser is used.\n\nName the function.";
+        for (tool, target, call, title, about) in [
+            (
+                "shell",
+                "npm test",
+                json!({"action": "run", "command": "npm test"}),
+                "Run this command?",
+                vec!["npm test"],
+            ),
+            (
+                "shell",
+                "python -i\nexit()",
+                json!({"action": "interact", "chars": "exit()"}),
+                "Type this into a running command?",
+                vec!["python -i<0a>", "exit()"],
+            ),
+            (
+                "web_fetch",
+                "domain:example.com",
+                json!({"url": "https://example.com/docs/page.html"}),
+                "Fetch this page?",
+                vec!["https://example.com/docs/page.html"],
+            ),
+            (
+                "subagent",
+                "subagent",
+                json!({"action": "run", "task": task}),
+                "Start a subagent (read only)?",
+                vec![
+                    "Find every place where the parser is used.",
+                    "Name the function.",
+                ],
+            ),
+            (
+                "subagent",
+                "subagent",
+                json!({"action": "run", "task": "Fix it", "write": true}),
+                "Start a subagent that may change files?",
+                vec!["Fix it"],
+            ),
+            (
+                "write_file",
+                ".git/hooks/no-such-hook",
+                json!({}),
+                "Create .git/hooks/no-such-hook?",
+                vec![],
+            ),
+            ("edit_file", "a.py", json!({}), "Change a.py?", vec![]),
+            (
+                "apply_patch",
+                "a.txt",
+                json!({"input": "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch\n"}),
+                "Delete a.txt?",
+                vec![],
+            ),
+            (
+                "rename_file",
+                "a.txt",
+                json!({"path": "a.txt", "new_path": "b.txt"}),
+                "Rename a.txt to b.txt?",
+                vec![],
+            ),
+            (
+                "mcp_call",
+                "mcp:github/create_issue",
+                json!({"arguments": {"title": "A bug", "labels": ["x"]}}),
+                "Let github do create_issue?",
+                vec!["title: A bug", "labels: [\"x\"]"],
+            ),
+        ] {
+            let act = host.act(tool, target, &call);
+            assert_eq!(act.title, title);
+            assert_eq!(act.about, about, "{title}");
+        }
+        let long = json!({"task": "word ".repeat(400)});
+        let act = host.act("subagent", "subagent", &long);
+        assert!(act.about.concat().ends_with('\u{2026}'));
+        assert!(act.about.concat().chars().count() <= TASK_SHOWN + 1);
+    }
+
+    #[test]
+    fn the_dangerous_part_gives_the_reason_wherever_it_stands() {
+        let host = test_host();
+        let line = "python -c \"print('hello')\" && git add -A && git push origin main --force";
+        // What the policy says of the line names its harmless first part.
+        let reason =
+            "ask: no rule matched `python -c \"print('hello')\"`, so the mode's default applies";
+        let why = host.why("shell", line, reason);
+        assert_eq!(
+            why.does,
+            "It publishes your commits and cannot be undone here"
+        );
+        assert_eq!(why.parts, ["git push origin main --force"]);
+        assert!(why.notes.is_empty(), "{:?}", why.notes);
+        // Two dangers are both named, and both are marked.
+        let why = host.why("shell", "rm -rf build; git push", reason);
+        assert_eq!(
+            why.does,
+            "It deletes files, publishes your commits and cannot be undone here"
+        );
+        assert_eq!(why.parts, ["rm -rf build", "git push"]);
+        // A script handed to a shell is read, and the command in it is named.
+        let why = host.why("shell", "echo ok | sh -c 'rm -rf build'", reason);
+        assert_eq!(why.does, "It deletes files");
+        assert_eq!(why.parts, ["rm -rf build"]);
+        // Leaving the sandbox comes first where that is the question.
+        let why = host.why(rune_tools::shell::OUTSIDE_SANDBOX, "git push", "");
+        assert_eq!(why.does, "It can then change and delete any file of yours");
+        assert_eq!(why.notes[0], "It publishes your commits");
+    }
+
+    #[test]
+    fn a_reason_is_put_to_the_user_in_ordinary_words() {
+        let host = test_host();
+        for (tool, target, reason, does, note) in [
+            (
+                "shell",
+                "make deploy",
+                "ask: no rule matched `make deploy`, so the mode's default applies",
+                "",
+                "",
+            ),
+            (
+                "subagent",
+                "subagent",
+                "ask: no rule matched, so the mode's default applies",
+                "",
+                "",
+            ),
+            (
+                "shell",
+                "ls; make deploy",
+                "ask: no rule matched `make deploy`, so the mode's default applies",
+                "",
+                "No rule covers `make deploy`",
+            ),
+            (
+                "write_file",
+                "a.txt",
+                "ask: matched `write_file *` at the user layer",
+                "",
+                "Your rule `write_file *` asks about it",
+            ),
+            (
+                "write_file",
+                "x/.git/hooks/pre-commit",
+                "ask: matched `write_file */.git/*` at the default layer",
+                "",
+                "Git runs what is in this file by itself",
+            ),
+            (
+                "write_file",
+                ".envrc",
+                "ask: matched `write_file .envrc` at the default layer",
+                "",
+                "Another program runs what is in this file by itself",
+            ),
+            (
+                "read_file",
+                "~/.ssh/config",
+                "ask: matched `read_file ~/.ssh/*` at the default layer",
+                "",
+                "It may hold keys or passwords",
+            ),
+            (
+                "web_fetch",
+                "domain:example.com",
+                "ask: matched `web_fetch *` at the default layer",
+                "",
+                "",
+            ),
+            (
+                "shell",
+                "rm a.txt",
+                "`rm a.txt` needs a person's approval: this session has no checkpoints",
+                "It deletes files and cannot be undone here",
+                "Checkpoints are turned off, so undo cannot help",
+            ),
+            (
+                "shell",
+                "git -C sub clean -fd",
+                "`git -C sub clean -fd` needs a person's approval: the subcommand destroys state \
+                 or publishes an artifact",
+                "It deletes files that git does not keep",
+                "",
+            ),
+            (
+                "shell",
+                "rm -r src",
+                "`rm -r src` needs a person's approval: it touches more than 50 files",
+                "It deletes files",
+                "It touches more than 50 files",
+            ),
+            (
+                "write_file",
+                "../x",
+                "outside the workspace",
+                "",
+                "Outside the workspace",
+            ),
+        ] {
+            let why = host.why(tool, target, reason);
+            assert_eq!(why.does, does, "{target}");
+            assert_eq!(why.notes.join("; "), note, "{target}");
+        }
+        *lock_value(&host.undo.preimage_dir) = Some(Utf8PathBuf::from("/kept"));
+        let why = host.why(
+            "shell",
+            "ls && rm a.txt",
+            "`rm a.txt` needs a person's approval: this session has no checkpoints",
+        );
+        assert_eq!(why.does, "It deletes files and cannot be undone here");
+        assert_eq!(why.parts, ["rm a.txt"]);
+        assert_eq!(
+            why.notes,
+            ["Undo needs a git repository, and this folder is none"]
+        );
+    }
+
+    #[test]
+    fn a_line_is_broken_only_between_whole_commands() {
+        for (line, parts) in [
+            ("npm test", vec!["npm test"]),
+            (
+                "git add -A && git commit -m 'a && b' || echo no",
+                vec!["git add -A", "&& git commit -m 'a && b'", "|| echo no"],
+            ),
+            // Nothing is broken where the parts are not certain.
+            (
+                "echo $(git add -A && git push) && ls",
+                vec!["echo $(git add -A && git push)", "&& ls"],
+            ),
+            (
+                "sh -c 'git add -A && git push'",
+                vec!["sh -c 'git add -A && git push'"],
+            ),
+            ("a\nb && c", vec!["a\n", "b && c"]),
+        ] {
+            let shown = command_lines(line);
+            // Whatever is broken, every character is still there.
+            let squeezed = |text: &str| text.replace([' ', '\n'], "");
+            assert_eq!(squeezed(&shown.concat()), squeezed(line));
+            assert_eq!(shown, parts, "{line}");
+        }
+    }
+
+    #[test]
+    fn every_dangerous_part_is_marked_and_no_letter_is_lost() {
+        let parts = ["rm x".to_owned(), "git push".to_owned()];
+        assert_eq!(
+            marked("ls; rm x; git push", &parts, "<b>"),
+            format!("ls; <b>rm x{RESET}; <b>git push{RESET}")
+        );
+        assert_eq!(marked("ls; rm x", &parts, ""), "ls; rm x");
+    }
+
+    #[test]
+    fn what_was_not_done_is_named_by_its_act() {
+        for (tool, target, said) in [
+            ("shell", Some("npm test"), "not run: npm test"),
+            ("edit_file", Some("a.py"), "not changed: a.py"),
+            (
+                "web_fetch",
+                Some("domain:example.com"),
+                "not fetched: example.com",
+            ),
+            ("subagent", None, "no subagent started"),
+            ("shell", None, "not run"),
+        ] {
+            assert_eq!(not_done(tool, target), said);
+        }
+    }
+}

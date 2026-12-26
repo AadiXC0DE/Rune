@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page not found - Rune</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<style>
+  @font-face { font-family: "Geologica"; font-weight: 300 800; font-display: swap; src: url(/fonts/geologica.woff2) format("woff2"); }
+  :root { color-scheme: light dark; --bg: #fafaf9; --ink: #161615; --dim: #52514d; --dot-on: #d2410c; --dot-off: #161615; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0b0b0a; --ink: #f2f0ea; --dim: #b3b0a7; --dot-on: #ff6b2c; --dot-off: #f2f0ea; } }
+  body { margin: 0; min-height: 100svh; display: grid; place-content: center; gap: 1.5rem; padding: 1.25rem; box-sizing: border-box; background: var(--bg); color: var(--ink); font: 400 1.125rem/1.5 "Geologica", system-ui, sans-serif; }
+  canvas { width: min(40rem, calc(100vw - 2.5rem)); aspect-ratio: 80 / 34; }
+  h1 { margin: 0; font-size: 1.9rem; letter-spacing: -.04em; } p { margin: 0; color: var(--dim); } a { color: inherit; text-underline-offset: .2em; }
+</style>
+</head>
+<body>
+<canvas id="lost" aria-hidden="true"></canvas>
+<div><h1>There is no page here</h1><p>Try the <a href="/">home page</a> or the <a href="/docs/">docs</a>.</p></div>
+<script type="module">
+  import { field } from '/dots.js';
+  await document.fonts.load('700 20px Geologica').catch(() => {});
+  field(document.getElementById('lost'), { columns: 80, rows: 34, picture: { word: '404', font: 'Geologica', weight: 700, size: 1.15, at: .54 } });
+</script>
+</body>
+</html>
