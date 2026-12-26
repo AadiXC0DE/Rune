@@ -23,7 +23,7 @@ use super::approval::{ApprovalRequest, approval_lines, collect_approval};
 use super::background::choose_agent;
 use super::commands::{
     TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
-    turn_quit_queued,
+    turn_command_mistyped, turn_quit_queued,
 };
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
@@ -41,7 +41,27 @@ pub(super) struct Lanes {
     pub(super) steered: Mutex<Vec<String>>,
 }
 
+/// Whether a message is the wish to leave, however it is written.
+fn leaves(message: &Queued) -> bool {
+    matches!(
+        super::line::typed_line(message.text.trim()),
+        Input::Command { name, .. } if matches!(name.as_str(), "quit" | "exit")
+    )
+}
+
 impl SessionHost {
+    /// Says why the line stays in the prompt. The next frame of a running turn would take
+    /// a notice above the prompt away before anybody has read it.
+    fn keep_notice(&self, said: &str, reader: &rune_term::input::KeyReader) {
+        self.commit_lines(&self.entry_rows(&[Entry::notice(said)]));
+        self.draw_stream_with(reader.line(), reader.column());
+    }
+
+    /// Whether the session is to end once the turn has, however that goes.
+    pub(super) fn is_leaving(&self) -> bool {
+        lock_value(&self.lanes.queued).iter().any(leaves)
+    }
+
     /// Records and prints the corrections the turn has just taken in, oldest
     /// first, where they entered the conversation.
     pub(super) fn steering_applied(&self, count: usize) {
@@ -456,6 +476,16 @@ pub(super) fn run_steerable<T: Send>(
             KeyAction::Submit => {
                 let text = lane_text(reader);
                 gesture.disarm();
+                // Leaving waits for the turn, or for a command of the user's, and
+                // then happens by itself: a /quit typed as an answer finishes would
+                // otherwise sit in the draft until a second Enter.
+                if leaves(&text.clone().into()) {
+                    lock_value(&host.lanes.queued).push_back("/quit".to_owned().into());
+                    lanes.push(Lane::Queue);
+                    reader.clear();
+                    host.draw_notice_with(&turn_quit_queued(), "", 0);
+                    return;
+                }
                 // A command name runs now or waits for the turn; anything
                 // else, such as a path written with a leading slash, steers.
                 if let Some(context) = commands
@@ -491,25 +521,15 @@ pub(super) fn run_steerable<T: Send>(
                             host.draw_stream_with("", 0);
                             return;
                         }
-                        // Leaving waits for the turn and then happens by
-                        // itself: a /quit typed as an answer finishes would
-                        // otherwise sit in the draft until a second Enter.
-                        TurnCommandKind::Later if matches!(name.as_str(), "quit" | "exit") => {
-                            lock_value(&host.lanes.queued).push_back("/quit".to_owned().into());
-                            lanes.push(Lane::Queue);
-                            reader.clear();
-                            host.draw_notice_with(&turn_quit_queued(), "", 0);
-                            return;
-                        }
                         TurnCommandKind::Later => {
-                            host.draw_notice_with(
-                                &turn_command_later(&name),
-                                reader.line(),
-                                reader.column(),
-                            );
+                            host.keep_notice(&turn_command_later(&name), reader);
                             return;
                         }
                         TurnCommandKind::Steer => {}
+                    }
+                    if let Some(said) = turn_command_mistyped(&text, context) {
+                        host.keep_notice(&said, reader);
+                        return;
                     }
                 }
                 if let Some(words) = rune_term::commands::setting(&text) {
@@ -843,7 +863,8 @@ pub(super) fn lane_text(reader: &rune_term::input::KeyReader) -> String {
 /// during the turn is still typing. A correction the turn ended before taking
 /// is put back on the line rather than dropped, where one more Enter sends it.
 /// Work that was interrupted or failed also returns every queued message, so
-/// nothing starts by itself after a turn the user stopped.
+/// nothing starts by itself after a turn the user stopped. Only leaving, once asked for,
+/// happens all the same, and what was not sent is then the draft of the next session.
 pub(super) fn close_turn(
     host: &SessionHost,
     sink: &mut LockedSink,
@@ -858,8 +879,13 @@ pub(super) fn close_turn(
     host.files.refresh_if_changed(&lock_value(&host.touched));
     let mut notice = activity.map(str::to_owned);
     let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
+    let leaving = host.is_leaving();
     if ended_early {
-        returned.extend(lock_value(&host.lanes.queued).drain(..));
+        let mut queued = lock_value(&host.lanes.queued);
+        returned.extend(queued.drain(..).filter(|message| !leaves(message)));
+        if leaving {
+            queued.push_back("/quit".to_owned().into());
+        }
     }
     if !returned.is_empty() {
         let count = returned.len();
@@ -870,6 +896,18 @@ pub(super) fn close_turn(
         } else {
             String::from("the turn ended before this was sent; press Enter to send it")
         });
+    }
+    let mut lines = std::borrow::Cow::Borrowed(lines);
+    if leaving {
+        let unsent = reader.expanded_line();
+        if !unsent.trim().is_empty()
+            && let Some(autosave) = lock_value(&host.drafts.autosave).as_mut()
+        {
+            autosave.flush(&unsent);
+            let kept = Entry::notice("what was not sent is in the prompt when you come back");
+            lines.to_mut().extend(host.entry_rows(&[kept]));
+        }
+        notice = None;
     }
     let marker = &prompt_marker(host);
     sync_layout(reader, host, marker);
@@ -882,7 +920,6 @@ pub(super) fn close_turn(
     if let Ok(mut typed) = host.typed.lock() {
         *typed = (reader.line().to_owned(), reader.column());
     }
-    let mut lines = std::borrow::Cow::Borrowed(lines);
     if let Some(recorder) = &host.recorder
         && let Some(warning) = recorder
             .lock()
@@ -1237,6 +1274,26 @@ mod tests {
             shown.contains("3 unsent message(s) returned to the draft"),
             "{shown:?}"
         );
+    }
+
+    /// `/quit` stood in the prompt after a turn that failed, and the session stayed open.
+    #[test]
+    fn leaving_that_was_asked_for_outlasts_a_turn_that_failed() {
+        for asked in ["/quit", "/exit", " exit ", ":q"] {
+            let host = test_host();
+            lock_value(&host.lanes.queued)
+                .extend(["later", asked].map(|text| text.to_owned().into()));
+            assert!(host.is_leaving());
+            let mut sink = LockedSink {
+                stream: Arc::new(Mutex::new(SharedSink(Arc::default()))),
+            };
+            let mut reader = rune_term::input::KeyReader::line_mode();
+            close_turn(&host, &mut sink, &mut reader, &[], None, &[], true).expect("closed");
+            assert_eq!(reader.line(), "later", "{asked}");
+            let next = lock_value(&host.lanes.queued).pop_front().expect("a wish");
+            assert_eq!(next.text, "/quit");
+            assert!(lock_value(&host.lanes.queued).is_empty());
+        }
     }
 
     #[test]

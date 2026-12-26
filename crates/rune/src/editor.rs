@@ -29,7 +29,7 @@ use rune_tools::contract::{ExecutionContext, ToolOutput};
 use serde_json::Value;
 
 use crate::auto_review::{AutoReview, Keeper, Left, OpenCall};
-use crate::checkpoint::{Checkpoints, RestoreAsk};
+use crate::checkpoint::{Change, Checkpoints, RestoreAsk};
 use crate::connect_flow::selection;
 use crate::connections::Connections;
 use crate::hooks::{self, Detached, Envelope, EventHooks, PromptOutcome, ToolHooks};
@@ -389,7 +389,7 @@ impl crate::subagent::Home for ChildHome<'_> {
             return;
         };
         self.session
-            .wait_for_checkpoint(&checkpoints, self.turn.host, Some(files.to_vec()));
+            .wait_for_checkpoint(&checkpoints, self.turn.host, Change::of(files.to_vec()));
         let kept = Kept {
             checkpoints: Some(checkpoints),
             turn: self.turn,
@@ -405,16 +405,10 @@ impl crate::subagent::Home for ChildHome<'_> {
 }
 
 impl EditorSession {
-    /// Waits once in a turn for the snapshot it started with, before a change of
-    /// `files`, or of any.
-    fn wait_for_checkpoint(
-        &self,
-        checkpoints: &Checkpoints,
-        host: &dyn Host,
-        files: Option<Vec<String>>,
-    ) {
+    /// Waits once in a turn for the snapshot it started with, before a change.
+    fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host, change: Change) {
         let first = self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn();
-        checkpoints.before_change(first, &self.workspace, files, |text| {
+        checkpoints.before_change(first, &self.workspace, change, |text| {
             host.emit(Event::Notice { text });
         });
     }
@@ -941,8 +935,8 @@ impl Extras for EditorSession {
                 .is_some_and(|tool| !tool.is_read_only())
         {
             let hooks = &self.settings.hooks;
-            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
-            self.wait_for_checkpoint(&checkpoints, host, files);
+            let change = crate::checkpoint::changes_of(context, hooks, name, arguments);
+            self.wait_for_checkpoint(&checkpoints, host, change);
         }
         if name == "shell" {
             self.note_unsandboxed(host);

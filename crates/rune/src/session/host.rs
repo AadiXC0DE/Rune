@@ -877,7 +877,7 @@ impl crate::subagent::Home for SessionHost {
     fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
         use crate::auto_review::Keeper as _;
         if let Some(checkpoints) = &self.undo.checkpoints {
-            self.before_changing(checkpoints, Some(files.to_vec()));
+            self.before_changing(checkpoints, crate::checkpoint::Change::of(files.to_vec()));
         }
         if self.undo.checkpoints.is_some()
             && !existing.is_empty()

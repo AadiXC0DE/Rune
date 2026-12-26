@@ -321,6 +321,32 @@ fn warn_on_stderr(message: &str) {
     let _ = writeln!(std::io::stderr(), "warning: {message}");
 }
 
+/// A command on one line, cut where it is long.
+fn named_command(command: &str) -> String {
+    /// Most characters of it.
+    const MOST: usize = 100;
+    let line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}...", line.get(..end).unwrap_or(&line)),
+        None => line,
+    }
+}
+
+/// Tells the model, before its answer counts, that what still runs ends with the run.
+fn still_running_note(running: &[rune_tools::BackgroundTask]) -> String {
+    let running: Vec<String> = running
+        .iter()
+        .map(|task| format!("`{}` (session {})", named_command(&task.command), task.id))
+        .collect();
+    format!(
+        concat!(
+            "<harness_check>Still running: {}. The run ends with your answer, and this is              stopped then, finished or not. If its result is needed, wait for it with the shell              tool; if not, stop it. Then say how it ended.",
+            rune_agent::after_an_answer!()
+        ),
+        running.join(", ")
+    )
+}
+
 /// Runs a run's `session_end` hooks when it is dropped.
 struct SessionEnd<'a> {
     hooks: &'a crate::hooks::Detached,
@@ -928,6 +954,9 @@ pub struct JsonResult {
     /// Notes the harness added because a check kept failing. Absent when zero.
     #[serde(skip_serializing_if = "is_zero")]
     pub stall_notes: u32,
+    /// The commands that still ran when the run ended, and were stopped then.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stopped_commands: Vec<String>,
     /// The goal judge's rounds, last verdict and token use, when a judge was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge: Option<JudgeJson>,
@@ -1153,6 +1182,7 @@ impl JsonResult {
             changed_files: None,
             counters: RunCounters::default(),
             stall_notes: 0,
+            stopped_commands: Vec::new(),
             judge: None,
             goal: None,
             error: Some(error.message().to_owned()),
@@ -1344,6 +1374,8 @@ struct AskHost<'a> {
     names_refusals: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
+    /// Whether the answer is written to a file, or there is none to print.
+    answers_elsewhere: bool,
     /// The model's context window, which decides when the run compacts; zero when unknown.
     window: std::sync::atomic::AtomicU64,
     /// Largest answer the model produces, when known.
@@ -1412,6 +1444,8 @@ struct AskHost<'a> {
     enforced_schema: Option<std::sync::Arc<serde_json::Value>>,
     /// Whether an answer that did not match was already sent back.
     answer_returned: std::sync::atomic::AtomicBool,
+    /// Whether the model was told that a command it left running ends with the run.
+    running_noted: std::sync::atomic::AtomicBool,
     /// How long each call ran, by its id. A provider may give an id again in a
     /// later step, so an id has its times in order.
     durations: std::sync::Mutex<rune_core::SortedMap<String, std::collections::VecDeque<u64>>>,
@@ -1494,7 +1528,7 @@ impl crate::subagent::Home for AskHost<'_> {
                 text: format!("undo does not cover what {by} changed: {why}"),
             });
         }
-        self.wait_for_checkpoint(Some(files.to_vec()));
+        self.wait_for_checkpoint(crate::checkpoint::Change::of(files.to_vec()));
         self.changed
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1509,17 +1543,22 @@ impl AskHost<'_> {
         }
     }
 
-    /// Waits once for the snapshot the turn started with, before a change of `files`,
-    /// or of any.
-    fn wait_for_checkpoint(&self, files: Option<Vec<String>>) {
+    /// Waits once for the snapshot the turn started with, before a change.
+    fn wait_for_checkpoint(&self, change: crate::checkpoint::Change) {
         if let Some(checkpoints) = self.checkpoints() {
             let first = !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst);
-            checkpoints.before_change(first, self.context.workspace(), files, |line| {
+            checkpoints.before_change(first, self.context.workspace(), change, |line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
+    }
+
+    /// The commands that run on in the background, oldest first.
+    fn running_commands(&self) -> Vec<rune_tools::BackgroundTask> {
+        let shell = self.registry.get("shell");
+        shell.map(rune_tools::Tool::background).unwrap_or_default()
     }
 
     /// The run's checkpoints, once there are any.
@@ -1740,6 +1779,19 @@ impl AskHost<'_> {
             *lock(&self.emit_error) = Some(error);
             self.cancellation.cancel();
         }
+    }
+
+    /// Ends a run whose answer would reach nobody, as after `| head`. With records that
+    /// shows when the next one is written.
+    fn stop_when_unread(&self) {
+        if self.jsonl || self.answers_elsewhere || !rune_exec::reader::has_left() {
+            return;
+        }
+        *lock(&self.emit_error) = Some(RuneError::new(
+            ErrorCode::IoFailure,
+            "nobody reads the output any more, so the run stopped",
+        ));
+        self.cancellation.cancel();
     }
 
     /// Writes the `tool_call` record for a call, once per call.
@@ -2290,6 +2342,7 @@ impl Host for AskHost<'_> {
         if let Event::TurnStarted { step } = event {
             self.step.store(step, std::sync::atomic::Ordering::Relaxed);
             lock(&self.announced).clear();
+            self.stop_when_unread();
         }
         if let Event::Notice { text } = &event
             && !self.jsonl
@@ -2469,16 +2522,26 @@ impl Host for AskHost<'_> {
         self.with_event_hooks(|hooks| hooks.turn_end(text, continues))
     }
 
-    fn answer_note(&self, text: &str) -> Option<String> {
+    fn answer_note(&self, text: &str) -> Option<(&'static str, String)> {
+        // The run ends with the answer, and what it started ends with the run.
+        let running = self.running_commands();
+        let told = || {
+            self.running_noted
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        };
+        if !running.is_empty() && !told() {
+            return Some(("still_running", still_running_note(&running)));
+        }
         let problems = self.output_schema.as_ref()?.check(text).err()?;
         let returned = self
             .answer_returned
             .swap(true, std::sync::atomic::Ordering::Relaxed);
         (!returned).then(|| {
-            format!(
+            let note = format!(
                 "<harness_check>Your last message does not match the output schema: {}. Write the whole answer again as one JSON value that matches it, with no text around it.</harness_check>",
                 problems.join("; ")
-            )
+            );
+            (turn::OUTPUT_SCHEMA, note)
         })
     }
 
@@ -2544,8 +2607,10 @@ impl Host for AskHost<'_> {
             .is_some_and(|tool| !tool.is_read_only())
         {
             let hooks = &self.settings.hooks;
-            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
-            self.wait_for_checkpoint(files);
+            if self.checkpoints().is_some() {
+                let change = crate::checkpoint::changes_of(context, hooks, name, arguments);
+                self.wait_for_checkpoint(change);
+            }
         }
         if name == "shell" {
             self.note_unsandboxed();
@@ -3065,6 +3130,7 @@ pub fn run(
             .map(std::sync::Arc::new),
         output_schema: options.output_schema.clone(),
         answer_returned: std::sync::atomic::AtomicBool::new(false),
+        running_noted: std::sync::atomic::AtomicBool::new(false),
         durations: std::sync::Mutex::new(rune_core::SortedMap::new()),
         objective,
         judged,
@@ -3098,6 +3164,7 @@ pub fn run(
         names_refusals: !options.jsonl && !options.json,
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
+        answers_elsewhere: options.output_file.is_some(),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
         // The mode stays what it is, so only `auto` ever asks for one. A run
@@ -3220,7 +3287,19 @@ pub fn run(
         host.subagent.as_deref(),
     );
     // Whatever ended the run, nothing it started keeps running.
+    let stopped_commands: Vec<String> = host
+        .running_commands()
+        .iter()
+        .map(|task| task.command.clone())
+        .collect();
     host.registry.shutdown();
+    for command in &stopped_commands {
+        let command = named_command(command);
+        let _ = writeln!(
+            std::io::stderr(),
+            "rune: stopped when the run ended: {command}"
+        );
+    }
     // A run has no terminal to keep responsive, and ends right after this, so
     // its notification hooks are waited for.
     let notification = match &outcome {
@@ -3242,6 +3321,13 @@ pub fn run(
     let signal = shutdown.received();
     let asked = listener.and_then(crate::background::Listener::finish);
     let stopped = signal.map(crate::shutdown::stopped_by).or(asked);
+    let stopped = stopped.map(|stopped| match &host.log {
+        Some(log) => stopped.with_hint(format!(
+            "`rune ask --resume {} <prompt>` goes on from there",
+            log.id
+        )),
+        None => stopped,
+    });
     let outcome = match (stopped, outcome) {
         // The cancellation was the signal's; a run that finished as it
         // arrived keeps its own ending.
@@ -3461,6 +3547,7 @@ pub fn run(
             u32::try_from(changed.len()).unwrap_or(u32::MAX)
         }),
         stall_notes: outcome.checks.stall_notes,
+        stopped_commands,
         notes: lock(&host.notes).clone(),
         counters: lock(&host.counters).clone(),
         judge: outcome.judge.as_ref().map(|report| JudgeJson {
@@ -3776,15 +3863,32 @@ impl LiveLog {
     }
 }
 
-/// Writes a line for a person at a terminal to standard error, dimmed.
+/// Writes a quiet line to standard error, dimmed where that is a terminal that can.
 fn say_quietly(line: &str) {
-    let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let plain = !std::io::IsTerminal::is_terminal(&std::io::stderr())
+        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     let (dim, reset) = if plain {
         ("", "")
     } else {
         ("\u{1b}[2m", "\u{1b}[0m")
     };
     let _ = writeln!(std::io::stderr().lock(), "{dim}{line}{reset}");
+}
+
+/// Writes the answer to standard output, with a line break after it. One that does not
+/// arrive is a failure: a script would take nothing for the answer.
+fn print_answer(answer: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    let end = if answer.ends_with('\n') { "" } else { "\n" };
+    write!(stdout, "{answer}{end}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| {
+            RuneError::new(
+                ErrorCode::IoFailure,
+                format!("the answer could not be written: {error}"),
+            )
+        })
 }
 
 /// Writes a result to the two output streams.
@@ -3798,16 +3902,9 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         u8::try_from(result.exit_code).unwrap_or(EXIT_FAILURE)
     };
     if !options.jsonl && options.json {
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", result.render()?)
-            .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
+        print_answer(&result.render()?)?;
     } else if !options.jsonl && !result.final_output.is_empty() {
-        let mut stdout = std::io::stdout().lock();
-        write!(stdout, "{}", result.final_output)
-            .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
-        if !result.final_output.ends_with('\n') {
-            let _ = writeln!(stdout);
-        }
+        print_answer(&result.final_output)?;
     }
 
     if !options.jsonl
@@ -4277,6 +4374,7 @@ mod tests {
             changed_files: Some(0),
             counters: RunCounters::default(),
             stall_notes: 0,
+            stopped_commands: Vec::new(),
             judge: None,
             goal: None,
             error: None,

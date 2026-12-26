@@ -1,6 +1,7 @@
 //! Regular-expression and plain-text search with pagination, counts, and
 //! explicit truncation.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -11,17 +12,24 @@ use std::sync::{Mutex, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::channel::{Receiver, Sender, unbounded};
+use rune_core::encoding;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
 use crate::workspace::{
     FileLimits, MAX_MATCH_LINE_BYTES, Walker, bool_arg, compile_glob, default_root, display_in,
-    join_capped, read_line_bounded_observed, resolve, roots, string_arg, summarize, truncate_line,
-    usize_arg, walk_notes,
+    join_capped, read_line_bounded_observed, resolve, roots, string_arg, summarize, usize_arg,
+    walk_notes,
 };
 
 /// How often traversal checks for cancellation between files.
 const CANCEL_CHECK_INTERVAL: usize = 256;
+
+/// Most bytes shown of a line. A file on one line would otherwise fill the whole answer.
+const SHOWN_BYTES: usize = 300;
+
+/// How much of a cut line is shown before the first match in it.
+const LEAD_BYTES: usize = 100;
 
 /// Bytes read to decide whether a file is binary.
 const PROBE_BYTES: usize = 8 * 1024;
@@ -441,7 +449,16 @@ impl Search<'_> {
             ScanError::Unreadable(format!("`{display}` could not be read: {err}"))
         })?;
         let mut reader = BufReader::with_capacity(PROBE_BYTES, opened);
-        read_matches(&mut reader, display, self.query, skip, hold, self.context)
+        let found = |mut reader: &mut dyn BufRead| {
+            read_matches(&mut reader, display, self.query, skip, hold, self.context)
+        };
+        // Its zero bytes would have it taken for no text.
+        if let Some(encoding) = encoding::utf16(reader.fill_buf().unwrap_or_default()) {
+            reader.consume(2);
+            let text = crate::utf16::Utf16::new(reader, encoding);
+            return found(&mut BufReader::with_capacity(PROBE_BYTES, text));
+        }
+        found(&mut reader)
     }
 }
 
@@ -460,6 +477,30 @@ struct Query {
     /// Why a pattern that looked like a regular expression was searched as
     /// plain text.
     fallback: Option<String>,
+}
+
+impl Query {
+    /// Where the first match in a line begins and ends, and how many follow it.
+    fn matches_in(&self, text: &str) -> (Option<(usize, usize)>, usize) {
+        let literal;
+        let regex = match &self.matcher {
+            Pattern::Regex(regex) => regex,
+            Pattern::Literal => {
+                let built = regex::bytes::RegexBuilder::new(&regex::escape(&self.pattern))
+                    .case_insensitive(self.case_insensitive)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .build();
+                let Ok(built) = built else {
+                    return (None, 0);
+                };
+                literal = built;
+                &literal
+            }
+        };
+        let mut found = regex.find_iter(text.as_bytes());
+        let first = found.next().map(|first| (first.start(), first.end()));
+        (first, found.count())
+    }
 }
 
 /// How a line is tested against the pattern.
@@ -591,7 +632,7 @@ struct Hit {
     file: String,
     /// 1-based line number.
     number: usize,
-    /// Line text, already cut to the display cap.
+    /// Line text, as [`shorten`] gives it.
     text: String,
     /// Lines shown before the match, rendered as `number-text`.
     leading: Vec<String>,
@@ -723,6 +764,7 @@ fn read_matches<R: BufRead>(
 
     loop {
         let mut matching = literal.as_ref().map(LiteralMatcher::line);
+        let mut beyond = Beyond::default();
         let line_bytes = Cell::new(0_usize);
         let line = read_line_bounded_observed(
             reader,
@@ -736,9 +778,11 @@ fn read_matches<R: BufRead>(
                 Ok(())
             },
             |chunk| {
-                line_bytes.set(line_bytes.get().saturating_add(chunk.len()));
+                let before = line_bytes.get();
+                line_bytes.set(before.saturating_add(chunk.len()));
                 if let Some(matching) = &mut matching {
                     matching.feed(chunk);
+                    beyond.note(chunk, before, matching.has_matched());
                 }
             },
         )
@@ -760,7 +804,14 @@ fn read_matches<R: BufRead>(
             return Err(ScanError::Binary);
         }
         number = number.saturating_add(1);
-        let text = String::from_utf8_lossy(&buffer);
+        // In a file of an older program such a line is in a code page, and is searched and
+        // shown as the text it is.
+        let decoded = (std::str::from_utf8(&buffer).is_err() && encoding::utf16(&buffer).is_none())
+            .then(|| encoding::text(&buffer, line.length > buffer.len()))
+            .flatten();
+        let text = decoded
+            .as_deref()
+            .map_or_else(|| String::from_utf8_lossy(&buffer), Cow::Borrowed);
         let text = text.trim_end_matches(['\n', '\r']);
         let matched = match &query.matcher {
             Pattern::Regex(regex) => {
@@ -769,16 +820,30 @@ fn read_matches<R: BufRead>(
                     .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
                     .map_or(0, |index| index.saturating_add(1));
                 regex.is_match(&buffer[..end])
+                    || (decoded.is_some() && regex.is_match(text.as_bytes()))
             }
             // All source chunks are searched independently of the retained head.
-            Pattern::Literal => matching.is_some_and(MatchingLine::finish),
+            Pattern::Literal => {
+                matching.is_some_and(MatchingLine::finish)
+                    || (decoded.is_some()
+                        && !needle.is_ascii()
+                        && if query.case_insensitive {
+                            text.to_lowercase().contains(&needle)
+                        } else {
+                            text.contains(&needle)
+                        })
+            }
         };
-        let shown = truncate_line(text, line.length, MAX_MATCH_LINE_BYTES);
         let mut recorded = false;
         if matched {
             found.matches = found.matches.saturating_add(1);
             recorded = listing && found.matches > skip && found.hits.len() < query.head_limit;
         }
+        let shown = if recorded || trailing > 0 || context_lines > 0 {
+            shorten(text, line.length, query, matched, &beyond)
+        } else {
+            String::new()
+        };
         if recorded {
             let leading: Vec<String> = recent
                 .iter()
@@ -834,6 +899,98 @@ fn read_matches<R: BufRead>(
         }
     }
     Ok(found)
+}
+
+/// The part of a line around its first match, where that is past what is kept of it.
+#[derive(Default)]
+struct Beyond {
+    /// The end of what was read of the line so far.
+    tail: Vec<u8>,
+    /// Where in the line the part begins, and the part.
+    part: Option<(usize, Vec<u8>)>,
+}
+
+impl Beyond {
+    /// Takes the next `chunk` of a line of which `before` bytes were read, in which the
+    /// first match ends if `matched` says so for the first time.
+    fn note(&mut self, chunk: &[u8], before: usize, matched: bool) {
+        // The tail is only needed near the end of what is kept, and behind it.
+        if self.part.is_some() || before < MAX_MATCH_LINE_BYTES / 2 {
+            return;
+        }
+        let after = before.saturating_add(chunk.len());
+        if !matched {
+            self.tail.extend_from_slice(chunk);
+            let more = self.tail.len().saturating_sub(2 * SHOWN_BYTES);
+            self.tail.drain(..more);
+        } else if after > MAX_MATCH_LINE_BYTES {
+            let mut part = std::mem::take(&mut self.tail);
+            let at = before.saturating_sub(part.len());
+            part.extend_from_slice(chunk);
+            self.part = Some((at, part));
+        }
+    }
+}
+
+/// A line as it is shown: whole when it is short, and otherwise the part around its first
+/// match, with its size, where the match is and how many more there are.
+fn shorten(text: &str, length: usize, query: &Query, matched: bool, beyond: &Beyond) -> String {
+    if text.len() <= SHOWN_BYTES && length <= SHOWN_BYTES {
+        return text.to_owned();
+    }
+    let (first, more) = if matched {
+        query.matches_in(text)
+    } else {
+        (None, 0)
+    };
+    let part = beyond.part.as_ref().filter(|_| first.is_none());
+    let part = part.map(|(at, part)| (*at, String::from_utf8_lossy(part)));
+    let (offset, text, first) = match &part {
+        Some((at, part)) => {
+            let part = part.trim_end_matches(['\n', '\r']);
+            (*at, part, query.matches_in(part).0)
+        }
+        None => (0, text, first),
+    };
+    let start = first.map_or(0, |(start, end)| {
+        if offset == 0 && end <= SHOWN_BYTES {
+            0
+        } else {
+            text.floor_char_boundary(start.saturating_sub(LEAD_BYTES))
+        }
+    });
+    let end = text.floor_char_boundary(start.saturating_add(SHOWN_BYTES));
+    let shown = text.get(start..end).unwrap_or_default();
+    let mut line = String::with_capacity(SHOWN_BYTES + 80);
+    if offset.saturating_add(start) > 0 {
+        line.push_str("...");
+    }
+    line.push_str(shown);
+    if offset.saturating_add(end) < length {
+        line.push_str("...");
+    }
+    let _ = write!(line, " [line of {}", size(length));
+    if let Some((start, _)) = first {
+        let at = offset.saturating_add(start).saturating_add(1);
+        let _ = write!(line, ", match at byte {at}");
+    }
+    if more > 0 {
+        let _ = write!(line, ", {more} more in this line");
+    }
+    line.push(']');
+    line
+}
+
+/// A size in the unit a person would say it in.
+fn size(bytes: usize) -> String {
+    match bytes {
+        ..1024 => format!("{bytes} bytes"),
+        1024..1_048_576 => format!("{} KB", bytes / 1024),
+        _ => {
+            let tenths = bytes / 104_857;
+            format!("{}.{} MB", tenths / 10, tenths % 10)
+        }
+    }
 }
 
 /// The bytes one held line takes.
@@ -1048,6 +1205,11 @@ impl MatchingLine<'_> {
         if let Some(alternate) = &mut self.final_sigma {
             self.matcher.advance(alternate, bytes);
         }
+    }
+
+    /// Whether a match has ended in what was read so far.
+    const fn has_matched(&self) -> bool {
+        self.state.matched
     }
 
     fn finish(mut self) -> bool {
@@ -2473,6 +2635,48 @@ mod tests {
         assert!(!output.text.contains(".git/"), "{}", output.text);
     }
 
+    /// Such files were passed over as binary, and a word with an umlaut in an old file was
+    /// not found, which nobody was told.
+    #[test]
+    fn files_in_the_encodings_of_windows_are_searched() {
+        use rune_core::encoding::Encoding;
+        let repo = Repo::new();
+        let text = "\u{feff}first\r\nsetUser(\"Gr\u{f6}\u{df}e\")\r\n";
+        for (name, encoding) in [
+            ("w/le.sql", Encoding::Utf16Le),
+            ("w/be.rc", Encoding::Utf16Be),
+        ] {
+            repo.write_bytes(name, &encoding.encode(text).expect("bytes"));
+        }
+        let old = Encoding::Windows1252.encode(&text[3..]).expect("bytes");
+        repo.write_bytes("w/old.cs", &old);
+        // The mark of UTF-16 and no text: UTF-32, among others.
+        repo.write_bytes("w/raw.bin", b"\xff\xfe\0\0s\0\0\0");
+        let search = |arguments: serde_json::Value| {
+            let output = GrepFiles::new().call(&arguments, &repo.context());
+            output.expect("call").text
+        };
+        for (pattern, case_insensitive) in [
+            ("setUser", false),
+            ("Gr\u{f6}\u{df}e", false),
+            ("GR\u{d6}\u{df}E", true),
+            ("Gr.\u{df}e", false),
+            (r"^setUser\(.*\)$", false),
+        ] {
+            let found = search(serde_json::json!({
+                "pattern": pattern, "path": "w", "case_insensitive": case_insensitive,
+            }));
+            for name in ["w/be.rc", "w/le.sql", "w/old.cs"] {
+                let line = format!("{name}:     2:setUser(\"Gr\u{f6}\u{df}e\")\n");
+                assert!(found.contains(&line), "{pattern}: {found}");
+            }
+            assert!(
+                found.contains("[1 binary files skipped: w/raw.bin]"),
+                "{found}"
+            );
+        }
+    }
+
     #[test]
     fn a_binary_file_is_skipped_and_reported() {
         let repo = Repo::new();
@@ -2822,7 +3026,9 @@ mod tests {
                 assert!(output.text.len() <= 4096);
                 if mode == "matches" {
                     assert!(output.text.contains("long.txt:     1:"));
-                    assert!(output.text.contains("output truncated at the byte cap"));
+                    let shown =
+                        "aaahiddenneedle hiddenneedle [line of 1.0 MB, match at byte 1048578]";
+                    assert!(output.text.contains(shown), "{}", output.text);
                 }
             }
         }
@@ -2848,7 +3054,11 @@ mod tests {
             )
             .expect("call");
         assert!(!rendered.is_error);
-        assert!(rendered.text.contains("... [line truncated, the line is "));
+        assert!(
+            rendered
+                .text
+                .contains("qqq... [line of 1.0 MB, match at byte 1]")
+        );
         assert!(summary(&rendered.text).contains("1 matching lines in 1 files"));
         assert!(rendered.text.len() <= cap);
 
@@ -2878,6 +3088,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// One minified file filled the whole answer, without the word that was searched for.
+    #[test]
+    fn a_match_in_a_very_long_line_is_shown_and_leaves_room_for_the_others() {
+        let repo = Repo::new();
+        let code = "var a=1;".repeat(40_000);
+        let line = format!("{code}function setUser(b){{}}{code}setUser(1);setUser(2);");
+        repo.write("one/a.min.js", &line);
+        repo.write("one/z.js", "setUser(3);\n");
+        let search = |arguments: serde_json::Value| {
+            let output = GrepFiles::new().call(&arguments, &repo.context());
+            output.expect("call").text
+        };
+        for case_insensitive in [false, true] {
+            for pattern in ["setUser", r"setUser\b"] {
+                let text = search(serde_json::json!({
+                    "pattern": pattern, "path": "one", "case_insensitive": case_insensitive,
+                }));
+                let first = text.lines().next().expect("a line");
+                assert!(first.len() < 450, "{} bytes", first.len());
+                assert!(first.contains("...") && first.contains("function setUser(b){}"));
+                assert!(
+                    first.ends_with(
+                        "... [line of 625 KB, match at byte 320010, 2 more in this line]"
+                    ),
+                    "{first}"
+                );
+                assert!(text.contains("one/z.js:     1:setUser(3);\n"), "{text}");
+            }
+        }
+        // A context line has no match to show, and a line in another alphabet is cut
+        // between two characters.
+        let wide = "日本語".repeat(100);
+        repo.write("two/a.txt", &format!("{code}\n{wide}needle\n"));
+        let text = search(serde_json::json!({
+            "pattern": "needle", "path": "two", "context_lines": 1,
+        }));
+        let mut lines = text.lines();
+        let before = lines.next().expect("the line before");
+        assert!(before.ends_with("var ... [line of 312 KB]"), "{before}");
+        let found = lines.next().expect("the match");
+        assert!(
+            found.ends_with("本語needle [line of 906 bytes, match at byte 901]"),
+            "{found}"
+        );
     }
 
     #[test]

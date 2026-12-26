@@ -821,3 +821,15 @@ fn a_running_command_shows_its_newest_output_under_its_row() {
         "the rows go when the call ends"
     );
 }
+
+/// The note that the walk ended early was counted as a path.
+#[test]
+fn a_listing_that_found_nothing_does_not_say_one_path() {
+    let nothing = "no files match `*.nope` under `.`\n[the walk stopped after 64000 files]\n";
+    let summary = |text: &str| result_summary("glob_files", &ToolOutput::success(text), false);
+    assert_eq!(summary(nothing), "no files match `*.nope` under `.`");
+    assert_eq!(
+        summary("a.rs\n[the walk stopped after 9 files]\n"),
+        "1 path"
+    );
+}

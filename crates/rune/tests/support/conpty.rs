@@ -23,6 +23,7 @@ use rune_term::engine::Grid;
 use windows_sys::Win32::Foundation::{FARPROC, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
+    SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -353,6 +354,13 @@ impl ConPty {
             .encode_utf16()
             .chain([0])
             .collect();
+        // A test runner started by a script may be one that ignores Ctrl-C, and would hand
+        // that on to the program.
+        #[allow(unsafe_code)]
+        // SAFETY: without a handler this only sets that attribute of this process.
+        unsafe {
+            SetConsoleCtrlHandler(None, 0);
+        }
         let environment = environment_block(env);
         let directory: Vec<u16> = cwd
             .as_os_str()

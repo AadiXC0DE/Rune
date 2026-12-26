@@ -476,6 +476,17 @@ fn settle_line(
     if let Some(before) = before {
         files.sort_unstable();
         files.dedup();
+        // The reason names the first file no checkpoint holds, and has to be about the
+        // command a person is asked for.
+        let theirs = |file: &String| {
+            commands.iter().any(|command| {
+                command.consequence.is_some()
+                    && matches!(&command.standing, Standing::Undoable(lost) if lost.contains(file))
+            })
+        };
+        let (mut first, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(theirs);
+        first.extend(rest);
+        let files = first;
         let kept = match call.keeper {
             Ok(keeper) => keeper.keep(&files, &before),
             Err(why) => Err(why.to_owned()),
@@ -1274,6 +1285,15 @@ arguments: {"action":"run","command":"rm -rf build"}
         }
     }
 
+    /// Names all it is asked to hold.
+    struct HoldsNothing;
+
+    impl Keeper for HoldsNothing {
+        fn keep(&self, files: &[String], _command: &str) -> std::result::Result<(), String> {
+            Err(format!("`{}` is not held", files.join("` `")))
+        }
+    }
+
     /// A project like the ones agents work in. The commands below are only
     /// judged; none of them is run.
     fn project() -> (tempfile::TempDir, Utf8PathBuf) {
@@ -1538,6 +1558,13 @@ arguments: {"action":"run","command":"rm -rf build"}
         ] {
             assert_eq!(settle(line, Ok(keeper)), Line::Person(reason.to_owned()));
         }
+        // The file named is one of the command that is asked about, whatever comes first.
+        assert_eq!(
+            settle("echo x > a.txt; rm c.txt", Ok(&HoldsNothing)),
+            Line::Person(
+                "`rm c.txt` needs a person's approval: `c.txt` `a.txt` is not held".to_owned()
+            )
+        );
         // Without anything to hold files, it is as if there were no undo.
         assert_eq!(
             settle("rm a.txt", Err("this session has no checkpoints")),

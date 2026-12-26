@@ -1653,6 +1653,9 @@ as it is now, with your own changes in it. The last row names the keys, `q` to l
 | `v` | everything in your pager |
 | `q` | leave; your comments are in the prompt, each with its file, line and the line itself, for you to change and send |
 
+A file over 4 MiB is listed with its size alone, and one with more than 20,000 changed lines
+with their number.
+
 A file you closed stays closed the next time, until it changes again, and then it says so.
 Files that git ignores are listed only when a file tool changed them. Without a git
 repository, or with `checkpoints = false`, only what the file tools changed is known. The
@@ -1947,6 +1950,7 @@ the table says otherwise:
 | `narration` | what the model wrote and which tools it called, in order |
 | `verification`, `verification_facts`, `changed_files`, `tests_modified` | what the run changed and checked |
 | `notes`, `counters`, `stall_notes` | what the harness did |
+| `stopped_commands` | the commands that still ran when the run ended, and were stopped then |
 | `context` | with `--context-report`: the last request's estimated tokens by part |
 | `goal` | with `--judge`: `met`, `not_met`, `blocked` when it cannot be reached, or `unknown` when it could not be checked |
 | `limit_wait_ms` | how long the run waited for limits to reset, with `--wait-for-limit` |
@@ -1961,11 +1965,19 @@ exits 5 with `error_code` `goal_not_met`, says why on standard error and keeps i
 asked once more, and then the goal is `unknown`, never `met`. `--trace <dir>` writes every request to the
 provider and its response to files there, with keys removed.
 
+A run whose standard output is a pipe that nobody reads any more, as after `| head`, stops
+before its next request and exits 1, unless `--output-file` takes the answer.
+
+What a run started ends with it. When the model answers while a command of its own still runs,
+it is told so once, with one more request, and can wait for the command or stop it. A command
+that runs on is stopped at the end: `rune: stopped when the run ended: npm run build`.
+
 SIGINT, SIGTERM or SIGHUP stops a run the way its limits do: the turn is
 cancelled, every command it started is asked to exit and killed after two
 seconds, the session is recorded, and `--json` or `--jsonl` still prints the
 result, with `error_code` `cancelled`. The exit code is 130 for SIGINT and 143
-for SIGTERM and SIGHUP. A second signal exits at once.
+for SIGTERM and SIGHUP. A second signal exits at once. On Windows, Ctrl-C and Ctrl-Break count
+as SIGINT, and closing the window counts as SIGHUP; Windows then gives the run 5 seconds.
 
 `rune ask --jsonl "prompt"` streams one JSON object per stdout line, flushing
 each record as it arrives. `--jsonl` takes precedence over `--json`. The stream
@@ -2504,10 +2516,22 @@ files as they were are kept in any case, and `/redo` brings them back.
 `rune session restore --dry-run` says the same, and with
 `--json` gives it as each change's `action`. It goes back to before a turn with
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
-it takes one in the middle of a turn. A file git ignores is in no checkpoint. When a
+it takes one in the middle of a turn. When a
 turn changed the ignore rules, going back keeps what the older rules cover, and the
 list says `keep` for each such file. A restored file has the permissions it had, so one
 only you could read is not opened to others.
+
+Some files are in no checkpoint: those git ignores, those in a repository inside the project
+such as a submodule, those over 2 MiB, private ones, and files outside the project.
+Before a file tool changes one, or a command that names it deletes or overwrites it, Rune keeps
+what it holds in the session's folder, up to 64 MiB for a turn and 256 MiB for a session, and
+the same `/undo` and `/redo` cover it. Of a private file and of a `.env` file nothing is
+written there: they are kept in memory, so only until you leave. A file that cannot be put
+back is listed as `not restored`, with the reason, the first line then counts the files
+(`restored 1 of 2 files to before turn 3`), and the model is told which ones. `--json` has them
+under `not_restored`. A nested repository itself is never put back to another commit, which is
+said too. Rune cannot know what a command does to files git ignores that it does not name,
+such as build output.
 
 A session starts its first checkpoint as it opens. What git tracks is taken over from
 the project's own repository, which is only read: the objects the checkpoint needs are
@@ -2617,6 +2641,11 @@ path permissions apply. The checker uses the existing process supervisor with
 resource limits, cancellation, a 30-second deadline, and bounded output. Optional
 `max_bytes` lowers the host output budget; incomplete output has a truncation
 marker. Missing rustfmt returns an explicit checker startup error.
+
+`grep_files` shows at most 300 bytes of a line. Of a longer one it shows the part around the
+first match, and says how long the line is, at which byte the match begins and how many more
+the line has. UTF-16 files with a byte order mark are searched as text, and a line that is not
+UTF-8 is read as Windows-1252, as `read_file` does it.
 
 `glob_files` and the `include` of `grep_files` take a glob that counts from the folder
 searched. `*` stays within one folder, `**` goes through any number of them, and a pattern
@@ -3436,8 +3465,8 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
   A search of the project itself (`grep -r key .`) as a command does not, and prints what
   it finds there; `grep_files` leaves private files out.
 - `grep_files`, `glob_files`, `git_diff` and `rune review` pass it over and say so.
-- No checkpoint holds it, so undo does not bring it back, and a command that would
-  remove it asks.
+- No checkpoint holds it. What a file tool changed in it can be undone until you leave, and a
+  command that would remove it asks.
 
 A project that needs a private file at run time, such as `.env`, cannot read it from a
 sandboxed command once it is on the list.
