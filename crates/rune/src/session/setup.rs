@@ -6,6 +6,7 @@
 //! sent once there is.
 
 mod asking;
+mod linked;
 
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +26,7 @@ use rune_term::shell::{Input, InputSource};
 use rune_term::theme::Slot;
 
 use asking::{Address, Field, Keys, Wanted, ask, ask_address, ask_key, ask_name, decide};
+use linked::{Act, Linked};
 
 use super::completing::menu_window;
 use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
@@ -75,6 +77,8 @@ pub(super) struct Setup {
     /// issues such keys, where there is one: it goes to no other then. It is gone with
     /// the card.
     key: Mutex<Option<(Option<&'static KnownProvider>, String)>>,
+    /// What was chosen in the card for a provider that is connected, by its name.
+    act: Mutex<Option<(String, Act)>>,
 }
 
 /// A message waiting for somewhere to go.
@@ -98,6 +102,7 @@ impl Setup {
             tried: Mutex::new(None),
             address: Mutex::new(String::new()),
             key: Mutex::new(None),
+            act: Mutex::new(None),
         }
     }
 
@@ -105,10 +110,10 @@ impl Setup {
         self.connected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Records that there is a connection now, and takes the card down.
-    pub(super) fn connected(&self) {
+    /// Records whether there is a connection now, and takes the card down.
+    pub(super) fn connected(&self, connected: bool) {
         self.connected
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(connected, std::sync::atomic::Ordering::Relaxed);
         *lock_value(&self.card) = None;
         *lock_value(&self.looking) = None;
         *lock_value(&self.tried) = None;
@@ -123,20 +128,6 @@ impl Setup {
     /// Keeps what the next card says went wrong.
     pub(super) fn explain(&self, problem: Option<String>) {
         *lock_value(&self.problem) = problem;
-    }
-
-    /// Opens the card, on what was found before when that is known. Otherwise
-    /// it opens once this machine has been looked over, which takes a moment
-    /// the prompt does not wait for.
-    pub(super) fn open(&self, problem: Option<String>) {
-        if problem.is_some() {
-            self.explain(problem);
-        }
-        let known = lock_value(&self.ready).clone();
-        match known {
-            Some(ready) => self.show(ready),
-            None => self.look(),
-        }
     }
 
     /// Opens the card on a fresh look at this machine.
@@ -162,25 +153,21 @@ impl Setup {
             });
     }
 
-    /// Opens the card when a look has ended.
-    fn settle(&self) {
-        let ready = {
+    /// Takes what a look that has ended found.
+    fn found(&self) -> Option<Vec<Ready>> {
+        {
             let mut looking = lock_value(&self.looking);
-            let Some(found) = looking.as_ref() else {
-                return;
-            };
-            let ready = match found.try_recv() {
+            let ready = match looking.as_ref()?.try_recv() {
                 Ok(ready) => ready,
-                Err(channel::TryRecvError::Empty) => return,
+                Err(channel::TryRecvError::Empty) => return None,
                 Err(channel::TryRecvError::Disconnected) => Vec::new(),
             };
             *looking = None;
-            ready
-        };
-        self.show(ready);
+            Some(ready)
+        }
     }
 
-    fn show(&self, mut ready: Vec<Ready>) {
+    fn show(&self, mut ready: Vec<Ready>, linked: Vec<Linked>) {
         *lock_value(&self.ready) = Some(ready.clone());
         match &*lock_value(&self.key) {
             Some((Some(entry), _)) => {
@@ -198,7 +185,13 @@ impl Setup {
             None => {}
         }
         let problem = lock_value(&self.problem).take();
-        let mut card = Card::new(ready, problem);
+        // A key in hand is for one provider, so there is nothing to look after.
+        let linked = if lock_value(&self.key).is_some() {
+            Vec::new()
+        } else {
+            linked
+        };
+        let mut card = Card::new(linked, ready, problem);
         if lock_value(&self.key).is_none()
             && let Some((name, tried)) = &*lock_value(&self.tried)
             && card.mark(name)
@@ -215,7 +208,7 @@ impl Setup {
         *lock_value(&self.looking) = None;
         *lock_value(&self.card) = Some(Card {
             offer: Some(entry),
-            ..Card::new(Vec::new(), Some(words))
+            ..Card::new(Vec::new(), Vec::new(), Some(words))
         });
     }
 
@@ -272,9 +265,31 @@ impl Setup {
     }
 }
 
+impl SessionHost {
+    /// Opens the card, on what was found before when that is known. Otherwise
+    /// it opens once this machine has been looked over, which takes a moment
+    /// the prompt does not wait for.
+    pub(super) fn open_card(&self, problem: Option<String>) {
+        if problem.is_some() {
+            self.setup.explain(problem);
+        }
+        let known = lock_value(&self.setup.ready).clone();
+        match known {
+            Some(ready) => self.setup.show(ready, linked::all(self)),
+            None => self.setup.look(),
+        }
+    }
+}
+
 /// One row of the card.
 #[derive(Clone, Copy)]
 enum Row {
+    /// One that is connected, by its place among them.
+    Linked(usize),
+    /// What can be done with the one that was chosen.
+    Do(Act),
+    /// Opens the list of models.
+    Models,
     Provider(&'static KnownProvider),
     /// Shows the providers that are not among the common ones.
     More,
@@ -282,8 +297,18 @@ enum Row {
     Nothing,
 }
 
+/// What a row of the card asks for.
+enum Chosen {
+    Provider(&'static KnownProvider),
+    Act(String, Act),
+    Models,
+}
+
 /// The list of providers under the prompt.
 struct Card {
+    linked: Vec<Linked>,
+    /// The one of them whose choices are shown.
+    about: Option<usize>,
     ready: Vec<Ready>,
     rows: Vec<Row>,
     picker: Picker,
@@ -301,9 +326,11 @@ struct Card {
 const NOTHING_YET: &str = "nothing yet";
 
 impl Card {
-    fn new(ready: Vec<Ready>, problem: Option<String>) -> Self {
-        let (rows, picker) = Self::list(&ready, false);
+    fn new(linked: Vec<Linked>, ready: Vec<Ready>, problem: Option<String>) -> Self {
+        let (rows, picker) = Self::list(&linked, &ready, false);
         Self {
+            linked,
+            about: None,
             ready,
             rows,
             picker,
@@ -314,9 +341,13 @@ impl Card {
         }
     }
 
-    /// What this machine is already set up for, then the common providers, then
-    /// the rest or a row that shows them.
-    fn list(ready: &[Ready], all: bool) -> (Vec<Row>, Picker) {
+    /// What is connected, what this machine is already set up for, then the common
+    /// providers, then the rest or a row that shows them.
+    fn list(linked: &[Linked], ready: &[Ready], all: bool) -> (Vec<Row>, Picker) {
+        let is_linked = |entry: &KnownProvider| {
+            // Of servers of one's own there can be more.
+            entry.base_url.is_some() && linked.iter().any(|linked| linked.name == entry.name)
+        };
         let mut entries: Vec<&'static KnownProvider> =
             ready.iter().map(|found| found.entry).collect();
         // Behind the last row somebody looks for their own server more than for any
@@ -330,14 +361,23 @@ impl Card {
                 entries.push(entry);
             }
         }
+        entries.retain(|entry| !is_linked(entry));
+        let names = linked.iter().map(|linked| linked.name.as_str());
         let width = entries
             .iter()
-            .map(|entry| connect_flow::spoken(entry.name).len())
+            .map(|entry| entry.name)
+            .chain(names)
+            .map(|name| connect_flow::spoken(name).len())
             .max()
             .unwrap_or_default()
             .max(NOTHING_YET.len());
         let mut rows: Vec<Row> = Vec::new();
         let mut items: Vec<String> = Vec::new();
+        for (at, linked) in linked.iter().enumerate() {
+            let name = connect_flow::spoken(&linked.name);
+            items.push(format!("{name:<width$}  {}", linked.what()));
+            rows.push(Row::Linked(at));
+        }
         for entry in entries {
             let found = ready.iter().find(|found| found.entry.name == entry.name);
             let what = match (found, entry.default_model) {
@@ -380,6 +420,12 @@ impl Card {
             "your own server" => connect_flow::OWN_SERVER,
             line => line,
         };
+        if let Some(at) = self.linked.iter().position(|linked| linked.name == wanted)
+            && wanted != connect_flow::OWN_SERVER
+        {
+            self.picker.to(at);
+            return true;
+        }
         !wanted.contains('@') && self.mark(wanted)
     }
 
@@ -388,9 +434,15 @@ impl Card {
         let Some(entry) = providers::lookup(name) else {
             return false;
         };
+        let linked = self
+            .linked
+            .iter()
+            .position(|linked| linked.name == entry.name && entry.base_url.is_some());
         let place = |rows: &[Row]| {
-            rows.iter()
-                .position(|row| matches!(row, Row::Provider(shown) if shown.name == entry.name))
+            linked.or_else(|| {
+                rows.iter()
+                    .position(|row| matches!(row, Row::Provider(shown) if shown.name == entry.name))
+            })
         };
         if place(&self.rows).is_none() {
             self.show_all();
@@ -402,7 +454,7 @@ impl Card {
     fn show_all(&mut self) {
         let more = |row: &Row| matches!(row, Row::More);
         let at = self.rows.iter().position(more).unwrap_or_default();
-        (self.rows, self.picker) = Self::list(&self.ready, true);
+        (self.rows, self.picker) = Self::list(&self.linked, &self.ready, true);
         self.picker.to(at);
     }
 
@@ -432,14 +484,60 @@ impl Card {
         self.free = true;
     }
 
-    /// Takes the highlighted row: the provider it names, or `None` after it
-    /// opened another list.
-    fn choose(&mut self) -> Option<&'static KnownProvider> {
-        if self.offer.is_some() {
-            return self.offer;
+    /// Shows what can be done with one that is connected.
+    fn show_about(&mut self, at: usize) {
+        let Some(linked) = self.linked.get(at) else {
+            return;
+        };
+        self.rows.clear();
+        let mut items = Vec::new();
+        let mut add = |row, what: &str, how: &str| {
+            self.rows.push(row);
+            items.push(format!("{what:<20}  {how}"));
+        };
+        match &linked.model {
+            _ if linked.in_use => add(Row::Models, "choose another model", "as /model does"),
+            Some(model) => {
+                let how = format!("this session goes on with {model}");
+                add(Row::Do(Act::Use), "use it now", &how);
+            }
+            None => {}
+        }
+        if linked.takes_key {
+            add(
+                Row::Do(Act::Key),
+                "give it another key",
+                "in place of the one there",
+            );
+        }
+        add(
+            Row::Do(Act::Remove),
+            "remove it",
+            "saved sessions stay",
+        );
+        self.picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
+        self.problem = None;
+        self.again = None;
+        self.about = Some(at);
+    }
+
+    /// Takes the highlighted row: what it asks for, or `None` after it opened another
+    /// list.
+    fn choose(&mut self) -> Option<Chosen> {
+        if let Some(entry) = self.offer {
+            return Some(Chosen::Provider(entry));
         }
         match self.rows.get(self.picker.cursor()).copied()? {
-            Row::Provider(entry) => Some(entry),
+            Row::Provider(entry) => Some(Chosen::Provider(entry)),
+            Row::Linked(at) => {
+                self.show_about(at);
+                None
+            }
+            Row::Do(act) => {
+                let linked = self.linked.get(self.about?)?;
+                Some(Chosen::Act(linked.name.clone(), act))
+            }
+            Row::Models => Some(Chosen::Models),
             Row::More => {
                 self.show_all();
                 None
@@ -478,7 +576,9 @@ pub(super) fn fitted(rows: Vec<String>, width: usize, ascii: bool) -> Vec<String
 
 /// The rows of the open card, or none.
 pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
-    host.setup.settle();
+    if let Some(ready) = host.setup.found() {
+        host.setup.show(ready, linked::all(host));
+    }
     let room = host.menu_room();
     let width = usize::from(host.width()).saturating_sub(1).max(1);
     let holding = host.setup.is_holding();
@@ -511,8 +611,18 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     }
     // A choice stays visible even where the words around it do not fit.
     let decorated = room >= 6;
+    let listed = card.about.is_none() && !card.free;
+    let linked = if listed { card.linked.len() } else { 0 };
+    let about = card.about.and_then(|at| card.linked.get(at)).map(|linked| {
+        let name = connect_flow::spoken(&linked.name);
+        rune_term::width::wrap(&format!("{name}   {}", linked.what()), width)
+    });
     let around = if decorated {
-        problem.len().saturating_add(2)
+        problem
+            .len()
+            .saturating_add(2)
+            .saturating_add(usize::from(linked > 0))
+            .saturating_add(about.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)))
     } else {
         0
     };
@@ -525,19 +635,32 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     let mut rows = card.picker.rows(&theme, host.depth);
     rows.truncate(room);
     if decorated {
+        // The connected ones have a title of their own, and so has what can be added.
+        let above = linked.saturating_sub(card.picker.offset());
+        if above > 0 && above < rows.len() {
+            rows.insert(above, "add a provider".to_owned());
+        }
         let title = if card.free {
             "two ways to a model without a bill"
         } else if holding {
             "your message is kept; choose who answers it"
+        } else if above > 0 {
+            "connected"
         } else if host.setup.is_connected() {
             "add a provider"
         } else {
             "connect a model to start; choose what you have"
         };
-        rows.splice(0..0, std::iter::once(title.to_owned()).chain(problem));
+        let title = about.unwrap_or_else(|| vec![title.to_owned()]);
+        rows.splice(0..0, title.into_iter().chain(problem));
+        let on_linked = card.picker.cursor() < linked;
         rows.push(styled(
             &theme.sgr(Slot::Dim, host.depth),
-            if card.free {
+            if card.about.is_some() {
+                "up/down choose   enter do it   esc back"
+            } else if on_linked {
+                "up/down choose   enter open   esc not now"
+            } else if card.free {
                 "up/down choose   enter connect   esc back"
             } else if card.again == Some(card.picker.cursor()) {
                 "up/down choose   enter try again   esc not now"
@@ -642,11 +765,11 @@ fn offer_key(host: &SessionHost, found: Pasted) -> String {
     *lock_value(&host.setup.key) = Some((receiver, key));
     match receiver {
         Some(entry) if connected => host.setup.ask_about(entry, what.to_owned()),
-        Some(entry) => host.setup.open(Some(format!(
+        Some(entry) => host.open_card(Some(format!(
             "{what}; enter connects {} with it",
             entry.name
         ))),
-        None => host.setup.open(Some(format!(
+        None => host.open_card(Some(format!(
             "{what}; choose whose it is, and only that provider gets it"
         ))),
     }
@@ -739,8 +862,10 @@ pub(super) fn card_key(
                 card.picker.down();
                 return CardKey::Used;
             }
-            (KeyAction::Escape, Some(shown)) if shown.free => {
-                *shown = Card::new(shown.ready.clone(), None);
+            (KeyAction::Escape, Some(shown)) if shown.free || shown.about.is_some() => {
+                let at = shown.about.unwrap_or_default();
+                *shown = Card::new(shown.linked.clone(), shown.ready.clone(), None);
+                shown.picker.to(at);
                 return CardKey::Used;
             }
             (KeyAction::Escape, Some(_)) => None,
@@ -768,11 +893,24 @@ pub(super) fn card_key(
             CardKey::Used
         }
         Some(None) => CardKey::Used,
-        Some(Some(entry)) => CardKey::Submit(Input::Command {
-            name: "connect".to_owned(),
-            arguments: entry.name.to_owned(),
-        }),
+        Some(Some(Chosen::Models)) => {
+            host.setup.close();
+            CardKey::Submit(pick_model())
+        }
+        Some(Some(Chosen::Provider(entry))) => connect_to(entry.name.to_owned()),
+        Some(Some(Chosen::Act(name, act))) => {
+            *lock_value(&host.setup.act) = Some((name.clone(), act));
+            connect_to(name)
+        }
     }
+}
+
+/// The input that connects a provider.
+fn connect_to(name: String) -> CardKey {
+    CardKey::Submit(Input::Command {
+        name: "connect".to_owned(),
+        arguments: name,
+    })
 }
 
 /// Reads on while the draft may be the beginning of an API key, and returns the
@@ -812,7 +950,7 @@ fn hold_draft(host: &SessionHost, reader: &rune_term::input::KeyReader) -> CardK
         return CardKey::Submit(pick_model());
     }
     if lock_value(&host.setup.card).is_none() {
-        host.setup.open(None);
+        host.open_card(None);
     }
     CardKey::Used
 }
@@ -861,7 +999,7 @@ pub(super) fn hold_input(
         reader.forget();
     }
     if !host.setup.is_connected() {
-        host.setup.open(None);
+        host.open_card(None);
     }
 }
 
@@ -997,6 +1135,14 @@ pub(super) fn connect(
     if token_kind(named).is_some() {
         return Ok(After::Card(Some(connect_flow::KEY_TOO_EARLY.to_owned())));
     }
+    let act = lock_value(&host.setup.act)
+        .take()
+        .and_then(|(name, act)| (name == named).then_some(act));
+    match act {
+        Some(Act::Use) => return Ok(linked::go_to(host, config, named)),
+        Some(Act::Remove) => return linked::remove(reader, host, out, config, named),
+        Some(Act::Key) | None => {}
+    }
     let entry = connect_flow::known_entry(&config.paths, config.to_connect(), named);
     let Some(entry) = entry else {
         return Ok(After::Stay(vec![
@@ -1042,7 +1188,7 @@ pub(super) fn connect(
             Some(key) => Some(key),
             // The one there was refused just now. A list of models may be open to anybody,
             // so asking for it once more would prove nothing.
-            None if host.wanted_key_of(&entry.provider()) => None,
+            None if act.is_some() || host.wanted_key_of(&entry.provider()) => None,
             None => first_key(reader, host, out, config, &target, typed)?,
         };
         let unchecked = address.as_ref().is_some_and(|address| address.unchecked);
@@ -1140,6 +1286,7 @@ pub(super) fn connect(
 
     // Beside a connection that works another one is only added. Going there is a choice.
     let adds = host.can_send() && !is_in_use(host, entry);
+    let had = act.is_some();
     let variable = target
         .api_key_env
         .as_deref()
@@ -1175,7 +1322,12 @@ pub(super) fn connect(
         _ => None,
     };
     if adds {
-        let stays = format!("added {said}. this session stays on {}", host.model_name());
+        let done = if had {
+            format!("{said} has the new key")
+        } else {
+            format!("added {said}")
+        };
+        let stays = format!("{done}. this session stays on {}", host.model_name());
         let goes_on = format!("use {model} from {said} now");
         let keys = Keys::Enter(&goes_on, "stay here");
         if !decide(host, reader, out, &stays, false, &keys)? {
@@ -1283,8 +1435,16 @@ fn ask_until_answered(
             Some(key)
         } else {
             let offer = connect_flow::unset_variable(&config.paths, target);
-            let title = match &instead_of {
+            // One that is there is told of, since this one takes its place.
+            let there = instead_of.clone().or_else(|| {
+                let (key, _) = connect_flow::exported_key(&config.paths, target, false)?;
+                key.variable().map(str::to_owned)
+            });
+            let title = match there {
                 Some(variable) => format!("API key for {name}, in place of {variable}"),
+                None if connect_flow::has_saved_key(&config.paths, target.provider.as_str()) => {
+                    format!("API key for {name}, in place of the one saved here")
+                }
                 None => format!("API key for {name}"),
             };
             let wanted = Wanted {
@@ -1500,6 +1660,15 @@ fn number_flow(
             println!();
             println!("{problem}");
         }
+        let linked = linked::all(host);
+        if !linked.is_empty() {
+            println!();
+            println!("Connected; `rune auth logout NAME` in a shell removes a key:");
+            for linked in linked {
+                println!("     {}: {}", linked.name, linked.what());
+            }
+            println!();
+        }
         let ready = provider_setup::ready_connections(&config.paths);
         loop {
             match connect_flow::pick(&ready, answers) {
@@ -1551,6 +1720,26 @@ pub fn can_open_unconnected(settings: &Settings, err: &RuneError) -> bool {
     !settings.provider.is_configured() || err.code() == ErrorCode::AuthenticationRequired
 }
 
+/// These settings without what describes a connection. Everything else the user set
+/// applies as it does in any session.
+pub(super) fn unconnected(settings: &Settings) -> Settings {
+    Settings {
+        provider: rune_core::config::Provider::Unconfigured,
+        base_url: None,
+        api_key_env: None,
+        anonymous: false,
+        model: String::new(),
+        context_window: None,
+        vision_model: None,
+        ..settings.clone()
+    }
+}
+
+/// What stands for an endpoint while there is none.
+pub(super) fn no_endpoint() -> Endpoint {
+    Endpoint::new(String::new(), String::new()).offline(true)
+}
+
 /// Builds a session that has nowhere to send yet, after `err` said why.
 pub fn prepare_unconnected(
     settings: &Settings,
@@ -1559,18 +1748,8 @@ pub fn prepare_unconnected(
     resume: Option<SessionId>,
     err: &RuneError,
 ) -> Result<SessionConfig> {
-    let mut open = settings.clone();
-    // What describes a connection goes; everything else the user set applies as
-    // it does in any session.
-    open.provider = rune_core::config::Provider::Unconfigured;
-    open.base_url = None;
-    open.api_key_env = None;
-    open.anonymous = false;
-    open.model.clear();
-    open.context_window = None;
-    open.vision_model = None;
-    let endpoint = Endpoint::new(String::new(), String::new()).offline(true);
-    let mut config = assemble(&open, paths, workspace, endpoint, None)?;
+    let open = unconnected(settings);
+    let mut config = assemble(&open, paths, workspace, no_endpoint(), None)?;
     config.resume = resume;
     config.connected = false;
     config.problem = settings
@@ -1592,9 +1771,17 @@ mod tests {
         }
     }
 
+    /// The provider the highlighted row connects.
+    fn chosen(card: &mut Card) -> Option<&'static str> {
+        match card.choose() {
+            Some(Chosen::Provider(entry)) => Some(entry.name),
+            _ => None,
+        }
+    }
+
     #[test]
     fn the_card_offers_seven_providers_and_then_the_rest() {
-        let mut card = Card::new(Vec::new(), None);
+        let mut card = Card::new(Vec::new(), Vec::new(), None);
         assert_eq!(card.rows.len(), 9);
         let shown = card.picker.items().join("\n");
         assert!(shown.contains("a Claude API key"), "{shown}");
@@ -1606,15 +1793,15 @@ mod tests {
         assert_eq!(card.rows.len(), providers::KNOWN_PROVIDERS.len() + 1);
         // The highlight is on the first row that was not there before.
         assert!(
-            card.choose()
-                .is_some_and(|entry| !providers::COMMON_PROVIDERS.contains(&entry.name))
+            chosen(&mut card).is_some_and(|name| !providers::COMMON_PROVIDERS.contains(&name))
         );
     }
 
     #[test]
     fn what_is_ready_comes_first_and_is_listed_once() {
-        let mut card = Card::new(vec![ready("groq", "GROQ_API_KEY is set")], None);
-        assert_eq!(card.choose().map(|entry| entry.name), Some("groq"));
+        let ready = vec![ready("groq", "GROQ_API_KEY is set")];
+        let mut card = Card::new(Vec::new(), ready, None);
+        assert_eq!(chosen(&mut card), Some("groq"));
         let first = card.picker.items()[0].clone();
         assert!(
             first.starts_with("groq  ")

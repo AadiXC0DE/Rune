@@ -175,7 +175,8 @@ impl Connections {
     }
 
     /// How long ago a provider was used last, counted in models used since.
-    fn last_used(&self, provider: &str) -> Option<usize> {
+    #[must_use]
+    pub fn last_used(&self, provider: &str) -> Option<usize> {
         self.used.iter().position(|used| used.provider == provider)
     }
 
@@ -438,6 +439,39 @@ pub fn remember(paths: &Paths, settings: &Settings) {
             connections.used.truncate(MAX_USED);
         }
     });
+}
+
+/// Forgets a provider: its key, where it is, what it listed, and that new sessions
+/// start on it.
+///
+/// # Errors
+///
+/// Fails when its key or its place in the settings cannot be removed.
+pub fn forget(paths: &Paths, provider: &str) -> rune_core::error::Result<()> {
+    let own = rune_net::providers::lookup(provider).is_none_or(|entry| entry.base_url.is_none());
+    crate::config_edit::change(&crate::config_edit::user_file(paths), |document| {
+        let mut edits = Vec::new();
+        let selected = document.get("provider").and_then(toml::Value::as_str);
+        if selected.is_some_and(|name| {
+            provider_key(&rune_core::config::parse_provider(name)) == provider
+        }) {
+            let place = ["provider", "base_url", "api_key_env", "anonymous"];
+            edits.extend(place.iter().map(|key| Edit::remove(&[*key])));
+        }
+        // What was agreed and chosen for a server of one's own is no word about the next
+        // one of its name.
+        if own {
+            edits.push(Edit::remove(&["providers", provider, "plain_http"]));
+            edits.push(Edit::remove(&["models", provider]));
+        }
+        edits
+    })?;
+    rune_net::auth::remove(paths, provider)?;
+    change(paths, |connections| {
+        connections.providers.remove(provider);
+        connections.used.retain(|used| used.provider != provider);
+    });
+    Ok(())
 }
 
 /// Remembers that a host may have the exported key of OpenAI.

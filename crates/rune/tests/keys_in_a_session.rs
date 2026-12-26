@@ -1111,3 +1111,158 @@ fn a_key_sent_from_an_editor_is_refused() {
         Vec::<std::path::PathBuf>::new()
     );
 }
+
+/// Opens the list of what is connected and chooses there: rows down, then Enter, for each step.
+fn choose(terminal: &mut Terminal, steps: &[(usize, &str)]) -> String {
+    terminal.submit("/connect");
+    terminal.see("up/down choose   enter open");
+    let mut screen = String::new();
+    for (down, then) in steps {
+        for _ in 0..*down {
+            terminal.press("\x1b[B");
+        }
+        terminal.press("\r");
+        screen = terminal.see(then);
+    }
+    screen
+}
+
+/// `/connect` shows what is there, goes on with it, and takes it away, also the one in use.
+#[test]
+fn what_is_connected_is_shown_used_and_taken_away() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let key = [("CORP_KEY", "corp-secret-key")];
+    let (corp_url, lab_url) = (corp.url(), lab.url());
+    let connects = home.run(&["connect", "lab", "--url", &lab_url, "--json"], &[]);
+    assert!(connects.status.success(), "{connects:?}");
+    let more = ["--key-env", "CORP_KEY", "--json"];
+    let args = [&["connect", "corp", "--url", &corp_url][..], &more].concat();
+    let connects = home.run(&args, &key);
+    assert!(connects.status.success(), "{connects:?}");
+
+    let mut terminal = home.start(&key);
+    terminal.see("/ commands");
+    let screen = choose(&mut terminal, &[(1, "enter do it   esc back")]);
+    assert!(
+        screen.contains(&format!("lab   {lab_url} · no key")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("this session goes on with lab-coder"),
+        "{screen}"
+    );
+    // Escape leads back to the list, which names the one in use first.
+    terminal.press("\x1b");
+    let screen = terminal.see("add a provider");
+    let at = |text: &str| {
+        screen
+            .find(text)
+            .unwrap_or_else(|| panic!("{text}: {screen}"))
+    };
+    let used = format!("in use · {corp_url} · key from CORP_KEY");
+    assert!(at("connected") < at(&used), "{screen}");
+    assert!(at(&used) < at("· no key"), "{screen}");
+    assert!(at("· no key") < at("add a provider"), "{screen}");
+    terminal.press("\x1b");
+    terminal.until("the prompt", |screen| !screen.contains("add a provider"));
+
+    choose(
+        &mut terminal,
+        &[
+            (1, "use it now"),
+            (0, "this session goes on with lab-coder on lab"),
+        ],
+    );
+    terminal.submit("hello lab");
+    terminal.until("the lab is asked", |_| lab.messages().len() == 1);
+    assert_eq!(corp.messages().len(), 0);
+
+    let screen = choose(
+        &mut terminal,
+        &[(1, "use it now"), (2, "y yes   n no, keep it")],
+    );
+    assert!(
+        screen.contains("remove corp? CORP_KEY stays as it is. saved sessions stay."),
+        "{screen}"
+    );
+    terminal.press("n");
+    terminal.see("key from CORP_KEY");
+    terminal.press("\x1b");
+    terminal.until("the prompt", |screen| !screen.contains("add a provider"));
+    choose(
+        &mut terminal,
+        &[(1, "use it now"), (2, "y yes   n no, keep it")],
+    );
+    terminal.press("y");
+    terminal.see("removed corp");
+    assert!(!home.config().contains("corp"), "{}", home.config());
+
+    // The last one goes as well, and what is typed then waits for another.
+    let screen = choose(
+        &mut terminal,
+        &[(0, "choose another model"), (2, "y yes   n no, keep it")],
+    );
+    assert!(!screen.contains("CORP_KEY"), "{screen}");
+    assert!(
+        screen.contains("this session has no model then."),
+        "{screen}"
+    );
+    terminal.press("y");
+    terminal.see("removed lab");
+    terminal.see("connect a model to start");
+    assert!(!home.config().contains("lab"), "{}", home.config());
+    terminal.submit("hello again");
+    terminal.see("your message is kept");
+    assert_eq!((corp.messages().len(), lab.messages().len()), (0, 1));
+}
+
+/// A key that is there is told of where another is asked for, and is gone from the computer
+/// once its provider is removed.
+#[test]
+fn a_saved_key_is_replaced_and_deleted_from_the_list() {
+    let (first, second) = (
+        key_like("gsk_"),
+        "gsk_Hd5Yc8Nf1Rk6Wm3Xj9Bt4Vz7Lg2Ps5Qa8".to_owned(),
+    );
+    let service = Service::taking("");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    terminal.press("\r");
+    terminal.see("API key for groq");
+    terminal.press(&first);
+    terminal.see("characters)");
+    enter(&mut terminal);
+    terminal.see("connected groq; this session uses house-model");
+
+    let screen = choose(
+        &mut terminal,
+        &[(0, "give it another key"), (1, "API key for groq")],
+    );
+    assert!(
+        screen.contains("in place of the one saved here"),
+        "{screen}"
+    );
+    terminal.press(&second);
+    terminal.see("characters)");
+    enter(&mut terminal);
+    terminal.until("the new key", |_| service.keys().contains(&second));
+    terminal.submit("hello");
+    terminal.see("HOUSE-ANSWER");
+    assert_eq!(service.keys().last(), Some(&second));
+    assert_eq!(home.holding(part(&first)), Vec::<String>::new());
+
+    let screen = choose(
+        &mut terminal,
+        &[(0, "give it another key"), (2, "y yes   n no, keep it")],
+    );
+    assert!(
+        screen.contains("remove groq? its key is deleted from this computer."),
+        "{screen}"
+    );
+    terminal.press("y");
+    terminal.see("removed groq");
+    assert_eq!(home.holding(part(&second)), Vec::<String>::new());
+}

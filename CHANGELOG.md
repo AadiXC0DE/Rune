@@ -4,7 +4,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+- `/connect` shows what is connected, with where each key comes from, and lets you go on with one,
+  give it another key or remove it. Until now nothing could be removed inside a session.
+
 ### Changed
+- Asking for the key of a provider that has one already says that the new key takes its place.
 - The answer to an edit says that all of it was done instead of counting matches, which models
   took for a reason to look at the file again.
 

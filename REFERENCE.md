@@ -306,6 +306,13 @@ above the list. With `--accessible` the choice is a numbered question that start
 itself; an empty answer or `/cancel` leaves it, and any other command is run. A run
 without a terminal is asked nothing: it says what is missing and exits 1.
 
+`/connect` alone shows first what is connected: which one is in use, where it is and where
+its key comes from. Enter on one of them lets the session go on with it, gives it another
+key, or removes it after a question. Removing deletes its key and its address from this
+computer; saved sessions stay, and a key in a variable stays there. A session whose provider
+is removed goes on with the one used before it, or waits for another. The numbered questions
+list what is connected as well; `rune auth logout NAME` in a shell removes a key.
+
 `/connect NAME` connects a provider from inside a session, or replaces its key. A session
 that has a provider stays on it when another one is added: Enter goes on with the new one,
 here and in new sessions, and Escape leaves it for later, when `/model` goes there. The
@@ -1602,7 +1609,7 @@ with the keys.
 | Command | What it does |
 | --- | --- |
 | `/model [id]`, `/models` | choose a model, of any connected provider |
-| `/connect [provider]` | connect a provider or replace its key |
+| `/connect [provider]` | connect, change or remove a provider |
 | `/effort [level]` | show or set the reasoning effort |
 | `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
 | `/permissions [mode\|delete <n>]` | show the mode and the rules, switch the mode, delete a saved rule |

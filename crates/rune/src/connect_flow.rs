@@ -1292,6 +1292,17 @@ pub fn establish(
 /// Said to a key given where a model is asked for.
 pub const KEY_AS_MODEL: &str = "that looks like an API key, not the id of a model";
 
+/// Whether a key of a provider is stored, and not only that it needs none.
+#[must_use]
+pub fn has_saved_key(paths: &Paths, name: &str) -> bool {
+    let stored = rune_net::auth::stored_providers(paths).unwrap_or_default();
+    stored.iter().any(|stored| stored == name)
+        && !rune_net::auth::resolve(paths, name, None)
+            .ok()
+            .flatten()
+            .is_some_and(|key| key.expose() == NO_KEY)
+}
+
 /// The variables a key that was given is stored in place of.
 ///
 /// One given while a variable is set was given because of what that one holds. And a

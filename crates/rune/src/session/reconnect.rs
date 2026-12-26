@@ -45,9 +45,16 @@ pub(super) struct Destination {
     lines: Vec<String>,
     /// The model the command waiting to be sent asks for.
     command_model: Option<String>,
+    /// Whether the connection left behind is forgotten, its key with it.
+    forgets: bool,
 }
 
 impl Destination {
+    /// Lets nothing be asked of the connection left behind any more.
+    pub(super) const fn leaves_nothing(&mut self) {
+        self.forgets = true;
+    }
+
     /// Takes along the model a command asks for its own message.
     pub(super) fn with_command_model(&mut self, model: Option<String>) {
         self.command_model = model;
@@ -114,12 +121,7 @@ pub(super) fn destination(
         None => reload_from_files(&config.paths, &config.workspace, chosen),
     };
     let mut lines = lines;
-    settings.permission_mode = host.mode();
-    settings.shell_network = host.network.load(std::sync::atomic::Ordering::Relaxed);
-    settings
-        .user_rules
-        .clone_from(&lock_value(&host.user_rules));
-    settings.agent.clone_from(&lock_value(&host.agent));
+    take_along(host, &mut settings);
     let effort = effort.or_else(|| {
         host.effort_set
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -131,12 +133,6 @@ pub(super) fn destination(
             .sources
             .record("effort", rune_core::config::Layer::CommandLine);
     }
-    // The servers stay as they are; only the registry they are offered through
-    // is new.
-    let moved = parts::Start::Moved {
-        hooks: host.hooks.clone(),
-        client: lock_value(&host.mcp_panel).client(),
-    };
     let Connection {
         settings,
         endpoint,
@@ -151,7 +147,7 @@ pub(super) fn destination(
         &config.paths,
         &config.workspace,
         endpoint,
-        Some(moved),
+        Some(as_it_is(host)),
     )?;
     lines.append(&mut next.parts.notices);
     Ok(Destination {
@@ -161,6 +157,48 @@ pub(super) fn destination(
         vision,
         lines,
         command_model: None,
+        forgets: false,
+    })
+}
+
+/// What was chosen in the session goes along to another connection.
+fn take_along(host: &SessionHost, settings: &mut Settings) {
+    settings.permission_mode = host.mode();
+    settings.shell_network = host.network.load(std::sync::atomic::Ordering::Relaxed);
+    settings
+        .user_rules
+        .clone_from(&lock_value(&host.user_rules));
+    settings.agent.clone_from(&lock_value(&host.agent));
+}
+
+/// The servers stay as they are; only the registry they are offered through is new.
+fn as_it_is(host: &SessionHost) -> parts::Start {
+    parts::Start::Moved {
+        hooks: host.hooks.clone(),
+        client: lock_value(&host.mcp_panel).client(),
+    }
+}
+
+/// The way to no connection at all, for a session whose only one is taken away.
+pub(super) fn nowhere(host: &SessionHost, config: &Standing) -> Result<Destination> {
+    let mut settings = super::setup::unconnected(&config.settings);
+    take_along(host, &mut settings);
+    let mut next = assemble(
+        &settings,
+        &config.paths,
+        &config.workspace,
+        super::setup::no_endpoint(),
+        Some(as_it_is(host)),
+    )?;
+    next.connected = false;
+    Ok(Destination {
+        dialect: crate::provider_setup::dialect_for(&settings.provider),
+        limits: crate::model_limits::resolve(&settings, &config.paths, "", None),
+        config: next,
+        vision: None,
+        lines: Vec::new(),
+        command_model: None,
+        forgets: true,
     })
 }
 
@@ -200,9 +238,13 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
         vision,
         lines,
         command_model,
+        forgets,
     } = to;
     let host = &mut live.host;
-    host.leave_model();
+    if !forgets {
+        host.leave_model();
+    }
+    let connected = next.connected;
     let Parts {
         settings,
         endpoint,
@@ -273,7 +315,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     host.vision.store(vision == Some(true), Ordering::Relaxed);
     model.clone_into(&mut lock_model(&host.model));
     // The model key steps through models this provider serves.
-    *lock_value(&host.recent_models) = vec![model];
+    *lock_value(&host.recent_models) = if connected { vec![model] } else { Vec::new() };
     *lock_value(&host.model_ids) = crate::connections::Connections::load(paths)
         .models(&rune_core::config::provider_key(&settings.provider))
         .iter()
@@ -288,7 +330,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     *lock_value(&host.pending_model) = command_model;
     lock_value(&host.warming.last_plan).take();
     host.permission_settings = settings.clone();
-    host.setup.connected();
+    host.setup.connected(connected);
 
     // The next request opens with instructions and tools written for this
     // model, and nothing the last provider counted applies to it.
@@ -299,7 +341,7 @@ pub(super) fn arrive(live: &mut Live, to: Destination) -> Result<()> {
     host.estimate_context(&live.history)?;
 
     live.config.settings = settings;
-    live.config.connected = true;
+    live.config.connected = connected;
     live.config.wanted = None;
     live.looks_for_upgrades = false;
     let mut sink = LockedSink {

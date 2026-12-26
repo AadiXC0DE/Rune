@@ -255,6 +255,12 @@ impl Picker {
         true
     }
 
+    /// How many matches are above the first one that is shown.
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
     /// Moves the window so the highlight is inside it.
     fn follow(&mut self) {
         let last = self.offset.saturating_add(self.window);

@@ -205,7 +205,7 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "connect",
         arguments: "[provider]",
-        summary: "connect a provider or replace its key",
+        summary: "connect, change or remove a provider",
     },
     Builtin {
         name: "terminal-setup",
@@ -237,8 +237,8 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
         "`rune upgrade` in a shell installs a newer version",
     ),
     (
-        &["logout", "signout"],
-        "`rune auth logout <provider>` in a shell removes a stored key",
+        &["logout", "signout", "disconnect"],
+        "/connect shows what is connected, and removes it",
     ),
     (
         &["auth", "key", "keys", "provider", "providers"],

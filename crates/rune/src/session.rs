@@ -508,7 +508,7 @@ fn converse(live: Live) -> Result<Ended> {
         return Err(rune_core::config::unconfigured_model_error());
     }
     if !config.connected && keyed {
-        host.setup.open(None);
+        host.open_card(None);
     }
 
     let mut completion_context = ExecutionContext::new(config.workspace.clone());
@@ -607,7 +607,7 @@ fn converse(live: Live) -> Result<Ended> {
                     break;
                 }
                 Step::PickModel | Step::UseModel { .. } if !host.setup.is_connected() => {
-                    host.setup.open(None);
+                    host.open_card(None);
                 }
                 Step::PickModel => {
                     match model_picker::choose(&mut reader, &host, &out, &config, false, None)? {
@@ -918,7 +918,7 @@ fn follow(
 ) -> Result<Option<Box<reconnect::Destination>>> {
     match after {
         reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
-        reconnect::After::Card(problem) => host.setup.open(problem),
+        reconnect::After::Card(problem) => host.open_card(problem),
         reconnect::After::Move(to) => {
             host.chose_model();
             return Ok(Some(to));

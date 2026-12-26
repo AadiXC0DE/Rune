@@ -53,6 +53,9 @@ fn issuer() -> String {
     stand_in().unwrap_or_else(|| ISSUER.to_owned())
 }
 
+/// Said when a sign-in was ended here only.
+pub const UNCONFIRMED: &str = "OpenAI could not be told, so the sign-in may work until it expires; to end it now, disconnect Rune in ChatGPT's settings";
+
 /// The one address requests are sent to. A `base_url` does not change it: the
 /// token is for this service alone.
 #[must_use]
