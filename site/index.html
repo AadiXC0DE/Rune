@@ -648,12 +648,12 @@
           <p>Every pull request is checked against these limits. Go over one and the build fails.</p>
           <details class="how">
             <summary>How it is measured</summary>
-            <p>The size is from the build of 25 December 2026. So are the other values, measured on Linux.</p>
+            <p>The size is from the build of 26 December 2026. So are the other values, measured on Linux.</p>
             <p>Every pull request builds the static Linux binary as a release does and checks it against an 8 MiB size ceiling. It also checks startup work ceilings of 2 ms for <code>--version</code> and <code>--help</code>. Startup work is the baseline-subtracted minimum-of-31, clamped to zero. The baseline is system <code>true</code> on Unix and an empty Rust executable on Windows. If no baseline is available, the budget fails because startup work ceilings cannot be enforced. The report also has the raw process latency minimum, median and p95. Last, it puts the system prompt together and checks it against a 6 KiB per-turn ceiling.</p>
           </details>
         </div>
         <dl class="measured">
-        <div><dt>Binary, static Linux</dt><dd><span class="value">7.54<small>MiB</small></span><div class="meter"><i style="--v:94.3%"></i></div><span class="ceiling">limit 8 MiB</span></dd></div>
+        <div><dt>Binary, static Linux</dt><dd><span class="value">7.64<small>MiB</small></span><div class="meter"><i style="--v:95.5%"></i></div><span class="ceiling">limit 8 MiB</span></dd></div>
         <div><dt>Startup work, version</dt><dd><span class="value">0.12<small>ms</small></span><div class="meter"><i style="--v:6%"></i></div><span class="ceiling">limit 2 ms</span></dd></div>
         <div><dt>System prompt</dt><dd><span class="value">4.90<small>KiB</small></span><div class="meter"><i style="--v:81.7%"></i></div><span class="ceiling">limit 6 KiB</span></dd></div>
         <div><dt>Tool descriptions, 16 tools</dt><dd><span class="value">8.84<small>KiB</small></span><div class="meter"><i style="--v:98.2%"></i></div><span class="ceiling">limit 9 KiB</span></dd></div>
