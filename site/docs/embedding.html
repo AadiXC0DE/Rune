@@ -3,33 +3,63 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Embedding · Rune</title>
+<title>Embedding - Rune docs</title>
 <meta name="description" content="Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.">
 <link rel="canonical" href="https://rune.heyaadi.com/docs/embedding.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Rune">
+<meta property="og:title" content="Embedding - Rune docs">
+<meta property="og:description" content="Running Rune inside other programs: commands, the protocol, Python, Node, Rust and C.">
+<meta property="og:url" content="https://rune.heyaadi.com/docs/embedding.html">
+<meta property="og:image" content="https://rune.heyaadi.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="docs.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Rune","item":"https://rune.heyaadi.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://rune.heyaadi.com/docs/"},{"@type":"ListItem","position":3,"name":"Embedding","item":"https://rune.heyaadi.com/docs/embedding.html"}]}</script>
 </head>
 <body>
 
 <header class="top">
   <div class="wrap">
-    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
-    <nav>
-      <a href="index.html">documentation</a>
-      <a href="commands.html">commands</a>
-      <a href="configuration.html">configuration</a>
-      <a href="providers.html">providers</a>
-      <a href="keys.html">key bindings</a>
-      <a href="troubleshooting.html">troubleshooting</a>
-      <a href="embedding.html" aria-current="page">embedding</a>
-      <a href="apps.html">apps and editors</a>
-      <a href="use-cases.html">use cases</a>
-      <a href="trust.html">trust</a>
-      <a href="network.html">network</a>
+    <a class="brand" href="/" aria-label="Rune home"><svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H27"/></svg> Rune</a>
+    <nav aria-label="Main">
+      <a class="far" href="/#demo">Demo</a>
+      <a class="far" href="/#features">Features</a>
+      <a href="../benchmarks.html">Benchmarks</a>
+      <a href="./" aria-current="true">Docs</a>
+      <a href="https://github.com/AadiXC0DE/Rune">GitHub</a>
     </nav>
   </div>
 </header>
 
-<main class="wrap">
+<div class="wrap docs">
+<nav class="pages" aria-label="Documentation">
+<ul>
+  <li><a href="./">Documentation</a></li>
+  <li><a href="commands.html">Commands</a></li>
+  <li><a href="configuration.html">Configuration</a></li>
+  <li><a href="providers.html">Providers</a></li>
+  <li><a href="keys.html">Key bindings</a></li>
+  <li><a href="troubleshooting.html">Troubleshooting</a></li>
+  <li><a href="embedding.html" aria-current="page">Embedding</a>
+  <ul>
+    <li><a href="#one-command-per-job">One command per job</a></li>
+    <li><a href="#a-protocol-for-any-language">A protocol for any language</a></li>
+    <li><a href="#python">Python</a></li>
+    <li><a href="#node">Node</a></li>
+    <li><a href="#in-process">In process</a></li>
+    <li><a href="#in-the-browser">In the browser</a></li>
+    <li><a href="#extending-without-a-plugin-runtime">Extending without a plugin runtime</a></li>
+  </ul></li>
+  <li><a href="apps.html">Apps and editors</a></li>
+  <li><a href="use-cases.html">Use cases</a></li>
+  <li><a href="trust.html">Trust</a></li>
+  <li><a href="network.html">Network</a></li>
+</ul>
+</nav>
+
+<main>
 <h1>Embedding</h1>
 <p>Rune runs inside other programs as well as in a terminal. Every route below runs the same turn loop, tools, permission rules and session records as the <code>rune</code> command, so what a program gets is what a person at the prompt gets.</p>
 <div class="table"><table>
@@ -44,10 +74,10 @@
 <tr><td><code>@rune-sh/web</code>, the browser package in <code>packaging/wasm</code></td><td>Web pages and Node, with an in-memory workspace</td><td>JavaScript calls and events</td></tr>
 </tbody>
 </table></div>
-<h2>One command per job</h2>
+<h2 id="one-command-per-job"><a href="#one-command-per-job">One command per job</a></h2>
 <p><code>rune ask</code> runs one prompt and exits. <code>--json</code> prints one result with the answer, the steps, the tokens, the cost when prices are known, each tool call with its status, and whether a check ran after the last change. <code>--jsonl</code> prints a record per event as it happens, each stamped with <code>t_ms</code>. Exit status 0 means the model finished, 3 means a limit ended the run with usable output, 4 means the answer does not match <code>--output-schema</code>, 5 means a goal set with <code>--goal</code> and <code>--judge</code> was not met, 2 means a hook blocked the prompt, and 1 means it failed.</p>
 <pre>rune ask --json --max-steps 40 --max-cost 0.50 &quot;Fix the failing test in tests/test_parser.py&quot;</pre>
-<h2>A protocol for any language</h2>
+<h2 id="a-protocol-for-any-language"><a href="#a-protocol-for-any-language">A protocol for any language</a></h2>
 <p><code>rune rpc</code> serves the Agent Client Protocol, version 1. A client opens sessions, sends prompts, receives <code>session/update</code> notifications as text, tool calls and plans arrive, and answers <code>session/request_permission</code>. Rune adds a few methods under <code>_rune/</code>:</p>
 <ul>
   <li>tools the client runs itself, declared in <code>_meta.rune.tools</code> on <code>session/new</code>, <code>session/load</code> or <code>session/resume</code> and called back with <code>_rune/tool/call</code>;</li>
@@ -56,7 +86,7 @@
   <li><code>_rune/session/fork</code> to start a new session from an existing one.</li>
 </ul>
 <p><code>initialize</code> lists these under <code>_meta.rune</code>, so a client can check before it relies on them. MCP servers the client declares, over stdio, HTTP or SSE, are connected for that session.</p>
-<h2>Python</h2>
+<h2 id="python"><a href="#python">Python</a></h2>
 <pre>from rune_agent import Rune, tool
 
 @tool(read_only=True)
@@ -69,7 +99,7 @@ with Rune() as rune:
     result = session.prompt(&quot;Is T-7 still open?&quot;)
     print(result.text)</pre>
 <p>The decorator builds the tool&#39;s schema from the function&#39;s signature and docstring. A read-only tool may run alongside other reads; any other tool asks for approval the way built-in tools do.</p>
-<h2>Node</h2>
+<h2 id="node"><a href="#node">Node</a></h2>
 <pre>import { createRune, tool } from &quot;@rune-sh/node&quot;;
 
 const postComment = tool({
@@ -85,13 +115,14 @@ const rune = await createRune({ cwd: repository });
 const session = await rune.session({ cwd: repository, tools: [postComment] });
 const result = await session.prompt(&quot;Review the pending changes and comment on each defect.&quot;);
 await rune.close();</pre>
-<h2>In process</h2>
+<h2 id="in-process"><a href="#in-process">In process</a></h2>
 <p><code>rune-sdk</code> gives a Rust program an <code>Agent</code> with host tools, streamed events, steering of a running turn and the same permission rules. <code>rune_capi</code> builds a shared and a static library from the same server <code>rune rpc</code> runs: <code>rune_open</code> takes the provider settings as JSON, <code>rune_send</code> hands it one message, and a callback receives every message it writes. <code>include/rune.h</code> documents who owns each pointer.</p>
-<h2>In the browser</h2>
+<h2 id="in-the-browser"><a href="#in-the-browser">In the browser</a></h2>
 <p><code>@rune-sh/web</code> (in <code>packaging/wasm</code>) runs the same turn loop compiled to WebAssembly, about 2.6 MiB. <code>createAgent</code> takes a <code>fetch</code> for the model endpoint, the workspace files, tools written in JavaScript and extra instructions, and returns an agent whose <code>prompt</code> streams events and whose <code>files()</code> returns the workspace after the edits. Node needs WebAssembly promise integration (Node 24 with <code>--experimental-wasm-jspi</code>).</p>
-<h2>Extending without a plugin runtime</h2>
+<h2 id="extending-without-a-plugin-runtime"><a href="#extending-without-a-plugin-runtime">Extending without a plugin runtime</a></h2>
 <p>Rune has no plugin runtime inside the binary. It is extended at process boundaries: MCP servers, command tools (a program that reads its arguments as JSON on standard input and writes its result), hooks that run at points of a session, skills, agent profiles, and the protocol above.</p>
 </main>
+</div>
 
 </body>
 </html>

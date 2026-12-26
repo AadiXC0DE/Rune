@@ -3,36 +3,64 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Commands · Rune</title>
+<title>Commands - Rune docs</title>
 <meta name="description" content="Every command and flag the binary accepts.">
 <link rel="canonical" href="https://rune.heyaadi.com/docs/commands.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Rune">
+<meta property="og:title" content="Commands - Rune docs">
+<meta property="og:description" content="Every command and flag the binary accepts.">
+<meta property="og:url" content="https://rune.heyaadi.com/docs/commands.html">
+<meta property="og:image" content="https://rune.heyaadi.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="docs.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Rune","item":"https://rune.heyaadi.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://rune.heyaadi.com/docs/"},{"@type":"ListItem","position":3,"name":"Commands","item":"https://rune.heyaadi.com/docs/commands.html"}]}</script>
 </head>
 <body>
 
 <header class="top">
   <div class="wrap">
-    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
-    <nav>
-      <a href="index.html">documentation</a>
-      <a href="commands.html" aria-current="page">commands</a>
-      <a href="configuration.html">configuration</a>
-      <a href="providers.html">providers</a>
-      <a href="keys.html">key bindings</a>
-      <a href="troubleshooting.html">troubleshooting</a>
-      <a href="embedding.html">embedding</a>
-      <a href="apps.html">apps and editors</a>
-      <a href="use-cases.html">use cases</a>
-      <a href="trust.html">trust</a>
-      <a href="network.html">network</a>
+    <a class="brand" href="/" aria-label="Rune home"><svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H27"/></svg> Rune</a>
+    <nav aria-label="Main">
+      <a class="far" href="/#demo">Demo</a>
+      <a class="far" href="/#features">Features</a>
+      <a href="../benchmarks.html">Benchmarks</a>
+      <a href="./" aria-current="true">Docs</a>
+      <a href="https://github.com/AadiXC0DE/Rune">GitHub</a>
     </nav>
   </div>
 </header>
 
-<main class="wrap">
+<div class="wrap docs">
+<nav class="pages" aria-label="Documentation">
+<ul>
+  <li><a href="./">Documentation</a></li>
+  <li><a href="commands.html" aria-current="page">Commands</a>
+  <ul>
+    <li><a href="#global-flags">Global flags</a></li>
+    <li><a href="#run">Run</a></li>
+    <li><a href="#sessions-and-local-records">Sessions and local records</a></li>
+    <li><a href="#account-and-configuration">Account and configuration</a></li>
+    <li><a href="#diagnostics-and-maintenance">Diagnostics and maintenance</a></li>
+  </ul></li>
+  <li><a href="configuration.html">Configuration</a></li>
+  <li><a href="providers.html">Providers</a></li>
+  <li><a href="keys.html">Key bindings</a></li>
+  <li><a href="troubleshooting.html">Troubleshooting</a></li>
+  <li><a href="embedding.html">Embedding</a></li>
+  <li><a href="apps.html">Apps and editors</a></li>
+  <li><a href="use-cases.html">Use cases</a></li>
+  <li><a href="trust.html">Trust</a></li>
+  <li><a href="network.html">Network</a></li>
+</ul>
+</nav>
+
+<main>
 <h1>Commands</h1>
 <p>Generated from the command table the parser reads, so every entry here is a command the binary accepts.</p>
-<h2>Global flags</h2>
+<h2 id="global-flags"><a href="#global-flags">Global flags</a></h2>
 <p>Accepted anywhere on the command line.</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -64,10 +92,10 @@
 <tr><td><code>-v, --version</code></td><td>Print the version.</td></tr>
 </tbody>
 </table></div>
-<h2>Run</h2>
-<h3><code>rune resume [last|id]</code></h3>
+<h2 id="run"><a href="#run">Run</a></h2>
+<h3 id="rune-resume-last-id"><a href="#rune-resume-last-id"><code>rune resume [last|id]</code></a></h3>
 <p>Resume a saved session, defaulting to the latest in this workspace</p>
-<h3><code>rune ask [flags] &lt;prompt&gt;</code></h3>
+<h3 id="rune-ask-flags-prompt"><a href="#rune-ask-flags-prompt"><code>rune ask [flags] &lt;prompt&gt;</code></a></h3>
 <p>Run one bounded turn without an interactive session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -101,7 +129,7 @@
   5    with --judge: the run ended by itself, but its goal is not met, cannot be reached, or could not be checked
   130  interrupted by SIGINT
   143  stopped by SIGTERM or SIGHUP</pre>
-<h3><code>rune run [flags] &lt;name&gt; [arguments]</code></h3>
+<h3 id="rune-run-flags-name-arguments"><a href="#rune-run-flags-name-arguments"><code>rune run [flags] &lt;name&gt; [arguments]</code></a></h3>
 <p>Run a custom command without an interactive session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -126,7 +154,7 @@
 <tr><td><code>--context-report</code></td><td>Add a context object to the JSON result: the last request&#39;s estimated tokens by part.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune acp [--log-file &lt;path&gt;] [--login]</code></h3>
+<h3 id="rune-acp-log-file-path-login"><a href="#rune-acp-log-file-path-login"><code>rune acp [--log-file &lt;path&gt;] [--login]</code></a></h3>
 <p>Serve the Agent Client Protocol over standard input and output</p>
 <ul>
   <li><code>rpc</code>: Same as <code>rune acp</code>; the protocol an embedding program drives a session with.</li>
@@ -138,7 +166,7 @@
 <tr><td><code>--login</code></td><td>Choose a model provider and save its key, then exit; the login an editor runs in a terminal.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune review [flags] [context]</code></h3>
+<h3 id="rune-review-flags-context"><a href="#rune-review-flags-context"><code>rune review [flags] [context]</code></a></h3>
 <p>Review pending changes, a branch, a commit or a pull request, changing nothing</p>
 <ul>
   <li><code>pr</code>: Same as <code>rune review</code>; reviews pending workspace changes with optional context.</li>
@@ -161,7 +189,7 @@
 <tr><td><code>--max-cost &lt;usd&gt;</code></td><td>Stop the run once its estimated cost reaches this many dollars.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune bench &lt;tasks-dir&gt; [--only &lt;ids&gt;] [--trials &lt;n&gt;] [--split &lt;name&gt;] [--jobs &lt;n&gt;] [--logs &lt;dir&gt;] [--json]</code></h3>
+<h3 id="rune-bench-tasks-dir-only-ids-trials-n-split-name-jobs-n-logs-dir-json"><a href="#rune-bench-tasks-dir-only-ids-trials-n-split-name-jobs-n-logs-dir-json"><code>rune bench &lt;tasks-dir&gt; [--only &lt;ids&gt;] [--trials &lt;n&gt;] [--split &lt;name&gt;] [--jobs &lt;n&gt;] [--logs &lt;dir&gt;] [--json]</code></a></h3>
 <p>Measure the configured model and harness on coding tasks</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -174,7 +202,7 @@
 <tr><td><code>--json</code></td><td>Print one JSON object with every run and the summary.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune connect [&lt;name&gt; | brave | tavily] [--as &lt;account&gt;] [--url &lt;url&gt;] [--key-env &lt;name&gt;] [--plain-http] [--new-account] [--json]</code></h3>
+<h3 id="rune-connect-name-brave-tavily-as-account-url-url-key-env-name-plain-http-new-account-json"><a href="#rune-connect-name-brave-tavily-as-account-url-url-key-env-name-plain-http-new-account-json"><code>rune connect [&lt;name&gt; | brave | tavily] [--as &lt;account&gt;] [--url &lt;url&gt;] [--key-env &lt;name&gt;] [--plain-http] [--new-account] [--json]</code></a></h3>
 <p>Connect a model provider, choosing from a list</p>
 <ul>
   <li><code>login</code>: Same as <code>rune connect</code>; connects a provider, choosing from a list when no name is given.</li>
@@ -192,8 +220,8 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h2>Sessions and local records</h2>
-<h3><code>rune sessions [--all] [--search &lt;text&gt;] [--limit &lt;n&gt;] [--cursor &lt;c&gt;] | rune sessions stop &lt;id&gt; | rune sessions prune --older-than &lt;days&gt; [--keep &lt;n&gt;] [--dry-run] [--json]</code></h3>
+<h2 id="sessions-and-local-records"><a href="#sessions-and-local-records">Sessions and local records</a></h2>
+<h3 id="rune-sessions-all-search-text-limit-n-cursor-c-rune-sessions-stop-id-rune-sessions-prune-older-than-days-keep-n-dry-run-json"><a href="#rune-sessions-all-search-text-limit-n-cursor-c-rune-sessions-stop-id-rune-sessions-prune-older-than-days-keep-n-dry-run-json"><code>rune sessions [--all] [--search &lt;text&gt;] [--limit &lt;n&gt;] [--cursor &lt;c&gt;] | rune sessions stop &lt;id&gt; | rune sessions prune --older-than &lt;days&gt; [--keep &lt;n&gt;] [--dry-run] [--json]</code></a></h3>
 <p>List sessions and what each is doing</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -208,7 +236,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session output &lt;last|id&gt; [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; (--turn &lt;n&gt; | --checkpoint &lt;id&gt;) [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></h3>
+<h3 id="rune-session-last-id-search-text-record-id-all-json-rune-session-output-last-id-json-rune-session-id-id-search-text-record-id-all-json-rune-session-export-last-id-html-path-rune-session-export-id-id-html-path-rune-session-fork-last-id-at-seq-json-rune-session-fork-id-id-at-seq-json-rune-session-migrate-id-rune-session-recover-id-rune-session-restore-last-id-turn-n-checkpoint-id-dry-run-force-json-rune-session-delete-id-dry-run-json"><a href="#rune-session-last-id-search-text-record-id-all-json-rune-session-output-last-id-json-rune-session-id-id-search-text-record-id-all-json-rune-session-export-last-id-html-path-rune-session-export-id-id-html-path-rune-session-fork-last-id-at-seq-json-rune-session-fork-id-id-at-seq-json-rune-session-migrate-id-rune-session-recover-id-rune-session-restore-last-id-turn-n-checkpoint-id-dry-run-force-json-rune-session-delete-id-dry-run-json"><code>rune session &lt;last|id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session output &lt;last|id&gt; [--json] | rune session --id &lt;id&gt; [--search &lt;text&gt; | --record &lt;id|all&gt;] [--json] | rune session export &lt;last|id&gt; [--html [path]] | rune session export --id &lt;id&gt; [--html [path]] | rune session fork &lt;last|id&gt; --at &lt;seq&gt; [--json] | rune session fork --id &lt;id&gt; --at &lt;seq&gt; [--json] | rune session migrate &lt;id&gt; | rune session recover &lt;id&gt; | rune session restore &lt;last|id&gt; (--turn &lt;n&gt; | --checkpoint &lt;id&gt;) [--dry-run] [--force] [--json] | rune session delete &lt;id&gt; [--dry-run] [--json]</code></a></h3>
 <p>Inspect, search, export, fork, migrate, recover, or delete one session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -226,7 +254,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON. Export always emits ordered JSONL event records.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune tree [last|id] [--json] | rune tree --id &lt;id&gt; [--json]</code></h3>
+<h3 id="rune-tree-last-id-json-rune-tree-id-id-json"><a href="#rune-tree-last-id-json-rune-tree-id-id-json"><code>rune tree [last|id] [--json] | rune tree --id &lt;id&gt; [--json]</code></a></h3>
 <p>Show the branch structure of a session</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -235,7 +263,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune usage [--period &lt;24h|7d|30d&gt;] [--by &lt;day|folder|session&gt;] [--json] | rune usage export [--period &lt;24h|7d|30d&gt;]</code></h3>
+<h3 id="rune-usage-period-24h-7d-30d-by-day-folder-session-json-rune-usage-export-period-24h-7d-30d"><a href="#rune-usage-period-24h-7d-30d-by-day-folder-session-json-rune-usage-export-period-24h-7d-30d"><code>rune usage [--period &lt;24h|7d|30d&gt;] [--by &lt;day|folder|session&gt;] [--json] | rune usage export [--period &lt;24h|7d|30d&gt;]</code></a></h3>
 <p>Report or export token usage recorded on this machine</p>
 <ul>
   <li><code>cost</code>: Same as <code>rune usage</code>; reports token usage recorded on this machine.</li>
@@ -248,8 +276,8 @@
 <tr><td><code>--json</code></td><td>Emit JSON. Export always emits ordered JSONL usage records.</td></tr>
 </tbody>
 </table></div>
-<h2>Account and configuration</h2>
-<h3><code>rune auth [status | logout [name]] [--json]</code></h3>
+<h2 id="account-and-configuration"><a href="#account-and-configuration">Account and configuration</a></h2>
+<h3 id="rune-auth-status-logout-name-json"><a href="#rune-auth-status-logout-name-json"><code>rune auth [status | logout [name]] [--json]</code></a></h3>
 <p>Show or manage stored credentials</p>
 <ul>
   <li><code>logout</code>: Same as <code>rune auth</code>; without an action, shows connection status. Use <code>rune auth logout</code> to remove the stored credential of the provider in use, or name another connection.</li>
@@ -260,7 +288,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune capabilities [--require-images] [--require-tool-streaming] [--json]</code></h3>
+<h3 id="rune-capabilities-require-images-require-tool-streaming-json"><a href="#rune-capabilities-require-images-require-tool-streaming-json"><code>rune capabilities [--require-images] [--require-tool-streaming] [--json]</code></a></h3>
 <p>Check provider capabilities and context provenance before a turn</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -270,7 +298,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune models [--refresh] [--explain [&lt;model&gt;]] [--json]</code></h3>
+<h3 id="rune-models-refresh-explain-model-json"><a href="#rune-models-refresh-explain-model-json"><code>rune models [--refresh] [--explain [&lt;model&gt;]] [--json]</code></a></h3>
 <p>List the models of the connected provider</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -280,7 +308,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune mcp list | check [server] | call &lt;server&gt; &lt;tool&gt; [arguments-json] | login &lt;server&gt; | logout &lt;server&gt; | import claude-desktop &lt;file&gt; | add &lt;name&gt; &lt;url&gt; | add &lt;name&gt; -- &lt;command&gt; [args...] | remove &lt;name&gt;</code></h3>
+<h3 id="rune-mcp-list-check-server-call-server-tool-arguments-json-login-server-logout-server-import-claude-desktop-file-add-name-url-add-name-command-args-remove-name"><a href="#rune-mcp-list-check-server-call-server-tool-arguments-json-login-server-logout-server-import-claude-desktop-file-add-name-url-add-name-command-args-remove-name"><code>rune mcp list | check [server] | call &lt;server&gt; &lt;tool&gt; [arguments-json] | login &lt;server&gt; | logout &lt;server&gt; | import claude-desktop &lt;file&gt; | add &lt;name&gt; &lt;url&gt; | add &lt;name&gt; -- &lt;command&gt; [args...] | remove &lt;name&gt;</code></a></h3>
 <p>Manage MCP servers: mcp add, mcp remove, mcp list, mcp check, mcp call, mcp login, mcp logout, mcp import</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -294,7 +322,7 @@
   0    the tool ran and did not report an error
   1    the tool reported an error (isError), or the server could not be reached, approved or found
   2    the arguments are wrong: a missing server or tool name, or arguments that are not one JSON object</pre>
-<h3><code>rune skills list | add &lt;git-url-or-path&gt; [--ref &lt;branch-or-tag&gt;] [--project] [--force] | remove &lt;name&gt; [--project]</code></h3>
+<h3 id="rune-skills-list-add-git-url-or-path-ref-branch-or-tag-project-force-remove-name-project"><a href="#rune-skills-list-add-git-url-or-path-ref-branch-or-tag-project-force-remove-name-project"><code>rune skills list | add &lt;git-url-or-path&gt; [--ref &lt;branch-or-tag&gt;] [--project] [--force] | remove &lt;name&gt; [--project]</code></a></h3>
 <p>List skills, add them from a git repository, or remove added ones</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -305,7 +333,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune permissions [--all | --explain &lt;target&gt; | --simulate &lt;file&gt;] [--json]</code></h3>
+<h3 id="rune-permissions-all-explain-target-simulate-file-json"><a href="#rune-permissions-all-explain-target-simulate-file-json"><code>rune permissions [--all | --explain &lt;target&gt; | --simulate &lt;file&gt;] [--json]</code></a></h3>
 <p>Show the permission mode and rules</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -316,7 +344,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune sandbox [explain] [--external-access] [--json] [-- &lt;command&gt;]</code></h3>
+<h3 id="rune-sandbox-explain-external-access-json-command"><a href="#rune-sandbox-explain-external-access-json-command"><code>rune sandbox [explain] [--external-access] [--json] [-- &lt;command&gt;]</code></a></h3>
 <p>Explain command policy: sandbox [explain] [-- &lt;command&gt;]</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -325,7 +353,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune projects [status|approve|reject|reset]</code></h3>
+<h3 id="rune-projects-status-approve-reject-reset"><a href="#rune-projects-status-approve-reject-reset"><code>rune projects [status|approve|reject|reset]</code></a></h3>
 <p>Inspect or change workspace trust</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -334,7 +362,7 @@
 <tr><td><code>--yes</code></td><td>Approve project hooks and rules without asking.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune config [--explain] [--json] | rune config get &lt;key&gt; [--json] | rune config set &lt;key&gt; &lt;value&gt; | rune config unset &lt;key&gt; | rune config path [--json] | rune config edit</code></h3>
+<h3 id="rune-config-explain-json-rune-config-get-key-json-rune-config-set-key-value-rune-config-unset-key-rune-config-path-json-rune-config-edit"><a href="#rune-config-explain-json-rune-config-get-key-json-rune-config-set-key-value-rune-config-unset-key-rune-config-path-json-rune-config-edit"><code>rune config [--explain] [--json] | rune config get &lt;key&gt; [--json] | rune config set &lt;key&gt; &lt;value&gt; | rune config unset &lt;key&gt; | rune config path [--json] | rune config edit</code></a></h3>
 <p>List, read or change the configuration and where each value came from</p>
 <ul>
   <li><code>settings</code>: Same as <code>rune config</code>; shows resolved configuration and value sources.</li>
@@ -346,7 +374,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune keys [--json]</code></h3>
+<h3 id="rune-keys-json"><a href="#rune-keys-json"><code>rune keys [--json]</code></a></h3>
 <p>List the key actions, their keys, and the file that rebinds them</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -354,7 +382,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune agents [--json]</code></h3>
+<h3 id="rune-agents-json"><a href="#rune-agents-json"><code>rune agents [--json]</code></a></h3>
 <p>List agent profiles and subagent roles with the file each comes from</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -362,7 +390,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune limits [--json]</code></h3>
+<h3 id="rune-limits-json"><a href="#rune-limits-json"><code>rune limits [--json]</code></a></h3>
 <p>List every limit with its effective value and source</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -370,7 +398,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune workspace &lt;list|add &lt;path&gt;|remove &lt;path&gt;|clear&gt;</code></h3>
+<h3 id="rune-workspace-list-add-path-remove-path-clear"><a href="#rune-workspace-list-add-path-remove-path-clear"><code>rune workspace &lt;list|add &lt;path&gt;|remove &lt;path&gt;|clear&gt;</code></a></h3>
 <p>Manage additional workspace directories</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -378,7 +406,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune prompt [--show | --tools]</code></h3>
+<h3 id="rune-prompt-show-tools"><a href="#rune-prompt-show-tools"><code>rune prompt [--show | --tools]</code></a></h3>
 <p>Show the assembled system prompt</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -387,8 +415,8 @@
 <tr><td><code>--tools</code></td><td>Print each advertised tool schema as one JSON line.</td></tr>
 </tbody>
 </table></div>
-<h2>Diagnostics and maintenance</h2>
-<h3><code>rune status [--json]</code></h3>
+<h2 id="diagnostics-and-maintenance"><a href="#diagnostics-and-maintenance">Diagnostics and maintenance</a></h2>
+<h3 id="rune-status-json"><a href="#rune-status-json"><code>rune status [--json]</code></a></h3>
 <p>Show the resolved configuration and runtime state</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -396,7 +424,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune doctor [--provider &lt;name&gt;] [--json]</code></h3>
+<h3 id="rune-doctor-provider-name-json"><a href="#rune-doctor-provider-name-json"><code>rune doctor [--provider &lt;name&gt;] [--json]</code></a></h3>
 <p>Check the local setup, or one provider with a short round trip</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -405,7 +433,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune upgrade [--check] [--json] | rune upgrade --from &lt;path&gt; --checksum &lt;hex&gt; [--target &lt;path&gt;] [--json]</code></h3>
+<h3 id="rune-upgrade-check-json-rune-upgrade-from-path-checksum-hex-target-path-json"><a href="#rune-upgrade-check-json-rune-upgrade-from-path-checksum-hex-target-path-json"><code>rune upgrade [--check] [--json] | rune upgrade --from &lt;path&gt; --checksum &lt;hex&gt; [--target &lt;path&gt;] [--json]</code></a></h3>
 <p>Replace the installed binary with a verified artifact</p>
 <ul>
   <li><code>update</code>: Same as <code>rune upgrade</code>; installs the newest release.</li>
@@ -420,7 +448,7 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune uninstall [--target &lt;path&gt;] [--keep-state] [--yes] [--json]</code></h3>
+<h3 id="rune-uninstall-target-path-keep-state-yes-json"><a href="#rune-uninstall-target-path-keep-state-yes-json"><code>rune uninstall [--target &lt;path&gt;] [--keep-state] [--yes] [--json]</code></a></h3>
 <p>Remove the installed binary and, on request, local state</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -431,9 +459,9 @@
 <tr><td><code>--json</code></td><td>Emit JSON.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune completion &lt;bash|zsh|fish|powershell&gt;</code></h3>
+<h3 id="rune-completion-bash-zsh-fish-powershell"><a href="#rune-completion-bash-zsh-fish-powershell"><code>rune completion &lt;bash|zsh|fish|powershell&gt;</code></a></h3>
 <p>Generate shell completion from the command table</p>
-<h3><code>rune reference [--json] [--write &lt;path&gt;]</code></h3>
+<h3 id="rune-reference-json-write-path"><a href="#rune-reference-json-write-path"><code>rune reference [--json] [--write &lt;path&gt;]</code></a></h3>
 <p>Print the generated command reference</p>
 <div class="table"><table>
 <thead><tr><th>Flag</th><th>Description</th></tr></thead>
@@ -442,19 +470,20 @@
 <tr><td><code>--write &lt;path&gt;</code></td><td>Write the reference to a file.</td></tr>
 </tbody>
 </table></div>
-<h3><code>rune help [command]</code></h3>
+<h3 id="rune-help-command"><a href="#rune-help-command"><code>rune help [command]</code></a></h3>
 <p>Print help</p>
 <ul>
   <li><code>-h</code>: Same as <code>rune help</code>.</li>
   <li><code>--help</code>: Same as <code>rune help</code>.</li>
 </ul>
-<h3><code>rune version</code></h3>
+<h3 id="rune-version"><a href="#rune-version"><code>rune version</code></a></h3>
 <p>Print the version</p>
 <ul>
   <li><code>-v</code>: Same as <code>rune version</code>.</li>
   <li><code>--version</code>: Same as <code>rune version</code>.</li>
 </ul>
 </main>
+</div>
 
 </body>
 </html>

@@ -3,33 +3,66 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Network · Rune</title>
+<title>Network - Rune docs</title>
 <meta name="description" content="Every host Rune can contact, when, what it sends, and how to turn it off.">
 <link rel="canonical" href="https://rune.heyaadi.com/docs/network.html">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Rune">
+<meta property="og:title" content="Network - Rune docs">
+<meta property="og:description" content="Every host Rune can contact, when, what it sends, and how to turn it off.">
+<meta property="og:url" content="https://rune.heyaadi.com/docs/network.html">
+<meta property="og:image" content="https://rune.heyaadi.com/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="preload" href="../fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="docs.css">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Rune","item":"https://rune.heyaadi.com/"},{"@type":"ListItem","position":2,"name":"Docs","item":"https://rune.heyaadi.com/docs/"},{"@type":"ListItem","position":3,"name":"Network","item":"https://rune.heyaadi.com/docs/network.html"}]}</script>
 </head>
 <body>
 
 <header class="top">
   <div class="wrap">
-    <a class="brand" href="/" aria-label="Rune home"><svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><path d="M7 4V28M7 9.5L18.5 16L7 22.5M20.5 26.5H26.5" fill="none" stroke="#ffb454" stroke-width="3"/></svg> rune</a>
-    <nav>
-      <a href="index.html">documentation</a>
-      <a href="commands.html">commands</a>
-      <a href="configuration.html">configuration</a>
-      <a href="providers.html">providers</a>
-      <a href="keys.html">key bindings</a>
-      <a href="troubleshooting.html">troubleshooting</a>
-      <a href="embedding.html">embedding</a>
-      <a href="apps.html">apps and editors</a>
-      <a href="use-cases.html">use cases</a>
-      <a href="trust.html">trust</a>
-      <a href="network.html" aria-current="page">network</a>
+    <a class="brand" href="/" aria-label="Rune home"><svg viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M8 5V27M8 10L19 16L8 22M21 25.5H27"/></svg> Rune</a>
+    <nav aria-label="Main">
+      <a class="far" href="/#demo">Demo</a>
+      <a class="far" href="/#features">Features</a>
+      <a href="../benchmarks.html">Benchmarks</a>
+      <a href="./" aria-current="true">Docs</a>
+      <a href="https://github.com/AadiXC0DE/Rune">GitHub</a>
     </nav>
   </div>
 </header>
 
-<main class="wrap">
+<div class="wrap docs">
+<nav class="pages" aria-label="Documentation">
+<ul>
+  <li><a href="./">Documentation</a></li>
+  <li><a href="commands.html">Commands</a></li>
+  <li><a href="configuration.html">Configuration</a></li>
+  <li><a href="providers.html">Providers</a></li>
+  <li><a href="keys.html">Key bindings</a></li>
+  <li><a href="troubleshooting.html">Troubleshooting</a></li>
+  <li><a href="embedding.html">Embedding</a></li>
+  <li><a href="apps.html">Apps and editors</a></li>
+  <li><a href="use-cases.html">Use cases</a></li>
+  <li><a href="trust.html">Trust</a></li>
+  <li><a href="network.html" aria-current="page">Network</a>
+  <ul>
+    <li><a href="#model-providers">Model providers</a></li>
+    <li><a href="#signing-in-with-chatgpt">Signing in with ChatGPT</a></li>
+    <li><a href="#web-search">Web search</a></li>
+    <li><a href="#web-fetch">Web fetch</a></li>
+    <li><a href="#update-checks">Update checks</a></li>
+    <li><a href="#model-catalog">Model catalog</a></li>
+    <li><a href="#mcp-servers">MCP servers</a></li>
+    <li><a href="#install-scripts">Install scripts</a></li>
+    <li><a href="#what-offline-mode-blocks">What offline mode blocks</a></li>
+    <li><a href="#commands-the-model-runs">Commands the model runs</a></li>
+  </ul></li>
+</ul>
+</nav>
+
+<main>
 <h1>Network</h1>
 <p>This page lists every network destination Rune can contact, when it does, what it sends, and the setting that turns it off. Rune has no telemetry and no analytics. It sends no usage reports, crash reports, identifiers or pings to its authors or to anyone else, and it has no account and no hosted service. Everything below happens because you configured it or because a model turn asked for it.</p>
 <div class="table"><table>
@@ -48,7 +81,7 @@
 </tbody>
 </table></div>
 <p>Requests use the proxy named by <code>https_proxy</code>, <code>all_proxy</code> or <code>http_proxy</code> (or their upper-case spellings), except for hosts in <code>NO_PROXY</code> and loopback hosts. Requests that Rune makes for its own purposes (web tools, the update check, the catalog) send the user agent <code>Mozilla/5.0 (compatible; rune/&lt;version&gt;; +https://github.com/AadiXC0DE/Rune)</code>, which names the program and its version and nothing about you.</p>
-<h2>Model providers</h2>
+<h2 id="model-providers"><a href="#model-providers">Model providers</a></h2>
 <p>Rune talks to the provider you chose in a session, connected with <code>rune connect</code> or named in the configuration. If you connected several, opening the <code>/model</code> list asks each of them for its models, with its own key; everything else goes to the one in use. A fresh install has none and contacts no provider. The presets point at these hosts:</p>
 <div class="table"><table>
 <thead><tr><th>Preset</th><th>Host</th></tr></thead>
@@ -82,25 +115,25 @@
   <li>Cache warming, off by default. With <code>cache_warming = true</code>, an idle Claude session resends its last request with a one-token output limit every 270 seconds, at most six times, so the provider&#39;s prompt cache does not expire.</li>
 </ul>
 <p>To stop all provider traffic, set <code>offline = true</code>, pass <code>--offline</code> or set <code>RUNE_OFFLINE=true</code>. A provider at a loopback address (<code>127.0.0.1</code>, <code>localhost</code> or <code>::1</code>) is still reached offline, so a local model keeps working.</p>
-<h2>Signing in with ChatGPT</h2>
+<h2 id="signing-in-with-chatgpt"><a href="#signing-in-with-chatgpt">Signing in with ChatGPT</a></h2>
 <p>Nothing here happens until you choose <code>chatgpt</code>. <code>rune connect chatgpt</code>, or the same in a session, then does this:</p>
 <p>1. Rune opens a one-time listener on <code>127.0.0.1</code>, for at most 10 minutes, and your browser on it. The listener sends the browser on to <code>auth.openai.com</code> with Rune&#39;s name, a random number made once for this installation, and one-time values that tie the answer to this sign-in. What you type there Rune never sees. 2. The browser comes back to the listener with a one-time code. Rune sends the code to <code>auth.openai.com</code> and receives the tokens, and reads the public keys there to check them. 3. Rune asks <code>api.openai.com</code> for the models of your plan.</p>
 <p>Model requests then go to <code>api.openai.com</code> with the access token in place of a key. The token lasts an hour: before a request that needs a new one, Rune sends the refresh token to <code>auth.openai.com</code>. <code>rune auth logout chatgpt</code> asks <code>auth.openai.com</code> where to end a sign-in and ends it there.</p>
 <p>Rune names <code>chatgpt.com/settings/usage</code> as the page that shows what is used of your plan. It never contacts <code>chatgpt.com</code>.</p>
-<h2>Web search</h2>
+<h2 id="web-search"><a href="#web-search">Web search</a></h2>
 <p>The web tools are on by default. When the model calls <code>web_search</code>, Rune sends one GET request to <code>lite.duckduckgo.com</code> with the query in the URL and reads the results page. It runs without asking. The search page needs no key and receives no other data from Rune. It refuses requests it takes for automated ones; Rune does not disguise itself, reports the refusal, and does not offer <code>web_search</code> in sessions started within a day of it.</p>
 <p>With a key for Brave Search or Tavily, from <code>rune connect brave</code>, <code>rune connect tavily</code>, <code>BRAVE_API_KEY</code> or <code>TAVILY_API_KEY</code>, the query goes to that service instead and the search page is not contacted. The key is sent in a request header. Connecting makes one search to check the key.</p>
 <p><code>rune connect</code> names <code>api-dashboard.search.brave.com</code> and <code>app.tavily.com</code> as the pages where you make a key, and <code>rune review --pr</code> names <code>cli.github.com</code> as the page to install <code>gh</code> from. Rune opens none of them.</p>
 <p>A project file cannot turn the web tools on or off; only your user configuration can.</p>
 <p>Turn it off with <code>web_tools = false</code> in the user configuration, <code>RUNE_WEB_TOOLS=false</code>, or offline mode, which removes both web tools.</p>
-<h2>Web fetch</h2>
+<h2 id="web-fetch"><a href="#web-fetch">Web fetch</a></h2>
 <p>When the model calls <code>web_fetch</code>, Rune sends a GET request to the URL the model chose. Before it reaches a domain the session has not approved, the terminal asks, because a URL can carry anything the turn has read. <code>rune ask</code> refuses it unless a rule allows it or the reviewing model clears it. Each redirect is checked before it is followed. Loopback, private and link-local addresses are refused unless the model asks for <code>allow_private</code> and you approve that separately.</p>
 <p>Turn it off the same way as search: <code>web_tools = false</code>, <code>RUNE_WEB_TOOLS=false</code>, or offline mode.</p>
-<h2>Update checks</h2>
+<h2 id="update-checks"><a href="#update-checks">Update checks</a></h2>
 <p>An interactive terminal session checks for a newer release at most once a day. The check is one GET request to <code>api.github.com</code> for the latest release of the repository, made in the background with a five second limit; the result is kept in <code>update-check.json</code> in the state directory. A newer release is named once. With <code>auto_upgrade = &quot;install&quot;</code>, the session downloads it from <code>github.com</code> when it ends (GitHub serves the files from its download hosts under <code>githubusercontent.com</code>), checks it against the release&#39;s <code>SHA256SUMS</code>, and replaces the binary.</p>
 <p><code>rune upgrade</code> and <code>rune upgrade --check</code> ask for the latest release when you run them, whatever <code>auto_upgrade</code> says. <code>rune doctor</code> asks too, unless <code>auto_upgrade</code> is off or it runs offline. <code>rune ask</code>, <code>rune rpc</code>, <code>rune acp</code> and the libraries never check.</p>
 <p>Turn the daily check and that of <code>rune doctor</code> off with <code>auto_upgrade = &quot;off&quot;</code> (or <code>false</code>) in the user configuration, <code>RUNE_AUTO_UPGRADE=off</code>, or offline mode. Offline, <code>rune upgrade</code> refuses to download a release.</p>
-<h2>Model catalog</h2>
+<h2 id="model-catalog"><a href="#model-catalog">Model catalog</a></h2>
 <p>Rune reads context windows, output limits and prices from the public catalog at <code>models.dev</code>. It is one GET request for <code>https://models.dev/api.json</code>, which carries nothing about you or your configuration. The document is cached as <code>models-dev.json</code> in the state directory and used whatever its age. Rune downloads it:</p>
 <ul>
   <li>when it needs a model&#39;s limits or prices and nothing is cached, for example in <code>rune models</code>, <code>rune connect</code>, <code>rune capabilities</code> or the model picker;</li>
@@ -108,7 +141,7 @@
   <li>when you run <code>rune models --refresh</code>.</li>
 </ul>
 <p>A custom <code>chat_completions</code> endpoint and the local server presets are not in the catalog, so the background refresh never runs for them. <code>model_catalog = false</code> in the user configuration stops the background refresh and the download when nothing is cached; only <code>rune models --refresh</code> then fetches the catalog. Offline mode skips every catalog download and uses only the cached copy.</p>
-<h2>MCP servers</h2>
+<h2 id="mcp-servers"><a href="#mcp-servers">MCP servers</a></h2>
 <p>Rune connects only to the MCP servers declared in your configuration, in a project&#39;s <code>.mcp.json</code> or by the editor that runs it, and to a project&#39;s servers only after you approve the project. A disabled server is never contacted.</p>
 <ul>
   <li>A local server (stdio) is a program Rune starts on this machine. What it contacts is up to that program.</li>
@@ -116,9 +149,9 @@
 </ul>
 <p><code>rune mcp login &lt;server&gt;</code> signs in to a remote server that uses OAuth. It posts an initialize request to the server&#39;s URL, reads the protected resource metadata (the address the server names, or <code>/.well-known/oauth-protected-resource</code> on its origin), then the authorization server&#39;s <code>/.well-known/oauth-authorization-server</code> document. When the server allows dynamic registration, Rune registers a client at its registration endpoint. Your browser opens the authorization page, the answer comes back to a one-time listener on <code>127.0.0.1</code>, and Rune exchanges the code at the token endpoint. Later sessions refresh the token at the same endpoint when it expires. Every one of these addresses comes from the server you configured.</p>
 <p>Offline mode skips remote servers, including loopback ones. It does not stop local servers from starting.</p>
-<h2>Install scripts</h2>
+<h2 id="install-scripts"><a href="#install-scripts">Install scripts</a></h2>
 <p><code>curl -fsSL https://rune.heyaadi.com/install.sh | sh</code> and the PowerShell equivalent fetch the script from <code>rune.heyaadi.com</code>. The script then downloads the release archive and <code>SHA256SUMS</code> from <code>github.com</code> (with redirects to GitHub&#39;s download hosts), checks the archive, and installs the binary. The npm launcher and the Node binding download the same archive and <code>SHA256SUMS</code> from <code>github.com</code> the first time they run a version, and keep the binary in a cache. <code>RUNE_INSTALL_BASE_URL</code> (and <code>RUNE_NPM_BASE_URL</code> for npm and Node) point them at a mirror instead. Nothing else is contacted, and nothing is sent beyond the requests themselves.</p>
-<h2>What offline mode blocks</h2>
+<h2 id="what-offline-mode-blocks"><a href="#what-offline-mode-blocks">What offline mode blocks</a></h2>
 <p>Set <code>offline = true</code> in the user configuration, pass <code>--offline</code>, or set <code>RUNE_OFFLINE=true</code>. Offline mode blocks:</p>
 <ul>
   <li>provider requests to any non-loopback endpoint, including helper requests and model listings;</li>
@@ -136,7 +169,7 @@
   <li>commands run without a sandbox (<code>--allow-unsandboxed</code>, <code>allow_unsandboxed = true</code>, and Windows unless <code>sandbox = &quot;windows&quot;</code> is set).</li>
 </ul>
 <p>Offline mode is enforced where Rune makes each request; it is not a filter on the whole process. To isolate local MCP servers or unsandboxed commands, use an operating system or container network restriction.</p>
-<h2>Commands the model runs</h2>
+<h2 id="commands-the-model-runs"><a href="#commands-the-model-runs">Commands the model runs</a></h2>
 <p>Sandboxed commands have no network access unless you allow it with <code>--network</code>, <code>RUNE_NETWORK=1</code>, <code>shell_network = true</code> or <code>/network on</code>. Permission modes never grant it. When network access is allowed, or a command runs without a sandbox, it can reach whatever it chooses; those connections are the command&#39;s, not Rune&#39;s.</p>
 <p><code>network_hosts</code> in the user configuration names the only hosts such commands may reach instead. Rune then makes the connection for the command: it checks the name, looks it up, checks that it does not lead to this machine or a private network, and passes the bytes on without opening encrypted connections. A host you did not list is never looked up. The names of four package managers stand for their registries, which Rune contacts only when a command asks for them:</p>
 <div class="table"><table>
@@ -150,6 +183,7 @@
 </table></div>
 <p>In a session you are asked about any other host a command failed to reach. Offline mode allows none of them.</p>
 </main>
+</div>
 
 </body>
 </html>

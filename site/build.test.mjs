@@ -39,7 +39,7 @@ test('the assembled site serves the demo and every module it imports', async () 
     await assemble(out);
     const loaded = await graph('/demo/demo.js', (path) => join(out, path));
     for (const name of PACKAGE_MODULES) assert.ok(loaded.has(`/packaging/wasm/${name}`), name);
-    for (const file of ['index.html', 'demo/rune.wasm', 'fonts', 'docs/index.html', 'packaging/wasm/package.json']) {
+    for (const file of ['index.html', 'demo/rune.wasm', 'fonts', 'docs/index.html', 'packaging/wasm/package.json', 'page.js', 'dots.js', 'favicon.svg', '404.html']) {
       await access(join(out, file));
     }
   } finally {
@@ -76,4 +76,26 @@ test('no inline script of the page declares a name the browser reserves', async 
       assert.notEqual(error?.name, 'SyntaxError', `${error}\n${source.slice(0, 120)}`);
     }
   }
+});
+
+// Search engines read the questions from the structured data, people from the
+// page. The two must say the same, and all of it must be valid JSON.
+test('the structured data repeats the questions of the page', async () => {
+  const page = await readFile(join(REPOSITORY, 'site/index.html'), 'utf8');
+  const plain = (text) => text.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+  const shown = [...page.matchAll(/<summary><h3>([\s\S]*?)<\/h3><\/summary>\s*<p>([\s\S]*?)<\/p>/g)]
+    .map(([, question, answer]) => [plain(question), plain(answer)]);
+  const data = JSON.parse(page.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1]);
+  const said = data['@graph'].find((node) => node['@type'] === 'FAQPage').mainEntity
+    .map((entry) => [entry.name, entry.acceptedAnswer.text]);
+  assert.ok(shown.length > 4);
+  assert.deepEqual(said, shown);
+});
+
+test('every link of the page to itself has a target', async () => {
+  const page = await readFile(join(REPOSITORY, 'site/index.html'), 'utf8');
+  const llms = await readFile(join(REPOSITORY, 'site/llms.txt'), 'utf8');
+  const anchors = [...page.matchAll(/href="#([\w-]+)"/g), ...llms.matchAll(/heyaadi\.com\/#([\w-]+)/g)].map((match) => match[1]);
+  assert.ok(anchors.length > 4);
+  for (const anchor of anchors) assert.ok(page.includes(`id="${anchor}"`), anchor);
 });

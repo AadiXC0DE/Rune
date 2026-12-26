@@ -6,12 +6,12 @@
 ![A terminal session: Rune runs a failing test, changes one file, and the test passes.](assets/first-fix.gif)
 *One real session, waiting time cut. Model, time and cost are in the last frame.*
 
-Rune is an open-source coding agent. You tell it what you want in a terminal; it reads
-your project, changes files, runs commands and checks the result. It works with the
-model you choose, hosted or on your own machine.
+Rune is a fast, open source coding agent for your terminal. You tell it what you want; it
+reads your project, changes files, runs commands and checks the result. It works with Claude,
+GPT, Gemini and any other model, hosted or on your own machine.
 
-It is one native binary for macOS, Linux and Windows, written in Rust, with no account
-and no telemetry: [what it does without asking you](https://rune.heyaadi.com/docs/trust.html).
+It is one 8 MB native binary for macOS, Linux and Windows, written in Rust. There is no Node
+or Python to install, no account and no telemetry: [what it does without asking you](https://rune.heyaadi.com/docs/trust.html).
 It also runs in scripts and CI, in editors that speak the Agent Client Protocol, and
 inside other programs.
 
