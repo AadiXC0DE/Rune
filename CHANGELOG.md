@@ -109,6 +109,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   line says so.
 - A `session_start` hook no longer holds the keyboard. You can type while it runs, and the
   first message waits for it.
+- What you type with Enter while a `!` command or `/compact` runs is sent when that has ended. It
+  was called a correction and then lay in the prompt.
+- A line that begins with `!`, or a `#` note, typed while a turn runs is kept for after the turn
+  and runs then. It went to the model as a correction.
 
 ## 0.2.0
 

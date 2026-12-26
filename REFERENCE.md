@@ -1546,7 +1546,9 @@ spend a step reading them (at most 400 lines; the block says where the rest
 is). A line that starts with `!` runs a command in the workspace under the same
 policy as the model's commands and hands what it printed to the next prompt;
 `!!` runs it the same way and keeps the output on the screen only. Both print the last 40
-lines of what the command printed.
+lines of what the command printed. Typed while something runs, such a line waits for its end
+and then runs. A message typed while a `!` command runs is sent when that has ended, with what
+it printed; if you stop the command, the message comes back into the prompt.
 
 The list under `@` holds up to 50,000 files of the workspace. It is read again in the
 background after a turn that may have changed files, and once more when nothing in it
