@@ -14,6 +14,7 @@ use rune_term::shell::Input;
 use rune_term::transcript::{self, Entry};
 
 use super::screen::LiveSink;
+use super::text::shorten;
 use super::{SessionHost, lock_value, setup};
 
 impl SessionHost {
@@ -234,7 +235,7 @@ pub(super) fn wait_for_start(
     input: &Input,
 ) -> Result<()> {
     let text = match input {
-        Input::Prompt(text) => text.clone(),
+        Input::Prompt(text) => text.lines().next().unwrap_or_default().to_owned(),
         Input::Shell(command) | Input::LocalShell(command) => format!("!{command}"),
         Input::Command { name, .. } if matches!(name.as_str(), "init" | "retry") => {
             format!("/{name}")
@@ -244,13 +245,18 @@ pub(super) fn wait_for_start(
     let Some(Starting { thread, .. }) = lock_value(&host.starting).take() else {
         return Ok(());
     };
-    let doing = [
-        format!("> {}", transcript::sanitize(&text)),
-        "waits for the session_start hook".to_owned(),
-    ];
-    setup::meanwhile(host, reader, out, &doing, move || {
-        let _ = thread.join();
-    })?;
+    if !thread.is_finished() {
+        /// Columns of the message that are shown.
+        const SHOWN: usize = 60;
+        let text = shorten(&transcript::sanitize(&text), SHOWN, host.ascii);
+        let doing = [
+            format!("> {text}"),
+            "waits for the session_start hook".to_owned(),
+        ];
+        setup::meanwhile(host, reader, out, &doing, move || {
+            let _ = thread.join();
+        })?;
+    }
     host.show_hook_notices();
     Ok(())
 }
