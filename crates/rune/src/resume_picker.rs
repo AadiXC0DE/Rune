@@ -10,11 +10,11 @@
 
 use std::cell::OnceCell;
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::SortedSet;
-use rune_core::channel::{Receiver, TryRecvError};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_session::event::SessionEvent;
@@ -113,6 +113,9 @@ impl ResumeRow {
     }
 }
 
+/// The thread that reads the older sessions, and where it leaves them.
+type Older = (std::thread::JoinHandle<()>, Arc<Mutex<Vec<Summary>>>);
+
 /// The sessions on screen, kept current.
 ///
 /// The ones used last are there at once. The older ones come from a thread of
@@ -120,7 +123,7 @@ impl ResumeRow {
 struct Listed {
     rows: Vec<ResumeRow>,
     /// The sessions of the whole scope, while they are being read.
-    older: Option<Receiver<Vec<Summary>>>,
+    older: Option<Older>,
     /// Every stored session when the rows were read, to notice a new one.
     known: SortedSet<Utf8PathBuf>,
     /// Sessions waiting for the user in other folders.
@@ -146,20 +149,24 @@ impl Listed {
 
     /// Takes in the older sessions once they are read. Returns whether they came.
     fn take_older(&mut self) -> bool {
-        match self.older.as_ref().map(Receiver::try_recv) {
-            None | Some(Err(TryRecvError::Empty)) => return false,
-            Some(Err(TryRecvError::Disconnected)) => {}
-            Some(Ok(all)) => self.add(all.into_iter().map(ResumeRow::new)),
-        }
-        self.older = None;
+        let Some((_, all)) = self.older.take_if(|(thread, _)| thread.is_finished()) else {
+            return false;
+        };
+        let all = std::mem::take(&mut *all.lock().unwrap_or_else(PoisonError::into_inner));
+        self.add(all.into_iter().map(ResumeRow::new).collect());
         true
     }
 
     /// Adds the rows that are not in the list.
-    fn add(&mut self, rows: impl Iterator<Item = ResumeRow>) {
-        let there: SortedSet<String> = self.rows.iter().map(|row| row.summary.id.clone()).collect();
-        self.rows
-            .extend(rows.filter(|row| !there.contains(&row.summary.id)));
+    fn add(&mut self, rows: Vec<ResumeRow>) {
+        // Those there are the newest, and few.
+        let there = self.rows.len();
+        for row in rows {
+            let known = self.rows.get(..there).unwrap_or_default();
+            if !known.iter().any(|known| known.summary.id == row.summary.id) {
+                self.rows.push(row);
+            }
+        }
         sort(&mut self.rows);
     }
 
@@ -181,7 +188,7 @@ impl Listed {
             let older = self.older.take();
             self.known = known;
             self.rows = rows(paths, scope);
-            self.add(before.into_iter());
+            self.add(before);
             self.older = older;
             return;
         }
@@ -202,16 +209,15 @@ impl Listed {
 }
 
 /// Reads every session of `scope` on a thread of its own.
-fn read_older(paths: &Paths, scope: Option<&Utf8Path>) -> Option<Receiver<Vec<Summary>>> {
-    let (send, older) = rune_core::channel::unbounded();
-    let (paths, scope) = (paths.clone(), scope.map(Utf8Path::to_owned));
-    std::thread::Builder::new()
-        .name("rune-older-sessions".to_owned())
-        .spawn(move || {
-            let _ = send.send(session_log::list_every(&paths, scope.as_deref()));
-        })
-        .ok()?;
-    Some(older)
+fn read_older(paths: &Paths, scope: Option<&Utf8Path>) -> Option<Older> {
+    let older = Arc::<Mutex<Vec<Summary>>>::default();
+    let (paths, scope, put) = (paths.clone(), scope.map(Utf8Path::to_owned), older.clone());
+    let work = move || {
+        let all = session_log::list_every(&paths, scope.as_deref());
+        *put.lock().unwrap_or_else(PoisonError::into_inner) = all;
+    };
+    let thread = crate::on_thread("rune-older-sessions", Box::new(work)).ok()?;
+    Some((thread, older))
 }
 
 /// Puts what waits for the user first, then what works, each newest first.

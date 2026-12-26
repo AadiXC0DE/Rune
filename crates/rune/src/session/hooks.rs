@@ -129,9 +129,8 @@ impl SessionHost {
         }
         let (hooks, warn) = self.detached();
         let stop = cancellation.clone();
-        let spawned = std::thread::Builder::new()
-            .name("rune-start-hook".to_owned())
-            .spawn(move || hooks.events(&stop, &warn).observe(event, &payload));
+        let work = move || hooks.events(&stop, &warn).observe(event, &payload);
+        let spawned = crate::on_thread("rune-start-hook", Box::new(work));
         *lock_value(&self.starting) = spawned.ok().map(|thread| Starting {
             thread,
             cancellation,
@@ -253,9 +252,7 @@ pub(super) fn wait_for_start(
             format!("> {text}"),
             "waits for the session_start hook".to_owned(),
         ];
-        setup::meanwhile(host, reader, out, &doing, move || {
-            let _ = thread.join();
-        })?;
+        setup::wait_beside(host, reader, out, &doing, &thread)?;
     }
     host.show_hook_notices();
     Ok(())

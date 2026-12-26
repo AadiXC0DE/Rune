@@ -938,7 +938,7 @@ impl Tool for Shell {
 
     fn ended(&self, lines: usize) -> Vec<EndedTask> {
         let sessions: Vec<Arc<Session>> = lock(&self.state).sessions.values().cloned().collect();
-        let mut ended: Vec<(Instant, EndedTask)> = Vec::new();
+        let mut ended: Vec<EndedTask> = Vec::new();
         for session in sessions {
             let Some(exit) = session.process.exit() else {
                 continue;
@@ -955,22 +955,18 @@ impl Tool for Shell {
                 }
                 _ => exit.describe(),
             };
-            ended.push((
-                at,
-                EndedTask {
-                    id: session.id.clone(),
-                    command: session.command.clone(),
-                    how,
-                    ran: at.saturating_duration_since(session.started),
-                    tail: session
-                        .process
-                        .stdout()
-                        .last_lines(lines, BACKGROUND_WINDOW),
-                },
-            ));
+            ended.push(EndedTask {
+                id: session.id.clone(),
+                command: session.command.clone(),
+                how,
+                ran: at.saturating_duration_since(session.started),
+                tail: session
+                    .process
+                    .stdout()
+                    .last_lines(lines, BACKGROUND_WINDOW),
+            });
         }
-        rune_core::sort::by_key(&mut ended, |(at, _)| *at);
-        ended.into_iter().map(|(_, task)| task).collect()
+        ended
     }
 
     fn started(&self, id: &str, context: &ExecutionContext) -> bool {

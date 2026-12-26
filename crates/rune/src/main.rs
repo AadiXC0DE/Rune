@@ -723,6 +723,17 @@ fn current_workspace() -> Result<Utf8PathBuf> {
     })
 }
 
+/// Starts a named thread. One function for all kinds of work: a generic one is compiled
+/// anew for each.
+fn on_thread(
+    name: &str,
+    work: Box<dyn FnOnce() + Send>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(work)
+}
+
 /// Says once why a proxy variable or `SSL_CERT_FILE` is being ignored.
 ///
 /// The agents fall back silently, so this is the only place the user hears of it.

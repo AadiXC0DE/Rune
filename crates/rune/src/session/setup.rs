@@ -7,7 +7,7 @@
 
 mod asking;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use camino::Utf8Path;
 use rune_core::channel;
@@ -907,24 +907,32 @@ pub(super) fn meanwhile<T: Send + 'static>(
     doing: &[String],
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>> {
-    let (send, done) = channel::unbounded();
-    std::thread::Builder::new()
-        .name("connect".to_owned())
-        .spawn(move || {
-            let _ = send.send(work());
-        })?;
+    let slot = Arc::new(Mutex::new(None));
+    let put = Arc::clone(&slot);
+    let work = move || {
+        let said = work();
+        *lock_value(&put) = Some(said);
+    };
+    let thread = crate::on_thread("rune-beside", Box::new(work))?;
+    if !wait_beside(host, reader, out, doing, &thread)? {
+        return Ok(None);
+    }
+    let said = lock_value(&slot).take();
+    said.map(Some)
+        .ok_or_else(|| RuneError::new(ErrorCode::Internal, "it ended without an answer"))
+}
+
+/// Waits for a `thread` beside a prompt that stays alive. Returns false when the user
+/// did not wait for it.
+pub(super) fn wait_beside(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    doing: &[String],
+    thread: &std::thread::JoinHandle<()>,
+) -> Result<bool> {
     let mut changed = true;
-    loop {
-        match done.try_recv() {
-            Ok(value) => return Ok(Some(value)),
-            Err(channel::TryRecvError::Empty) => {}
-            Err(channel::TryRecvError::Disconnected) => {
-                return Err(RuneError::new(
-                    ErrorCode::Internal,
-                    "the provider could not be asked",
-                ));
-            }
-        }
+    while !thread.is_finished() {
         if changed {
             let width = usize::from(host.width()).saturating_sub(1).max(1);
             // Wrapped, not cut: one of the lines can be an address to copy.
@@ -941,7 +949,7 @@ pub(super) fn meanwhile<T: Send + 'static>(
         reader.set_context(rune_term::keys::Context::Menu);
         changed = key.is_some() || host.resize_wait().is_some();
         match key {
-            Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return Ok(None),
+            Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return Ok(false),
             Some(KeyAction::Suspend) => suspend_session(host, out)?,
             // A message finished while this runs is sent after it.
             Some(KeyAction::Submit)
@@ -952,6 +960,7 @@ pub(super) fn meanwhile<T: Send + 'static>(
             _ => {}
         }
     }
+    Ok(true)
 }
 
 /// Where a provider is reached, when nobody has to be asked.
