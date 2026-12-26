@@ -171,6 +171,8 @@ struct Resumed {
     choice: Option<Choice>,
     /// The commands that ended with it.
     left_running: Vec<crate::left_running::Left>,
+    /// The folder it was in before this run, when that is another.
+    moved: Option<crate::session_folder::Other>,
     /// Its name and those of the sessions it was branched from.
     counted: Vec<String>,
 }
@@ -201,6 +203,10 @@ impl Resumed {
     /// and one that cannot be is refused.
     fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
         let (store, state) = crate::session_log::open_to_go_on(paths, id)?;
+        let moved = crate::session_folder::Other::than(
+            &crate::current_workspace()?,
+            state.workspace.as_deref(),
+        );
         let mut history = crate::session_log::history_from(&state);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.freeze_pins();
@@ -246,6 +252,7 @@ impl Resumed {
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
             left_running: crate::left_running::of(&state.events),
+            moved,
             counted: state.with_origins(),
             choice,
             id: *id,
@@ -3041,6 +3048,8 @@ pub fn run(
         save_prefix |= updates.len() > told;
         let left = resumed.iter().flat_map(|resumed| &resumed.left_running);
         updates.extend(left.map(crate::left_running::Left::update));
+        let moved = resumed.iter().filter_map(|resumed| resumed.moved.as_ref());
+        updates.extend(moved.map(|other| other.update(&workspace)));
         if !updates.is_empty() {
             notes.push(turn::context_update(&updates));
         }
@@ -3764,15 +3773,16 @@ impl LiveLog {
     ) -> Result<Self> {
         let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
         let known = resumed.choice.as_ref() == Some(&choice);
-        let events = (!known).then_some(SessionEvent::ModelSet(choice));
-        Self::begin(
-            store,
-            id,
-            turn,
-            events.into_iter().collect(),
-            objective,
-            prompt,
-        )
+        let mut events: Vec<SessionEvent> = Vec::new();
+        if let Some(other) = &resumed.moved {
+            eprintln!("rune: {}", other.moved_line());
+            events.push(SessionEvent::WorkspaceSet {
+                workspace: rune_policy::trust::canonical_workspace(&crate::current_workspace()?)
+                    .to_string(),
+            });
+        }
+        events.extend((!known).then_some(SessionEvent::ModelSet(choice)));
+        Self::begin(store, id, turn, events, objective, prompt)
     }
 
     /// Writes what a turn starts from, after `events`. Of the message in `prompt`

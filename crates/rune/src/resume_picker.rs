@@ -26,6 +26,7 @@ use rune_term::theme::{ColorDepth, Slot, Theme};
 use rune_term::width::str_width;
 
 use crate::overview::{self, age_of, fit, log_size, note_of, now_ms, title_of};
+use crate::session_folder::Other;
 use crate::session_log::{self, Summary};
 
 /// Shown when the workspace has no saved session.
@@ -359,17 +360,15 @@ fn styled(open: &str, text: &str) -> String {
 
 /// Refuses a session recorded in another workspace.
 fn refuse_elsewhere(summary: &Summary, workspace: &Utf8Path) -> Result<()> {
-    let here = rune_policy::trust::canonical_workspace(workspace);
-    match summary.workspace.as_deref() {
-        Some(there) if there != here.as_str() => {
-            let there = rune_core::paths::display_path(there);
-            Err(RuneError::new(
-                ErrorCode::InvalidConfiguration,
-                format!("session {} ran in {there}", summary.id),
-            )
-            .with_hint(format!("run `rune --resume {}` in that folder", summary.id)))
-        }
-        _ => Ok(()),
+    let other = Other::than(workspace, summary.workspace.as_deref());
+    // One whose folder is gone goes on here.
+    match other.filter(|other| !other.gone) {
+        Some(there) => Err(RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            format!("session {} belongs to {}", summary.id, there.folder),
+        )
+        .with_hint(format!("run `rune --resume {}` in that folder", summary.id))),
+        None => Ok(()),
     }
 }
 

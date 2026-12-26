@@ -26,6 +26,7 @@ Accepted anywhere on the command line.
 | `--json` | - | Emit machine-readable output where supported. |
 | `--accessible` | - | Use append-only labelled session output and line input for screen readers. |
 | `--ascii` | - | Use ASCII terminal decorations, preserving message text. |
+| `--here` | - | Go on with a saved session of another folder in this one. |
 | `--theme` | `name` | Override the theme for this process. |
 | `--provider-order` | `a,b` | Prefer these upstream providers in order. |
 | `--provider-strict` | - | Restrict requests to the listed providers. |

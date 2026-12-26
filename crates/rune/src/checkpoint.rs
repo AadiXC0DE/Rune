@@ -102,6 +102,8 @@ pub struct Timeline {
     undone: SortedSet<u64>,
     /// The folder the session works in, as it was recorded last.
     folder: Option<String>,
+    /// The folder it was in before with the last turn that changed files there.
+    left_behind: Option<(String, u64)>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
     /// Turns that changed files no checkpoint holds, as far as the copies of them tell.
@@ -134,12 +136,13 @@ impl Timeline {
             // What was kept of the folder before is in another store, and no undo of a
             // turn there belongs here.
             SessionEvent::WorkspaceSet { workspace } => {
-                if self
-                    .folder
-                    .as_ref()
-                    .is_some_and(|before| before != workspace)
-                {
-                    *self = Self::default();
+                if let Some(before) = self.folder.take().filter(|before| before != workspace) {
+                    let changed = self.changed.last().map(|turn| (before, *turn));
+                    let left_behind = changed.or(self.left_behind.take());
+                    *self = Self {
+                        left_behind,
+                        ..Self::default()
+                    };
                 }
                 self.folder = Some(workspace.clone());
             }
@@ -873,7 +876,14 @@ pub fn undo_or_redo(
     let lines = match outcome {
         Ok(None) if redo => vec!["nothing to redo".to_owned()],
         Ok(None) if let Some(turn) = checkpoints.unsaved() => error_lines(&never_saved(turn)),
-        Ok(None) => vec!["nothing to undo: no turn in this session changed files".to_owned()],
+        Ok(None) => vec![match checkpoints.timeline().left_behind {
+            Some((folder, turn)) => format!(
+                "nothing to undo here: turn {turn} was in {}, and its checkpoints are kept for \
+                 that folder",
+                rune_core::paths::display_path(&folder)
+            ),
+            None => "nothing to undo: no turn in this session changed files".to_owned(),
+        }],
         Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => {
             outside_change_lines(&changes, redo)
         }
@@ -2309,6 +2319,9 @@ mod tests {
         assert_eq!(undo(&events), Some((1, "t0".to_owned())));
         events.push(works_in("/new"));
         assert_eq!(undo(&events), None);
+        // It is still known where they were.
+        let left = Timeline::from_events(&events).left_behind;
+        assert_eq!(left, Some(("/old".to_owned(), 1)));
         events.push(checkpoint(2, Boundary::Start, "n1"));
         events.push(checkpoint(2, Boundary::End, "n2"));
         assert_eq!(undo(&events), Some((2, "n1".to_owned())));

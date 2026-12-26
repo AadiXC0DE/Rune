@@ -120,6 +120,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   calls it connected, and a branch changed in another window is in the status row.
 - `/resume` and `rune -r` find every session. They knew the newest 50 and said "no match" for the
   rest. `/resume some words` opens the list with that search.
+- A session opened by its id in another folder than its own no longer goes on there without a
+  word. A terminal asks where; `rune ask` refuses it unless `--here` is given. The model is told of
+  the new folder.
+- After a project was renamed or moved, `rune -c` offers its last session. The session belongs to
+  the new folder from then on, and `/undo` says why turns of the old one cannot be undone.
 
 ## 0.2.0
 

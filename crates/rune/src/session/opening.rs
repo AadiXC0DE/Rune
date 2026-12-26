@@ -120,6 +120,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         recorder.set_workspace(&config.workspace)?;
         (recorder, History::new(), None)
     };
+    let moved = resumed.as_ref().and_then(|state| {
+        crate::session_folder::Other::than(&config.workspace, state.workspace.as_deref())
+    });
+    if moved.is_some() {
+        // Before the checkpoints are read: those of the other folder are not of this one.
+        recorder.set_workspace(&config.workspace)?;
+    }
     // Pins added from here on reach the model as updates, not in the prefix.
     history.freeze_pins();
     let results_notice = attach_results(&mut history, &config.paths, &recorder.id());
@@ -216,6 +223,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let (preimage_dir, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
         let mut loaded = load_preimages(&dir);
+        loaded.keep_those_of(&config.paths, &session_id);
         if let Ok(mut notices) = checkpoint_notices.lock() {
             notices.append(&mut loaded.notices);
         }
@@ -414,6 +422,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     for left in left {
         host.queue_update(left.update());
     }
+    if let Some(other) = &moved {
+        host.queue_update(other.update(&config.workspace));
+    }
     if let Some(limit) = config.spend_limit {
         host.costs.set_limit(limit);
     }
@@ -536,6 +547,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(unsandboxed.iter().map(|text| Entry::notice(*text)))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
+            .chain(moved.iter().map(|other| Entry::notice(other.moved_line())))
             .chain(unlisted.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
             .chain(restored_notice.iter().map(|text| Entry::notice(*text)))

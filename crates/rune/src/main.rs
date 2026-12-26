@@ -76,6 +76,7 @@ mod sandbox;
 mod search_service;
 mod served_window;
 mod session;
+mod session_folder;
 mod session_log;
 mod session_prefix;
 mod shutdown;
@@ -413,7 +414,14 @@ fn settings_for(
 /// Runs a command that needs the resolved environment.
 fn run(launch: &Launch) -> Result<ExitCode> {
     let paths = Paths::from_process().require_absolute()?;
-    let workspace = current_workspace()?;
+    let mut workspace = current_workspace()?;
+    let mut launch = launch.clone();
+    match session_folder::settle(&mut launch, &paths, &workspace)? {
+        session_folder::Settled::Here => {}
+        session_folder::Settled::There(folder) => workspace = folder,
+        session_folder::Settled::Leave => return Ok(ExitCode::from(EXIT_OK)),
+    }
+    let launch = &launch;
 
     // A command declares whether it needs configuration. Consulting the
     // specification here is what keeps commands that only need paths from
@@ -1279,9 +1287,12 @@ fn run_interactive(
     let resume = match &launch.resume {
         // Going on where nothing was begun yet is to begin.
         Some(ResumeTarget::Latest) if session_log::latest_in(paths, workspace).is_none() => {
-            let above = subfolder::sessions_line(paths, workspace);
-            note = Some(match above {
-                Some(above) => format!("{}; {above}", session_log::NONE_HERE),
+            // One that may be it is asked about before, where somebody can answer.
+            let other = subfolder::sessions_line(paths, workspace).or_else(|| {
+                session_folder::before_hint(paths, workspace).filter(|_| !picker_terminal())
+            });
+            note = Some(match other {
+                Some(other) => format!("{}; {other}", session_log::NONE_HERE),
                 None => format!("{}; this is a new one", session_log::NONE_HERE),
             });
             None

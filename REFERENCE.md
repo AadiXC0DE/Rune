@@ -1375,6 +1375,13 @@ at once and the older ones a moment later. A session you said nothing in is in n
 `saved; rune -c goes on here`. Commands that still run then are stopped and named, and when
 the session is opened again you and the model are told that they ended.
 
+A session belongs to the folder it last worked in. Opened by its id in another one, a
+terminal asks whether to go there or to go on here; without a terminal it is refused unless
+`--here` is given. When its folder is gone, because the project was renamed or moved, it goes
+on here and belongs to this folder from then on, and `rune -c` in a folder without a session
+offers the last one of a folder that is gone and had the same name or stood in the same place.
+You and the model are told of the new folder. `/undo` takes back only what was done in it.
+
 The folder Rune is started in is the project. In a subfolder of a repository it has sessions
 of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
 `.rune/hooks.toml`, `.rune/commands`, `.rune/tools` and `.rune/agents`; Rune names what there
@@ -1888,7 +1895,8 @@ session came from `rune ask`, a terminal or an editor: the exchange is added to 
 log, and the run opens with the instructions and tools the session was started with,
 so the provider's prompt cache still applies. What changed on disk since, such as an
 edited `AGENTS.md`, is told in the new message. Another model or provider, chosen on
-the command line or in the configuration, builds the instructions anew. A session
+the command line or in the configuration, builds the instructions anew. A session of
+another folder is refused unless `--here` is given. A session
 that another process has open is refused with `locked`, and `--no-save` cannot be
 combined with it. `--max-cost` and `session_spend_cents` count this run alone, while a
 limit that `/budget` gave the session counts all of it: see
