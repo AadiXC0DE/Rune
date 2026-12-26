@@ -520,6 +520,9 @@ impl Drop for Loan<'_> {
     }
 }
 
+/// Why a local server that ended by itself is not connected.
+pub const ENDED: &str = "it ended by itself; the next call starts it again";
+
 impl Client {
     /// Builds a client whose bounds come from a limit set.
     #[must_use]
@@ -587,6 +590,26 @@ impl Client {
         if let Ok(mut state) = self.state.lock() {
             state.cache = Some(directory);
         }
+    }
+
+    /// Notices the local servers that ended by themselves since the last look, and
+    /// names them. Nothing is looked at while a server is being connected.
+    pub fn look_for_ended(&self) -> Vec<String> {
+        let Ok(mut state) = self.state.try_lock() else {
+            return Vec::new();
+        };
+        let mut ended = Vec::new();
+        for entry in &mut state.servers {
+            if entry.exited() {
+                entry.disconnect();
+                entry.record_failure(&RuneError::new(ErrorCode::TransportFailure, ENDED));
+                ended.push(entry.config.name.clone());
+            }
+        }
+        if !ended.is_empty() {
+            self.record_counts(&state);
+        }
+        ended
     }
 
     /// Refuses every later call to one server's tools without contacting it.

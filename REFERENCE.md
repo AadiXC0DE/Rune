@@ -978,8 +978,9 @@ with `action: "interact"`, give input, or stop. `wait_for` returns once the
 output matches a pattern, and `until: "exit"` waits for the command to end
 however much it prints meanwhile, so a long build costs one call. A session
 that ends while no call is waiting on it is announced once, in a
-`<context-update>` after the next tool result, with how much of its output is
-unread. In an editor connection each session's commands are its own: another
+`<context-update>` after the next tool result or, in the terminal, with your next message,
+with how much of its output is unread. The terminal says it within a second, also
+while nobody types. In an editor connection each session's commands are its own: another
 session can neither read nor stop them.
 
 What the model reads of a command's output has no carriage returns before line
@@ -1595,7 +1596,7 @@ with the keys.
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
 | `/agent [name]` | list agent profiles, or switch to one |
-| `/tasks` | list the commands still running, show their output or stop them; leaving the session ends them |
+| `/tasks` | list the commands still running, show their output or stop them, and show once what those that ended printed last; leaving the session ends them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |

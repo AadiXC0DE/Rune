@@ -923,14 +923,20 @@ impl KeyReader {
     /// [`KeyAction::Ignored`] immediately, and the caller falls back to reading
     /// whole lines.
     pub fn read_key(&mut self) -> KeyAction {
+        self.read_key_within(None).unwrap_or(KeyAction::Ignored)
+    }
+
+    /// The same for at most `limit`, where there is one: `None` when no key came.
+    pub fn read_key_within(&mut self, limit: Option<Duration>) -> Option<KeyAction> {
+        let begun = Instant::now();
         if !self.active {
-            return KeyAction::Ignored;
+            return Some(KeyAction::Ignored);
         }
         if std::mem::take(&mut self.escape_owed) {
-            return self.apply(KeyCode::Esc.into());
+            return Some(self.apply(KeyCode::Esc.into()));
         }
         if let Some(owed) = self.owed.take() {
-            return owed;
+            return Some(owed);
         }
         // Polled rather than blocking, so a resumed process redraws without
         // waiting for a key.
@@ -938,12 +944,13 @@ impl KeyReader {
             let came = self.arrival();
             let pair = loop {
                 if crate::modes::redraw_pending() {
-                    return KeyAction::Ignored;
+                    return Some(KeyAction::Ignored);
                 }
+                let left = limit.map(|limit| limit.saturating_sub(begun.elapsed()));
                 let wait = if self.burst.is_open() {
                     BURST_IDLE
                 } else {
-                    REDRAW_POLL
+                    left.map_or(REDRAW_POLL, |left| left.min(REDRAW_POLL))
                 };
                 match self.poll_event(wait) {
                     Ok(Polled::Nothing) => {}
@@ -953,12 +960,16 @@ impl KeyReader {
                 if self.burst.is_open() {
                     self.end_burst();
                     self.burst.waited = false;
-                    return KeyAction::Ignored;
+                    return Some(KeyAction::Ignored);
+                }
+                if left.is_some_and(|left| left <= wait) {
+                    self.looked = Some(Instant::now());
+                    return None;
                 }
             };
             self.note_wait(came);
             let Ok(event) = self.next_event() else {
-                return KeyAction::Ignored;
+                return Some(KeyAction::Ignored);
             };
             // Letting go of a key, which a Windows console reports, is none.
             if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
@@ -969,7 +980,7 @@ impl KeyReader {
             if action == KeyAction::Ignored {
                 self.read_burst();
             }
-            return action;
+            return Some(action);
         }
     }
 

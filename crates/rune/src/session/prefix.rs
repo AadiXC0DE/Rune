@@ -80,6 +80,13 @@ impl SessionHost {
     /// Queues lines for everything a new prompt should hear about.
     pub(super) fn watch_before_prompt(&self) {
         self.watch_instruction_files();
+        // What ended while nobody asked is told with the next message, not only with
+        // the result of the next call, which may never come.
+        if let Some(shell) = self.registry.get("shell") {
+            for line in shell.notices(&self.context) {
+                self.queue_update(line);
+            }
+        }
         let Some(paths) = &self.usage_paths else {
             return;
         };

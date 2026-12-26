@@ -708,6 +708,21 @@ pub struct BackgroundTask {
     pub last_line: String,
 }
 
+/// A command a tool kept running, once it has ended by itself.
+#[derive(Clone, Debug)]
+pub struct EndedTask {
+    /// The id it ran under.
+    pub id: String,
+    /// The command it ran.
+    pub command: String,
+    /// How it ended, as in `exited with status 1`.
+    pub how: String,
+    /// How long it ran.
+    pub ran: std::time::Duration,
+    /// The newest lines it printed that are not empty, oldest first.
+    pub tail: Vec<String>,
+}
+
 /// One tool.
 ///
 /// Implementations are pure with respect to policy: they receive a context and
@@ -767,6 +782,14 @@ pub trait Tool: Send + Sync {
     ///
     /// Reading them consumes no output a later call would return.
     fn background(&self) -> Vec<BackgroundTask> {
+        Vec::new()
+    }
+
+    /// Returns the commands kept running that have ended since this was last
+    /// asked, each with up to `lines` of what it printed last.
+    ///
+    /// This is for the user and changes nothing for the model.
+    fn ended(&self, _lines: usize) -> Vec<EndedTask> {
         Vec::new()
     }
 

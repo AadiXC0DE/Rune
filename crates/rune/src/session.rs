@@ -341,6 +341,8 @@ struct SessionHost {
     hook_notices: Arc<Mutex<Vec<String>>>,
     /// The `session_start` hooks, until they were waited for.
     starting: Mutex<Option<hooks::Starting>>,
+    /// Commands left running that have ended, until `/tasks` showed them.
+    ended: Mutex<Vec<rune_tools::EndedTask>>,
     /// Whether the session on screen has had a turn here, which makes it the
     /// one that `rune -c` opens.
     had_turn: std::sync::atomic::AtomicBool,
@@ -696,6 +698,7 @@ fn converse(live: Live) -> Result<Ended> {
             } else if let Some(text) = host.ask_about_plan(&mut *source) {
                 Input::Prompt(text)
             } else {
+                host.look_around();
                 host.show(&transcript::append_lines(&[
                     "Input: enter a prompt or slash command".to_owned(),
                 ]));

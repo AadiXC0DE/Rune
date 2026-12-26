@@ -247,6 +247,8 @@ pub(super) fn await_submission(
     let mut values: Option<(String, CommandValues)> = None;
     // The card of a plan that waits for its answer.
     let mut plan: Option<PlanCard> = None;
+    // When it was last looked at what goes on beside the prompt.
+    let mut looked: Option<std::time::Instant> = None;
 
     loop {
         let typed = value_query(reader.line())
@@ -308,6 +310,10 @@ pub(super) fn await_submission(
             )
         };
         host.show_asides();
+        if looked.is_none_or(|at: std::time::Instant| at.elapsed() >= LOOK_AROUND) {
+            host.look_around();
+            looked = Some(std::time::Instant::now());
+        }
         let typed = (reader.line(), reader.typed_at());
         PlanCard::follow(&mut plan, host, typed, !rows.is_empty());
         // The setup card takes the place under the prompt that no menu needs.
@@ -328,22 +334,19 @@ pub(super) fn await_submission(
         reader.set_menu_open(!below.is_empty());
         reader.set_images_allowed(host.image_refusal().is_none());
         // A size that has not settled yet is drawn once it has, so the wait
-        // for a key ends then.
-        let mut wait = host.resize_wait();
+        // for a key ends then. What goes on beside the prompt is looked at all the
+        // same, since nobody may press a key for hours.
+        let mut wait = host.resize_wait().unwrap_or(LOOK_AROUND).min(LOOK_AROUND);
         if let Some((_, until)) = &flash {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            wait = Some(wait.map_or(left, |wait| wait.min(left)));
+            wait = wait.min(until.saturating_duration_since(std::time::Instant::now()));
         }
         if let Some(due) = host.setup.wait() {
-            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+            wait = wait.min(due);
         }
-        // An index build the menu waits for is drawn when it lands, without a key.
-        if mention.as_ref().is_some_and(Mentions::waits) {
-            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
-        }
-        // An answer on the side is printed when it lands.
-        if host.asides.pending() {
-            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
+        // An index build the menu waits for is drawn when it lands, without a key,
+        // and an answer on the side is printed then.
+        if mention.as_ref().is_some_and(Mentions::waits) || host.asides.pending() {
+            wait = wait.min(INDEX_POLL);
         }
         // A draft change not yet saved is saved once its interval has passed,
         // even when no further key arrives.
@@ -351,13 +354,10 @@ pub(super) fn await_submission(
             .as_mut()
             .and_then(|autosave| autosave.due_in(&reader.expanded_line()))
         {
-            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+            wait = wait.min(due);
         }
         reader.set_context(rune_term::keys::Context::Editor);
-        let key = match wait {
-            Some(wait) => reader.poll_key(wait),
-            None => Some(reader.read_key()),
-        };
+        let key = reader.read_key_within(Some(wait));
         reader.set_context(rune_term::keys::Context::Menu);
         reader.set_menu_open(false);
         let Some(key) = key else {
@@ -624,6 +624,9 @@ pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std
 
 /// Said where Enter came with a paste, or so soon after it that it became a line of it.
 const ENTER_WAS_PASTE: &str = "that enter became a line break; enter again sends";
+
+/// How often it is looked at what goes on beside a prompt nobody types at.
+const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long that is said.
 const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);

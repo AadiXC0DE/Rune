@@ -55,6 +55,34 @@ impl SessionHost {
             .unwrap_or_default()
     }
 
+    /// Says what happened beside the prompt since the last look: a command or a
+    /// server that ended, one that did not start, another branch.
+    pub(super) fn look_around(&self) {
+        self.show_checkpoint_notices();
+        self.show_hook_notices();
+        self.refresh_branch();
+        let ended = self
+            .registry
+            .get("shell")
+            .map(|shell| shell.ended(TASK_TAIL_LINES))
+            .unwrap_or_default();
+        for task in ended {
+            self.checkpoint_notice(ended_line(&task));
+            let mut kept = lock_value(&self.ended);
+            if kept.len() >= ENDED_KEPT {
+                kept.remove(0);
+            }
+            kept.push(task);
+        }
+        let servers = lock_value(&self.mcp_panel).client();
+        for name in servers.iter().flat_map(|client| client.look_for_ended()) {
+            self.checkpoint_notice(format!(
+                "MCP server {name}: {}",
+                rune_context::mcp::client::ENDED
+            ));
+        }
+    }
+
     /// Stops one background command through the same policy and tool as the
     /// model's calls, and draws the result as a tool row. A rule that denies
     /// the stop still applies.
@@ -235,23 +263,79 @@ fn task_age(elapsed: std::time::Duration) -> String {
     }
 }
 
+/// Commands that ended which `/tasks` can still show.
+const ENDED_KEPT: usize = 20;
+
+/// Characters of a command in a line about it.
+const COMMAND_SHOWN: usize = 40;
+
+/// Text as part of one line.
+fn flat(text: &str) -> String {
+    transcript::sanitize(text)
+        .chars()
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+        .collect()
+}
+
+/// What is said when a command left running has ended.
+fn ended_line(task: &rune_tools::EndedTask) -> String {
+    let mut line = format!(
+        "`{}` {} after {}",
+        shorten(&flat(&task.command), COMMAND_SHOWN, true),
+        task.how,
+        task_age(task.ran)
+    );
+    if let Some(last) = task.tail.last() {
+        line.push_str(": ");
+        line.push_str(flat(last).trim());
+    }
+    line
+}
+
+/// The commands that ended since `/tasks` was last asked, each with what it printed
+/// last. They are shown once.
+fn ended_rows(host: &SessionHost) -> Vec<String> {
+    let dim = host.theme().sgr(Slot::Dim, host.depth);
+    std::mem::take(&mut *lock_value(&host.ended))
+        .iter()
+        .flat_map(|task| {
+            let command = shorten(&flat(&task.command), COMMAND_SHOWN, host.ascii);
+            let ran = task_age(task.ran);
+            let head = format!("{}  {} after {ran}  {command}", task.id, task.how);
+            let tail = task.tail.iter().map(|line| {
+                let line = format!("  {}", transcript::sanitize(line));
+                if host.accessible {
+                    line
+                } else {
+                    styled(&dim, &line)
+                }
+            });
+            std::iter::once(head).chain(tail).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// What `/tasks` says of commands when none runs: those that ended, if any.
+fn none_running(host: &SessionHost) -> Vec<String> {
+    let mut lines = vec![NO_TASKS.to_owned()];
+    let ended = ended_rows(host);
+    if !ended.is_empty() {
+        lines.push("ended since you last looked:".to_owned());
+        lines.extend(ended);
+    }
+    lines
+}
+
 /// Returns one row per running command: its id, age, command and last line.
 fn task_rows(tasks: &[rune_tools::BackgroundTask], width: usize, ascii: bool) -> Vec<String> {
-    const COMMAND: usize = 40;
     tasks
         .iter()
         .map(|task| {
-            let flat = |text: &str| -> String {
-                transcript::sanitize(text)
-                    .chars()
-                    .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
-                    .collect()
-            };
             let head = format!(
                 "{}  {}  {}",
                 task.id,
                 task_age(task.started.elapsed()),
-                shorten(&flat(&task.command), COMMAND, ascii)
+                shorten(&flat(&task.command), COMMAND_SHOWN, ascii)
             );
             let line = flat(task.last_line.trim());
             let room = width
@@ -270,10 +354,11 @@ fn task_rows(tasks: &[rune_tools::BackgroundTask], width: usize, ascii: bool) ->
 pub(super) fn task_list(host: &SessionHost) -> Vec<String> {
     let tasks = host.background_tasks();
     if tasks.is_empty() {
-        return vec![NO_TASKS.to_owned()];
+        return none_running(host);
     }
     let mut lines = vec![String::from("running commands")];
     lines.extend(task_rows(&tasks, usize::from(host.width()), host.ascii));
+    lines.extend(ended_rows(host));
     lines
 }
 
@@ -286,7 +371,11 @@ pub(super) fn choose_task(
 ) -> Result<Vec<String>> {
     let tasks = host.background_tasks();
     if tasks.is_empty() {
-        return Ok(vec![NO_TASKS.to_owned()]);
+        return Ok(none_running(host));
+    }
+    let ended = ended_rows(host);
+    if !ended.is_empty() {
+        host.commit_lines(&ended);
     }
     let draft = reader.line().to_owned();
     reader.clear();

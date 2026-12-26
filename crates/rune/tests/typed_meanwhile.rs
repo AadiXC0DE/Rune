@@ -178,3 +178,120 @@ fn what_waits_for_a_stopped_command_comes_back_into_the_prompt() {
     });
     assert_eq!(place.provider.request_count(), 0);
 }
+
+/// Whether a row of the screen says how many commands run.
+fn counts_one(screen: &str) -> bool {
+    screen.contains("| 1 running")
+}
+
+#[test]
+fn a_command_that_ends_while_nobody_types_is_told_to_the_user_and_the_model() {
+    let call = serde_json::json!({
+        "action": "run",
+        "command": "echo up; sleep 6; echo 'crashed: port in use'; exit 3",
+        "yield_time_ms": 500,
+    })
+    .to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::text("STARTED"),
+        Turn::text("IT-CRASHED"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("start the server");
+    session.until("the server to run", |screen| {
+        screen.contains("STARTED") && counts_one(screen)
+    });
+    // No key is pressed from here on.
+    let screen = session.see("` exited with status 3 after ");
+    assert!(screen.contains("s: crashed: port in use"), "{screen}");
+    session.until("the count to go", |screen| !counts_one(screen));
+    session.submit("/tasks");
+    let screen = session.see("ended since you last looked:");
+    assert!(screen.contains("no commands are running"), "{screen}");
+    session.submit("/tasks");
+    session.until("it to be shown once", |screen| {
+        screen.matches("no commands are running").count() == 2
+    });
+    assert_eq!(
+        session
+            .screen()
+            .matches("ended since you last looked")
+            .count(),
+        1
+    );
+    session.submit("how is it?");
+    session.see("IT-CRASHED");
+    let sent = place.provider.requests();
+    let last = sent.last().expect("a request");
+    assert!(last.body.contains("exited with status 3"), "{}", last.body);
+}
+
+/// A tool server: `late` fails after a while, `short` answers and then ends.
+const SERVER: &str = r#"
+import json, os, sys, threading, time
+if sys.argv[1] == "late":
+    time.sleep(5)
+    sys.stderr.write("DATABASE_URL is not set\n")
+    sys.exit(4)
+def end():
+    time.sleep(5)
+    os._exit(1)
+threading.Thread(target=end, daemon=True).start()
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": asked["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    else:
+        result = {"tools": [{"name": "add", "description": "Add", "inputSchema": {"type": "object", "properties": {}}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+
+/// Has tool servers by these names, each given its own.
+fn with_servers(place: &Place, script: &str, names: &[&str]) {
+    let path = place.root.path().join("server.py");
+    std::fs::write(&path, script).expect("server");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut config = String::from("auto_upgrade = false\n");
+    for name in names {
+        let words = serde_json::to_string(&[path.to_string_lossy().as_ref(), name]).expect("words");
+        config.push_str(&format!(
+            "[mcp_servers.{name}]\ncommand = \"{python}\"\nargs = {words}\n"
+        ));
+    }
+    std::fs::write(place.root.path().join("config/rune/config.toml"), config).expect("config");
+}
+
+#[test]
+fn a_tool_server_that_fails_or_ends_while_nobody_types_is_named() {
+    let place = Place::new(Vec::new());
+    with_servers(&place, SERVER, &["late", "short"]);
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    let screen = session.until("both servers", |screen| {
+        screen.contains("MCP server `late`") && screen.contains("MCP server short: it ended")
+    });
+    assert!(screen.contains("DATABASE_URL is not set"), "{screen}");
+    session.submit("/mcp");
+    session.see("short  failed: it ended by itself; the next call starts it again");
+}
+
+#[test]
+fn another_branch_is_shown_without_a_key() {
+    let place = Place::new(Vec::new());
+    let git = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "branch-one"])
+        .current_dir(place.project())
+        .status()
+        .expect("git");
+    assert!(git.success());
+    let mut session = place.start(&[], 120, 30);
+    session.see("branch-one");
+    let head = place.project().join(".git/HEAD");
+    std::fs::write(head, "ref: refs/heads/branch-two\n").expect("HEAD");
+    session.see("branch-two");
+}

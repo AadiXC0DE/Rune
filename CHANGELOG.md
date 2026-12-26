@@ -113,6 +113,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   was called a correction and then lay in the prompt.
 - A line that begins with `!`, or a `#` note, typed while a turn runs is kept for after the turn
   and runs then. It went to the model as a correction.
+- A command left running that ends by itself, such as a server that crashed, is told within a
+  second, with its status and its last line, and the model hears of it with your next message.
+  It counted as running until a key was pressed. `/tasks` shows what it printed last.
+- A tool server that fails after the start or ends by itself is named at once, `/mcp` no longer
+  calls it connected, and a branch changed in another window is in the status row.
 
 ## 0.2.0
 

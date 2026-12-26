@@ -107,7 +107,7 @@ impl SessionHost {
     }
 
     /// Runs `notification` hooks without waiting for them. A failure is shown
-    /// with the next turn.
+    /// once somebody can read it.
     pub(super) fn notify(&self, kind: &str, message: &str) {
         let (hooks, warn) = self.detached();
         hooks.notify(kind, message, warn);

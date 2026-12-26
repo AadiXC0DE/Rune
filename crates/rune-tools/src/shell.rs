@@ -20,7 +20,7 @@ use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{
-    Activity, BackgroundTask, CheckRun, ExecutionContext, Printed, Tool, ToolOutput,
+    Activity, BackgroundTask, CheckRun, EndedTask, ExecutionContext, Printed, Tool, ToolOutput,
     validate_closed_arguments,
 };
 use crate::hosts::tell_refused;
@@ -312,6 +312,8 @@ struct Session {
     owner: Option<Arc<str>>,
     /// Whether the model has been told this session ended.
     reported: AtomicBool,
+    /// Whether the user has.
+    shown: AtomicBool,
 }
 
 impl Session {
@@ -353,6 +355,7 @@ impl Session {
             started: Instant::now(),
             owner: None,
             reported: AtomicBool::new(false),
+            shown: AtomicBool::new(false),
         }
     }
 
@@ -928,6 +931,43 @@ impl Tool for Shell {
             .collect();
         rune_core::sort::by_key(&mut tasks, |task| task.started);
         tasks
+    }
+
+    fn ended(&self, lines: usize) -> Vec<EndedTask> {
+        let sessions: Vec<Arc<Session>> = lock(&self.state).sessions.values().cloned().collect();
+        let mut ended: Vec<(Instant, EndedTask)> = Vec::new();
+        for session in sessions {
+            let Some(exit) = session.process.exit() else {
+                continue;
+            };
+            if session.shown.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            // Its last words may still be on the way.
+            session.process.drain_output(DRAIN_WINDOW);
+            let at = session.process.ended().unwrap_or_else(Instant::now);
+            let how = match session.timeout_ms {
+                Some(timeout) if session.process.timed_out() => {
+                    format!("ended after {} s, its timeout_ms", seconds(timeout))
+                }
+                _ => exit.describe(),
+            };
+            ended.push((
+                at,
+                EndedTask {
+                    id: session.id.clone(),
+                    command: session.command.clone(),
+                    how,
+                    ran: at.saturating_duration_since(session.started),
+                    tail: session
+                        .process
+                        .stdout()
+                        .last_lines(lines, BACKGROUND_WINDOW),
+                },
+            ));
+        }
+        rune_core::sort::by_key(&mut ended, |(at, _)| *at);
+        ended.into_iter().map(|(_, task)| task).collect()
     }
 
     fn started(&self, id: &str, context: &ExecutionContext) -> bool {
