@@ -167,7 +167,7 @@ Measure the configured model and harness on coding tasks
 | `--logs <dir>` | Keep each run's stderr and JSON report in this directory. |
 | `--json` | Print one JSON object with every run and the summary. |
 
-### `rune connect [<name> | brave | tavily] [--as <account>] [--url <url>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
+### `rune connect [<name> | brave | tavily] [--as <account>] [--url <url>] [--model <id>] [--key-env <name>] [--plain-http] [--new-account] [--json]`
 
 Connect a model provider, choosing from a list
 
