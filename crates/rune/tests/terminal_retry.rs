@@ -44,7 +44,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
                 .lines()
                 .find(|row| row.contains(", retrying in ") && row.contains(attempt))
                 .unwrap_or_else(|| panic!("activity row: {screen}"));
-            assert!(!row.contains("| auto |"), "{screen}");
+            assert!(!row.contains("auto ·"), "{screen}");
             assert!(screen.contains("esc cancels"), "{screen}");
         } else {
             assert_eq!(screen.matches("provider retry").count(), 1, "{screen}");
@@ -54,7 +54,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
                 .find(|row| row.contains("provider retry"))
                 .expect("retry row");
             assert!(
-                row.contains("| auto |"),
+                row.contains("· auto ·"),
                 "retry escaped the status row: {screen}"
             );
         }

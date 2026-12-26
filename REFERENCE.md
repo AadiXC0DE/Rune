@@ -1511,9 +1511,11 @@ high-contrast is selected. Accessible mode continues to produce colorless output
 Four more palettes ship with Rune: `ember` (warm), `fjord` (cool), `moss`
 (green) and `dusk` (violet). Each has a dark and a light variant; the bare name
 follows the terminal's background and `-dark` or `-light` pins one, as in
-`theme = "fjord-light"`. Every text colour in them reads at 4.5:1 or better on
-the palette's own background, secondary text at 3:1, and a test keeps it so.
-`dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
+`theme = "fjord-light"`. What the interface says in words and signs, the grey ones too, reads
+at 4.5:1 or better in every palette, on its own background and on those that Windows
+Terminal, editors and other dark or light terminals have. A test keeps it so. A colour means
+one thing: green is done or added, red is failed or removed, amber asks or warns, and the
+accent marks where you are. `dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
 own 16 colours) are the others. `auto` asks the terminal for its background and picks
 dark or light. Windows Terminal answers since version 1.22. Another console on Windows may
 not, and `/status` then says `background unknown`: text keeps the terminal's own colour
@@ -2931,7 +2933,7 @@ described nowhere else here:
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
 | `session_titles` | `true`, `false` | name a session after its first prompt |
 | `banner` | `true`, `false` | open a session with the version and a tip |
-| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed` (shown as `no sandbox`), `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
+| `statusline` | every field | the fields of the status row, the most important first: `mode`, `queued`, `agents`, `model`, `effort`, `branch`, `context` (amber from 80%, red from 95%), `cost`, `unsandboxed` (shown as `no sandbox`), `net`, `mcp`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
 | `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |

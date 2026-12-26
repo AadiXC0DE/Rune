@@ -2145,17 +2145,17 @@ pub const NOTIFY_VALUES: [&str; 3] = ["auto", "bell", "off"];
 
 /// The status row fields the `statusline` setting names, in the default order.
 pub const STATUSLINE_FIELDS: [&str; 14] = [
-    "model",
     "mode",
-    "unsandboxed",
-    "context",
     "queued",
     "agents",
+    "model",
     "effort",
-    "net",
     "branch",
-    "mcp",
+    "context",
     "cost",
+    "unsandboxed",
+    "net",
+    "mcp",
     "tasks",
     "workspace",
     "session",

@@ -35,9 +35,9 @@ fn the_opening_says_what_runs_where_before_the_session_id() {
     assert!(!screen.contains("counts as the project"), "{screen}");
     let status = screen
         .lines()
-        .find(|row| row.contains("scripted | auto"))
+        .find(|row| row.contains("auto · scripted"))
         .unwrap_or_else(|| panic!("no status row in:\n{screen}"));
-    assert!(status.contains("| ctx "), "{status}");
+    assert!(status.contains("· ctx "), "{status}");
     for never in ["(", "unsandboxed", "request bytes", "left"] {
         assert!(!status.contains(never), "{never} in {status}");
     }

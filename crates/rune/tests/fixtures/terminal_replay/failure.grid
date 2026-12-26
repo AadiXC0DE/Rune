@@ -11,7 +11,7 @@ failure-reported: 80x24, caret 2,13
 09|/connect adds a provider to go on with this conversation; enter tries|
 10|chat_completions again|
 11|/ commands   @ files   shift-tab mode   ctrl-j newline|
-12|replay-fixture | auto | ctx ###k|
+12|auto · replay-fixture · ctx ###k|
 13|>|
 14||
 15||

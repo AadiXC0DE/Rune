@@ -15,7 +15,7 @@ markdown-streaming: 80x24, caret 2,17
 13|    println!("hi");|
 14|}|
 15|ctrl-c interrupt   enter steer   tab queue|
-16|replay-fixture | full access | ctx ###k|
+16|full access · replay-fixture · ctx ###k|
 17|>|
 18||
 19||
@@ -46,5 +46,5 @@ markdown-finished: 80x24, caret 2,23
 19||
 20|MARKDOWN-END|
 21|/ commands   @ files   shift-tab mode   ctrl-j newline|
-22|replay-fixture | full access | ctx ###k|
+22|full access · replay-fixture · ctx ###k|
 23|>|

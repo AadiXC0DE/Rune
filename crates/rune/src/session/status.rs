@@ -74,6 +74,7 @@ impl SessionHost {
         let offline = lock_value(&self.endpoint).offline;
         let agents = self.footer_agents();
         let state = FooterState {
+            ascii: self.ascii,
             provider_retry,
             model: self.shown_model(),
             permission_mode: self.mode(),

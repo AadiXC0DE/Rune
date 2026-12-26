@@ -367,7 +367,7 @@ mod tests {
             .used
             .store(1234, std::sync::atomic::Ordering::Relaxed);
         *host.meter.source.lock().expect("source") = Some("saved usage");
-        assert!(host.status_line(120).contains("| ctx <1% |"));
+        assert!(host.status_line(120).contains("\u{b7} ctx <1% \u{b7}"));
         assert!(render_status(&host.info("p", "e")).contains("saved usage (estimate)"));
         host.record_context_size(0);
         assert_eq!(host.info("p", "e").context_source, Some("saved usage"));

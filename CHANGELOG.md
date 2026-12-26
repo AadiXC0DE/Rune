@@ -4,6 +4,19 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Changed
+- The grey of keys, times, costs and notes is brighter in every dark palette. It was too dark to
+  read well on the backgrounds of Windows Terminal, VS Code and others, and the signs between two
+  facts could not be seen at all. On a terminal with 16 colours the accent is cyan, since blue on
+  black is the hardest to read.
+- A colour means one thing. Green is only what is done or added; code in a sentence has the
+  background of code instead, the context reading is grey, amber from 80% and red from 95%, and
+  the prompt sign no longer changes with the mode. Headings below the second level are bold
+  without a colour.
+- The status row begins with what limits the session, the mode and what waits, then says where it
+  is and what it used, with `·` between: `auto · claude-sonnet-5-6 · main · ctx 12% · $0.06`. Set
+  `statusline` for another order.
+
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
   stood in the prompt with its Enter made a line break, elsewhere its Enter was dropped, and

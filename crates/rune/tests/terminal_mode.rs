@@ -52,11 +52,11 @@ fn shift_tab_cycles_the_mode_and_the_prompt_shows_it() {
     };
     let plan = screen(&captures[0].1);
     assert_eq!(prompt_row(&plan).trim_end(), "plan >", "{plan}");
-    assert!(status_row(&plan).starts_with("scripted | plan |"), "{plan}");
+    assert!(status_row(&plan).starts_with("plan · scripted ·"), "{plan}");
     assert!(plan.contains("shift-tab mode"), "{plan}");
     let ask = screen(&captures[1].1);
     assert_eq!(prompt_row(&ask).trim_end(), ">", "{ask}");
-    assert!(status_row(&ask).starts_with("scripted | ask |"), "{ask}");
+    assert!(status_row(&ask).starts_with("ask · scripted ·"), "{ask}");
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);

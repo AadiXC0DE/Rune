@@ -3,7 +3,7 @@ end: 80x24, caret 14,7
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03|/ commands   @ files   shift-tab mode   ctrl-j newline|
-04|draft-fixture | auto | ctx ###k|
+04|auto · draft-fixture · ctx ###k|
 05|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 06|  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 07|  aaaaTAIL-END|
@@ -28,7 +28,7 @@ left: 80x24, caret 13,7
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03|/ commands   @ files   shift-tab mode   ctrl-j newline|
-04|draft-fixture | auto | ctx ###k|
+04|auto · draft-fixture · ctx ###k|
 05|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 06|  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 07|  aaaaTAIL-END|
@@ -53,7 +53,7 @@ edited: 80x24, caret 14,7
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03|/ commands   @ files   shift-tab mode   ctrl-j newline|
-04|draft-fixture | auto | ctx ###k|
+04|auto · draft-fixture · ctx ###k|
 05|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 06|  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 07|  aaaaTAIL-ENZ|
@@ -78,7 +78,7 @@ home: 80x24, caret 2,5
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03|/ commands   @ files   shift-tab mode   ctrl-j newline|
-04|draft-fixture | auto | ctx ###k|
+04|auto · draft-fixture · ctx ###k|
 05|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 06|  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 07|  aaaaTAIL-ENZ|
@@ -103,7 +103,7 @@ end-again: 80x24, caret 14,7
 01|tip: @ mentions a file; tab completes it|
 02|session ************|
 03|/ commands   @ files   shift-tab mode   ctrl-j newline|
-04|draft-fixture | auto | ctx ###k|
+04|auto · draft-fixture · ctx ###k|
 05|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 06|  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
 07|  aaaaTAIL-ENZ|

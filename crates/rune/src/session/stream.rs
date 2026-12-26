@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use rune_agent::turn;
-use rune_term::theme::Slot;
+use rune_term::theme::{ColorDepth, Slot};
 use rune_term::transcript::{self, Entry};
 
 use super::calls::fit_live_row;
@@ -625,9 +625,20 @@ impl SessionHost {
         rune_term::markdown::MarkdownStyle {
             enabled: true,
             heading: format!("\u{1b}[1m{}", sgr(Slot::Heading)),
+            subheading: "\u{1b}[1m".to_owned(),
             bold: "\u{1b}[1m".to_owned(),
             italic: "\u{1b}[3m".to_owned(),
-            code: sgr(Slot::String),
+            // A colour of its own would be read as a sign, so it is only set apart.
+            code: match (sgr(Slot::CodeBg), self.depth) {
+                (ground, _) if !ground.is_empty() => sgr(Slot::Variable) + &ground,
+                (_, ColorDepth::None) => String::new(),
+                _ => "\u{1b}[1m".to_owned(),
+            },
+            code_mark: if self.depth == ColorDepth::None {
+                "`"
+            } else {
+                ""
+            },
             strike: rune_term::markdown::STRIKE.to_owned(),
             link: format!("{}\u{1b}[4m", sgr(Slot::Link)),
             dim: sgr(Slot::Dim),

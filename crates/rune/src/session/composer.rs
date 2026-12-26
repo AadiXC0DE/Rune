@@ -4,7 +4,6 @@
 use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::config::PermissionMode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_term::footer::UiState;
@@ -893,20 +892,11 @@ pub(super) fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> 
     Ok(())
 }
 
-/// Returns the prompt marker, coloured for the mode and naming plan mode in
-/// words so colour is not the only signal.
+/// Returns the prompt marker. The mode is told by its word in the status row, and
+/// plan mode here as well, since it changes what a message does.
 pub(super) fn prompt_marker(host: &SessionHost) -> String {
     let planning = host.planning.load(std::sync::atomic::Ordering::Relaxed);
-    let slot = if planning {
-        Slot::Warning
-    } else {
-        match host.mode() {
-            PermissionMode::Ask => Slot::Fg,
-            PermissionMode::Auto => Slot::Success,
-            PermissionMode::FullAccess => Slot::Error,
-        }
-    };
-    let open = host.theme().sgr(slot, host.depth());
+    let open = host.theme().sgr(Slot::Accent, host.depth());
     let marker = rune_term::shell::prompt();
     if planning {
         format!("{} {}", styled(&open, "plan"), styled(&open, marker))

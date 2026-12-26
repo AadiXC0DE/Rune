@@ -2,7 +2,7 @@ completion-last: 32x8, caret 3,4
 00|letes it|
 01|session ************|
 02|up/down select   tab complete|
-03|menu-model-01 | auto | ctx ###k|
+03|auto · menu-model-01 · ctx ###k|
 04|> /|
 05|  /terminal-setup|
 06|> /quit|
@@ -11,7 +11,7 @@ completion-closed: 32x8, caret 2,4
 00|letes it|
 01|session ************|
 02|/ commands   @ files|
-03|menu-model-01 | auto | ctx ###k|
+03|auto · menu-model-01 · ctx ###k|
 04|>|
 05||
 06||
@@ -20,7 +20,7 @@ model-last: 32x8, caret 2,4
 00|letes it|
 01|session ************|
 02|up/down select   tab complete|
-03|menu-model-01 | auto | ctx ###k|
+03|auto · menu-model-01 · ctx ###k|
 04|>|
 05|  menu-model-14|
 06|> menu-model-15|
@@ -29,7 +29,7 @@ model-closed: 32x8, caret 2,4
 00|letes it|
 01|session ************|
 02|/ commands   @ files|
-03|menu-model-01 | auto | ctx ###k|
+03|auto · menu-model-01 · ctx ###k|
 04|>|
 05||
 06||

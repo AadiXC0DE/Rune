@@ -4,7 +4,7 @@ narrow-draft: 32x24, caret 3,8
 02|letes it|
 03|session ************|
 04|/ commands   @ files|
-05|replay-fixture | auto | ctx ###k|
+05|auto · replay-fixture · ctx ###k|
 06|> 012345678901234567890123456789|
 07|  01234567890123456789VISIBLE-EN|
 08|  D|
@@ -29,7 +29,7 @@ grown-draft: 80x24, caret 63,6
 02|letes it|
 03|session ************|
 04|/ commands   @ files   shift-tab mode   ctrl-j newline|
-05|replay-fixture | auto | ctx ###k|
+05|auto · replay-fixture · ctx ###k|
 06|> 01234567890123456789012345678901234567890123456789VISIBLE-END|
 07||
 08||
@@ -75,7 +75,7 @@ shrunk-draft: 20x24, caret 9,5
 23||
 grown-again: 80x24, caret 63,2
 00|/ commands   @ files   shift-tab mode   ctrl-j newline|
-01|replay-fixture | auto | ctx ###k|
+01|auto · replay-fixture · ctx ###k|
 02|> 01234567890123456789012345678901234567890123456789VISIBLE-END|
 03||
 04||

@@ -15,7 +15,7 @@ approval-open: 80x24, caret 2,17
 13|▌   n     do not run it|
 14|▌   tab   do not, and say what to do instead|
 15||
-16|replay-fixture | ask | ctx ###k|
+16|ask · replay-fixture · ctx ###k|
 17|>|
 18||
 19||
@@ -32,7 +32,7 @@ approval-cancelled: 80x24, caret 2,9
 05||
 06|[interrupted]|
 07|/ commands   @ files   shift-tab mode   ctrl-j newline|
-08|replay-fixture | ask | ctx ###k|
+08|ask · replay-fixture · ctx ###k|
 09|>|
 10||
 11||
@@ -71,5 +71,5 @@ approval-write: 80x24, caret 2,23
 19|▌   n     no|
 20|▌   tab   no, and say what to do instead|
 21||
-22|replay-fixture | ask | ctx ###k|
+22|ask · replay-fixture · ctx ###k|
 23|>|

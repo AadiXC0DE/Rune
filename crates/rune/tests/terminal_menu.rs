@@ -89,7 +89,7 @@ fn completion_and_model_menus_fit_a_short_terminal_and_close_cleanly() {
         );
         let status = screen
             .lines()
-            .filter(|row| row.starts_with("menu-model-01 | auto"))
+            .filter(|row| row.starts_with("auto · menu-model-01"))
             .count();
         assert_eq!(status, 1, "{stage}: {screen}");
         match stage.as_str() {

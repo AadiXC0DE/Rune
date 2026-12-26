@@ -14,7 +14,7 @@ tools-finished: 80x24, caret 2,16
 12|  <t>|
 13|hint: ctrl-o opens the full transcript|
 14|/ commands   @ files   shift-tab mode   ctrl-j newline|
-15|replay-fixture | full access | ctx ###k|
+15|full access · replay-fixture · ctx ###k|
 16|>|
 17||
 18||
