@@ -1978,6 +1978,8 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         let session = string_field(params, "sessionId")?;
         let prompt = Prompt::parse(params, self.setup(&session).dialect.provider())?;
+        rune_core::secrets::refuse_as_prompt(&prompt.text)
+            .map_err(|err| RpcError::from_rune(&err))?;
         {
             let sessions = self.lock_sessions()?;
             sessions

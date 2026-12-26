@@ -864,6 +864,7 @@ fn run_ask(
             )
             .with_hint("`rune session output <id>` prints what it said"));
         };
+        rune_core::secrets::refuse_as_prompt(&submitted)?;
         return background::start(paths, &id, output.json);
     }
     if jsonl {
@@ -890,9 +891,15 @@ fn run_ask(
         submitted
     };
 
-    if prompt.trim().is_empty() && continue_turn.is_none() {
-        let err = RuneError::missing_field("prompt")
-            .with_hint("pass the prompt as an argument, or pipe it on standard input");
+    let unfit = if prompt.trim().is_empty() && continue_turn.is_none() {
+        Some(
+            RuneError::missing_field("prompt")
+                .with_hint("pass the prompt as an argument, or pipe it on standard input"),
+        )
+    } else {
+        rune_core::secrets::refuse_as_prompt(&prompt).err()
+    };
+    if let Some(err) = unfit {
         if jsonl || output.json {
             let result = ask::JsonResult::failure(
                 &settings.model,

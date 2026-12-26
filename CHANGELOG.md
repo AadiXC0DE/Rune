@@ -53,6 +53,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - An API key pasted at the prompt of a connected session was sent to the model as a message
   and written into the history and the session. It is now kept out, also while a turn runs, and
   Enter uses it for the provider.
+- `rune ask` and a session in an editor sent a prompt that is an API key and nothing else to
+  the model. They refuse it now, and say how to connect with it.
 - A key of one provider pasted where another's is asked for was sent to the other one. It is
   not sent any more, and Enter connects the provider it belongs to.
 - With `api_key_env` set for `chat_completions` and that variable missing, `OPENAI_API_KEY` was

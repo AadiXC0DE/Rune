@@ -689,6 +689,19 @@ pub fn key_in(text: &str) -> Option<(&'static str, &str)> {
     Some((token_kind(key)?, key))
 }
 
+/// Refuses a prompt that is a key and nothing else: it was pasted in the wrong place, and
+/// a model has no use for it. A key among other words is masked where it is sent.
+pub fn refuse_as_prompt(prompt: &str) -> Result<()> {
+    let Some((kind, _)) = key_in(prompt) else {
+        return Ok(());
+    };
+    Err(RuneError::invalid_field(
+        "prompt",
+        format!("the whole prompt is a secret ({kind}), so it was not sent or kept"),
+    )
+    .with_hint("to connect a provider with a key, run `rune connect`"))
+}
+
 /// The one token that stands somewhere in a text. `None` when there are several.
 #[must_use]
 pub fn key_among(text: &str) -> Option<&str> {

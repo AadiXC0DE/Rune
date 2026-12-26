@@ -973,3 +973,134 @@ fn a_message_typed_at_the_question_of_an_added_server_is_kept() {
     assert!(corp.messages().concat().contains("hello there"), "{said}");
     assert_eq!(lab.messages(), Vec::<String>::new());
 }
+
+/// Runs the program to its end, with something on its standard input.
+fn run(home: &Home, key: &str, args: &[&str], input: &str) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rune"))
+        .args(args)
+        .env_clear()
+        .envs(home.environment(&[("GROQ_API_KEY", key)]))
+        .envs(std::env::var("SYSTEMROOT").map(|root| ("SYSTEMROOT", root)))
+        .current_dir(home.0.path().join("project"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rune");
+    let mut stdin = child.stdin.take().expect("stdin");
+    stdin.write_all(input.as_bytes()).expect("written");
+    drop(stdin);
+    child.wait_with_output().expect("ended")
+}
+
+/// Every file below a folder that holds a text.
+fn holding(folder: &Path, text: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).expect("folder").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(holding(&path, text));
+        } else if String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).contains(text)
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_key_as_the_whole_prompt_of_one_run_is_not_sent() {
+    let good = key_like("gsk_");
+    let pasted = key_like("gsk_new");
+    let service = Service::taking(&good);
+    let home = Home::on(&service);
+    let exported = format!("export GROQ_API_KEY=\"{pasted}\"");
+    for (args, input) in [
+        (vec!["ask", pasted.as_str()], ""),
+        (vec!["ask", "--json", pasted.as_str()], ""),
+        (vec!["ask", "--jsonl"], exported.as_str()),
+        (vec!["ask", "--background", pasted.as_str()], ""),
+    ] {
+        let done = run(&home, &good, &args, input);
+        assert_eq!(done.status.code(), Some(1), "{args:?}: {done:?}");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+        assert!(said.contains("so it was not sent or kept"), "{said}");
+        assert!(!said.contains(part(&pasted)), "{said}");
+    }
+    assert!(service.messages().is_empty(), "{:?}", service.messages());
+    assert_eq!(
+        holding(home.0.path(), part(&pasted)),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    // Among other words it is a message, and masked as before.
+    let done = run(
+        &home,
+        &good,
+        &["ask", &format!("is {pasted} still in use?")],
+        "",
+    );
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(service.messages().len(), 1);
+}
+
+#[test]
+fn a_key_sent_from_an_editor_is_refused() {
+    use std::io::{BufRead as _, Write as _};
+
+    let good = key_like("gsk_");
+    let pasted = key_like("gsk_new");
+    let service = Service::taking(&good);
+    let home = Home::on(&service);
+    let folder = home.0.path().join("project");
+    let first = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+               "params": {"cwd": folder.to_string_lossy(), "mcpServers": []}}),
+    ];
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+        .arg("acp")
+        .env_clear()
+        .envs(home.environment(&[("GROQ_API_KEY", good.as_str())]))
+        .envs(std::env::var("SYSTEMROOT").map(|root| ("SYSTEMROOT", root)))
+        .current_dir(&folder)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("rune acp");
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = std::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let mut reply = |id: i64| -> serde_json::Value {
+        loop {
+            let line = output.next().expect("a reply").expect("read");
+            let said: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            if said["id"] == id {
+                return said;
+            }
+        }
+    };
+    for request in &first {
+        writeln!(input, "{request}").expect("written");
+    }
+    let session = reply(2)["result"]["sessionId"].clone();
+    let prompt = json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+        "sessionId": session, "prompt": [{"type": "text", "text": pasted}]}});
+    writeln!(input, "{prompt}").expect("written");
+    let said = reply(3)["error"].to_string();
+    assert!(said.contains("so it was not sent or kept"), "{said}");
+    assert!(!said.contains(part(&pasted)), "{said}");
+    drop(input);
+    child.wait().expect("ended");
+    assert!(service.messages().is_empty(), "{:?}", service.messages());
+    assert_eq!(
+        holding(home.0.path(), part(&pasted)),
+        Vec::<std::path::PathBuf>::new()
+    );
+}
