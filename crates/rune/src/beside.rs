@@ -29,7 +29,7 @@ const MOST_FILES: usize = 500;
 /// Largest file whose changed lines are counted.
 const COUNTED: usize = 1024 * 1024;
 /// A file that is there and whose content is not looked at.
-const NOT_A_FILE: &str = "not a file";
+const NOT_A_FILE: &str = "other";
 
 /// What a file held at one moment.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -37,6 +37,9 @@ struct Content {
     /// Tells one state of the file from another: a hash of what it held, and its size
     /// and time where that is too much to read. Empty for a file that was not there.
     state: String,
+    /// How many bytes it had.
+    #[serde(default)]
+    size: u64,
     /// The copy in the folder of the turn, where there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
@@ -48,12 +51,13 @@ struct Content {
 impl Content {
     /// The file as it is, read when it has at most `most` bytes.
     fn of(path: &Utf8Path, most: u64) -> Self {
-        let state = |state: String| Self {
-            state,
-            ..Self::default()
-        };
         let Ok(meta) = std::fs::metadata(path) else {
             return Self::default();
+        };
+        let state = |state: String| Self {
+            state,
+            size: meta.len(),
+            ..Self::default()
         };
         if !meta.is_file() {
             return state(NOT_A_FILE.to_owned());
@@ -63,12 +67,21 @@ impl Content {
         }
         std::fs::read(path).map_or_else(
             |_| state(size_and_time(&meta)),
-            |bytes| Self {
-                state: hash(&bytes),
-                copy: None,
-                bytes: Some(bytes),
+            |bytes| {
+                let state = state(hash(&bytes));
+                Self {
+                    bytes: Some(bytes),
+                    ..state
+                }
             },
         )
+    }
+
+    /// The same, only to be compared with `state`, which may tell the file by its size
+    /// and time.
+    fn to_compare(path: &Utf8Path, state: &str) -> Self {
+        let by_size = state.contains(' ');
+        Self::of(path, if by_size { 0 } else { u64::MAX })
     }
 
     const fn is_absent(&self) -> bool {
@@ -168,8 +181,8 @@ pub struct Beside {
     turns: SortedMap<u64, Vec<Kept>>,
     /// The turn that runs, or ran last.
     turn: u64,
-    /// Whether it has ended. What changes until the next one is not the session's.
-    ended: bool,
+    /// Whether it still does. What changes until the next one is not the session's.
+    runs: bool,
     /// The files its first snapshot left out, each with its size and time.
     large: Vec<(String, String)>,
 }
@@ -206,7 +219,7 @@ impl Beside {
     pub fn begin(&mut self, turn: u64) {
         if self.turn != turn {
             self.turn = turn;
-            self.ended = false;
+            self.runs = true;
             self.large.clear();
         }
     }
@@ -228,7 +241,7 @@ impl Beside {
     pub fn remember(&mut self, files: &[String]) {
         /// Most files written down one by one.
         const FEW: usize = 20;
-        if self.ended {
+        if !self.runs {
             return;
         }
         let at_once = files.len() <= FEW;
@@ -236,17 +249,25 @@ impl Beside {
         let folder = self.folder_of(turn);
         let kept = self.turns.entry(turn).or_default();
         let known = kept.len();
-        let mut bytes: u64 = kept.iter().map(|kept| size(&kept.before)).sum();
+        let mut bytes: u64 = kept.iter().map(|kept| kept.before.size).sum();
         for file in files {
-            if kept.len() >= MOST_FILES || kept.iter().any(|kept| kept.file == *file) {
+            if kept.iter().any(|kept| kept.file == *file) {
                 continue;
             }
             let path = place(&self.workspace, file);
-            let mut before = Content::of(&path, MOST_OF_A_TURN.saturating_sub(bytes));
+            // Of one too many it is only known whether it changed.
+            let most = if kept.len() < MOST_FILES {
+                MOST_OF_A_TURN.saturating_sub(bytes)
+            } else {
+                0
+            };
+            let mut before = Content::of(&path, most);
             if at_once {
                 write_down(&folder, &self.workspace, file, &mut before);
             }
-            bytes = bytes.saturating_add(size(&before));
+            if before.bytes.is_some() || before.copy.is_some() {
+                bytes = bytes.saturating_add(before.size);
+            }
             kept.push(Kept {
                 file: file.clone(),
                 before,
@@ -265,9 +286,10 @@ impl Beside {
 
     /// Notes what the turn left its files as, once it has ended.
     pub fn leave(&mut self, turn: u64) {
-        self.ended = true;
+        self.runs = false;
         for kept in self.turns.get_mut(&turn).into_iter().flatten() {
-            kept.left = Some(Content::of(&place(&self.workspace, &kept.file), u64::MAX).state);
+            let path = place(&self.workspace, &kept.file);
+            kept.left = Some(Content::to_compare(&path, &kept.before.state).state);
         }
         self.save(turn);
     }
@@ -286,6 +308,8 @@ impl Beside {
                 kept.push(Kept {
                     file,
                     before: Content {
+                        // Only large ones are here.
+                        size: u64::MAX,
                         state: was,
                         ..Content::default()
                     },
@@ -332,7 +356,7 @@ impl Beside {
         });
         for kept in kept.iter_mut() {
             let path = place(&self.workspace, &kept.file);
-            let large = size(&kept.before) > rune_session::shadow::LARGE_FILE_BYTES
+            let large = kept.before.size > rune_session::shadow::LARGE_FILE_BYTES
                 || std::fs::metadata(&path)
                     .is_ok_and(|meta| meta.len() > rune_session::shadow::LARGE_FILE_BYTES);
             kept.why = why(&kept.file, large);
@@ -382,8 +406,12 @@ impl Beside {
     pub fn changed_since(&self, turns: &[u64], way: Way) -> Vec<FileChange> {
         let mut found = Vec::new();
         for step in self.moves(turns, way) {
-            let now = Content::of(&place(&self.workspace, &step.file), u64::MAX);
-            let as_left = step.expected.as_ref() == Some(&now.state) && !step.mixed;
+            let path = place(&self.workspace, &step.file);
+            let now = Content::of(&path, u64::MAX);
+            let as_left = !step.mixed
+                && step.expected.as_ref().is_some_and(|expected| {
+                    Content::to_compare(&path, expected).state == *expected
+                });
             if now.state != step.target.state
                 && !as_left
                 && self.read(step.from, &step.target).is_ok()
@@ -409,10 +437,10 @@ impl Beside {
         let mut moved = Moved::default();
         for step in self.moves(turns, way) {
             let path = place(&self.workspace, &step.file);
-            let now = Content::of(&path, u64::MAX);
-            if now.state == step.target.state {
+            if Content::to_compare(&path, &step.target.state).state == step.target.state {
                 continue;
             }
+            let now = Content::of(&path, u64::MAX);
             let missed = |why: String| Missed {
                 path: step.file.clone(),
                 why,
@@ -429,6 +457,12 @@ impl Beside {
                 moved
                     .missed
                     .push(missed("something else is in its place".to_owned()));
+                continue;
+            }
+            // Nothing is replaced that could not be had back.
+            if now.bytes.is_none() && !now.is_absent() {
+                let why = "it is too large now to be kept for /redo";
+                moved.missed.push(missed(why.to_owned()));
                 continue;
             }
             let change = change(&step.file, now.bytes.as_deref(), &now, target.as_deref());
@@ -454,7 +488,8 @@ impl Beside {
     pub fn of_the_middle(&self, turn: u64) -> Vec<Missed> {
         let kept = self.turns.get(&turn).into_iter().flatten();
         kept.filter(|kept| {
-            Content::of(&place(&self.workspace, &kept.file), u64::MAX).state != kept.before.state
+            let path = place(&self.workspace, &kept.file);
+            Content::to_compare(&path, &kept.before.state).state != kept.before.state
         })
         .map(|kept| Missed {
             path: kept.file.clone(),
@@ -598,19 +633,6 @@ pub struct Lost;
 /// What a file held, nothing for one that was not there.
 pub type Before = std::result::Result<Option<Vec<u8>>, Lost>;
 
-/// How much of a file is in memory or was, as far as its content tells.
-fn size(content: &Content) -> u64 {
-    match &content.bytes {
-        Some(bytes) => bytes.len() as u64,
-        // The size stands before the time, and a hash has no space.
-        None => content
-            .state
-            .split_once(' ')
-            .and_then(|(size, _)| size.parse().ok())
-            .unwrap_or_default(),
-    }
-}
-
 /// Moves what a file held out of memory into a copy in `folder`, unless it may be a
 /// secret: of those nothing is written down.
 fn write_down(folder: &Utf8Path, workspace: &Utf8Path, file: &str, content: &mut Content) {
@@ -699,5 +721,72 @@ fn change(file: &str, now: Option<&[u8]>, is: &Content, target: Option<&[u8]>) -
         kind,
         added: counts.map(|(added, _)| added),
         removed: counts.map(|(_, removed)| removed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places() -> (tempfile::TempDir, Utf8PathBuf, Beside) {
+        let root = tempfile::tempdir().expect("temp");
+        let base = Utf8PathBuf::from_path_buf(root.path().to_owned()).expect("utf8");
+        let work = base.join("work");
+        std::fs::create_dir(&work).expect("folder");
+        let beside = Beside::open(base.join("beside"), &work);
+        (root, work, beside)
+    }
+
+    fn settled(beside: &mut Beside, turn: u64) -> usize {
+        beside.leave(turn);
+        let nothing_held = |_: &str, _, _| false;
+        let why = |_: &str, _| "a reason".to_owned();
+        beside.settle(turn, nothing_held, why, |_| false).len()
+    }
+
+    /// Of what is too much to keep, a change is still told, and no change is none.
+    #[test]
+    fn files_beyond_the_most_that_is_kept_are_named_when_they_changed() {
+        let (_root, work, mut beside) = places();
+        let names: Vec<String> = (0..MOST_FILES + 3).map(|at| format!("f{at}")).collect();
+        for name in &names {
+            std::fs::write(work.join(name), "before").expect("file");
+        }
+        beside.begin(1);
+        beside.remember(&names);
+        for name in [&names[0], &names[MOST_FILES + 1]] {
+            std::fs::write(work.join(name), "after, which is longer").expect("file");
+        }
+        assert_eq!(settled(&mut beside, 1), 2);
+        let moved = beside.restore(&[1], Way::Back, false);
+        assert_eq!(moved.changes.len(), 1);
+        assert_eq!(moved.missed.len(), 1);
+        assert_eq!(moved.missed[0].path, names[MOST_FILES + 1]);
+        assert_eq!(
+            moved.missed[0].line(true),
+            format!("not restored: {} (a reason)", moved.missed[0].path)
+        );
+        let read = std::fs::read_to_string(work.join(&names[0])).expect("file");
+        assert_eq!(read, "before");
+    }
+
+    /// What the user changes between two turns, or before the first, is not the session's.
+    #[test]
+    fn only_a_running_turn_keeps_files() {
+        let (_root, work, mut beside) = places();
+        let file = ["a".to_owned()];
+        std::fs::write(work.join("a"), "one").expect("file");
+        beside.remember(&file);
+        beside.begin(0);
+        beside.remember(&file);
+        beside.begin(1);
+        beside.leave(1);
+        beside.remember(&file);
+        assert_eq!(beside.turns().count(), 0);
+        beside.begin(2);
+        beside.remember(&file);
+        assert_eq!(beside.turns().collect::<Vec<_>>(), [2]);
+        assert_eq!(settled(&mut beside, 2), 0, "it did not change");
+        assert_eq!(beside.turns().count(), 0);
     }
 }
