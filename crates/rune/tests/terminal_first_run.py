@@ -229,10 +229,11 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
     elif scenario in {"unlisted", "nothing"}:
         child, master, transcript = start()
         try:
-            wait_for(child, master, transcript, "could not list models")
             if scenario == "unlisted":
+                wait_for(child, master, transcript, "could not list models")
                 wait_for(child, master, transcript, "starting on claude-sonnet-5-6, its default")
             else:
+                wait_for(child, master, transcript, "none are known from before")
                 wait_for(child, master, transcript, "type a model id")
                 time.sleep(0.2)
                 os.write(master, b"my-model")

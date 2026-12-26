@@ -104,6 +104,13 @@ struct Home(tempfile::TempDir);
 impl Home {
     fn new(config: &str) -> Self {
         let root = tempfile::tempdir().expect("home");
+        // Keys are only kept where nobody else can read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let own = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(root.path(), own).expect("permissions");
+        }
         std::fs::create_dir(root.path().join("project")).expect("project");
         std::fs::write(
             root.path().join("config.toml"),
