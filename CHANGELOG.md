@@ -24,6 +24,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Fixed
 - In `ask` mode the model's question to you no longer asks first whether it may be asked.
+- Where the connection was lost in the middle of an answer, a line says so instead of the two
+  parts being glued together.
 - The `@` menu finds a file made a moment ago in a small folder too. It sometimes said that
   nothing matched and looked again only after the next key.
 - A turn that changed a file and ran the tests in one command is no longer told that no test

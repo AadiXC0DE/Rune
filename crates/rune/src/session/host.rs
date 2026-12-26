@@ -554,6 +554,7 @@ impl Host for SessionHost {
                 }
             }
             Event::PlanUpdated { update } => self.plan_changed(update),
+            Event::Notice { text } if text == turn::CUT_NOTICE => self.answer_cut(),
             Event::Notice { text } => self.draw_notice(text),
             Event::ContextPruned {
                 results,

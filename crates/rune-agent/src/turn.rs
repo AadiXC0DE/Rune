@@ -1506,7 +1506,7 @@ showed it, say so in one sentence.</harness_check>";
 const MAX_CUT_CONTINUATIONS: u8 = 2;
 
 /// Shown when a cut stream is kept and continued rather than sent again.
-const CUT_NOTICE: &str = "the response was cut off; continuing from where it stopped";
+pub const CUT_NOTICE: &str = "connection lost, going on";
 
 /// Asks for the rest of a reply the output limit cut off.
 const CONTINUE_NOTE: &str = "<harness_check>Your reply was cut at the output limit. Continue \
