@@ -299,9 +299,12 @@ fn ended_rows(host: &SessionHost) -> Vec<String> {
     std::mem::take(&mut *lock_value(&host.ended))
         .iter()
         .flat_map(|task| {
-            let command = shorten(&flat(&task.command), COMMAND_SHOWN, host.ascii);
-            let ran = task_age(task.ran);
-            let head = format!("{}  {} after {ran}  {command}", task.id, task.how);
+            /// Columns a command has at least, however narrow the terminal is.
+            const LEAST: usize = 12;
+            let head = format!("{}  {} after {}  ", task.id, task.how, task_age(task.ran));
+            let room = usize::from(host.width()).saturating_sub(rune_term::width::str_width(&head));
+            let room = room.clamp(LEAST, COMMAND_SHOWN);
+            let head = format!("{head}{}", shorten(&flat(&task.command), room, host.ascii));
             let tail = task.tail.iter().map(|line| {
                 let line = format!("  {}", transcript::sanitize(line));
                 if host.accessible {

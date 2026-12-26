@@ -560,6 +560,8 @@ impl Shell {
             ));
         }
         let scratch = self.scratch(context);
+        // Not when the call stopped waiting, which can be ten minutes later.
+        let started = Instant::now();
         let (process, held) = start(&command, cwd.as_deref(), cap, context, input, scratch)?;
         if let Some(timeout) = timeout {
             process
@@ -634,6 +636,7 @@ impl Shell {
         }
         let mut session = Session::new(id.clone(), command, process, seen, input, held);
         session.timeout_ms = timeout;
+        session.started = started;
         session.owner = context.owner().map(Arc::from);
         let session = Arc::new(session);
         watch(Watched::Session(Arc::downgrade(&session)));
@@ -2776,6 +2779,41 @@ mod tests {
             context,
             &serde_json::json!({ "action": "stop", "session_id": id }),
         )
+    }
+
+    #[test]
+    fn a_command_that_ended_by_itself_is_told_once_with_all_of_its_time() {
+        let tool = shell(4, TEST_CAP);
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": "sleep 3; echo last-words; exit 3",
+                "yield_time_ms": 1_500,
+            }),
+        );
+        let (id, _group) = running(&started);
+        let mut ended = tool.ended(5);
+        assert!(ended.is_empty(), "{ended:?}");
+        let told = wait_until(
+            || {
+                ended.extend(tool.ended(5));
+                !ended.is_empty()
+            },
+            Duration::from_secs(30),
+        );
+        assert!(told, "it never ended");
+        let task = &ended[0];
+        assert_eq!((task.id.as_str(), ended.len()), (id.as_str(), 1));
+        assert_eq!(task.how, "exited with status 3");
+        assert_eq!(task.tail, ["last-words"]);
+        // The call waited for part of it.
+        assert!(task.ran >= Duration::from_secs(3), "{:?}", task.ran);
+        assert!(tool.ended(5).is_empty());
+        // The model is still told of it.
+        assert_eq!(tool.notices(&context).len(), 1);
     }
 
     #[cfg(unix)]
