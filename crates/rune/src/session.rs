@@ -96,6 +96,7 @@ mod permissions;
 mod pickers;
 mod plan_block;
 mod plan_model;
+mod plan_ready;
 mod plan_sign_in;
 mod prefix;
 mod profile;
@@ -674,6 +675,8 @@ fn converse(live: Live) -> Result<Ended> {
                     arguments: String::new(),
                 }
             } else if let Some(text) = setup::held_line(&host) {
+                Input::Prompt(text)
+            } else if let Some(text) = host.ask_about_plan(&mut *source) {
                 Input::Prompt(text)
             } else {
                 host.show(&transcript::append_lines(&[

@@ -50,6 +50,9 @@ impl Conversation<'_> {
         keys: &mut Keys<'_>,
     ) -> Result<Step> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
+        host.plan_block
+            .finished
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // A command's own model is for this message alone, and one of the provider
         // the session is on.
         let of_command = lock_value(&host.pending_model).clone();
@@ -603,6 +606,15 @@ impl Conversation<'_> {
             &ran.unsent,
             ran.stopped,
         )?;
+        // An answer in plan mode is a plan, unless something typed comes first.
+        let planned = host.planning.load(std::sync::atomic::Ordering::Relaxed)
+            && outcome.stop_reason == StopReason::Completed
+            && !outcome.answer.trim().is_empty()
+            && !ran.stopped
+            && ran.unsent.is_empty();
+        host.plan_block
+            .finished
+            .store(planned, std::sync::atomic::Ordering::Relaxed);
         if tool_calls >= TRANSCRIPT_HINT_CALLS {
             host.offer_hint(crate::hints::Hint::Transcript);
         }

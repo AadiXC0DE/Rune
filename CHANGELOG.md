@@ -4,6 +4,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+- A finished plan asks whether to carry it out: Enter does, `a` and Enter does with a
+  question before each command, Escape keeps planning, and what you type is what should be
+  different.
+
 ### Changed
 - What Rune asks you stands on a card with a coloured bar, above the status row: permissions,
   questions of the model and finished plans look alike and like nothing else. The first line
@@ -15,6 +20,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   done and what you said instead.
 - A question of the model shows each answer with its meaning once, and afterwards the answer
   you chose.
+- `/plan <task>` sends the task at once.
 
 ### Fixed
 - In `ask` mode the model's question to you no longer asks first whether it may be asked.

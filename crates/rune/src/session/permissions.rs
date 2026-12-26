@@ -7,8 +7,11 @@ use camino::Utf8PathBuf;
 use rune_core::config::{PermissionMode, Settings};
 use rune_core::error::{ErrorCode, RuneError};
 use rune_policy::rules::RuleSet;
+use rune_term::shell::Input;
 
-use super::line::{Conversation, Keys};
+use super::commands::Step;
+use super::composer::take_submission;
+use super::line::Conversation;
 use super::{SessionHost, lock_value};
 
 impl SessionHost {
@@ -76,13 +79,8 @@ impl SessionHost {
 }
 
 impl Conversation<'_> {
-    /// `/plan`: turns plan mode on, with a first task in the draft, or off.
-    pub(super) fn plan_mode(
-        &self,
-        argument: Option<String>,
-        keys: &mut Keys<'_>,
-        note: &mut dyn FnMut(String),
-    ) {
+    /// `/plan`: turns plan mode on, with a first task that is sent, or off.
+    pub(super) fn plan_mode(&self, argument: Option<String>, note: &mut dyn FnMut(String)) -> Step {
         let host = self.host;
         let leave = argument.as_deref() == Some("off");
         host.planning
@@ -92,13 +90,17 @@ impl Conversation<'_> {
             note("plan mode is off; changes and commands may run again".to_owned());
         } else {
             note(format!(
-                "plan mode is on: only reads and plan updates run{}; /plan off to act on the plan",
+                "plan mode is on: Rune reads and plans, and changes nothing{}; /plan off leaves it",
                 super::plan_model::note(host)
             ));
             if let Some(task) = argument {
-                keys.reader.replace(&task);
+                // As if it had been typed at the prompt, with the images of the draft.
+                let images = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
+                take_submission(host, &Input::Prompt(task.clone()), images);
+                return Step::Retry(task);
             }
         }
+        Step::Continue
     }
 }
 

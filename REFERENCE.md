@@ -1547,7 +1547,7 @@ with the keys.
 | `/model [id]`, `/models` | choose a model, of any connected provider |
 | `/connect [provider]` | connect a provider or replace its key |
 | `/effort [level]` | show or set the reasoning effort |
-| `/plan [task\|off]` | plan read-only before acting, or leave plan mode |
+| `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
 | `/permissions [mode\|delete <n>]` | show the mode and the rules, switch the mode, delete a saved rule |
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
@@ -2210,8 +2210,12 @@ cap. Ordinary prompts and `/goal <objective>` have no token budget.
 row: only reads and plan updates run, and every write, edit, rename or command
 is refused at the session layer whatever the permission mode or a remembered
 approval says. Each prompt sent in plan mode tells the model it is planning.
-`/plan <task>` enters plan mode and places the task in the composer to send;
-`/plan off` leaves it so the plan can be carried out.
+`/plan <task>` enters plan mode and sends the task at once; `/plan off` leaves it.
+
+When a turn in plan mode ends with an answer, a card asks whether to carry the plan out.
+Enter, or a plain `yes`, does, in the permission mode you were in. `a` and then Enter does
+in `ask`. Escape keeps planning, and anything else you type is sent as what should be
+different. An Enter pressed as the card appears answers nothing.
 
 With `plan_model` set, what you send in plan mode goes to that model and everything
 after it to the one you were on:
