@@ -912,7 +912,11 @@ provider_max_attempts = 1
     );
     let asked = home.run(&["ask", "--model", "groq::some-model", "hi"], &exported);
     let said = String::from_utf8_lossy(&asked.stderr).into_owned();
-    assert!(said.contains("cannot reach api.groq.com"), "{said}");
+    // The proxy of these tests is closed, and its place says that.
+    assert!(
+        said.contains("cannot reach the proxy 127.0.0.1:9 (from HTTPS_PROXY)"),
+        "{said}"
+    );
 }
 
 #[test]

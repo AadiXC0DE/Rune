@@ -22,6 +22,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   took for a reason to look at the file again.
 
 ### Fixed
+- A proxy that does not answer is named, with the variable it comes from. Rune said that the
+  provider could not be reached. `rune doctor` gives the advice for an unknown certificate and for a
+  proxy that wants a password, and while Rune retries the row says who has the problem and which.
 - `/model` with a wrong or shortened name no longer sets a model that does not exist. One match is
   taken, otherwise the list opens with the nearest name. An id nobody lists becomes the model of
   new sessions only after it has answered.

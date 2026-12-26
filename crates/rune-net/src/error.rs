@@ -528,7 +528,7 @@ pub fn retry_words(
 ) -> String {
     let seconds = delay.as_secs_f64();
     if name == FailureKind::Unreachable.as_str() {
-        let host = crate::transport::authority(base_url);
+        let host = crate::transport::first_stop(base_url);
         return format!("cannot reach {host}; {again} in {seconds:.1} s");
     }
     let (next, most) = attempts;

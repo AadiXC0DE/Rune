@@ -465,7 +465,10 @@ fn a_host_that_cannot_be_reached_is_named_while_it_is_tried_again() {
     submit(&mut console, "hello there");
     let screen = expect(
         &mut console,
-        "cannot reach api.example.invalid, trying again in",
+        &format!(
+            "cannot reach the proxy {} (from HTTPS_PROXY), trying again in",
+            proxy.trim_start_matches("http://")
+        ),
     );
     assert!(screen.contains("esc stops"), "{screen}");
     assert!(!screen.contains("provider error"), "{screen}");

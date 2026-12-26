@@ -167,25 +167,40 @@ fn retry_row_text_counts_down() {
         kind: "rate_limited",
     };
     assert_eq!(
-        retry_row(&retry, URL, now),
+        retry_row(&retry, "anthropic", URL, now),
         "rate limited, retrying in 3s (attempt 2 of 3)"
     );
     assert_eq!(
-        retry_row(&retry, URL, now + std::time::Duration::from_millis(1600)),
+        retry_row(
+            &retry,
+            "anthropic",
+            URL,
+            now + std::time::Duration::from_millis(1600)
+        ),
         "rate limited, retrying in 1s (attempt 2 of 3)"
     );
     assert_eq!(
-        retry_row(&retry, URL, now + std::time::Duration::from_secs(9)),
+        retry_row(
+            &retry,
+            "anthropic",
+            URL,
+            now + std::time::Duration::from_secs(9)
+        ),
         "rate limited, retrying in 0s (attempt 2 of 3)"
     );
     retry.kind = "unavailable";
     assert_eq!(
-        retry_row(&retry, URL, now),
-        "provider error, retrying in 3s (attempt 2 of 3)"
+        retry_row(&retry, "anthropic", URL, now),
+        "anthropic is not available, retrying in 3s (attempt 2 of 3)"
+    );
+    retry.kind = "network";
+    assert_eq!(
+        retry_row(&retry, "anthropic", URL, now),
+        "the connection to api.example.com broke, retrying in 3s (attempt 2 of 3)"
     );
     retry.kind = "unreachable";
     assert_eq!(
-        retry_row(&retry, URL, now),
+        retry_row(&retry, "anthropic", URL, now),
         "cannot reach api.example.com, trying again in 3s; esc stops"
     );
 }
