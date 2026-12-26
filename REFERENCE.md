@@ -1935,7 +1935,8 @@ SIGINT, SIGTERM or SIGHUP stops a run the way its limits do: the turn is
 cancelled, every command it started is asked to exit and killed after two
 seconds, the session is recorded, and `--json` or `--jsonl` still prints the
 result, with `error_code` `cancelled`. The exit code is 130 for SIGINT and 143
-for SIGTERM and SIGHUP. A second signal exits at once.
+for SIGTERM and SIGHUP. A second signal exits at once. On Windows, Ctrl-C and Ctrl-Break count
+as SIGINT, and closing the window counts as SIGHUP; Windows then gives the run 5 seconds.
 
 `rune ask --jsonl "prompt"` streams one JSON object per stdout line, flushing
 each record as it arrives. `--jsonl` takes precedence over `--json`. The stream
