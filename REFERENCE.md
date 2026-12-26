@@ -1930,6 +1930,9 @@ exits 5 with `error_code` `goal_not_met`, says why on standard error and keeps i
 asked once more, and then the goal is `unknown`, never `met`. `--trace <dir>` writes every request to the
 provider and its response to files there, with keys removed.
 
+A run whose standard output is a pipe that nobody reads any more, as after `| head`, stops
+before its next request and exits 1, unless `--output-file` takes the answer.
+
 What a run started ends with it. When the model answers while a command of its own still runs,
 it is told so once, with one more request, and can wait for the command or stop it. A command
 that runs on is stopped at the end: `rune: stopped when the run ended: npm run build`.

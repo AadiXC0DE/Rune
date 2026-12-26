@@ -2086,13 +2086,15 @@ fn list_tools(
 
 /// Reduces a `tools/call` result to the content and its text.
 fn reduce_result(server: &str, tool: &str, result: &Value, limit: usize) -> CallOutcome {
-    let is_error = result
+    let mut is_error = result
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let content = result.get("content").cloned().unwrap_or(Value::Null);
     let mut parts: Vec<String> = Vec::new();
     let mut images = Vec::new();
+    // Not of the protocol, and plain what is meant.
+    parts.extend(content.as_str().map(str::to_owned));
     for block in content.as_array().into_iter().flatten() {
         match block_text(block) {
             Some(part) => parts.push(part),
@@ -2108,6 +2110,15 @@ fn reduce_result(server: &str, tool: &str, result: &Value, limit: usize) -> Call
             .filter(|value| !value.is_null())
     {
         parts.push(structured.to_string());
+    }
+    // An empty list says that there is nothing to tell. Anything else would be taken for
+    // that, and the call for a success.
+    if parts.is_empty() && images.is_empty() && !content.is_array() {
+        is_error = true;
+        parts.push(format!(
+            "the server `{server}` answered `{tool}` in a form that is not of the protocol: \
+             the result has no list of `content`, so what it did is not known"
+        ));
     }
     let mut text = parts.join("\n");
     let truncated = text.len() > limit;
@@ -4363,6 +4374,28 @@ mod tests {
             reduce_result("s", "t", &structured, 1024).text,
             r#"{"total":3}"#
         );
+    }
+
+    /// It reached the model as nothing at all, which looks like a success.
+    #[test]
+    fn a_result_in_another_form_is_read_or_refused() {
+        let plain = json!({ "content": "just text" });
+        let outcome = reduce_result("s", "t", &plain, 1024);
+        assert_eq!(
+            (outcome.text.as_str(), outcome.is_error),
+            ("just text", false)
+        );
+        for result in [json!({}), json!({ "content": { "text": "x" } }), json!(7)] {
+            let outcome = reduce_result("notes", "add", &result, 1024);
+            assert!(outcome.is_error, "{result}");
+            assert!(
+                outcome.text.contains("`notes` answered `add` in a form"),
+                "{}",
+                outcome.text
+            );
+        }
+        let nothing = reduce_result("s", "t", &json!({ "content": [] }), 1024);
+        assert_eq!((nothing.text.as_str(), nothing.is_error), ("", false));
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub mod detach;
 pub mod disk;
 pub mod local_time;
 pub mod network;
+pub mod reader;
 pub mod sandbox;
 pub mod session;
 

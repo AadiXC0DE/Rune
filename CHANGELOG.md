@@ -53,6 +53,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
   after `rune -c` too.
 - `grep_files` searches UTF-16 files, which it passed over as binary, and finds words with
   letters such as `ö` in files of older Windows programs.
+- `offset` and `limit`, which many models send to `read_file`, are taken as the first line and
+  the number of lines instead of being dropped.
+- A listing that found nothing no longer says "1 path".
+- A tool server's answer in a form that is not of the protocol is an error, or read as text when
+  it is plain text, and no longer an empty success.
+- `rune ask` writes no escape codes to standard error in a pipe or with `TERM=dumb`.
+- `rune ask` stops when whoever reads its output has left, as after `| head`, and ends with 1
+  when its answer could not be written. With `--output-file` it goes on.
 
 ## 0.2.0
 

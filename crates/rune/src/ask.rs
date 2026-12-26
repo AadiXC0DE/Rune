@@ -1374,6 +1374,8 @@ struct AskHost<'a> {
     names_refusals: bool,
     step: std::sync::atomic::AtomicU32,
     emit_error: std::sync::Mutex<Option<RuneError>>,
+    /// Whether the answer is written to a file, or there is none to print.
+    answers_elsewhere: bool,
     /// The model's context window, which decides when the run compacts; zero when unknown.
     window: std::sync::atomic::AtomicU64,
     /// Largest answer the model produces, when known.
@@ -1777,6 +1779,19 @@ impl AskHost<'_> {
             *lock(&self.emit_error) = Some(error);
             self.cancellation.cancel();
         }
+    }
+
+    /// Ends a run whose answer would reach nobody, as after `| head`. With records that
+    /// shows when the next one is written.
+    fn stop_when_unread(&self) {
+        if self.jsonl || self.answers_elsewhere || !rune_exec::reader::has_left() {
+            return;
+        }
+        *lock(&self.emit_error) = Some(RuneError::new(
+            ErrorCode::IoFailure,
+            "nobody reads the output any more, so the run stopped",
+        ));
+        self.cancellation.cancel();
     }
 
     /// Writes the `tool_call` record for a call, once per call.
@@ -2327,6 +2342,7 @@ impl Host for AskHost<'_> {
         if let Event::TurnStarted { step } = event {
             self.step.store(step, std::sync::atomic::Ordering::Relaxed);
             lock(&self.announced).clear();
+            self.stop_when_unread();
         }
         if let Event::Notice { text } = &event
             && !self.jsonl
@@ -3148,6 +3164,7 @@ pub fn run(
         names_refusals: !options.jsonl && !options.json,
         step: std::sync::atomic::AtomicU32::new(0),
         emit_error: std::sync::Mutex::new(None),
+        answers_elsewhere: options.output_file.is_some(),
         window: std::sync::atomic::AtomicU64::new(model_limits.context_window.unwrap_or_default()),
         max_output: model_limits.max_output,
         // The mode stays what it is, so only `auto` ever asks for one. A run
@@ -3839,15 +3856,32 @@ impl LiveLog {
     }
 }
 
-/// Writes a line for a person at a terminal to standard error, dimmed.
+/// Writes a quiet line to standard error, dimmed where that is a terminal that can.
 fn say_quietly(line: &str) {
-    let plain = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let plain = !std::io::IsTerminal::is_terminal(&std::io::stderr())
+        || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     let (dim, reset) = if plain {
         ("", "")
     } else {
         ("\u{1b}[2m", "\u{1b}[0m")
     };
     let _ = writeln!(std::io::stderr().lock(), "{dim}{line}{reset}");
+}
+
+/// Writes the answer to standard output, with a line break after it. One that does not
+/// arrive is a failure: a script would take nothing for the answer.
+fn print_answer(answer: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    let end = if answer.ends_with('\n') { "" } else { "\n" };
+    write!(stdout, "{answer}{end}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| {
+            RuneError::new(
+                ErrorCode::IoFailure,
+                format!("the answer could not be written: {error}"),
+            )
+        })
 }
 
 /// Writes a result to the two output streams.
@@ -3861,16 +3895,9 @@ pub fn report(result: &JsonResult, options: &Options) -> Result<u8> {
         u8::try_from(result.exit_code).unwrap_or(EXIT_FAILURE)
     };
     if !options.jsonl && options.json {
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{}", result.render()?)
-            .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
+        print_answer(&result.render()?)?;
     } else if !options.jsonl && !result.final_output.is_empty() {
-        let mut stdout = std::io::stdout().lock();
-        write!(stdout, "{}", result.final_output)
-            .map_err(|err| RuneError::new(ErrorCode::Internal, err.to_string()))?;
-        if !result.final_output.ends_with('\n') {
-            let _ = writeln!(stdout);
-        }
+        print_answer(&result.final_output)?;
     }
 
     if !options.jsonl

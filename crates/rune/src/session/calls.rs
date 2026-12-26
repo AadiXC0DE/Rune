@@ -1037,7 +1037,8 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
         }
         "grep_files" | "glob_files" => {
             let count = lines().filter(|line| !line.starts_with('[')).count();
-            if count == 0 {
+            // The notes after it, such as that the walk ended early, are no path either.
+            if count == 0 || headline.starts_with("no files match `") {
                 shorten(headline, 48, ascii)
             } else {
                 plural(count, if name == "grep_files" { "line" } else { "path" })
