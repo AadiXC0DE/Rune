@@ -276,8 +276,15 @@ without one and shows a list of providers under the prompt:
   alone takes the first. To build the list Rune looks for the variables and opens a
   loopback connection to each local port; nothing is sent, and no provider is
   contacted before you pick it.
-- Then come seven common providers, and `more` for the rest. Choosing one asks for its
-  key under the prompt, without showing it, and lists its models to check the key.
+- Then come seven common providers, `more` for the rest, and `nothing yet` for two ways to
+  a model without a bill. Choosing a provider asks for its key under the prompt, without
+  showing it, and lists its models to check the key. The page where a key is made stands
+  beside the question, and Ctrl-O opens it, except over SSH.
+- If nothing answers, Rune says why and keeps what you typed: Enter tries again, and Ctrl-S
+  saves the connection without checking it. The mark in the list stays on what you tried.
+- For a server of your own you give its address. `https://` and `/v1` may be left out. A
+  number of your own network, such as `192.168.1.20:8000`, is reached without encryption
+  after you said yes to that.
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.

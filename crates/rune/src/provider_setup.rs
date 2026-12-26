@@ -304,22 +304,28 @@ fn ready_among(
     ready
 }
 
-/// The address a user typed, with what may be left out for a server on this
-/// machine: `localhost:11434` is `http://localhost:11434/v1`.
+/// The address a user typed, with what may be left out: `localhost:11434` is
+/// `http://localhost:11434/v1`, and so is a number of the user's own network, which hardly
+/// ever has a certificate. A name is reached with encryption.
 #[must_use]
 pub fn typed_address(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
     if typed.contains("://") {
         return typed.to_owned();
     }
-    let local = format!("http://{typed}");
-    if !rune_net::transport::is_loopback_url(&local) {
-        return typed.to_owned();
+    if typed.is_empty() {
+        return String::new();
+    }
+    let plain = format!("http://{typed}");
+    if !rune_net::transport::is_loopback_url(&plain)
+        && rune_net::transport::private_http_host(&plain).is_none()
+    {
+        return format!("https://{typed}");
     }
     if typed.contains('/') {
-        local
+        plain
     } else {
-        format!("{local}/v1")
+        format!("{plain}/v1")
     }
 }
 
@@ -801,7 +807,7 @@ pub enum Answer {
     /// It answered, but not with a list: this key may not have it, or there is
     /// none.
     Unlisted(RuneError),
-    /// Nothing answered at its address.
+    /// Nothing answered at its address, or only something on the way to it.
     Silent(RuneError),
 }
 
@@ -835,11 +841,12 @@ pub fn ask_for_models(
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
         Ok(catalog) => Answer::Listed(catalog),
         Err(err)
-            if err.status().is_none()
-                && matches!(
-                    err.kind(),
-                    FailureKind::Timeout | FailureKind::Network | FailureKind::Unreachable
-                ) =>
+            if matches!(err.status(), Some(407 | 502..=504))
+                || err.status().is_none()
+                    && matches!(
+                        err.kind(),
+                        FailureKind::Timeout | FailureKind::Network | FailureKind::Unreachable
+                    ) =>
         {
             Answer::Silent(err.to_rune_error())
         }
@@ -1421,9 +1428,12 @@ mod tests {
             ("localhost:4000/api", "http://localhost:4000/api"),
             ("http://localhost:4000", "http://localhost:4000"),
             ("https://host.example/v1/", "https://host.example/v1"),
-            // Anywhere else plain HTTP is never assumed.
-            ("host.example/v1", "host.example/v1"),
-            ("192.168.1.20:11434", "192.168.1.20:11434"),
+            // A name is reached with encryption. A number of the user's own network is
+            // asked about before anything goes there without.
+            ("host.example/v1", "https://host.example/v1"),
+            ("192.168.1.20:11434", "http://192.168.1.20:11434/v1"),
+            ("8.8.8.8", "https://8.8.8.8"),
+            ("", ""),
         ] {
             assert_eq!(typed_address(typed), address, "{typed}");
         }

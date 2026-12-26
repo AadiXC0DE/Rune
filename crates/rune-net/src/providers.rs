@@ -65,6 +65,8 @@ pub struct KnownProvider {
     /// `None` where the endpoint serves whatever its operator installed, so no
     /// published catalog describes it.
     pub models_dev_key: Option<&'static str>,
+    /// Page where people make a key, for the ones that could be confirmed.
+    pub key_page: Option<&'static str>,
     /// Group the provider is listed under.
     pub group: ProviderGroup,
 }
@@ -163,6 +165,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: Some("claude-haiku-5-5"),
         default_model: Some("claude-sonnet-5-6"),
         models_dev_key: Some("anthropic"),
+        key_page: Some("https://platform.claude.com/settings/keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -176,6 +179,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: Some("gpt-6-luna"),
         default_model: Some("gpt-6.1-sol"),
         models_dev_key: Some("openai"),
+        key_page: Some("https://platform.openai.com/api-keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -190,6 +194,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         default_model: Some("gpt-6.1-sol"),
         // For context windows. Its prices are for requests with a key.
         models_dev_key: Some("openai"),
+        key_page: None,
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -203,6 +208,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: Some("gemini-3.5-flash-lite"),
         default_model: Some("gemini-3.8-flash"),
         models_dev_key: Some("google"),
+        key_page: Some("https://aistudio.google.com/apikey"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -216,6 +222,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: Some("deepseek-flash"),
         default_model: Some("deepseek-flash"),
         models_dev_key: Some("deepseek"),
+        key_page: Some("https://platform.deepseek.com/api_keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -229,6 +236,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("glm-5.3"),
         models_dev_key: Some("zai"),
+        key_page: Some("https://z.ai/manage-apikey/apikey-list"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -242,6 +250,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("moonshotai"),
+        key_page: Some("https://platform.kimi.ai/console/api-keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -255,6 +264,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("MiniMax-M3.1-Flash"),
         models_dev_key: Some("minimax"),
+        key_page: Some("https://platform.minimax.io/console/keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -268,6 +278,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("grok-4.7"),
         models_dev_key: Some("xai"),
+        key_page: Some("https://console.x.ai"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -281,6 +292,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("openai/gpt-oss-120b"),
         models_dev_key: Some("groq"),
+        key_page: Some("https://console.groq.com/keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -294,6 +306,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("mistral-large-latest"),
         models_dev_key: Some("mistral"),
+        key_page: Some("https://console.mistral.ai/api-keys"),
         group: ProviderGroup::Direct,
     },
     KnownProvider {
@@ -307,6 +320,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("openrouter"),
+        key_page: Some("https://openrouter.ai/settings/keys"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
@@ -320,6 +334,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("anthropic/claude-sonnet-5.5"),
         models_dev_key: Some("vercel"),
+        key_page: None,
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
@@ -336,6 +351,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("opencode"),
+        key_page: Some("https://opencode.ai/auth"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
@@ -355,6 +371,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: Some("kimi-k3.1-pro"),
         models_dev_key: Some("opencode-go"),
+        key_page: Some("https://opencode.ai/auth"),
         group: ProviderGroup::Gateway,
     },
     KnownProvider {
@@ -368,6 +385,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Compatible,
     },
     KnownProvider {
@@ -381,6 +399,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
@@ -394,6 +413,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
@@ -407,6 +427,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
@@ -420,6 +441,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
@@ -433,6 +455,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Local,
     },
     KnownProvider {
@@ -446,6 +469,7 @@ pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
         review_model: None,
         default_model: None,
         models_dev_key: None,
+        key_page: None,
         group: ProviderGroup::Local,
     },
 ];

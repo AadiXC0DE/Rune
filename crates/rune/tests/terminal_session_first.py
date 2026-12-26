@@ -291,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         terminal.expect("\x1b[?25h")
         terminal.walk("your own server")
         terminal.enter()
-        terminal.expect("address of the service")
+        terminal.expect("address of the server")
         terminal.type(url)
         terminal.enter()
         if stranger is not None:
@@ -469,7 +469,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("esc not now")
             # Offered to the one provider that issues such keys, and to no other.
             terminal.send(f"\x1b[200~{ANTHROPIC_SHAPED}\x1b[201~")
-            terminal.expect("so it was not sent or kept", "> anthropic   with the key you gave")
+            terminal.expect("so it was not sent or kept", "> anthropic    with the key you gave")
             connect_with_card(alpha.url)
             terminal.enter()
             terminal.expect("> alpha-1")

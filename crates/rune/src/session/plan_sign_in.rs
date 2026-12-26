@@ -34,15 +34,16 @@ pub(super) fn ask(
             ask_provider(&mut asked, &paths, Some(&token))
         })?;
         let refused = match answer {
-            None => return Ok(Err(None)),
+            None => return Ok(Asked::Back(None)),
             Some(Ok(Answer::Refused(err) | Answer::Unlisted(err)) | Err(err)) => err,
-            Some(Ok(answer)) => return Ok(Ok((None, Some(answer)))),
+            Some(Ok(Answer::Silent(err))) => return Ok(Asked::Unreached(None, words(&err))),
+            Some(Ok(answer)) => return Ok(Asked::Answered(None, Some(answer))),
         };
         if signed_in || !crate::chatgpt::needs_sign_in(&refused) {
-            return Ok(Err(Some(words(&refused))));
+            return Ok(Asked::Back(Some(words(&refused))));
         }
         if let Err(problem) = in_the_browser(reader, host, out, config, target)? {
-            return Ok(Err(problem));
+            return Ok(Asked::Back(problem));
         }
         signed_in = true;
     }
@@ -76,7 +77,8 @@ fn in_the_browser(
     })
 }
 
-fn words(err: &RuneError) -> String {
+/// What went wrong and what helps, in words that hold inside a session.
+pub(super) fn words(err: &RuneError) -> String {
     match err.hint().and_then(rune_net::error::hint_in_session) {
         Some(hint) => format!("{}; {hint}", err.message()),
         None => err.message().to_owned(),

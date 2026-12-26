@@ -372,17 +372,23 @@ pub fn validate_url_agreed(url: &str, agreed: Option<&str>) -> Result<()> {
             ));
         } else if is_loopback_host(host_of(rest)) {
             rest
+        } else if is_house_name(host_of(rest)) {
+            return Err(RuneError::invalid_field(
+                "base_url",
+                "http:// needs the number of the server and not its name, as in http://192.168.1.20:8000; a name can point elsewhere tomorrow",
+            )
+            .with_hint("use an https:// URL, or the number of the server"));
         } else {
             return Err(RuneError::invalid_field(
                 "base_url",
-                "plain HTTP is only accepted for a loopback address, or for a private one such as 192.168.1.20 when you agree",
+                "http:// is only accepted for this machine, or for a number of your own network such as 192.168.1.20 when you agree",
             )
             .with_hint("use an https:// URL, or a local endpoint"));
         }
     } else {
         return Err(RuneError::invalid_field(
             "base_url",
-            "must start with https:// or a loopback http:// URL",
+            "must start with https://, or with http:// for a server on this machine",
         ));
     };
 
@@ -427,6 +433,14 @@ pub(crate) fn host_of(after_scheme: &str) -> &str {
     }
 
     authority.split(':').next().unwrap_or(authority)
+}
+
+/// Whether a name can only be one of the user's own network.
+fn is_house_name(host: &str) -> bool {
+    !host.contains('.')
+        || [".local", ".lan", ".home", ".internal", ".home.arpa"]
+            .iter()
+            .any(|end| host.ends_with(end))
 }
 
 /// Returns true when a host is a loopback address.

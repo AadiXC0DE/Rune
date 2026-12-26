@@ -180,6 +180,12 @@ impl Home {
     }
 }
 
+/// An address nothing listens at.
+fn closed() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("address").to_string()
+}
+
 /// Presses Enter once what was typed no longer looks like a paste.
 fn enter(terminal: &mut Terminal) {
     std::thread::sleep(Duration::from_millis(300));
@@ -490,7 +496,7 @@ fn a_key_of_another_provider_is_not_sent_and_connects_that_one() {
     enter(&mut terminal);
     terminal.see("API key for openai");
     terminal.press(&key);
-    terminal.see("characters)");
+    terminal.see(&format!("(hidden, {} characters)", key.len()));
     enter(&mut terminal);
     let screen = terminal.see("enter connect anthropic with it   esc back");
     assert!(
@@ -502,7 +508,7 @@ fn a_key_of_another_provider_is_not_sent_and_connects_that_one() {
     terminal.press("\x1b");
     terminal.see("API key for openai");
     terminal.press(&key);
-    terminal.see("characters)");
+    terminal.see(&format!("(hidden, {} characters)", key.len()));
     enter(&mut terminal);
     terminal.see("enter connect anthropic with it");
     enter(&mut terminal);
@@ -511,4 +517,167 @@ fn a_key_of_another_provider_is_not_sent_and_connects_that_one() {
     assert_eq!(terminal.ended(), Some(0));
     assert_eq!(home.holding(part(&key)), ["credentials.json"]);
     assert_eq!(outside.lines(), Vec::<String>::new());
+}
+
+/// A key nothing answered to is kept in the field, not in a file, until something does
+/// or the user says to save it.
+#[test]
+fn nothing_is_called_connected_that_has_not_answered() {
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model provider to start");
+    terminal.submit("groq");
+    terminal.see("> groq ");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    let key = key_like("gsk_");
+    terminal.press(&key);
+    terminal.see(&format!("(hidden, {} characters)", key.len()));
+    enter(&mut terminal);
+    let screen = terminal.see("enter try again   ctrl-s save without checking   esc back");
+    assert!(screen.contains("api.groq.com"), "no reason: {screen}");
+    assert!(
+        screen.contains(&format!("(hidden, {} characters)", key.len())),
+        "the key is gone: {screen}"
+    );
+    assert!(!screen.contains("connected groq"), "{screen}");
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+    // Saved only when the user says so, and then not called connected.
+    terminal.press("\x13");
+    let screen = terminal.see("saved groq without checking it; this session uses");
+    assert!(!screen.contains("connected groq"), "{screen}");
+    assert_eq!(home.holding(part(&key)), ["credentials.json"]);
+}
+
+/// A key that was pasted with more than itself, and is not found in it.
+#[test]
+fn what_cannot_be_a_key_is_not_sent() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "good-fixture-key")]);
+    terminal.see("/ commands");
+    terminal.submit("hello");
+    terminal.see("HOUSE-ANSWER");
+    let before = service.server.lines().len();
+    let mut terminal = home.start(&[]);
+    terminal.see("GROQ_API_KEY is not set here");
+    // The mark is on what is configured, though it is not the first of the list.
+    terminal.see("> groq ");
+    enter(&mut terminal);
+    terminal.see("API key for groq");
+    terminal.press("good-fixture-key and a word");
+    terminal.see("(hidden, 27 characters)");
+    enter(&mut terminal);
+    terminal.see("a key is one word of letters, digits and signs. It was not sent");
+    assert_eq!(service.server.lines().len(), before);
+}
+
+#[test]
+fn a_failed_address_comes_back_to_be_corrected_and_the_key_with_it() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model provider to start");
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(&mut terminal);
+    terminal.see("address of the server");
+    let wrong = closed();
+    terminal.submit(&wrong);
+    terminal.see("API key for your own server");
+    terminal.press("good-fixture-key");
+    terminal.see("(hidden, 16 characters)");
+    enter(&mut terminal);
+    let screen = terminal.see("enter try again   ctrl-s save without checking   esc back");
+    assert!(screen.contains("nothing is listening at"), "{screen}");
+    assert!(screen.contains(&format!("> http://{wrong}/v1")), "{screen}");
+    // Control-U empties the line. The key is not asked for again.
+    terminal.press("\x15");
+    terminal.until("an empty field", |screen| {
+        !screen.contains(&format!("> http://{wrong}"))
+    });
+    terminal.submit(&service.url());
+    terminal.see("this session uses house-model");
+}
+
+/// The mark stays on what was tried, and Enter tries it again.
+#[test]
+fn a_local_server_that_is_off_is_tried_again_with_enter() {
+    let home = Home::new("");
+    let place = closed();
+    let mut terminal = home.start(&[("OLLAMA_HOST", &place)]);
+    terminal.see("connect a model provider to start");
+    terminal.submit("ollama");
+    terminal.see("> ollama ");
+    enter(&mut terminal);
+    let screen = terminal.see("enter try again");
+    assert!(screen.contains("> ollama "), "{screen}");
+    assert!(screen.contains("nothing is listening at"), "{screen}");
+    assert!(!screen.contains("base_url"), "{screen}");
+    // `more`, typed, marks the first row that was not there before.
+    terminal.submit("more");
+    terminal.see("> your own server");
+}
+
+#[test]
+fn an_address_in_the_house_is_used_after_a_yes() {
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model provider to start");
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(&mut terminal);
+    terminal.see("address of the server");
+    terminal.submit("http://homeserver.local:8000");
+    terminal.see("needs the number of the server and not its name");
+    terminal.press("\x15");
+    // Without a scheme, and of a range nobody answers in here.
+    terminal.see(">\n");
+    terminal.submit("10.255.255.1:8000");
+    terminal.see("this address is not encrypted");
+    terminal.press("n");
+    let screen = terminal.see("enter continue   esc back");
+    assert!(screen.contains("> http://10.255.255.1:8000/v1"), "{screen}");
+    enter(&mut terminal);
+    terminal.see("y yes   n no, change the address");
+    terminal.press("y");
+    terminal.see("enter alone if the server needs none");
+    assert!(
+        !std::fs::read_to_string(home.0.path().join("config.toml"))
+            .expect("config")
+            .contains("plain_http")
+    );
+}
+
+/// Somebody without a key is told where one is made, and somebody with nothing at all what
+/// there is without a bill.
+#[test]
+fn a_person_without_a_key_is_told_where_to_get_one() {
+    let home = Home::new("");
+    // Over SSH there is no browser to open.
+    let mut terminal = home.start(&[("SSH_CONNECTION", "203.0.113.5 5 198.51.100.7 22")]);
+    terminal.see("connect a model provider to start");
+    enter(&mut terminal);
+    let screen = terminal.see("make one at https://platform.claude.com/settings/keys");
+    assert!(!screen.contains("ctrl-o"), "{screen}");
+
+    let mut terminal = home.start(&[]);
+    terminal.see("nothing yet");
+    terminal.submit("nothing yet");
+    terminal.see("> nothing yet");
+    enter(&mut terminal);
+    let screen = terminal.see("two ways to a model without a bill");
+    assert!(screen.contains("> ollama"), "{screen}");
+    assert!(screen.contains(":free"), "{screen}");
+    // Escape leads back to the list.
+    terminal.press("\x1b");
+    terminal.see("connect a model provider to start");
+    terminal.submit("nothing yet");
+    terminal.see("> nothing yet");
+    enter(&mut terminal);
+    terminal.see("two ways to a model without a bill");
+    terminal.press("\x1b[B");
+    terminal.see("> openrouter");
+    enter(&mut terminal);
+    terminal.see("make one at https://openrouter.ai/settings/keys   ctrl-o opens it");
 }

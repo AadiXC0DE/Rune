@@ -192,6 +192,9 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
     println!("{}", providers::render_common());
     println!("     {MORE:<10}  every other provider, and the address of your own");
     println!();
+    println!("Nothing yet? Ollama (ollama.com) runs models on this computer, and OpenRouter");
+    println!("(openrouter.ai) has some that cost nothing; their names end in :free.");
+    println!();
 
     // A number is one of the list that was shown last.
     let mut short = true;
@@ -399,6 +402,9 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
 
     println!();
     println!("Paste your {label} for {name}.");
+    if let Some(page) = key_page(name) {
+        println!("Make one at {page}");
+    }
     println!("It is stored privately and never printed again.");
     if let Some(why) = rune_net::auth::exported_for_another(name) {
         println!("{why}.");
@@ -434,6 +440,11 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
         );
     }
     Ok(Key::typed(&value))
+}
+
+/// Where a key of a provider is made.
+fn key_page(name: &str) -> Option<&'static str> {
+    providers::lookup(name)?.key_page
 }
 
 /// How the credential of a provider is called when it is asked for.
@@ -496,6 +507,12 @@ impl Key {
             around,
             ..Self::given(value.to_owned())
         }
+    }
+
+    /// Whether it stands for no key at all.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        self.value == NO_KEY
     }
 
     /// Says what the key was taken out of.
@@ -738,6 +755,9 @@ fn ask_again(name: &str, key: &Key, why: &str, answers: &mut dyn Answers) -> Res
         ),
         None => println!("Paste another key. Enter alone stops."),
     }
+    if let Some(page) = key_page(name) {
+        println!("Make one at {page}");
+    }
     let value = answers.secret(&format!("{}: ", credential_label(name)))?;
     Ok((!value.is_empty()).then(|| Key::typed(&value)))
 }
@@ -827,12 +847,16 @@ pub fn agree_to_plain_http(
             ));
         }
     }
-    settings
-        .providers
-        .entry(name.to_owned())
-        .or_default()
-        .plain_http = Some(host);
+    settings.provider = rune_core::config::parse_provider(name);
+    allow_plain_http(&mut settings, host);
     Ok(settings)
+}
+
+/// Lets the provider of these settings be reached at this host without encryption, which
+/// the user said yes to.
+pub fn allow_plain_http(settings: &mut Settings, host: String) {
+    let name = settings.provider.to_string();
+    settings.providers.entry(name).or_default().plain_http = Some(host);
 }
 
 /// How long an endpoint has to list its models before the way in goes on
@@ -1096,7 +1120,6 @@ pub fn establish(
         .into_iter()
         .chain(used)
         .reduce(|note, used| format!("{note}\n{used}"));
-    save_plain_http(paths, name, agreed.as_deref())?;
     if let Some(Answer::Listed(catalog)) = &answer {
         crate::connections::remember_models(paths, &target, &catalog.models);
     }
@@ -1214,6 +1237,11 @@ pub fn save(
             ..selection(target, model.clone())
         },
     )?;
+    let agreed = target
+        .base_url
+        .as_deref()
+        .and_then(|url| provider_setup::agreed_plain_http(target, url));
+    save_plain_http(paths, name, agreed.as_deref())?;
     let mut saved = target.clone();
     saved.model = model.unwrap_or_default();
     crate::connections::remember(paths, &saved);

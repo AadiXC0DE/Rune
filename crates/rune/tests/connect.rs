@@ -644,7 +644,7 @@ fn no_agreement_opens_plain_http_to_the_internet() {
             .expect("connect");
         assert_eq!(refused.status.code(), Some(1), "{url}: {refused:?}");
         assert!(
-            stderr(&refused).contains("only accepted for a loopback address"),
+            stderr(&refused).contains("http:// is only accepted for this machine"),
             "{url}: {refused:?}"
         );
     }

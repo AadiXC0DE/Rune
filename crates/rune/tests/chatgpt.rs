@@ -1053,7 +1053,7 @@ mod console {
         see(&mut console, "connect a model provider to start");
         see(
             &mut console,
-            "chatgpt     a ChatGPT Plus or Pro plan: Continue with ChatGPT",
+            "chatgpt      a ChatGPT Plus or Pro plan: Continue with ChatGPT",
         );
         submit(&mut console, "what is new");
         see(&mut console, "your message is kept");

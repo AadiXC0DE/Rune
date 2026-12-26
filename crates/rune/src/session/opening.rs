@@ -595,6 +595,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     // means nothing.
     let first = config.first_prompt.take();
     host.setup.explain(config.problem.take());
+    if let Some(wanted) = &config.wanted {
+        host.setup.mark(wanted.provider.as_str(), false);
+    }
     let mut live = Live {
         reader,
         source,

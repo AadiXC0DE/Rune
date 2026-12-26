@@ -11,6 +11,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - After a refused key, Enter on the empty prompt asks for another one, and the message goes
   out again by itself.
 - A key is found in what it was copied with: quotes, `export NAME=...`, `Bearer`.
+- A session no longer says `connected` when nobody answered. It says why, keeps the key or the
+  address you typed, and Enter tries again; Ctrl-S saves without a check.
+- A server in your own network, such as `http://192.168.1.20:8000`, can be connected from
+  inside a session, after a yes to a connection without encryption. `https://` may be left out.
+- After a failure the mark in the list of providers stays on what you tried, and at the start it
+  is on the provider that is configured.
+- Where a key is asked for stands the page where one is made, and Ctrl-O opens it. A last row,
+  `nothing yet`, names two ways to a model without a bill.
 
 ### Fixed
 - An API key pasted at the prompt of a connected session was sent to the model as a message

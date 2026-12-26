@@ -308,7 +308,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             })
             .unwrap_or_else(|message| panic!("{message}"));
         take_row(&mut console, "your own server");
-        expect(&mut console, "address of the service");
+        expect(&mut console, "address of the server");
         submit(&mut console, &format!("localhost:{}", service.port));
         expect(
             &mut console,
@@ -345,7 +345,7 @@ fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
     console.write(key.as_bytes()).expect("paste");
     let screen = expect(&mut console, "enter connects anthropic with it");
     assert!(
-        screen.contains("> anthropic   with the key you gave"),
+        screen.contains("> anthropic    with the key you gave"),
         "{screen}"
     );
     assert!(screen.contains("not connected"), "{screen}");
@@ -398,7 +398,7 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     take_row(&mut console, "your own server");
-    expect(&mut console, "address of the service");
+    expect(&mut console, "address of the server");
     submit(&mut console, &service.url());
     expect(&mut console, "API key for");
     give_key(&mut console, GOOD_KEY);
@@ -507,7 +507,7 @@ fn a_server_of_ones_own_is_connected_without_v1_and_without_a_key() {
     let screen = expect(&mut console, "> your own server");
     assert!(!screen.contains("your message is kept"), "{screen}");
     enter(&mut console);
-    expect(&mut console, "address of the service");
+    expect(&mut console, "address of the server");
     submit(&mut console, &format!("http://127.0.0.1:{port}"));
     expect(&mut console, "enter alone if the server needs none");
     enter(&mut console);

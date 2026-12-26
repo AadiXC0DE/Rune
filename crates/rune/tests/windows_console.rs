@@ -220,7 +220,7 @@ fn a_first_start_takes_an_exported_key_on_enter() {
     environment.push(("ANTHROPIC_API_KEY", String::from("fixture-key")));
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_in(&[binary], &environment, 100, 24);
-    let screen = expect_screen(&mut console, "> anthropic   ANTHROPIC_API_KEY is set");
+    let screen = expect_screen(&mut console, "> anthropic    ANTHROPIC_API_KEY is set");
     assert!(
         screen.contains("session "),
         "no session behind it:\n{screen}"
@@ -259,7 +259,7 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     take_row(&mut console, "your own server");
-    expect_screen(&mut console, "address of the service");
+    expect_screen(&mut console, "address of the server");
     submit(&mut console, &fixture.provider.base_url());
     expect_screen(&mut console, "API key for your own server");
     console.write(b"fixture-key").expect("key");

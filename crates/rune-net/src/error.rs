@@ -553,6 +553,7 @@ const IN_A_SESSION: &[(&str, &str)] = &[
         "this key or plan may not use this model; pick another, or ask for access on the provider's site",
     ),
     (", or run `rune connect` to use another provider", ""),
+    (", or check `base_url`", ""),
     ("`rune connect", "`/connect"),
     ("`rune models`", "`/model`"),
 ];
