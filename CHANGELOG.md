@@ -22,6 +22,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   took for a reason to look at the file again.
 
 ### Fixed
+- A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
+  anybody, so it was accepted, and the first message failed.
 - A proxy that does not answer is named, with the variable it comes from. Rune said that the
   provider could not be reached. `rune doctor` gives the advice for an unknown certificate and for a
   proxy that wants a password, and while Rune retries the row says who has the problem and which.

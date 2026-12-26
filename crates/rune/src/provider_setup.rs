@@ -919,7 +919,28 @@ pub fn ask_for_models(
     target.plain_http = agreed;
     let target = traced(settings, target)?;
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
-        Ok(catalog) => Answer::Listed(catalog),
+        Ok(catalog) => {
+            // A list that is open to anybody says nothing about the key.
+            let refused = providers::key_check(settings.provider.as_str())
+                .filter(|_| credential.is_some())
+                .and_then(|path| {
+                    let client = rune_net::transport::agent();
+                    let dialect = dialect_for(&settings.provider);
+                    rune_net::transport::check_key(
+                        &client,
+                        &target,
+                        dialect.as_ref(),
+                        path,
+                        timeout,
+                    )
+                    .err()
+                })
+                .filter(NetError::refuses_key);
+            match refused {
+                Some(err) => Answer::Refused(err.to_rune_error()),
+                None => Answer::Listed(catalog),
+            }
+        }
         Err(err)
             if matches!(err.status(), Some(407 | 502..=504))
                 || err.status().is_none()

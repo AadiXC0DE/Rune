@@ -2020,6 +2020,22 @@ fn read_bounded_text(body: Box<dyn Read + Send>, limit: u64) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+/// Asks one address that needs the key, below that of the provider, to learn whether the
+/// key is taken. For a provider whose list of models is open to anybody.
+///
+/// # Errors
+///
+/// Fails when the request does; [`NetError::refuses_key`] says whether for the key.
+pub fn check_key(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    provider: &dyn Provider,
+    path: &str,
+    timeout: Duration,
+) -> NetResult<()> {
+    list_page(client, endpoint, provider, path, timeout).map(|_| ())
+}
+
 /// The error for a refused connection to a server on this machine.
 ///
 /// Nothing listens at the address, and a local server does not start by being
@@ -2084,12 +2100,12 @@ pub fn first_stop(url: &str) -> String {
 #[cfg(not(target_family = "wasm"))]
 fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
     let proxy = proxy_before(url, &|name| std::env::var(name).ok());
-    classify_behind(err, url, proxy)
+    classify_behind(err, url, proxy.as_deref())
 }
 
 /// [`classify_transport_error`] for a request that goes through this proxy, if any.
 #[cfg(not(target_family = "wasm"))]
-fn classify_behind(err: &ureq::Error, url: &str, proxy: Option<String>) -> NetError {
+fn classify_behind(err: &ureq::Error, url: &str, proxy: Option<&str>) -> NetError {
     let said = redact::redact(&err.to_string());
     let host = authority(url);
     if let Some((message, hint)) = refused_on_the_way(err, &said, host) {
@@ -2099,7 +2115,7 @@ fn classify_behind(err: &ureq::Error, url: &str, proxy: Option<String>) -> NetEr
             .with_should_retry(false);
     }
     if let ureq::Error::ConnectProxyFailed(answer) = err {
-        let proxy = proxy.as_deref().unwrap_or("the proxy");
+        let proxy = proxy.unwrap_or("the proxy");
         let status = answer
             .split(|ch: char| !ch.is_ascii_digit())
             .find(|word| word.len() == 3)
@@ -2130,8 +2146,8 @@ fn classify_behind(err: &ureq::Error, url: &str, proxy: Option<String>) -> NetEr
     if connected {
         return NetError::new(kind, format!("the connection to {host} broke")).with_platform(said);
     }
-    let (first, hint) = match &proxy {
-        Some(proxy) => (proxy.as_str(), PROXY_HINT),
+    let (first, hint) = match proxy {
+        Some(proxy) => (proxy, PROXY_HINT),
         None => (host, UNREACHED_HINT),
     };
     NetError::new(kind, format!("cannot reach {first}"))
@@ -3441,13 +3457,13 @@ mod tests {
         assert_eq!(proxy_before(url, &|_| None), None);
 
         let refused = ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused));
-        let failed = classify_behind(&refused, url, proxy.clone());
+        let failed = classify_behind(&refused, url, proxy.as_deref());
         assert_eq!(failed.message(), format!("cannot reach {named}"));
         assert_eq!(failed.retry_name(), "unreachable");
         assert!(failed.hint().is_some_and(|hint| hint.contains("NO_PROXY")));
         let answered =
             ureq::Error::ConnectProxyFailed("proxy server responded 502/Bad Gateway".to_owned());
-        let failed = classify_behind(&answered, url, proxy);
+        let failed = classify_behind(&answered, url, proxy.as_deref());
         assert_eq!(
             failed.message(),
             format!("{named} did not connect to api.example.com: it answered 502")

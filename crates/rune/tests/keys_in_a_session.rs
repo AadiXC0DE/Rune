@@ -1274,3 +1274,41 @@ fn a_saved_key_is_replaced_and_deleted_from_the_list() {
     terminal.see("removed groq");
     assert_eq!(home.holding(part(&second)), Vec::<String>::new());
 }
+
+/// The list of these gateways is open to anybody, so it says nothing about a key.
+#[test]
+fn a_wrong_key_is_refused_where_the_list_of_models_is_open() {
+    for (name, path) in [("openrouter", "/v1/key"), ("vercel", "/v1/credits")] {
+        let server = RouteServer::start(move |asked: &Asked| {
+            if asked.path == "/v1/models" {
+                return Reply::json(&json!({"data": [{"id": "vendor/model"}]}));
+            }
+            assert_eq!(asked.path, path);
+            match asked.header("authorization") {
+                Some("Bearer good-fixture-key") => Reply::json(&json!({"data": {}})),
+                _ => Reply::error(401, &json!({"error": {"message": "User not found."}})),
+            }
+        });
+        let home = Home::new("");
+        let url = format!("{}/v1", server.address());
+        let variable = if name == "vercel" {
+            "AI_GATEWAY_API_KEY"
+        } else {
+            "OPENROUTER_API_KEY"
+        };
+        let args = ["connect", name, "--url", &url, "--json"];
+        let before = home.config();
+        let refused = home.run(&args, &[(variable, "wrong-fixture-key")]);
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let said = format!("{refused:?}");
+        assert!(
+            said.contains(&format!(
+                "{name} refused the key in {variable}: User not found."
+            )),
+            "{said}"
+        );
+        assert_eq!(home.config(), before);
+        let connected = home.run(&args, &[(variable, "good-fixture-key")]);
+        assert!(connected.status.success(), "{connected:?}");
+    }
+}
