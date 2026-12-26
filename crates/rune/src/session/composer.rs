@@ -41,6 +41,8 @@ pub(super) struct Drafts {
     cleared: Mutex<std::collections::VecDeque<String>>,
     /// When a first Escape over a typed draft armed the interrupt.
     escape_armed: Mutex<Option<std::time::Instant>>,
+    /// When an Enter pressed during a turn became a line break of the draft.
+    line_broken: Mutex<Option<std::time::Instant>>,
     /// Whether the idle caret touches a paste chip, which Ctrl-O expands.
     pub(super) on_chip: std::sync::atomic::AtomicBool,
     /// What the next submitted prompt is echoed as, when not its own text.
@@ -83,11 +85,25 @@ impl SessionHost {
         *lock_value(&self.drafts.escape_armed) = armed.then(std::time::Instant::now);
     }
 
-    /// The hint row's text while a first Escape waits for its second.
-    pub(super) fn escape_hint(&self) -> Option<&'static str> {
-        lock_value(&self.drafts.escape_armed)
-            .is_some_and(|armed| armed.elapsed() <= rune_term::shell::ESCAPE_CANCEL_WINDOW)
-            .then_some("esc again to interrupt")
+    /// Says for a moment during a turn that an Enter did not send, when it did not.
+    pub(super) fn note_line_break(&self, kept: bool) {
+        *lock_value(&self.drafts.line_broken) = kept.then(std::time::Instant::now);
+    }
+
+    /// The hint row's text while a first Escape waits for its second, or after an
+    /// Enter that did not send.
+    pub(super) fn gesture_hint(&self) -> Option<&'static str> {
+        let within = |since: &Mutex<Option<std::time::Instant>>, long| {
+            lock_value(since).is_some_and(|at: std::time::Instant| at.elapsed() <= long)
+        };
+        if within(
+            &self.drafts.escape_armed,
+            rune_term::shell::ESCAPE_CANCEL_WINDOW,
+        ) {
+            Some("esc again to interrupt")
+        } else {
+            within(&self.drafts.line_broken, LINE_BREAK_NOTICE).then_some(ENTER_WAS_PASTE)
+        }
     }
 
     /// Shows a one-time hint as a dim committed row, at most one per turn.
@@ -401,7 +417,7 @@ pub(super) fn await_submission(
         }
         if reader.took_enter_for_paste() {
             flash = std::time::Instant::now()
-                .checked_add(std::time::Duration::from_secs(3))
+                .checked_add(LINE_BREAK_NOTICE)
                 .map(|until| (ENTER_WAS_PASTE.to_owned(), until));
         }
         match setup::card_key(host, reader, key, !rows.is_empty()) {
@@ -606,8 +622,11 @@ pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std
     }
 }
 
-/// Said where Enter came so soon after a paste that it became a line of it.
-const ENTER_WAS_PASTE: &str = "that enter came with the paste; enter again sends";
+/// Said where Enter came with a paste, or so soon after it that it became a line of it.
+const ENTER_WAS_PASTE: &str = "that enter became a line break; enter again sends";
+
+/// How long that is said.
+const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Opens the list of keys in the viewer, where all of it can be reached and searched.
 fn show_keys(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {

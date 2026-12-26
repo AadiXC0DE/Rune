@@ -7,10 +7,14 @@ use std::sync::Arc;
 use camino::Utf8Path;
 use rune_agent::steering::Cancellation;
 use rune_agent::turn::Host;
+use rune_core::error::Result;
 use rune_term::notify::Channel;
 use rune_term::probe::Tri;
+use rune_term::shell::Input;
+use rune_term::transcript;
 
-use super::SessionHost;
+use super::screen::LiveSink;
+use super::{SessionHost, lock_value, setup};
 
 impl SessionHost {
     /// Returns the identifier of the session now running.
@@ -86,22 +90,50 @@ impl SessionHost {
         self.notify_unfocused(focus, ran, &format!("{how} in {directory}"));
     }
 
-    /// Runs `notification` hooks without waiting for them. A failure is shown
-    /// with the next turn.
-    pub(super) fn notify(&self, kind: &str, message: &str) {
+    /// What hooks on a thread of their own need from this session, and where they
+    /// leave what went wrong.
+    fn detached(&self) -> (crate::hooks::Detached, impl Fn(&str) + Send + 'static) {
         let notices = Arc::clone(&self.hook_notices);
-        crate::hooks::Detached {
+        let hooks = crate::hooks::Detached {
             hooks: self.hooks.clone(),
             session_id: self.session_id_name(),
             cwd: self.context.workspace().to_owned(),
             turn: self.turn_number(),
             credential: self.credential(),
+        };
+        (hooks, move |message: &str| {
+            lock_value(&notices).push(format!("warning: {message}"));
+        })
+    }
+
+    /// Runs `notification` hooks without waiting for them. A failure is shown
+    /// with the next turn.
+    pub(super) fn notify(&self, kind: &str, message: &str) {
+        let (hooks, warn) = self.detached();
+        hooks.notify(kind, message, warn);
+    }
+
+    /// Runs `session_start` hooks: `beside` a prompt that can be typed at already, or
+    /// before anything is read.
+    pub(super) fn start_hooks(&self, resumed: bool, beside: bool) {
+        let event = rune_core::config::HookEvent::SessionStart;
+        if !self.hooks.iter().any(|hook| hook.event == event) {
+            return;
         }
-        .notify(kind, message, move |message| {
-            notices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(format!("warning: {message}"));
+        let payload = crate::hooks::payload("resumed", resumed);
+        let cancellation = Cancellation::new();
+        if !beside {
+            self.with_event_hooks(&cancellation, |hooks| hooks.observe(event, &payload));
+            return;
+        }
+        let (hooks, warn) = self.detached();
+        let stop = cancellation.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rune-start-hook".to_owned())
+            .spawn(move || hooks.events(&stop, &warn).observe(event, &payload));
+        *lock_value(&self.starting) = spawned.ok().map(|thread| Starting {
+            thread,
+            cancellation,
         });
     }
 
@@ -121,6 +153,15 @@ impl SessionHost {
     /// Runs `session_end` hooks, writing failures to standard error, since
     /// the terminal region is gone by then.
     fn end_session(&self, reason: &str) {
+        // One that is still at the start is not waited for.
+        if let Some(Starting {
+            thread,
+            cancellation,
+        }) = lock_value(&self.starting).take()
+        {
+            cancellation.cancel();
+            let _ = thread.join();
+        }
         let session_id = self.session_id_name();
         let warn = |message: &str| {
             let _ = writeln!(std::io::stderr(), "warning: {message}");
@@ -143,6 +184,42 @@ impl SessionHost {
             &crate::hooks::payload("reason", reason),
         );
     }
+}
+
+/// `session_start` hooks that run beside the prompt.
+pub(super) struct Starting {
+    thread: std::thread::JoinHandle<()>,
+    cancellation: Cancellation,
+}
+
+/// Waits for `session_start` hooks before the first `input` that has work done, since
+/// they may prepare what it needs. The prompt stays alive meanwhile.
+pub(super) fn wait_for_start(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    input: &Input,
+) -> Result<()> {
+    let text = match input {
+        Input::Prompt(text) => text.clone(),
+        Input::Shell(command) | Input::LocalShell(command) => format!("!{command}"),
+        Input::Command { name, .. } if matches!(name.as_str(), "init" | "retry") => {
+            format!("/{name}")
+        }
+        _ => return Ok(()),
+    };
+    let Some(Starting { thread, .. }) = lock_value(&host.starting).take() else {
+        return Ok(());
+    };
+    let doing = [
+        format!("> {}", transcript::sanitize(&text)),
+        "waits for the session_start hook".to_owned(),
+    ];
+    setup::meanwhile(host, reader, out, &doing, move || {
+        let _ = thread.join();
+    })?;
+    host.show_hook_notices();
+    Ok(())
 }
 
 /// Runs a session's `session_end` hooks when it is dropped.

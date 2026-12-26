@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use camino::Utf8Path;
 use rune_agent::history::History;
-use rune_agent::steering::{Cancellation, SteeringQueue};
+use rune_agent::steering::SteeringQueue;
 use rune_core::config::AutoUpgrade;
 use rune_core::error::Result;
 use rune_core::id::SessionId;
@@ -157,7 +157,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         TerminalEnv::from_lookup(|k| std::env::var(k).ok()),
         keyed && !config.accessible && std::env::var("RUNE_NO_PROBE").as_deref() != Ok("1"),
     );
-    reader.type_ahead(&probe.typed);
+    reader.take_early(&probe.typed, probe.pasted);
     rune_term::modes::push_keyboard(probe.caps.key_protocol());
     // A Windows console reports the focus without being asked.
     if probe.ran && !cfg!(windows) {
@@ -388,6 +388,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         helper_usage,
         undo: Undo::new(checkpoints, checkpoint_notices, preimage_dir, resumed_undo),
         hook_notices: Arc::default(),
+        starting: Mutex::default(),
         warming: Warming::new(crate::cache_warming::WARM_INTERVAL),
         asides: Arc::default(),
         pending_model: Mutex::new(None),
@@ -578,12 +579,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         host.files = crate::file_index::SharedIndex::start(host.context.workspace().to_owned());
     }
 
-    host.with_event_hooks(&Cancellation::new(), |hooks| {
-        hooks.observe(
-            rune_core::config::HookEvent::SessionStart,
-            &crate::hooks::payload("resumed", config.resume.is_some()),
-        );
-    });
+    host.start_hooks(config.resume.is_some(), keyed && !config.accessible);
 
     // A resumed session keeps the title it was given.
     let is_first_prompt = settings.session_titles

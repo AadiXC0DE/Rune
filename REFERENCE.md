@@ -1526,6 +1526,11 @@ the terminal caret follows the line being edited. Long lines scroll horizontally
 and tall drafts scroll vertically to keep the caret visible. An unsent draft of a session
 that ends without leaving, as in a crash, comes back in the next one opened in that folder.
 
+What you type while Rune starts or is busy is not lost: one line with its Enter is sent as
+soon as it can be. On Windows a paste arrives as single keys, so more lines than one that
+waited together are taken for a paste: they stay in the prompt, and a line above it says
+that Enter became a line break.
+
 At the idle prompt, Tab completes the workspace path at the caret. A unique
 match is inserted immediately; multiple matches open a menu where Up/Down
 select and Tab or Enter inserts one path without submitting. Escape closes
@@ -3605,7 +3610,8 @@ timeout_ms = 5000
 | `on_error` | `deny` or `allow`: what a failing hook means |
 | `tools` | Tool names a `pre_tool` or `post_tool` hook applies to; absent means all |
 
-Hooks run as you, outside the sandbox, with a minimal environment.
+Hooks run as you, outside the sandbox, with a minimal environment. In the terminal a
+`session_start` hook runs beside the prompt, and the first message waits until it has ended.
 
 To run a formatter after each edit, give a `post_tool` hook the tools that edit. The program
 finds the file under `arguments.path` of what it reads:

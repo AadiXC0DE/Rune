@@ -452,6 +452,7 @@ pub(super) fn run_steerable<T: Send>(
             }
             return;
         };
+        host.note_line_break(reader.took_enter_for_paste());
         // A key is no correction either. What to do with it is asked after the turn.
         let sent = matches!(key, KeyAction::Submit | KeyAction::Queue);
         if let Some(words) = setup::take_pasted_key(host, reader, sent) {

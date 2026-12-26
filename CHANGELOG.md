@@ -103,6 +103,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `/quit` and `/exit` typed while a turn or a `!` command runs end the session also when that
   fails or is stopped. They stood in the prompt then and the session stayed open. What was not
   sent is in the prompt of the next session.
+- A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
+  stood in the prompt with its Enter made a line break, elsewhere its Enter was dropped, and
+  nothing was said. Where an Enter still becomes a line break, as at the end of a paste, a
+  line says so.
+- A `session_start` hook no longer holds the keyboard. You can type while it runs, and the
+  first message waits for it.
 
 ## 0.2.0
 
