@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -259,9 +260,10 @@ fn with_servers(place: &Place, script: &str, names: &[&str]) {
     let mut config = String::from("auto_upgrade = false\n");
     for name in names {
         let words = serde_json::to_string(&[path.to_string_lossy().as_ref(), name]).expect("words");
-        config.push_str(&format!(
-            "[mcp_servers.{name}]\ncommand = \"{python}\"\nargs = {words}\n"
-        ));
+        let _ = writeln!(
+            config,
+            "[mcp_servers.{name}]\ncommand = \"{python}\"\nargs = {words}"
+        );
     }
     std::fs::write(place.root.path().join("config/rune/config.toml"), config).expect("config");
 }

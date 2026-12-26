@@ -3566,7 +3566,7 @@ mod tests {
     /// Types `text` all at once, as it arrives after the program was busy, with a
     /// line break for Enter. Returns what the last key asked for.
     fn all_waited(reader: &mut KeyReader, text: &str) -> KeyAction {
-        let count = text.chars().count();
+        let last = text.chars().count().saturating_sub(1);
         let mut asked = KeyAction::Ignored;
         for (at, ch) in text.chars().enumerate() {
             assert_eq!(asked, KeyAction::Ignored, "before the end of {text:?}");
@@ -3575,7 +3575,7 @@ mod tests {
                 '\u{8}' => KeyCode::Backspace,
                 ch => KeyCode::Char(ch),
             };
-            asked = waited(reader, code, at == 0, at + 1 == count);
+            asked = waited(reader, code, at == 0, at == last);
         }
         asked
     }

@@ -828,7 +828,7 @@ impl Panel {
 
     /// The client that connects one server again, for [`Client::reconnect`] on a thread
     /// that may wait for it.
-    pub fn to_reconnect(&mut self, name: &str) -> Result<Arc<Client>> {
+    pub fn begin_reconnect(&mut self, name: &str) -> Result<Arc<Client>> {
         let configured = self.find(name)?;
         let client = self
             .client

@@ -162,7 +162,7 @@ pub(super) fn reconnect(
             "The user added the MCP server {name}: capability_search finds its tools."
         ));
     }
-    let client = match lock_value(&host.mcp_panel).to_reconnect(name) {
+    let client = match lock_value(&host.mcp_panel).begin_reconnect(name) {
         Ok(client) => client,
         Err(err) => return Ok(said(Err(err))),
     };
@@ -273,7 +273,7 @@ for line in sys.stdin:
              remote  needs login  0 tools  (project)"
         );
         let again = |name: &str| {
-            let client = lock_value(&panel).to_reconnect(name)?;
+            let client = lock_value(&panel).begin_reconnect(name)?;
             let result = client.reconnect(name);
             lock_value(&panel).reconnected(name, result)
         };
