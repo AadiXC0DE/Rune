@@ -8,6 +8,7 @@ use std::time::Duration;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rune_core::SortedMap;
 use rune_core::error::Result;
+use rune_session::shadow::{COMPARED_BYTES, blob_id};
 use rune_term::diff::{self, DiffLine, DiffStyle, Hunk, Op};
 use rune_term::footer::{self, UiState};
 use rune_term::input::{KeyReader, TranscriptAction};
@@ -22,7 +23,10 @@ use crate::checkpoint::{HeldFile, Was};
 use crate::review_order::{Rank, rank};
 
 /// Largest file whose text is compared.
-const LARGEST: usize = 1024 * 1024;
+const LARGEST: usize = 4 * 1024 * 1024;
+
+/// Most lines of a change that are shown.
+const MOST_LINES: usize = 20_000;
 
 /// Most files a review shows.
 const MOST_FILES: usize = 1000;
@@ -65,25 +69,29 @@ impl Held {
         )
     }
 
-    fn from_store(held: HeldFile) -> Self {
+    fn from_store(held: HeldFile, object: Option<&str>) -> Self {
         match held {
             Ok(bytes) => Self::from_bytes(bytes),
-            Err(bytes) => Self::too_large(bytes),
+            Err(bytes) => Self::too_large(bytes, object),
         }
     }
 
-    fn too_large(bytes: usize) -> Self {
-        Self::other(format!("too large to show, {bytes} bytes"))
+    /// A file told by its size, and from another of that size by the `object` it is for
+    /// git.
+    fn too_large(bytes: usize, object: Option<&str>) -> Self {
+        let what = format!("too large to show, {bytes} bytes");
+        let mark = object.map_or_else(|| mark(&what), mark);
+        Self::Other(what, mark)
     }
 
     fn link(target: &str) -> Self {
         Self::other(format!("a link to {}", target.replace('\\', "/")))
     }
 
-    fn was(was: Was) -> Self {
+    fn was(was: Was, object: Option<&str>) -> Self {
         match was {
             Was::Absent => Self::Absent,
-            Was::File(held) => Self::from_store(held),
+            Was::File(held) => Self::from_store(held, object),
             Was::Link(held) => Self::link(&String::from_utf8_lossy(&held.unwrap_or_default())),
             Was::Large => Self::other("too large for a snapshot"),
             Was::Repository => Self::other("another repository"),
@@ -107,7 +115,11 @@ impl Held {
             Ok(bytes) if bytes <= LARGEST => {
                 std::fs::read(path).map_or(Self::Absent, Self::from_bytes)
             }
-            bytes => Self::too_large(bytes.unwrap_or(usize::MAX)),
+            bytes => {
+                let read = (meta.len() <= COMPARED_BYTES).then(|| std::fs::read(path).ok());
+                let object = read.flatten().map(|held| blob_id(&held));
+                Self::too_large(bytes.unwrap_or(usize::MAX), object.as_deref())
+            }
         }
     }
 
@@ -206,13 +218,20 @@ impl Change {
             }
         };
         let count = |op: Op| lines.iter().filter(|line: &&Line| line.op == op).count();
+        let (added, removed) = (count(Op::Added), count(Op::Removed));
+        let mut note = note;
+        if lines.len() > MOST_LINES {
+            note = Some(format!("too many lines to show, +{added} -{removed}"));
+            lines.clear();
+            starts.clear();
+        }
         Some(Self {
             rank: rank(&shown, old.text(), new.text()),
             created,
             deleted,
             note,
-            added: count(Op::Added),
-            removed: count(Op::Removed),
+            added,
+            removed,
             mark: new.mark(),
             also,
             path,
@@ -349,7 +368,7 @@ fn changes(
                 || Held::now(&path),
                 |commit| Held::other(format!("another repository, at {commit:.10}")),
             );
-            let old = Held::was(file.was);
+            let old = Held::was(file.was, file.object.as_deref());
             let runs = file.runs.map(|runs| {
                 if runs {
                     "can be run now"
@@ -386,7 +405,9 @@ fn changes(
         }
         let old = match original {
             None => Held::Absent,
-            Some(bytes) if bytes.len() > LARGEST => Held::too_large(bytes.len()),
+            Some(bytes) if bytes.len() > LARGEST => {
+                Held::too_large(bytes.len(), Some(&blob_id(bytes)))
+            }
             Some(bytes) => Held::from_bytes(bytes.clone()),
         };
         if let Some(change) = between(path, &old, &Held::now(path)) {

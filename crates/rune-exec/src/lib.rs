@@ -10,8 +10,8 @@
 // between fork and exec, which is `CommandExt::pre_exec`, and that is
 // unsafe by its own contract. Windows file moves, job objects and detached
 // starts have separate documented FFI boundaries in rename.rs, job.rs,
-// detach.rs and container/system.rs, and local_time.rs asks Windows for the
-// time zone. Everywhere else the denial applies.
+// detach.rs and container/system.rs, local_time.rs asks Windows for the time
+// zone, and interrupt.rs is told of Ctrl-C. Everywhere else the denial applies.
 #![deny(unsafe_code)]
 // Tests assert by panicking. The guards that forbid panicking apply to the
 // shipped build, where a panic on user input is a defect.
@@ -24,6 +24,8 @@ mod pty;
 
 #[cfg(windows)]
 mod container;
+#[cfg(windows)]
+pub mod interrupt;
 #[cfg(windows)]
 mod job;
 #[cfg(windows)]
@@ -47,6 +49,7 @@ pub mod detach;
 pub mod disk;
 pub mod local_time;
 pub mod network;
+pub mod reader;
 pub mod sandbox;
 pub mod session;
 

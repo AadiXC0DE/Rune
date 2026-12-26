@@ -32,7 +32,7 @@ const CHECKPOINTS_DIR: &str = "checkpoints";
 /// File in a shadow naming the workspace it belongs to.
 const WORKSPACE_FILE: &str = "rune-workspace";
 /// Untracked files larger than this are left out of a snapshot.
-const LARGE_FILE_BYTES: u64 = 2_097_152;
+pub const LARGE_FILE_BYTES: u64 = 2_097_152;
 /// Deadline of one git command.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
 /// Deadline of a git command that reads or stores files, which takes as long as
@@ -76,6 +76,9 @@ pub enum ChangeKind {
     Deleted,
     /// Left as it is by a restore, since no checkpoint could bring it back.
     Kept,
+    /// Another repository in the project, which a restore leaves as it is. Only the
+    /// commit it is at differs.
+    Repository,
 }
 
 impl FileChange {
@@ -88,7 +91,7 @@ impl FileChange {
                 ChangeKind::Added => ChangeKind::Deleted,
                 ChangeKind::Modified => ChangeKind::Modified,
                 ChangeKind::Deleted => ChangeKind::Added,
-                ChangeKind::Kept => ChangeKind::Kept,
+                kept => kept,
             },
             added: self.removed,
             removed: self.added,
@@ -99,7 +102,7 @@ impl FileChange {
     pub fn line(&self) -> String {
         let letter = match self.kind {
             ChangeKind::Added => 'A',
-            ChangeKind::Modified => 'M',
+            ChangeKind::Modified | ChangeKind::Repository => 'M',
             ChangeKind::Deleted => 'D',
             ChangeKind::Kept => return self.undo_line(true),
         };
@@ -125,6 +128,15 @@ impl FileChange {
             (ChangeKind::Kept, _, _) => format!(
                 "{} {} as it is, since git ignores it there",
                 if done { "kept" } else { "keep" },
+                self.path
+            ),
+            (ChangeKind::Repository, _, _) => format!(
+                "{}: {} (a repository of its own)",
+                if done {
+                    "not restored"
+                } else {
+                    "stays as it is"
+                },
                 self.path
             ),
             (ChangeKind::Added, _, _) => format!("delete{past} {}", self.path),
@@ -159,6 +171,18 @@ impl Shadow {
     #[must_use]
     pub fn git_dir(&self) -> &Utf8Path {
         &self.git_dir
+    }
+
+    /// The folder a session keeps its own files in.
+    #[must_use]
+    pub fn session_folder(&self, session: &str) -> Utf8PathBuf {
+        self.sessions.join(session)
+    }
+
+    /// The workspace, by its canonical path.
+    #[must_use]
+    pub fn workspace(&self) -> &Utf8Path {
+        &self.workspace
     }
 
     /// Opens or creates the shadow for a workspace. None when git is missing or the
@@ -431,7 +455,7 @@ impl Shadow {
         let to = &*self.read_as_now(to, from, false)?;
         let base = ["diff-tree", "-r", "-z", "--no-renames"];
         let mut status_args = base.to_vec();
-        status_args.extend(["--name-status", from, to]);
+        status_args.extend(["--raw", from, to]);
         let status = self.git(&status_args, DEFAULT_DEADLINE)?;
         let mut numstat_args = base.to_vec();
         numstat_args.extend(["--numstat", from, to]);
@@ -455,8 +479,16 @@ impl Shadow {
         let mut changes = Vec::new();
         // One a store from an earlier version holds is not restored either.
         let private = self.private_files();
-        while let (Some(code), Some(path)) = (fields.next(), fields.next()) {
-            let kind = match code.first() {
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            // `:<mode> <mode> <object> <object> <letter>`
+            let modes = meta.get(1..14).unwrap_or_default();
+            let kind = match meta.last() {
+                _ if modes
+                    .split(|byte| *byte == b' ')
+                    .any(|mode| mode == b"160000") =>
+                {
+                    ChangeKind::Repository
+                }
                 Some(b'A') => ChangeKind::Added,
                 Some(b'D') => ChangeKind::Deleted,
                 _ => ChangeKind::Modified,
@@ -465,7 +497,8 @@ impl Shadow {
             if private.holds(&self.workspace.join(&path)) {
                 continue;
             }
-            let (added, removed) = counts.get(&path).copied().unwrap_or((None, None));
+            let counts = counts.get(&path).filter(|_| kind != ChangeKind::Repository);
+            let (added, removed) = counts.copied().unwrap_or((None, None));
             changes.push(FileChange {
                 path,
                 kind,
@@ -1244,10 +1277,11 @@ fn separated(paths: &[String]) -> Vec<u8> {
 const READ_AT_ONCE: usize = 32 * 1024 * 1024;
 
 /// Most bytes read to compare files with a snapshot.
-const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
+pub const COMPARED_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The id git gives a file with this content.
-fn blob_id(bytes: &[u8]) -> String {
+/// The id git gives a file with this content, by which a snapshot knows it.
+#[must_use]
+pub fn blob_id(bytes: &[u8]) -> String {
     let mut hasher = sha1::Sha1::new();
     hasher.update(format!("blob {}\0", bytes.len()));
     hasher.update(bytes);

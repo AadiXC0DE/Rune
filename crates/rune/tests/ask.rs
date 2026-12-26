@@ -919,11 +919,12 @@ fn ask_stops_at_once_when_the_requested_delay_is_longer_than_the_run_allows() {
     let result: Value = serde_json::from_slice(&output.stdout).expect("ask JSON");
     assert_eq!(result["error_code"], "rate_limited");
     let hint = result["error_detail"]["hint"].as_str().expect("a hint");
+    // It waits for a whole minute, which is an hour away or a little more.
     assert!(
-        hint.starts_with(
+        ["1h", "2h"].iter().any(|hours| hint.starts_with(&format!(
             "the provider asked to wait 3600 s, longer than this run allows; \
-             add `--wait-for-limit 2h` to wait until "
-        ),
+             add `--wait-for-limit {hours}` to wait until "
+        ))),
         "{hint}"
     );
 }

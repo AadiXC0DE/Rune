@@ -441,6 +441,8 @@ fn a_run_that_goes_on_with_a_session_hears_what_ended_with_it() {
     let place = Place::new(vec![
         Turn::call("s1", "shell", &start.to_string()),
         Turn::text("It runs."),
+        // The run says once that the command ends with it.
+        Turn::text("Let it end."),
         Turn::text("No."),
     ]);
     let mode = ["--permission-mode", "full-access"];
@@ -449,7 +451,7 @@ fn a_run_that_goes_on_with_a_session_hears_what_ended_with_it() {
     let more = ["ask", "--resume", "last", "does it run?"];
     let output = place.run(&[&more, &mode[..]].concat(), "");
     assert!(output.status.success(), "{output:?}");
-    let body = &place.provider.requests()[2].body;
+    let body = &place.provider.requests()[3].body;
     assert!(
         body.contains("ended when this conversation was closed"),
         "{body}"

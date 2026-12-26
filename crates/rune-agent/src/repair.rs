@@ -78,6 +78,8 @@ const RENAMES: &[(&str, &str)] = &[
     ("newText", "new_string"),
     ("new_text", "new_string"),
     ("cmd", "command"),
+    ("offset", "start_line"),
+    ("limit", "line_count"),
 ];
 
 const FENCED: &str = "the arguments were in a code fence";
@@ -530,6 +532,10 @@ fn coerce_object(
         {
             object = rename(object, from, to);
             repairs.push(format!("`{from}` was renamed to `{to}`"));
+            // Lines are counted from one here, and from zero where the name is from.
+            if let Some(start) = object.get_mut("start_line").filter(|start| *start == 0) {
+                *start = Value::from(1);
+            }
         }
     }
     let required: Vec<&str> = schema
@@ -996,6 +1002,27 @@ mod tests {
         let call = resolved("read_file", r#"{"path":"a","start_line":null}"#);
         assert_eq!(call.arguments, json!({ "path": "a" }));
         assert_eq!(call.repairs, ["`start_line` was null"]);
+    }
+
+    /// They were dropped, and the file was read from its first line.
+    #[test]
+    fn the_part_of_a_file_is_asked_for_by_other_names() {
+        for (offset, start) in [("25000", 25_000), ("0", 1), ("\"7\"", 7)] {
+            let arguments = format!(r#"{{"path":"a","offset":{offset},"limit":5}}"#);
+            let call = resolved("read_file", &arguments);
+            assert_eq!(
+                call.arguments,
+                json!({ "path": "a", "start_line": start, "line_count": 5 })
+            );
+            assert!(
+                call.repairs
+                    .contains(&"`offset` was renamed to `start_line`".to_owned())
+            );
+        }
+        // A tool that has the names keeps them.
+        let call = resolved("grep_files", r#"{"pattern":"a","offset":5}"#);
+        assert_eq!(call.arguments, json!({ "pattern": "a", "offset": 5 }));
+        assert!(call.repairs.is_empty());
     }
 
     #[test]

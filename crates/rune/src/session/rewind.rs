@@ -419,9 +419,9 @@ fn restore_for_rewind(
         Ok(false)
     };
     let mut force = asked == RestoreAsked::Named { confirmed: true };
-    let changes = loop {
+    let would = loop {
         match host.restore_before_turn(turn, true, force) {
-            Ok(RestoreReport::Done(changes)) => break changes,
+            Ok(RestoreReport::Done(would)) => break would,
             Ok(RestoreReport::OutsideChanges(changes)) => {
                 let mut lines = vec![OUTSIDE_CHANGES.to_owned()];
                 lines.extend(changes.iter().map(FileChange::line));
@@ -435,13 +435,13 @@ fn restore_for_rewind(
             Err(err) => return refused(&error_lines(&err)),
         }
     };
-    if changes.is_empty() {
+    if would.is_empty() {
         host.commit_lines(&["no files changed since that message".to_owned()]);
         return Ok(true);
     }
     if asked == RestoreAsked::InMenu {
         let mut preview = vec![format!("going back to before turn {turn} would")];
-        preview.extend(changes.iter().map(|change| change.undo_line(false)));
+        preview.extend(would.lines(false, false));
         host.commit_lines(&preview);
         if !confirm_choice(
             reader,
@@ -456,10 +456,10 @@ fn restore_for_rewind(
         return Ok(false);
     }
     match host.restore_before_turn(turn, false, force) {
-        Ok(RestoreReport::Done(changes)) => {
-            let mut lines = vec![format!("restored the workspace to before turn {turn}")];
+        Ok(RestoreReport::Done(restored)) => {
+            let mut lines = vec![restored.heading(&format!("before turn {turn}"))];
             if asked != RestoreAsked::InMenu {
-                lines.extend(changes.iter().map(|change| change.undo_line(true)));
+                lines.extend(restored.lines(false, true));
             }
             host.commit_lines(&lines);
             Ok(true)

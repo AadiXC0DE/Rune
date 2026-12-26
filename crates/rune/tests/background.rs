@@ -323,6 +323,111 @@ fn stopping_a_run_ends_the_commands_it_started() {
     assert_eq!(stdout(&more).trim(), "not reached", "{}", stderr(&more));
 }
 
+/// The model said that the build goes on by itself, the run ended with 0, and nobody was
+/// told that the build ended with it.
+#[test]
+fn a_command_that_still_runs_at_the_end_is_told_of_and_named() {
+    let command = spelled("sleep 120", "Start-Sleep 120");
+    let arguments = json!({ "action": "run", "command": command, "yield_time_ms": 100 });
+    let home = Home::new(
+        "permission_mode = 'full-access'\n",
+        vec![
+            Turn::call("c1", "shell", &arguments.to_string()),
+            Turn::text("The build is running."),
+            Turn::text("It is stopped with this run."),
+            Turn::text("one request too many"),
+        ],
+    );
+    let run = home.run(&["ask", "--json", "build it"]);
+    assert_eq!(run.status.code(), Some(0), "{}", stderr(&run));
+    let requests = home.provider.requests();
+    assert_eq!(requests.len(), 3, "it is told once: {}", stdout(&run));
+    let body: Value = serde_json::from_str(&requests[2].body).expect("body");
+    let note = body["messages"].as_array().expect("messages").last();
+    let note = note.expect("a note")["content"].to_string();
+    assert!(
+        note.contains(&format!("Still running: `{command}`")),
+        "{note}"
+    );
+    let said = format!(
+        "rune: stopped when the run ended: {command}
+"
+    );
+    assert!(stderr(&run).contains(&said), "{}", stderr(&run));
+    let result: Value = serde_json::from_slice(&run.stdout).expect("json");
+    assert_eq!(result["stopped_commands"], json!([command]));
+    assert_eq!(
+        result["output"],
+        "The build is running.
+
+It is stopped with this run."
+    );
+    assert_eq!(result["notes"]["still_running"], 1);
+}
+
+/// It went on, paid for every request and ended with 0, and its answer reached nobody.
+#[test]
+fn a_run_whose_reader_left_stops_and_does_not_end_as_a_success() {
+    let look = json!({ "action": "run", "command": "echo looked" }).to_string();
+    let config = "permission_mode = 'full-access'\n";
+    let turns = vec![
+        Turn::call("c1", "shell", &look),
+        Turn::call("c2", "shell", &look),
+        Turn::text("the answer"),
+    ];
+    let home = Home::new(config, turns);
+    let mut run = home
+        .command(&["ask", "look"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rune");
+    drop(run.stdout.take());
+    let run = run.wait_with_output().expect("the run");
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    let said = "nobody reads the output any more";
+    assert!(stderr(&run).contains(said), "{}", stderr(&run));
+    assert!(home.provider.request_count() < 3, "it went on");
+
+    // An answer of one request has no later step to notice it at.
+    let mut held = Turn::text("the answer");
+    held.delay_ms = 1_500;
+    let home = Home::new(config, vec![held]);
+    let mut run = home
+        .command(&["ask", "look"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("rune");
+    let asked = Instant::now();
+    while home.provider.request_count() == 0 {
+        assert!(asked.elapsed() < WAIT, "nothing was asked");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(run.stdout.take());
+    let run = run.wait_with_output().expect("the run");
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    let said = "the answer could not be written";
+    assert!(stderr(&run).contains(said), "{}", stderr(&run));
+}
+
+/// Every log of a build had them.
+#[test]
+fn what_a_run_says_in_a_pipe_has_no_escape_codes() {
+    let write = json!({ "path": "README.md", "content": "x" }).to_string();
+    let home = Home::new(
+        "permission_mode = 'full-access'\n",
+        vec![Turn::call("c1", "write_file", &write), Turn::text("done")],
+    );
+    // One nobody has read is not written over, which is said.
+    std::fs::write(home.root().join("README.md"), "mine").expect("file");
+    let mut command = home.command(&["ask", "change it"]);
+    let run = command.env_remove("NO_COLOR").output().expect("rune");
+    let said = stderr(&run);
+    assert!(said.contains("Notice: "), "{said}");
+    assert!(!said.contains('\u{1b}'), "{said}");
+}
+
 #[test]
 fn a_run_that_cannot_start_says_so_at_once_and_one_that_fails_later_in_the_list() {
     let home = Home::new(

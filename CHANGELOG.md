@@ -4,6 +4,16 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+## 0.2.1
+
+This release is worth installing soon: an API key pasted at the prompt of 0.2.0 could be sent
+to the model as a message and saved with the session. Now it is kept out, and Enter uses it for
+the provider. Connecting got easier in other ways too: a refused key can be given again on the
+spot, a second server of your own no longer replaces the first, and exported keys are not copied
+to disk. Permissions, questions and finished plans stand on one kind of card that says what
+would be done. `/undo` also brings back files git ignores, and names what it cannot bring back.
+`/quit` always quits. Ctrl-C works in `rune ask` on Windows.
+
 ### Added
 - A finished plan asks whether to carry it out: Enter does, `a` and Enter does with a
   question before each command, Escape keeps planning, and what you type is what should be
@@ -69,6 +79,40 @@ Notable changes, newest first. Each entry describes what a user can observe.
   nothing matched and looked again only after the next key.
 - A turn that changed a file and ran the tests in one command is no longer told that no test
   ran.
+- `/undo` no longer says that the workspace is restored when it is not. Files git ignores, files
+  in a repository of their own and files over 2 MiB are in no checkpoint, and it left
+  them changed without a word. It now puts them back too, `/redo` brings them forward again,
+  also after `rune -c`, and one it cannot put back is named with the reason, to the model as
+  well. The same holds for `/rewind`, `rune session restore` and editors.
+- `auto` no longer says of a file in another repository that git ignores it, and names the file
+  of the command it asks about.
+- One minified line no longer fills the whole answer of a search: `grep_files` shows up to 300
+  bytes of a line, around the first match, with the length of the line and where the match is.
+- `rune ask` no longer ends without a word while a command it started still runs. The model is
+  told once that the command ends with the run, so that it can wait; one that runs on is named
+  on standard error and in `stopped_commands` of the JSON result.
+- Ctrl-C in `rune ask` on Windows stops the run instead of killing it: exit code 130, the JSON
+  result, how to go on with it, and its requests in `rune usage`. Closing the
+  window stops it the same way.
+- `/diff` shows a change in a file of up to 4 MiB, and lists one in a larger file. It said "no
+  changes" when a file over 1 MiB kept its length. Files that no checkpoint holds are in it
+  after `rune -c` too.
+- `grep_files` searches UTF-16 files, which it passed over as binary, and finds words with
+  letters such as `ö` in files of older Windows programs.
+- `offset` and `limit`, which many models send to `read_file`, are taken as the first line and
+  the number of lines instead of being dropped.
+- A listing that found nothing no longer says "1 path".
+- A tool server's answer in a form that is not of the protocol is an error, or read as text when
+  it is plain text, and no longer an empty success.
+- `rune ask` writes no escape codes to standard error in a pipe or with `TERM=dumb`.
+- `rune ask` stops when whoever reads its output has left, as after `| head`, and ends with 1
+  when its answer could not be written. With `--output-file` it goes on.
+- `/exit` typed while a turn runs ends the session with the turn, as `/quit` does, and no longer
+  goes to the model. `/settings`, `/login` and `/models` say that they wait for the turn, and a
+  mistyped command is answered with the nearest one and stays in the prompt.
+- `/quit` and `/exit` typed while a turn or a `!` command runs end the session also when that
+  fails or is stopped. They stood in the prompt then and the session stayed open. What was not
+  sent is in the prompt of the next session.
 
 ## 0.2.0
 

@@ -480,7 +480,8 @@ impl Conversation<'_> {
         host.clear_streaming();
         host.clear_provider_retry();
         close_turn(host, sink, keys.reader, &lines, None, &ran.unsent, true)?;
-        if refused {
+        // Nothing is offered to somebody who has left.
+        if refused && !host.is_leaving() {
             *lock_value(&host.continue_offer) = Some(crate::continue_turn::StopPoint::Refused);
             if elsewhere || resets.is_some() || !(limited || stopped_waiting) {
                 return Ok(Step::AnotherModel { elsewhere, resets });

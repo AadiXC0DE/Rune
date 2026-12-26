@@ -695,6 +695,113 @@ fn ctrl_d_exits_cleanly() {
     assert_eq!(console.wait_exit(WAIT), Some(0));
 }
 
+/// Windows ended the run at once: nothing was printed, the session looked like one that
+/// had crashed, and its requests were in no ledger.
+#[test]
+fn ctrl_c_stops_a_run_that_says_so_and_can_be_continued() {
+    for json in [false, true] {
+        let fixture = Fixture::new(vec![
+            Turn::call(
+                "sleep-1",
+                "shell",
+                r#"{"action":"run","command":"echo up; Start-Sleep -Seconds 120","yield_time_ms":120000}"#,
+            ),
+            Turn::text("too late"),
+        ]);
+        let mut arguments = vec![
+            "--permission-mode",
+            "full-access",
+            "--allow-unsandboxed",
+            "ask",
+            "wait",
+        ];
+        arguments.extend(json.then_some("--json"));
+        let mut console = fixture.spawn(&arguments, 160, 50);
+        let started = Instant::now();
+        while fixture.provider.request_count() == 0 {
+            assert!(started.elapsed() < WAIT, "nothing was asked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        console.write(b"\x03").expect("ctrl-c");
+        let hint = if json {
+            "\"stop_reason\""
+        } else {
+            "goes on from there"
+        };
+        let screen = expect_screen(&mut console, hint);
+        assert!(screen.contains("the run was stopped by Ctrl-C"), "{screen}");
+        assert_eq!(console.wait_exit(WAIT), Some(130), "{screen}");
+        assert_eq!(fixture.provider.request_count(), 1);
+        let mut usage = fixture.spawn(&["usage", "--json"], 200, 50);
+        expect_screen(&mut usage, "console-fixture");
+    }
+}
+
+/// `/exit` went to the model as a message, and the session stayed open.
+#[test]
+fn exit_typed_during_a_turn_leaves_and_a_mistyped_command_stays_in_the_prompt() {
+    let mut held = Turn::text("the answer");
+    held.delay_ms = 10_000;
+    let fixture = Fixture::new(vec![held, Turn::text("never asked for")]);
+    let mut console = fixture.spawn(&["--allow-unsandboxed"], 110, 30);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "go");
+    let started = Instant::now();
+    while fixture.provider.request_count() == 0 {
+        assert!(started.elapsed() < WAIT, "nothing was asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    submit(&mut console, "/udno");
+    console
+        .wait_until("the answer, and the command to correct", WAIT, |screen| {
+            screen.contains("did you mean /undo?") && screen.contains("> /udno")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+    console.write(&[0x7f; 5]).expect("backspaces");
+    submit(&mut console, "/exit");
+    expect_screen(&mut console, "the session ends when this turn finishes");
+    assert_eq!(console.wait_exit(WAIT), Some(0));
+    assert_eq!(fixture.provider.request_count(), 1);
+}
+
+/// The notice said that the session ends with the turn, and it did only when the turn went
+/// well. A refusal even opened the list of models.
+#[test]
+fn quit_typed_during_a_turn_leaves_when_the_turn_fails() {
+    for (asked, status) in [("/quit", 400), ("/exit", 401)] {
+        let mut held = Turn::http_error(status, r#"{"error":{"message":"no such thing"}}"#);
+        held.delay_ms = 6_000;
+        let fixture = Fixture::new(vec![held]);
+        let mut console = fixture.spawn(&["--allow-unsandboxed"], 110, 30);
+        expect_screen(&mut console, "/ commands");
+        submit(&mut console, "go");
+        let started = Instant::now();
+        while fixture.provider.request_count() == 0 {
+            assert!(started.elapsed() < WAIT, "nothing was asked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        submit(&mut console, asked);
+        expect_screen(&mut console, "the session ends when this turn finishes");
+        let left = console.wait_exit(WAIT);
+        assert_eq!(left, Some(0), "{asked}: {}", console.screen());
+    }
+
+    // A command of the user's takes no message in, and is no reason to stay either.
+    let fixture = Fixture::new(Vec::new());
+    let mut console = fixture.spawn(
+        &["--allow-unsandboxed", "--permission-mode", "full-access"],
+        110,
+        30,
+    );
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "!Start-Sleep 6; exit 3");
+    std::thread::sleep(Duration::from_secs(1));
+    submit(&mut console, "/quit");
+    expect_screen(&mut console, "the session ends when this turn finishes");
+    assert_eq!(console.wait_exit(WAIT), Some(0), "{}", console.screen());
+}
+
 #[test]
 fn an_accessible_turn_stops_on_slash_cancel() {
     // The turn runs a command that sleeps far longer than the test waits, so

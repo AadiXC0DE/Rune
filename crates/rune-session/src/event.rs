@@ -282,6 +282,9 @@ pub enum SessionEvent {
         /// Whether the turn had changed them before that, so that they hold both.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mixed: bool,
+        /// At the turn's end, the files it changed that the snapshot does not hold.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unheld: Vec<String>,
     },
     /// The workspace was put back to an earlier or later checkpoint.
     Restored {
@@ -1257,6 +1260,7 @@ mod tests {
                 before: None,
                 outside: Vec::new(),
                 mixed: false,
+                unheld: Vec::new(),
             },
         );
         let line = original.encode().expect("encode");
@@ -1264,6 +1268,7 @@ mod tests {
         // As every version before the field wrote it.
         assert_eq!(value["event"].get("before"), None);
         assert_eq!(value["event"].get("outside"), None);
+        assert_eq!(value["event"].get("unheld"), None);
         assert_eq!(value["event"]["kind"], "workspace_checkpoint");
         assert_eq!(value["event"]["boundary"], "end");
         assert_eq!(original.event.kind(), "workspace_checkpoint");
