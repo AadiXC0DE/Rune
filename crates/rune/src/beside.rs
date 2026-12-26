@@ -656,8 +656,11 @@ impl Beside {
     fn save(&self, turn: u64) {
         if let Some(kept) = self.turns.get(&turn) {
             let index: Value = kept.iter().map(Kept::to_json).collect();
-            let path = self.folder_of(turn).join("index.json");
-            let _ = rune_core::paths::write_private(&path, &index.to_string());
+            let _ = write_into(
+                &self.folder_of(turn),
+                "index.json",
+                index.to_string().as_bytes(),
+            );
         }
     }
 }
@@ -667,6 +670,16 @@ pub struct Lost;
 
 /// What a file held, nothing for one that was not there.
 pub type Before = std::result::Result<Option<Vec<u8>>, Lost>;
+
+/// Writes a file into the folder of a turn. That folder and the one around it are made so
+/// that nobody else can look into them.
+fn write_into(folder: &Utf8Path, name: &str, bytes: &[u8]) -> Result<()> {
+    if let Some(around) = folder.parent() {
+        rune_core::paths::create_dir_private(around)?;
+    }
+    rune_core::paths::create_dir_private(folder)?;
+    rune_core::paths::write_private_bytes(&folder.join(name), bytes)
+}
 
 /// Moves what a file held out of memory into a copy in `folder`, unless it may be a
 /// secret: of those nothing is written down.
@@ -688,7 +701,7 @@ fn write_down(folder: &Utf8Path, workspace: &Utf8Path, file: &str, content: &mut
         number = number.saturating_add(1);
     }
     let name = number.to_string();
-    if rune_core::paths::write_private_bytes(&folder.join(&name), bytes).is_ok() {
+    if write_into(folder, &name, bytes).is_ok() {
         content.copy = Some(name);
         content.bytes = None;
     }
