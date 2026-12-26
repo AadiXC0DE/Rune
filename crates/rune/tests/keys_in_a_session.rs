@@ -1177,7 +1177,7 @@ fn what_is_connected_is_shown_used_and_taken_away() {
         &mut terminal,
         &[
             (1, "use it now"),
-            (0, "this session goes on with lab-coder on lab"),
+            (0, "model set to lab-coder on lab, also for new sessions"),
         ],
     );
     terminal.submit("hello lab");

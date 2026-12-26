@@ -402,7 +402,7 @@ impl Card {
         let mut items: Vec<String> = Vec::new();
         for (at, linked) in linked.iter().enumerate() {
             let name = connect_flow::spoken(&linked.name);
-            items.push(format!("{name:<width$}  {}", linked.what()));
+            items.push(format!("{name:<width$}  {}", linked.what));
             rows.push(Row::Linked(at));
         }
         for entry in entries {
@@ -643,7 +643,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     let linked = if listed { card.linked.len() } else { 0 };
     let about = card.about.and_then(|at| card.linked.get(at)).map(|linked| {
         let name = connect_flow::spoken(&linked.name);
-        rune_term::width::wrap(&format!("{name}   {}", linked.what()), width)
+        rune_term::width::wrap(&format!("{name}   {}", linked.what), width)
     });
     let around = if decorated {
         problem
@@ -1319,16 +1319,14 @@ pub(super) fn connect(
     let mut answer = answer;
     let mut model = model;
     if let Some(Answer::Listed(catalog)) = &mut answer
-        && let Some(small) = catalog.get(&model).cloned()
+        && let Some(mut chosen) = catalog.get(&model).cloned()
     {
-        match with_room(reader, host, out, &target, &config.paths, &small)? {
-            Some(Ok(copy)) => {
-                model.clone_from(&copy.id);
-                catalog.models.retain(|model| model.id != copy.id);
-                catalog.models.push(copy);
-            }
-            Some(Err(why)) => return Ok(After::Card(Some(why))),
-            None => {}
+        if let Some(why) = with_room(reader, host, out, &target, &config.paths, &mut chosen)? {
+            return Ok(After::Card(Some(why)));
+        }
+        if chosen.id != model {
+            model.clone_from(&chosen.id);
+            catalog.models.push(chosen);
         }
     }
 
@@ -1607,36 +1605,32 @@ fn ask_model(
     answer: Option<&Answer>,
 ) -> Result<Option<String>> {
     let provider = connect_flow::spoken(target.provider.as_str());
-    let mut catalog = rune_net::catalog::Catalog::new(provider);
-    catalog.models = ids
-        .iter()
-        .map(|id| match answer {
-            Some(Answer::Listed(listed)) => listed.metadata_or_default(id),
-            _ => ModelMetadata::new(id.clone()),
-        })
-        .collect();
     let wide = ids
         .iter()
         .map(String::len)
         .max()
         .unwrap_or_default()
         .min(40);
-    let items: Vec<String> = catalog
-        .models
-        .iter()
-        .map(|model| {
-            let window = model
-                .context_window
-                .map(|window| format!("{} context", rune_term::footer::format_tokens(window)));
-            let tight = crate::served_window::is_tight(target, model)
-                .then(|| "too small for Rune".to_owned());
-            let talks = (!model.capabilities.tools).then(|| "no tools: it only talks".to_owned());
-            let said: Vec<String> = [tight, talks, window].into_iter().flatten().collect();
-            format!("{:<wide$}  {}", model.id, said.join(", "))
-                .trim_end()
-                .to_owned()
-        })
-        .collect();
+    let mut items = Vec::new();
+    for id in ids {
+        let model = match answer {
+            Some(Answer::Listed(listed)) => listed.metadata_or_default(id),
+            _ => ModelMetadata::new(id.clone()),
+        };
+        let mut said = format!("{id:<wide$}  ");
+        if crate::served_window::is_tight(target, &model) {
+            said.push_str("too small for Rune, ");
+        }
+        if !model.capabilities.tools {
+            said.push_str("no tools: it only talks, ");
+        }
+        if let Some(window) = model.context_window {
+            said.push_str(&rune_term::footer::format_tokens(window));
+            said.push_str(" context");
+        }
+        said.truncate(said.trim_end_matches([' ', ',']).len());
+        items.push(said);
+    }
     let mut picker = Picker::new(
         format!("choose a model from {provider}"),
         items.clone(),
@@ -1644,7 +1638,7 @@ fn ask_model(
     )
     .with_fuzzy();
     picker.set_haystack(ids.to_vec());
-    let chosen = run_picker(reader, host, out, picker, &catalog)?;
+    let chosen = run_picker(reader, host, out, picker)?;
     Ok(chosen.map(|chosen| {
         let at = items.iter().position(|item| *item == chosen);
         at.and_then(|at| ids.get(at).cloned()).unwrap_or(chosen)
@@ -1751,7 +1745,7 @@ fn number_flow(
             println!();
             println!("Connected; `rune auth logout NAME` in a shell removes a key:");
             for linked in linked {
-                println!("     {}: {}", linked.name, linked.what());
+                println!("     {}: {}", linked.name, linked.what);
             }
             println!();
         }
@@ -1809,16 +1803,15 @@ pub fn can_open_unconnected(settings: &Settings, err: &RuneError) -> bool {
 /// These settings without what describes a connection. Everything else the user set
 /// applies as it does in any session.
 pub(super) fn unconnected(settings: &Settings) -> Settings {
-    Settings {
-        provider: rune_core::config::Provider::Unconfigured,
-        base_url: None,
-        api_key_env: None,
-        anonymous: false,
-        model: String::new(),
-        context_window: None,
-        vision_model: None,
-        ..settings.clone()
-    }
+    let mut open = settings.clone();
+    open.provider = rune_core::config::Provider::Unconfigured;
+    open.base_url = None;
+    open.api_key_env = None;
+    open.anonymous = false;
+    open.model.clear();
+    open.context_window = None;
+    open.vision_model = None;
+    open
 }
 
 /// What stands for an endpoint while there is none.

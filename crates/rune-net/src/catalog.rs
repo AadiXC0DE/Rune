@@ -244,11 +244,16 @@ impl Catalog {
     /// Returns the catalog as the value printed by `models --json`.
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        // Through the text, as they are saved: another way to write a model would take four
+        // kilobytes of the program.
+        let models = serde_json::to_string(&self.models)
+            .and_then(|text| serde_json::from_str(&text))
+            .unwrap_or_default();
         let mut value = serde_json::json!({
             "provider": self.provider,
             "source": self.source,
-            "models": self.models,
         });
+        value["models"] = models;
         if let Some(endpoint) = &self.endpoint {
             value["endpoint"] = serde_json::Value::String(endpoint.clone());
         }
@@ -307,7 +312,8 @@ impl Catalog {
 /// Accepts the letters, digits, and separators that appear in real identifiers,
 /// including an optional nonempty `:tag` suffix, and rejects anything with
 /// whitespace or a shell metacharacter.
-fn looks_like_model_id(value: &str) -> bool {
+#[must_use]
+pub fn looks_like_model_id(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() || value.len() > 256 {
         return false;

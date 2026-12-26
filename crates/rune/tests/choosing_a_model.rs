@@ -325,7 +325,7 @@ fn a_name_in_a_line_is_compared_with_the_list_too() {
     let home = Home::new(&server);
     let said = home.lines("hello\n/model sonnet\n/model opus\n/model big-opsu-5\n/quit\n");
     for part in [
-        "the model stays big-sonnet-5: sonnet is in big-sonnet-5, small-sonnet-5",
+        "the model stays big-sonnet-5: sonnet is in 2 names, as in big-sonnet-5, small-sonnet-5",
         "model set to big-opus-5 for this session",
         "model set to big-opsu-5 for this session",
         "groq does not list it; the nearest name is big-opus-5",

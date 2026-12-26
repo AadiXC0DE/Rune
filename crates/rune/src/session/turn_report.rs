@@ -598,14 +598,14 @@ pub(super) fn retry_row(
         ),
         kind => {
             let name = crate::connect_flow::spoken(provider);
-            let why = match kind {
-                "unavailable" => format!("{name} is not available"),
-                "timeout" => format!("{name} did not answer in time"),
-                "network" => "the connection broke".to_owned(),
-                "incomplete_stream" => format!("the answer of {name} broke off"),
-                _ => format!("{name} had an error"),
+            let (who, why) = match kind {
+                "unavailable" => (name, "is not available"),
+                "timeout" => (name, "did not answer in time"),
+                "network" => ("the connection", "broke"),
+                "incomplete_stream" => (name, "broke off its answer"),
+                _ => (name, "had an error"),
             };
-            format!("{why}, retrying in {seconds}s (attempt {attempt} of {max})")
+            format!("{who} {why}, retrying in {seconds}s (attempt {attempt} of {max})")
         }
     }
 }

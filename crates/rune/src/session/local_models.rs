@@ -19,16 +19,16 @@ const COPY_WINDOW: u64 = 65_536;
 /// How long Ollama may take to write a copy. It shares the files of the model.
 const COPY_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
 
-/// Offers a copy with a longer window in place of a model that has too little room.
-/// Returns the copy, or why there is none. `None` goes on with the model as it is.
+/// Offers a copy with a longer window in place of a model that has too little room, and
+/// makes `model` that copy. Returns why there is none when it could not be made.
 pub(super) fn with_room(
     reader: &mut KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     settings: &Settings,
     paths: &Paths,
-    model: &ModelMetadata,
-) -> Result<Option<std::result::Result<ModelMetadata, String>>> {
+    model: &mut ModelMetadata,
+) -> Result<Option<String>> {
     if account_of(settings.provider.as_str()) != "ollama" || !is_tight(settings, model) {
         return Ok(None);
     }
@@ -50,9 +50,13 @@ pub(super) fn with_room(
         let client = rune_net::transport::agent();
         rune_net::ollama::copy_with_window(&client, &endpoint, &id, COPY_WINDOW, COPY_WAIT)
     })?;
-    Ok(Some(match made {
-        Some(Ok(copy)) => Ok(copy),
-        Some(Err(err)) => Err(format!("no copy was made: {}", err.message())),
-        None => Err(format!("stopped waiting for {copy}")),
-    }))
+    Ok(match made {
+        Some(Ok((name, window))) => {
+            model.id = name;
+            model.context_window = Some(window);
+            None
+        }
+        Some(Err(err)) => Some(format!("no copy was made: {}", err.message())),
+        None => Some(format!("stopped waiting for {copy}")),
+    })
 }

@@ -437,18 +437,20 @@ impl Models {
 
     /// The listed model whose id is nearest to one that is not listed.
     fn nearest(&self, id: &str) -> Option<Row> {
-        self.sources
-            .iter()
-            .enumerate()
-            .flat_map(|(source, of)| of.models.iter().map(move |model| (source, &model.id)))
-            .filter_map(|(source, known)| {
-                Some((rune_core::config::typo_distance(id, known)?, source, known))
-            })
-            .min_by_key(|(distance, ..)| *distance)
-            .map(|(_, source, id)| Row::Model {
-                source,
-                id: id.clone(),
-            })
+        let mut best: Option<(usize, usize, &str)> = None;
+        for (source, of) in self.sources.iter().enumerate() {
+            for model in &of.models {
+                if let Some(distance) = rune_core::config::typo_distance(id, &model.id)
+                    && best.is_none_or(|(least, ..)| distance < least)
+                {
+                    best = Some((distance, source, &model.id));
+                }
+            }
+        }
+        best.map(|(_, source, id)| Row::Model {
+            source,
+            id: id.to_owned(),
+        })
     }
 }
 
@@ -489,44 +491,35 @@ pub(super) fn named(host: &SessionHost, config: &Standing, name: &str, keyed: bo
         };
     }
     let part = name.to_lowercase();
-    let matches: Vec<(usize, &str)> = models
-        .sources
-        .iter()
-        .enumerate()
-        .flat_map(|(at, source)| {
-            source
-                .models
-                .iter()
-                .map(move |model| (at, model.id.as_str()))
-        })
-        .filter(|(_, id)| id.to_lowercase().contains(&part))
-        .collect();
+    let mut matches: Vec<&str> = Vec::new();
+    // One of another provider is somebody else to pay, so it is only shown.
+    let mut elsewhere = false;
+    for (at, source) in models.sources.iter().enumerate() {
+        for model in &source.models {
+            if model.id.to_lowercase().contains(&part) {
+                matches.push(&model.id);
+                elsewhere |= at > 0;
+            }
+        }
+    }
     match matches.as_slice() {
-        // One of another provider is somebody else to pay, so it is only shown.
-        [(0, only)] if !own.is_some_and(|own| own.only_talks(only)) => {
+        [only] if !elsewhere && !own.is_some_and(|own| own.only_talks(only)) => {
             Named::Take((*only).to_owned(), None)
         }
         _ if keyed => Named::Look,
         [] => {
-            let near = match models.nearest(name) {
-                Some(Row::Model { id, .. }) => format!("; the nearest name is {id}"),
-                _ => String::new(),
-            };
-            let note = format!("{provider} does not list it{near}");
+            let mut note = format!("{provider} does not list it");
+            if let Some(Row::Model { id, .. }) = models.nearest(name) {
+                let _ = write!(note, "; the nearest name is {id}");
+            }
             Named::Take(name.to_owned(), Some(note))
         }
         several => {
-            let shown = several.iter().take(5).map(|(_, id)| *id);
-            let shown = shown.collect::<Vec<_>>().join(", ");
-            let more = several.len().saturating_sub(5);
-            let more = if more > 0 {
-                format!(" and {more} more")
-            } else {
-                String::new()
-            };
+            let shown = several.get(..5).unwrap_or(several).join(", ");
             Named::Several(format!(
-                "the model stays {}: {name} is in {shown}{more}; /model <id> takes one of them",
-                models.current
+                "the model stays {}: {name} is in {} names, as in {shown}; /model <id> takes one",
+                models.current,
+                several.len()
             ))
         }
     }
@@ -676,28 +669,16 @@ pub(super) fn choose(
         break (chosen, source, id);
     };
     let mut entry = models.entry(source, &id).cloned();
-    let mut id = id;
-    if let Some(small) = &entry
-        && let Some(of) = models.sources.get_mut(source)
-        && let Some(made) = with_room(reader, host, out, &of.settings, &config.paths, small)?
+    if let (Some(entry), Some(of)) = (&mut entry, models.sources.get(source))
+        && let Some(why) = with_room(reader, host, out, &of.settings, &config.paths, entry)?
     {
-        match made {
-            Ok(copy) => {
-                id.clone_from(&copy.id);
-                of.models.retain(|model| model.id != copy.id);
-                of.models.push(copy.clone());
-                crate::connections::remember_models(&config.paths, &of.settings, &of.models);
-                entry = Some(copy);
-            }
-            Err(why) => {
-                let mut sink = LockedSink {
-                    stream: Arc::clone(out),
-                };
-                flush_lines(host, &mut sink, &[why])?;
-                return Ok(Picked::Nothing);
-            }
-        }
+        let mut sink = LockedSink {
+            stream: Arc::clone(out),
+        };
+        flush_lines(host, &mut sink, &[why])?;
+        return Ok(Picked::Nothing);
     }
+    let id = entry.as_ref().map_or(id, |entry| entry.id.clone());
     if source == 0 {
         *lock_value(&host.model_ids) = models.sources.first().map_or_else(Vec::new, |source| {
             source.models.iter().map(|model| model.id.clone()).collect()
@@ -843,16 +824,10 @@ fn pick(
 
         let found = picker.selected().and_then(|_| rows.get(picker.cursor()));
         // An id nobody lists is used as typed, on the provider in use.
-        let typed = if found.is_none()
-            || picker.query().len() >= WHOLE_ID && !models.has_part(picker.query())
-        {
-            match rune_net::catalog::Catalog::default().choose(picker.query()) {
-                rune_net::catalog::ModelChoice::One(id) => Some(id),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let whole =
+            found.is_none() || picker.query().len() >= WHOLE_ID && !models.has_part(picker.query());
+        let typed = (whole && rune_net::catalog::looks_like_model_id(picker.query()))
+            .then(|| picker.query().to_owned());
         // Beside it stands the nearest id that is listed.
         let near = typed
             .as_deref()
@@ -1155,7 +1130,7 @@ pub(super) fn keep_model(config: &Standing, chosen: &str) -> Result<()> {
 
 /// Moves the session to a model of another connected provider, where the next
 /// one starts too when that is to be kept.
-fn go_elsewhere(
+pub(super) fn go_elsewhere(
     host: &SessionHost,
     config: &Standing,
     target: &Settings,

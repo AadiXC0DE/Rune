@@ -10,7 +10,8 @@ use rune_net::auth::{self, CredentialSource};
 use rune_net::providers;
 use rune_term::input::KeyReader;
 
-use super::super::reconnect::{self, After, move_to};
+use super::super::model_picker;
+use super::super::reconnect::{self, After};
 use super::super::screen::LiveSink;
 use super::super::text::error_note;
 use super::super::{SessionHost, Standing, lock_value};
@@ -24,10 +25,9 @@ use crate::connections::{self, Connections};
 pub(super) struct Linked {
     /// Its settings key.
     pub(super) name: String,
-    /// Where it is, when that is not where everybody finds it.
-    address: Option<String>,
-    /// What it is reached with.
-    with: String,
+    /// What the row of it says: whether it is in use, with what it is reached, and where it
+    /// is when that is not where everybody finds it.
+    pub(super) what: String,
     /// The variable its key is read from.
     variable: Option<String>,
     /// Whether the session is on it.
@@ -47,26 +47,32 @@ impl Linked {
         let variable = auth::exported(paths, &name, settings.api_key_env.as_deref())
             .filter(|_| takes_key)
             .map(|(variable, _)| variable);
+        let mut what = String::new();
+        if in_use {
+            what.push_str("in use \u{b7} ");
+        }
+        match &variable {
+            Some(variable) => {
+                what.push_str("key from ");
+                what.push_str(variable);
+            }
+            None => what.push_str(&reached_with(settings, paths, &name)),
+        }
+        if let Some(url) = crate::provider_setup::configured_base_url(settings)
+            && Some(url.as_str()) != usual
+            && !signs_in
+        {
+            what.push_str(" \u{b7} ");
+            what.push_str(&url);
+        }
         Self {
-            address: crate::provider_setup::configured_base_url(settings)
-                .filter(|url| Some(url.as_str()) != usual && !signs_in),
-            with: match &variable {
-                Some(variable) => format!("key from {variable}"),
-                None => reached_with(settings, paths, &name),
-            },
+            what,
             variable,
             in_use,
             takes_key,
             model: known.model_for(settings, &name),
             name,
         }
-    }
-
-    /// What the row of it says: whether it is in use, with what, and where it is.
-    pub(super) fn what(&self) -> String {
-        let used = self.in_use.then_some("in use");
-        let parts = [used, Some(self.with.as_str()), self.address.as_deref()];
-        parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 }
 
@@ -135,17 +141,8 @@ pub(super) fn go_to(host: &SessionHost, config: &Standing, name: &str) -> After 
             spoken(name)
         )));
     };
-    let line = format!("this session goes on with {model} on {}", spoken(name));
-    let chosen = connect_flow::selection(&target, Some(model.clone()));
-    let listed = super::super::model_picker::listed(config, name, &model);
-    let to = move_to(host, config, &chosen, listed.as_ref(), None, vec![line]);
-    // New sessions start there too, once the way is known to work.
-    if matches!(to, After::Move(_))
-        && let Err(err) = crate::provider_setup::save_selection(&config.paths, &chosen)
-    {
-        return After::Stay(vec![error_note(&err)]);
-    }
-    to
+    let listed = model_picker::listed(config, name, &model);
+    model_picker::go_elsewhere(host, config, &target, &model, listed.as_ref(), None, true)
 }
 
 /// Forgets a provider after a yes that says what goes. A session that is on it goes on
@@ -196,16 +193,14 @@ pub(super) fn remove(
     }
 
     // The way on is built first, so that a failure leaves everything as it was.
-    let after = if !linked.in_use {
-        None
-    } else if let Some(next) = next {
-        match go_to(host, config, &next.name) {
-            After::Move(to) => Some(to),
-            other => return Ok(other),
-        }
-    } else {
-        Some(Box::new(reconnect::nowhere(host, config)?))
+    let mut after = match next {
+        _ if !linked.in_use => After::Stay(Vec::new()),
+        Some(next) => go_to(host, config, &next.name),
+        None => After::Move(Box::new(reconnect::nowhere(host, config)?)),
     };
+    if linked.in_use && !matches!(after, After::Move(_)) {
+        return Ok(after);
+    }
     let mut said = format!("removed {called}");
     if signs_in {
         let (paths, name, offline) = (
@@ -236,12 +231,13 @@ pub(super) fn remove(
         *earlier = None;
     }
     drop(earlier);
-    Ok(match after {
-        Some(mut to) => {
+    match &mut after {
+        After::Move(to) => {
             to.leaves_nothing();
             to.say(said);
-            After::Move(to)
         }
-        None => After::Stay(vec![said]),
-    })
+        After::Stay(lines) => lines.push(said),
+        After::Card(_) => {}
+    }
+    Ok(after)
 }

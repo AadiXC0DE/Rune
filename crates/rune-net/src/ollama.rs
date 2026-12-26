@@ -134,7 +134,8 @@ pub fn copy_name(id: &str, window: u64) -> String {
 }
 
 /// Makes a copy of a model that is loaded with `window` tokens, or with what the model
-/// was made for when that is less. The copy shares the files of the model.
+/// was made for when that is less. The copy shares the files of the model. Returns its
+/// name and its window.
 ///
 /// # Errors
 ///
@@ -145,18 +146,22 @@ pub fn copy_with_window(
     id: &str,
     window: u64,
     timeout: Duration,
-) -> NetResult<ModelMetadata> {
+) -> NetResult<(String, u64)> {
     let started = Instant::now();
     let root = endpoint.base_url.trim_end_matches('/');
     let root = root.strip_suffix("/v1").unwrap_or(root);
-    let ask = |path: &str, body: &Value| {
-        let request = FetchRequest::post(format!("{root}{path}"), body.to_string().into_bytes())
+    let ask = |path: &str, body: String| {
+        let request = FetchRequest::post(format!("{root}{path}"), body.into_bytes())
             .with_header("content-type", "application/json");
         request_json(client, endpoint, request, started, timeout)
     };
-    let show = ask("/api/show", &serde_json::json!({"model": id}))?;
+    let asked = Value::from(id);
+    let mut show = ask("/api/show", format!(r#"{{"model":{asked}}}"#))?;
     // What it is loaded with is left out: that is what is to change.
-    let made_for = context_window(&serde_json::json!({"model_info": show.get("model_info")})).0;
+    if let Some(show) = show.as_object_mut() {
+        show.remove("parameters");
+    }
+    let made_for = context_window(&show).0;
     let window = made_for.map_or(window, |most| most.min(window));
     if window < 32_000 {
         return Err(NetError::new(
@@ -165,14 +170,12 @@ pub fn copy_with_window(
         ));
     }
     let name = copy_name(id, window);
+    let called = Value::from(name.as_str());
     let made = ask(
         "/api/create",
-        &serde_json::json!({
-            "model": name,
-            "from": id,
-            "parameters": {"num_ctx": window},
-            "stream": false,
-        }),
+        format!(
+            r#"{{"model":{called},"from":{asked},"parameters":{{"num_ctx":{window}}},"stream":false}}"#
+        ),
     )?;
     if made.get("status").and_then(Value::as_str) != Some("success") {
         return Err(NetError::new(
@@ -180,13 +183,7 @@ pub fn copy_with_window(
             "Ollama did not say that it is done",
         ));
     }
-    let mut copy = ModelMetadata::new(name);
-    copy.context_window = Some(window);
-    copy.capabilities.tools = show
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .is_none_or(|list| list.iter().any(|name| name == "tools"));
-    Ok(copy)
+    Ok((name, window))
 }
 
 /// Asks for one JSON document within what is left of the shared budget.
@@ -357,10 +354,7 @@ mod tests {
             "parameters":"num_ctx 4096"}"#;
         let fixture = Fixture::new(&[(200, show), (200, r#"{"status":"success"}"#)]);
         let copy = make(&fixture).expect("a copy");
-        assert_eq!(
-            (copy.id.as_str(), copy.context_window),
-            ("m:1b-40k", Some(40_960))
-        );
+        assert_eq!((copy.0.as_str(), copy.1), ("m:1b-40k", 40_960));
         let fixture = Fixture::new(&[(200, show), (400, r#"{"error":"no space left"}"#)]);
         assert!(make(&fixture).is_err());
     }
