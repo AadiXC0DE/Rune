@@ -74,7 +74,7 @@ pub struct ModelMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
     /// What the model supports.
-    #[serde(default)]
+    #[serde(default = "Capabilities::unknown")]
     pub capabilities: Capabilities,
 }
 
@@ -457,6 +457,9 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         if states_no_tools(entry) {
             model.capabilities.tools = false;
         }
+        if !on_a_plan {
+            model.prices = listed_prices(entry);
+        }
         if native_gemini {
             model.context_window = number(entry, &["inputTokenLimit"]).or(model.context_window);
             model.max_output_tokens =
@@ -470,6 +473,28 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         catalog.models.push(model);
     }
     Some(catalog)
+}
+
+/// Reads what a gateway says its model costs: dollars for one token, written as text.
+/// A price that depends on the request is given as a negative number and is none.
+fn listed_prices(entry: &serde_json::Value) -> Option<crate::models_dev::Prices> {
+    let pricing = entry.get("pricing")?;
+    let price = |key: &str| {
+        let value = pricing.get(key)?;
+        let dollars = match value.as_str() {
+            Some(text) => text.trim().parse::<f64>().ok()?,
+            None => value.as_f64()?,
+        };
+        // The rest of the program counts by the million tokens.
+        crate::models_dev::micros(dollars * 1e6)
+    };
+    Some(crate::models_dev::Prices {
+        input: price("prompt")?,
+        output: price("completion")?,
+        cache_read: price("input_cache_read"),
+        cache_write: price("input_cache_write"),
+        ..crate::models_dev::Prices::default()
+    })
 }
 
 /// Returns whether a listing entry says its model cannot call tools.
@@ -548,6 +573,30 @@ mod tests {
             .map(|model| (model.id.as_str(), model.label()))
             .collect();
         assert_eq!(shown, [("b", "Model B"), ("a", "Model A")]);
+    }
+
+    #[test]
+    fn a_price_beside_a_model_is_read_and_one_that_varies_is_not() {
+        let body = r#"{"data":[
+            {"id":"a/new","pricing":{"prompt":"0.000003","completion":"0.000015",
+             "input_cache_read":"0.0000003"}},
+            {"id":"a/free","pricing":{"prompt":"0","completion":"0"}},
+            {"id":"a/router","pricing":{"prompt":"-1","completion":"-1"}},
+            {"id":"a/odd","pricing":{"prompt":"soon"}},
+            {"id":"a/none"}
+        ]}"#;
+        let catalog = from_endpoint_listing("openrouter", body).expect("a list");
+        let prices = |id: &str| catalog.get(id).expect("listed").prices;
+        let new = prices("a/new").expect("a price");
+        assert_eq!((new.input, new.output), (3_000_000, 15_000_000));
+        assert_eq!((new.cache_read, new.cache_write), (Some(300_000), None));
+        assert_eq!(
+            prices("a/free").map(|free| (free.input, free.output)),
+            Some((0, 0))
+        );
+        for id in ["a/router", "a/odd", "a/none"] {
+            assert_eq!(prices(id), None, "{id}");
+        }
     }
 
     #[test]

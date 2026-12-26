@@ -26,6 +26,12 @@ const MAX_MODELS: usize = 2_000;
 /// Models remembered as used, over every provider.
 const MAX_USED: usize = 8;
 
+/// Where they are kept.
+#[must_use]
+pub fn file(paths: &Paths) -> camino::Utf8PathBuf {
+    paths.state_root.join("connections.json")
+}
+
 /// The remembered connections.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Connections {
@@ -108,7 +114,7 @@ impl Connections {
     /// or from another format.
     #[must_use]
     pub fn load(paths: &Paths) -> Self {
-        rune_core::paths::read_private(&paths.state_root.join("connections.json"), MAX_BYTES)
+        rune_core::paths::read_private(&file(paths), MAX_BYTES)
             .ok()
             .flatten()
             .and_then(|text| serde_json::from_str::<Self>(&text).ok())
@@ -411,10 +417,7 @@ fn change(paths: &Paths, edit: impl FnOnce(&mut Connections)) {
         return;
     }
     if let Ok(text) = serde_json::to_string(&after) {
-        let _ = rune_core::paths::write_private_atomic(
-            &paths.state_root.join("connections.json"),
-            &text,
-        );
+        let _ = rune_core::paths::write_private_atomic(&file(paths), &text);
     }
 }
 
@@ -452,9 +455,9 @@ pub fn forget(paths: &Paths, provider: &str) -> rune_core::error::Result<()> {
     crate::config_edit::change(&crate::config_edit::user_file(paths), |document| {
         let mut edits = Vec::new();
         let selected = document.get("provider").and_then(toml::Value::as_str);
-        if selected.is_some_and(|name| {
-            provider_key(&rune_core::config::parse_provider(name)) == provider
-        }) {
+        if selected
+            .is_some_and(|name| provider_key(&rune_core::config::parse_provider(name)) == provider)
+        {
             let place = ["provider", "base_url", "api_key_env", "anonymous"];
             edits.extend(place.iter().map(|key| Edit::remove(&[*key])));
         }
