@@ -787,7 +787,11 @@ fn quit_typed_during_a_turn_leaves_when_the_turn_fails() {
 
     // A command of the user's takes no message in, and is no reason to stay either.
     let fixture = Fixture::new(Vec::new());
-    let mut console = fixture.spawn(&["--allow-unsandboxed"], 110, 30);
+    let mut console = fixture.spawn(
+        &["--allow-unsandboxed", "--permission-mode", "full-access"],
+        110,
+        30,
+    );
     expect_screen(&mut console, "/ commands");
     submit(&mut console, "!Start-Sleep 6; exit 3");
     std::thread::sleep(Duration::from_secs(1));
