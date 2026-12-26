@@ -15,6 +15,15 @@ class BenchmarkPage(unittest.TestCase):
         old = page.PAGE.read_text(encoding="utf-8")
         self.assertEqual(old, page.fill(old, self.data), "run scripts/benchmark_page.py")
 
+    def test_the_front_page_is_up_to_date_and_names_no_other_agent(self):
+        old = page.FRONT.read_text(encoding="utf-8")
+        self.assertEqual(old, page.front(old, self.data), "run scripts/benchmark_page.py")
+        shown = page.front(old, self.data).partition('<section id="size">')[2].partition("</section>")[0]
+        for name in ("pi", "opencode", "Claude Code"):
+            self.assertNotRegex(shown, rf"\b{name}\b")
+        for agent in page.started()[1]:
+            self.assertIn(f'data-dots="{round(agent["bytes"] / 1e6)}"', shown)
+
     def test_the_tables_agree_with_the_rows(self):
         for entry in self.data["rounds"]:
             for agent in entry["agents"]:

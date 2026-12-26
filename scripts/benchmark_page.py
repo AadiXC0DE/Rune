@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Puts the numbers of the published rounds into site/benchmarks.html.
+"""Puts the numbers of the published rounds into site/benchmarks.html and site/index.html.
 
     python3 scripts/benchmark_page.py           writes them
-    python3 scripts/benchmark_page.py --check   exits 1 when the page has others
+    python3 scripts/benchmark_page.py --check   exits 1 when a page has others
 
-Everything between the marks in the page comes from bench/rounds: the tables of the result pages,
-and the rows beside them. Nothing on the page is typed in by hand that a file there knows better.
+Everything between the marks in the pages comes from bench/rounds: the tables of the result pages,
+the rows beside them, and what bench/start.py measured. Nothing on the pages is typed in by hand
+that a file there knows better.
 Standard library only.
 """
 
@@ -19,6 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ROUNDS = ROOT / "bench/rounds"
 PAGE = ROOT / "site/benchmarks.html"
+FRONT = ROOT / "site/index.html"
+START = ROUNDS / "start.json"
 SOURCE = "https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/"
 
 # The order of the page. `runs` are shown one by one, `talks` message by message.
@@ -178,43 +181,121 @@ def table_html(entry):
     return "\n".join(out + ["</tbody>", "</table>"])
 
 
+def put(page, mark, body, name="site/benchmarks.html"):
+    begin, end = f"<!-- {mark} -->", f"<!-- /{mark} -->"
+    if page.count(begin) != 1 or page.count(end) != 1:
+        fail(f"{name} needs {begin} and {end} once")
+    head, rest = page.split(begin)
+    return head + begin + body + end + rest.split(end, 1)[1]
+
+
+def started():
+    """What bench/start.py measured, Rune first and the others from small to large."""
+    made = json.loads(START.read_text(encoding="utf-8"))
+    return made, sorted(made["agents"], key=lambda agent: (agent["name"] != "Rune", agent["bytes"]))
+
+
+def megabytes(agent):
+    return f"{agent['bytes'] / 1e6:.1f}" if agent["bytes"] < 1e7 else f"{agent['bytes'] / 1e6:.0f}"
+
+
+def start_table(made, agents):
+    heads = ["", "On disk", "First usable screen", "Memory, waiting", "<code>--version</code>"]
+    out = ["<table>", "<thead><tr>" + "".join(f'<th scope="col">{head}</th>' for head in heads) + "</tr></thead>", "<tbody>"]
+    for agent in agents:
+        cells = [f"{megabytes(agent)} MB", f"{agent['first_screen_ms']:.0f} ms", f"{agent['idle_mib']:.0f} MiB",
+                 f"{agent['version_ms']:.0f} ms"]
+        out.append(f'<tr><th scope="row">{html.escape(agent["name"])} {html.escape(agent["version"])}</th>'
+                   + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
+    return "\n".join(out + ["</tbody>", "</table>"])
+
+
+def front(page, data):
+    """The front page shows the same measurements, and names no agent but Rune."""
+    made, agents = started()
+    names = ["Rune", "Agent A", "Agent B", "Agent C"]
+    own = lambda at: " own" if at == 0 else ""
+    sizes = [f'<div class="size{own(at)}"><dt><b>{megabytes(agent)} MB</b>{names[at]}</dt>'
+             f'<dd class="grid" data-dots="{round(agent["bytes"] / 1e6)}"></dd></div>' for at, agent in enumerate(agents)]
+
+    def bars(key, unit, attribute=""):
+        most = max(agent[key] for agent in agents)
+        return [f'<div class="{own(at).strip()}"{attribute.format(agent[key])}><dt>{names[at]}</dt>'
+                f'<dd>{agent[key]:.0f} {unit}</dd><span class="bar"><i style="--w:{agent[key] * 100 / most:.1f}%"></i></span></div>'
+                for at, agent in enumerate(agents)]
+
+    rounds = []
+    about = {"haiku": "20 small tasks, a small model", "sonnet": "20 small tasks, a larger model",
+             "projects": "Tasks from real projects", "conversations": "Up to 12 messages each"}
+    for entry in data["rounds"]:
+        runs = {True: "", False: ""}
+        for name, passed in outcomes(entry):
+            runs[name == "Rune"] += str(int(passed))
+        # The failed ones stand at the end, so that a glance is enough.
+        lanes = [(label, "".join(sorted(runs[mine], reverse=True)), css)
+                 for label, mine, css in (("Rune", True, " own"), ("The other three", False, ""))]
+        rounds.append(f'<div class="round"><h3>{html.escape(entry["short"])}</h3><p>{about[entry["id"]]}</p>' + "".join(
+            f'<div class="who{css}"><p><span>{label}</span><span>{lane.count("1")} of {len(lane)}</span></p>'
+            f'<div class="grid" data-runs="{lane}"></div></div>' for label, lane, css in lanes) + "</div>")
+    for mark, body in [("start sizes", "\n" + "\n".join(sizes) + "\n"),
+                       ("start times", "\n" + "\n".join(bars("first_screen_ms", "ms", ' data-ms="{}"')) + "\n"),
+                       ("start memory", "\n" + "\n".join(bars("idle_mib", "MiB")) + "\n"),
+                       ("start rounds", "\n" + "\n".join(rounds) + "\n"),
+                       ("start made", str(sum(entry["made"] for entry in data["rounds"]))),
+                       ("start note", f"Measured on {made['date']} on {html.escape(made['machine'])}. "
+                                      f"Medians of {made['runs']} starts, nobody signed in.")]:
+        page = put(page, mark, body, "site/index.html")
+    return page
+
+
+def outcomes(entry):
+    """Each run of a round, or each conversation: the agent, and whether nothing in it failed."""
+    done = {}
+    for row in rows(f"{entry['id']}-four-agents"):
+        name = AGENTS.get(row["harness"], "Rune")
+        key = (row["harness"], row["task"], row["trial"])
+        done[key] = (name, done.get(key, (name, True))[1] and row["passed"] == "True")
+    return list(done.values())
+
+
 def fill(page, data):
-    def put(mark, body):
+    def set_mark(mark, body):
         nonlocal page
-        begin, end = f"<!-- {mark} -->", f"<!-- /{mark} -->"
-        if page.count(begin) != 1 or page.count(end) != 1:
-            fail(f"site/benchmarks.html needs {begin} and {end} once")
-        head, rest = page.split(begin)
-        page = head + begin + body + end + rest.split(end, 1)[1]
+        page = put(page, mark, body)
 
     rounds = data["rounds"]
-    put("made", str(sum(entry["made"] for entry in rounds)))
-    put("spent", f"{sum(entry['spent'] for entry in rounds):.2f}")
-    put("messages", str(sum(len(lane["messages"]) for talk in data["talks"] for lane in talk["lanes"])))
+    set_mark("made", str(sum(entry["made"] for entry in rounds)))
+    set_mark("spent", f"{sum(entry['spent'] for entry in rounds):.2f}")
+    set_mark("messages", str(sum(len(lane["messages"]) for talk in data["talks"] for lane in talk["lanes"])))
     for entry in rounds:
-        put(f"facts {entry['id']}",
+        set_mark(f"facts {entry['id']}",
             f"{entry['model']}, {entry['date']}. {entry['made']} {'conversations' if entry['kind'] == 'talks' else 'runs'}, "
             f"${entry['spent']:.2f}. Rune at <a href=\"https://github.com/AadiXC0DE/Rune/commit/{entry['commit']}\">"
             f"<code>{entry['commit'][:8]}</code></a>.")
-        put(f"table {entry['id']}", "\n" + table_html(entry) + "\n")
+        set_mark(f"table {entry['id']}", "\n" + table_html(entry) + "\n")
     # A closing tag inside the data would end the element.
     body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    put("data", f'<script type="application/json" id="data">{body}</script>')
+    set_mark("data", f'<script type="application/json" id="data">{body}</script>')
+    made, agents = started()
+    set_mark("start table", "\n" + start_table(made, agents) + "\n")
     return page
 
 
 def main(argv):
     if argv not in ([], ["--check"]):
         fail("usage: benchmark_page.py [--check]")
-    old = PAGE.read_text(encoding="utf-8")
-    new = fill(old, collect())
-    if argv:
-        if old != new:
-            fail("site/benchmarks.html is not what bench/rounds says; run scripts/benchmark_page.py")
-        print("site/benchmarks.html agrees with bench/rounds")
-        return
-    PAGE.write_text(new, encoding="utf-8", newline="\n")
-    print(f"wrote {PAGE.relative_to(ROOT)}, {len(new) // 1024} KB")
+    data = collect()
+    for path, made in [(PAGE, fill), (FRONT, front)]:
+        old = path.read_text(encoding="utf-8")
+        new = made(old, data)
+        name = path.relative_to(ROOT).as_posix()
+        if argv:
+            if old != new:
+                fail(f"{name} is not what bench/rounds says; run scripts/benchmark_page.py")
+            print(f"{name} agrees with bench/rounds")
+            continue
+        path.write_text(new, encoding="utf-8", newline="\n")
+        print(f"wrote {name}, {len(new) // 1024} KB")
 
 
 if __name__ == "__main__":

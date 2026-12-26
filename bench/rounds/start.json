@@ -1,0 +1,39 @@
+{
+  "date": "26 December 2026",
+  "machine": "Ubuntu 24.04 under WSL 2, x86-64, 32 threads",
+  "runs": 10,
+  "agents": [
+    {
+      "name": "Rune",
+      "version": "0.2.0",
+      "bytes": 7907328,
+      "version_ms": 1.9,
+      "first_screen_ms": 77.6,
+      "idle_mib": 7.5
+    },
+    {
+      "name": "pi",
+      "version": "1.12.0",
+      "bytes": 125200293,
+      "version_ms": 313.0,
+      "first_screen_ms": 419.2,
+      "idle_mib": 116.1
+    },
+    {
+      "name": "opencode",
+      "version": "2.6.7",
+      "bytes": 271288496,
+      "version_ms": 144.3,
+      "first_screen_ms": 549.5,
+      "idle_mib": 384.7
+    },
+    {
+      "name": "Claude Code",
+      "version": "2.1.358",
+      "bytes": 326460080,
+      "version_ms": 17.9,
+      "first_screen_ms": 675.9,
+      "idle_mib": 116.8
+    }
+  ]
+}
