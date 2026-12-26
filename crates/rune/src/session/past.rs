@@ -329,6 +329,8 @@ impl SessionHost {
     pub(super) fn past_rows(&self, past: &[Past]) -> Vec<String> {
         let mut rows = Vec::new();
         let mut held: Vec<HeldRow> = Vec::new();
+        // The plan as it was told last.
+        let mut plan = None;
         for item in past {
             if let Past::Did { call, output, .. } = item
                 && let Some(row) = self.held_row(call, output, std::time::Duration::ZERO)
@@ -350,7 +352,7 @@ impl SessionHost {
                     output,
                     typed,
                 } => {
-                    rows.extend(self.call_rows(call, output));
+                    rows.extend(self.call_rows(call, output, &mut plan));
                     if *typed {
                         rows.extend(typed_output(output));
                     }
@@ -363,14 +365,20 @@ impl SessionHost {
 
     /// The rows of one call of the past: its plan, why it was not allowed, or
     /// its row with what it changed.
-    fn call_rows(&self, call: &PreparedCall, output: &ToolOutput) -> Vec<String> {
+    fn call_rows(
+        &self,
+        call: &PreparedCall,
+        output: &ToolOutput,
+        plan: &mut Option<rune_tools::PlanUpdate>,
+    ) -> Vec<String> {
         if call.name == "update_plan"
             && !output.is_error
             && let Some(update) = serde_json::from_str(&call.arguments)
                 .ok()
                 .and_then(|arguments| rune_tools::update_plan::read(&arguments))
         {
-            return self.plan_lines(&update);
+            let before = plan.replace(update.clone());
+            return self.plan_lines(before.as_ref(), &update);
         }
         if output.is_error
             && let Some((reason, path)) = refusal(&call.name, &output.text)

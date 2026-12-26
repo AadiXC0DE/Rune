@@ -45,6 +45,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the prompt says what you can write. Model, mode and folder stood there twice, with a tip and a
   session id nobody could use yet. The id is in `/status`, and the row above the prompt no longer
   repeats the folder; `statusline` brings it back.
+- A plan stands in the conversation whole once; afterwards each step that was finished is one
+  line, `✓ step 1 of 3: Read the code`. How far it is is said only under turns that had to do with
+  it.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

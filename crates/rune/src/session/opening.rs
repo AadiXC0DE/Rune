@@ -838,8 +838,6 @@ impl NewerRelease {
 
 #[cfg(test)]
 mod tests {
-    use camino::Utf8PathBuf;
-
     use super::*;
 
     #[test]

@@ -315,3 +315,43 @@ fn the_start_tells_what_is_known_of_the_project_and_then_makes_room() {
         session.ended();
     }
 }
+
+#[test]
+fn a_plan_stands_in_the_conversation_once() {
+    let plan = |id: &str, statuses: [&str; 3]| {
+        let steps = ["Read the code", "Change the sign", "Run the test"];
+        let steps: Vec<serde_json::Value> = steps
+            .iter()
+            .zip(statuses)
+            .map(|(step, status)| serde_json::json!({"step": step, "status": status}))
+            .collect();
+        let arguments = serde_json::json!({ "plan": steps });
+        Turn::call(id, "update_plan", &arguments.to_string())
+    };
+    let place = Place::new(vec![
+        plan("p1", ["in_progress", "pending", "pending"]),
+        plan("p2", ["completed", "in_progress", "pending"]),
+        plan("p3", ["completed", "completed", "completed"]),
+        Turn::text("All three are done."),
+        Turn::text("Nothing more."),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 90, 50);
+    session.see("/ commands");
+    session.submit("do it");
+    let screen = session.see("All three are done.");
+    for (line, times) in [
+        ("  ● Read the code", 1),
+        ("  ○ Run the test", 1),
+        ("  ✓ step 1 of 3: Read the code", 1),
+        ("  ✓ step 2 of 3: Change the sign", 1),
+        ("  ✓ step 3 of 3: Run the test", 1),
+    ] {
+        assert_eq!(screen.matches(line).count(), times, "{line}: {screen}");
+    }
+    session.see("plan 3/3");
+    session.until("the prompt", |screen| screen.contains("/ commands"));
+    session.submit("anything else?");
+    let screen = session.see("Nothing more.");
+    // A turn that had nothing to do with it does not speak of it.
+    assert_eq!(screen.matches("plan 3/3").count(), 1, "{screen}");
+}

@@ -542,16 +542,17 @@ impl Conversation<'_> {
         host.set_doing(Doing::Done);
         host.notify_turn_end(keys.reader.focus(), elapsed.unwrap_or_default(), "finished");
         let mut lines = report_turn(outcome, host, &reasoning)?;
+        // How far the plan is belongs to a turn that had to do with it.
+        let plan = outcome
+            .calls
+            .iter()
+            .any(|call| call.call.name == "update_plan" && !call.output.is_error)
+            .then(|| plan_progress(self.history))
+            .flatten();
         let proof = crate::proof::of_turn(outcome, host.context.workspace());
         if host.accessible
-            && let Some(segments) = summary_segments(
-                outcome,
-                elapsed,
-                ran.cost,
-                plan_progress(self.history),
-                usize::MAX,
-                true,
-            )
+            && let Some(segments) =
+                summary_segments(outcome, elapsed, ran.cost, plan, usize::MAX, true)
         {
             // Every segment, since nothing has to fit a width.
             let text = segments
@@ -569,7 +570,7 @@ impl Conversation<'_> {
                 outcome,
                 elapsed,
                 ran.cost,
-                plan_progress(self.history),
+                plan,
                 usize::from(host.width()),
                 host.ascii,
             )
