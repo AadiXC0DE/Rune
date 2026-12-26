@@ -3228,6 +3228,9 @@ The permission mode says what happens to an action no rule decides:
 | `auto`, the default | runs | known reading, test and build commands run; the rest is [reviewed](#safety-review) by a model, and only what that does not clear asks you | reviewed likewise |
 | `full-access` | runs | runs | runs |
 
+A question of the model with its `ask_user_question` tool needs no approval in any mode; a
+`deny` or `ask` rule for it holds.
+
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
 `rename_file`, with `match = "*"` and `decision = "ask"`.

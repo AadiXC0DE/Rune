@@ -671,6 +671,10 @@ pub fn builtin_rules_with(mode: &PermissionMode, web: bool) -> RuleSet {
     // Updating the live plan only changes in-memory session state.
     rules.push(Rule::allow("update_plan", "*", Layer::Default));
 
+    // A question changes nothing and is answered by the user: asking first
+    // whether it may be asked would only ask twice.
+    rules.push(Rule::allow("ask_user_question", "*", Layer::Default));
+
     // A write inside the workspace is recoverable; a command is not.
     for tool in FILE_WRITE_TOOLS {
         rules.push(Rule::allow(tool, "*", Layer::Default));
@@ -1712,6 +1716,25 @@ mod tests {
                     .outcome,
                 Outcome::Allow
             );
+        }
+    }
+
+    #[test]
+    fn a_question_to_the_user_needs_no_approval_and_a_written_refusal_holds() {
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            let mut rules = builtin_rules(&mode);
+            let asks = |rules: &RuleSet| {
+                rules
+                    .evaluate("ask_user_question", "", Outcome::Ask)
+                    .outcome
+            };
+            assert_eq!(asks(&rules), Outcome::Allow, "{mode}");
+            rules.push(Rule::deny("ask_user_question", "*", Layer::User));
+            assert_eq!(asks(&rules), Outcome::Deny, "{mode}");
         }
     }
 
