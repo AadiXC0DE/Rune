@@ -11,7 +11,7 @@ use rune_core::error::Result;
 use rune_term::notify::Channel;
 use rune_term::probe::Tri;
 use rune_term::shell::Input;
-use rune_term::transcript;
+use rune_term::transcript::{self, Entry};
 
 use super::screen::LiveSink;
 use super::{SessionHost, lock_value, setup};
@@ -25,7 +25,7 @@ impl SessionHost {
     ) -> T {
         let session_id = self.session_id_name();
         let turn = self.turn_number();
-        let warn = |message: &str| self.draw_notice(&format!("warning: {message}"));
+        let warn = |message: &str| self.hook_failed(message);
         let check = || self.context.check_cancelled();
         let limits = Host::limits(self);
         let workspace = rune_agent::acting::workspace(self.context.workspace());
@@ -54,7 +54,7 @@ impl SessionHost {
         body: impl FnOnce(&crate::hooks::EventHooks<'_>) -> T,
     ) -> T {
         let session_id = self.session_id_name();
-        let warn = |message: &str| self.draw_notice(&format!("warning: {message}"));
+        let warn = |message: &str| self.hook_failed(message);
         body(&crate::hooks::EventHooks {
             hooks: &self.hooks,
             envelope: crate::hooks::Envelope {
@@ -102,7 +102,7 @@ impl SessionHost {
             credential: self.credential(),
         };
         (hooks, move |message: &str| {
-            lock_value(&notices).push(format!("warning: {message}"));
+            lock_value(&notices).push(message.to_owned());
         })
     }
 
@@ -137,6 +137,39 @@ impl SessionHost {
         });
     }
 
+    /// Keeps in the conversation that a hook failed: its first failure with the reason,
+    /// and later how often, since one that is broken fails with every call.
+    fn hook_failed(&self, message: &str) {
+        // A subagent draws nothing of its own. It is said when the session looks next.
+        if rune_agent::acting::seq().is_some() {
+            lock_value(&self.hook_notices).push(message.to_owned());
+            return;
+        }
+        let (hook, why) = message
+            .split_once(" failed: ")
+            .unwrap_or((message, "it does not work"));
+        let times = {
+            let mut failures = lock_value(&self.hook_failures);
+            let times = failures
+                .get(hook)
+                .copied()
+                .unwrap_or(0_u64)
+                .saturating_add(1);
+            failures.insert(hook.to_owned(), times);
+            times
+        };
+        let line = match times {
+            1 => message.to_owned(),
+            10 | 100 | 1_000 | 10_000 => format!("{hook} failed {times} times: {why}"),
+            _ => return,
+        };
+        let entry = Entry::warning(line);
+        lock_value(&self.transcript).push(entry.clone());
+        let mut rows = self.narration_rows();
+        rows.extend(self.entry_rows(&[entry]));
+        self.commit_lines(&rows);
+    }
+
     /// Moves failures of detached hooks into the transcript.
     pub(super) fn show_hook_notices(&self) {
         let pending = std::mem::take(
@@ -145,8 +178,8 @@ impl SessionHost {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for line in pending {
-            self.checkpoint_notice(line);
+        for message in pending {
+            self.hook_failed(&message);
         }
     }
 

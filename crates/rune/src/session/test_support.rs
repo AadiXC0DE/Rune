@@ -361,6 +361,7 @@ pub(super) fn test_host() -> SessionHost {
         helper_usage: crate::helper_usage::HelperUsage::default(),
         undo: Undo::default(),
         hook_notices: Arc::default(),
+        hook_failures: Mutex::default(),
         starting: Mutex::default(),
         ended: Mutex::default(),
         had_turn: std::sync::atomic::AtomicBool::new(false),

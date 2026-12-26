@@ -339,6 +339,8 @@ struct SessionHost {
     undo: Undo,
     /// Failures of hooks run on their own thread, not yet in the transcript.
     hook_notices: Arc<Mutex<Vec<String>>>,
+    /// How often each hook has failed in this session.
+    hook_failures: Mutex<rune_core::SortedMap<String, u64>>,
     /// The `session_start` hooks, until they were waited for.
     starting: Mutex<Option<hooks::Starting>>,
     /// Commands left running that have ended, until `/tasks` showed them.

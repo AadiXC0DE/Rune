@@ -396,6 +396,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         helper_usage,
         undo: Undo::new(checkpoints, checkpoint_notices, preimage_dir, resumed_undo),
         hook_notices: Arc::default(),
+        hook_failures: Mutex::default(),
         starting: Mutex::default(),
         ended: Mutex::default(),
         warming: Warming::new(crate::cache_warming::WARM_INTERVAL),

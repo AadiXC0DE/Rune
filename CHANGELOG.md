@@ -125,6 +125,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the new folder.
 - After a project was renamed or moved, `rune -c` offers its last session. The session belongs to
   the new folder from then on, and `/undo` says why turns of the old one cannot be undone.
+- A hook that fails says so in the conversation, once and then after 10, 100 and more failures. It
+  was on the screen for a moment only, and its words spoke of permissions.
 
 ## 0.2.0
 

@@ -3674,7 +3674,8 @@ A hook fails when it cannot start, passes its deadline, exits with any other
 nonzero status, prints something that is not an accepted reply, or prints too much. A failure denies
 the call or blocks the prompt when `on_error` is `deny`, the default for
 `pre_tool` and `user_prompt`; for every other event the default is `allow`,
-and a failure only shows a warning.
+and a failure is a warning in the conversation, with the reason the first time and
+with the number of failures after 10, 100 and more of them.
 
 ## Skills
 

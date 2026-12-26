@@ -295,3 +295,29 @@ fn another_branch_is_shown_without_a_key() {
     std::fs::write(head, "ref: refs/heads/branch-two\n").expect("HEAD");
     session.see("branch-two");
 }
+
+#[test]
+fn a_hook_that_fails_is_kept_in_the_conversation_once() {
+    let call = |id: &str| {
+        let arguments = serde_json::json!({ "action": "run", "command": format!("echo {id}") });
+        Turn::call(id, "shell", &arguments.to_string())
+    };
+    let place = Place::new(vec![call("s1"), call("s2"), Turn::text("ALL-DONE")]);
+    let words: [&str; 3] = if cfg!(windows) {
+        ["cmd", "/C", "echo jq: command not found 1>&2 & exit 7"]
+    } else {
+        ["/bin/sh", "-c", "echo 'jq: command not found' >&2; exit 7"]
+    };
+    with_hook(&place, "post_tool", &words.map(str::to_owned));
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("go");
+    let screen = session.see("ALL-DONE");
+    let line = "hook \"slow\" failed: exited with status 7: jq: command not found";
+    assert_eq!(screen.matches(line).count(), 1, "{screen}");
+    // It is in the whole transcript too.
+    session.press("\u{f}");
+    session.until("the transcript", |screen| {
+        screen.contains(line) && !screen.contains("/ commands")
+    });
+}
