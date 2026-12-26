@@ -10,18 +10,17 @@ use rune_term::engine::Color;
 
 const LIGHT_ACCENT: Color = Color::Rgb(0x09, 0x69, 0xda);
 
-/// Returns the foreground of the model name in the status row after `bytes`.
-fn model_colour(bytes: &[u8]) -> Color {
+/// Returns the colour of the sign in front of the prompt after `bytes`.
+fn sign_colour(bytes: &[u8]) -> Color {
     let mut grid = rune_term::Grid::new(160, 24).expect("grid");
     grid.feed(bytes).expect("replay");
-    for row in (0..24).rev() {
-        let text = grid.row_text(row);
-        if let Some(byte) = text.find("theme-fixture") {
-            let col = u16::try_from(text[..byte].chars().count()).expect("column");
-            return grid.cell(row, col).expect("cell").style.fg;
-        }
-    }
-    panic!("no status row names the model:\n{}", grid.text());
+    let sign = grid.cell(grid.cursor().row, 0).expect("cell");
+    assert!(
+        grid.row_text(grid.cursor().row).starts_with('>'),
+        "the caret is not at the prompt:\n{}",
+        grid.text()
+    );
+    sign.style.fg
 }
 
 #[test]
@@ -49,8 +48,8 @@ fn a_light_background_picks_the_light_theme_and_the_picker_previews() {
         .collect();
     let mark =
         |name: &str| usize::try_from(result["marks"][name].as_u64().expect("mark")).expect("mark");
-    assert_eq!(model_colour(&bytes[..mark("first")]), LIGHT_ACCENT);
-    let previewed = model_colour(&bytes[..mark("down")]);
+    assert_eq!(sign_colour(&bytes[..mark("first")]), LIGHT_ACCENT);
+    let previewed = sign_colour(&bytes[..mark("down")]);
     assert_ne!(previewed, LIGHT_ACCENT);
-    assert_eq!(model_colour(&bytes[..mark("escape")]), LIGHT_ACCENT);
+    assert_eq!(sign_colour(&bytes[..mark("escape")]), LIGHT_ACCENT);
 }

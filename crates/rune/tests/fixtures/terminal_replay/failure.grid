@@ -1,18 +1,18 @@
-failure-reported: 80x24, caret 2,13
-00|rune <version> · replay-fixture · auto · <workspace>|
-01|tip: @ mentions a file; tab completes it|
-02|session ************|
+failure-reported: 80x24, caret 2,11
+00|rune <version> in <workspace>|
+01||
+02|▌ fail|
 03||
-04|▌ fail|
-05||
-06|error: the endpoint returned HTTP 402: Insufficient Balance|
-07|  the account behind this key is out of credit or quota; add credit on the|
-08|  provider's billing page|
-09|/connect adds a provider to go on with this conversation; enter tries|
-10|chat_completions again|
-11|/ commands   @ files   shift-tab mode   ctrl-j newline|
-12|auto · replay-fixture · ctx ###k|
-13|>|
+04|error: the endpoint returned HTTP 402: Insufficient Balance|
+05|  the account behind this key is out of credit or quota; add credit on the|
+06|  provider's billing page|
+07|/connect adds a provider to go on with this conversation; enter tries|
+08|chat_completions again|
+09|/ commands   @ files   shift-tab mode   ? keys   ctrl-j newline|
+10|auto · replay-fixture · ctx ###k|
+11|>|
+12||
+13||
 14||
 15||
 16||

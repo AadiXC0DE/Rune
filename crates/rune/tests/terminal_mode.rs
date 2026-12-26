@@ -38,7 +38,7 @@ fn shift_tab_cycles_the_mode_and_the_prompt_shows_it() {
     let prompt_row = |screen: &str| -> String {
         screen
             .lines()
-            .skip_while(|row| !row.starts_with("scripted | "))
+            .skip_while(|row| !row.contains(" · scripted"))
             .nth(1)
             .expect("prompt row")
             .to_owned()
@@ -46,12 +46,16 @@ fn shift_tab_cycles_the_mode_and_the_prompt_shows_it() {
     let status_row = |screen: &str| -> String {
         screen
             .lines()
-            .find(|row| row.starts_with("scripted | "))
+            .find(|row| row.contains(" · scripted"))
             .expect("status row")
             .to_owned()
     };
     let plan = screen(&captures[0].1);
-    assert_eq!(prompt_row(&plan).trim_end(), "plan >", "{plan}");
+    assert_eq!(
+        prompt_row(&plan).trim_end(),
+        "plan > say what to change, or ask about this project",
+        "{plan}"
+    );
     assert!(status_row(&plan).starts_with("plan · scripted ·"), "{plan}");
     assert!(plan.contains("shift-tab mode"), "{plan}");
     let ask = screen(&captures[1].1);

@@ -57,7 +57,8 @@ fn interactive_resume_replays_saved_exchanges_once_before_input() {
         }
         if capture.stage == "new-session-before-input" {
             assert!(!text.contains("SAVED-REPLY"), "{text}");
-            assert!(!text.contains("saved prompt"), "{text}");
+            // The last session is named at the start, and not shown.
+            assert!(!text.contains("▌"), "{text}");
         } else if capture.stage == "resume-long-before-input" {
             assert_eq!(
                 text.matches("\u{258c} long saved prompt").count(),
@@ -89,12 +90,17 @@ fn interactive_resume_replays_saved_exchanges_once_before_input() {
                 assert!(text.find("REPLY-END") < text.find("\u{258c} continue saved prompt"));
             }
         }
-        let draft = if capture.stage == "resume-last-draft" {
-            "> draft"
-        } else {
-            "> "
+        let (draft, column) = match capture.stage.as_str() {
+            "resume-last-draft" => ("> draft", 7),
+            "new-session-before-input" => ("> say what to change", 2),
+            _ => (">", 2),
         };
-        assert_eq!(grid.row_text(caret.row), draft.trim_end(), "{text}");
-        assert_eq!(usize::from(caret.col), draft.len(), "{text}");
+        let row = grid.row_text(caret.row);
+        if capture.stage == "new-session-before-input" {
+            assert!(row.starts_with(draft), "{text}");
+        } else {
+            assert_eq!(row, draft, "{text}");
+        }
+        assert_eq!(usize::from(caret.col), column, "{text}");
     }
 }

@@ -181,30 +181,18 @@ fn screen_snapshot(stage: &str, cols: u16, rows: u16, grid: &Grid) -> String {
     );
     for row in 0..rows {
         let mut line = grid.row_text(row);
-        if let Some(id) = line.strip_prefix("session ") {
-            line = "session ".to_owned() + &"*".repeat(id.len());
-        }
         // The opening line names the release and the fixture's temporary
-        // workspace, both of which change; model and mode stay exact.
+        // workspace, both of which change.
         if let Some(rest) = line.strip_prefix("rune ")
             && rest.starts_with(|ch: char| ch.is_ascii_digit())
         {
-            let after = rest.split_once(' ').map_or("", |(_, after)| after);
-            let masked = format!("rune <version> {after}");
-            let parts: Vec<&str> = masked.splitn(4, " \u{b7} ").collect();
-            line = match parts.as_slice() {
-                [_, model, mode, _] => {
-                    format!("rune <version> \u{b7} {model} \u{b7} {mode} \u{b7} <workspace>")
-                }
-                _ => masked,
+            line = if rest.contains(" in ") {
+                "rune <version> in <workspace>".to_owned()
+            } else {
+                "rune <version>".to_owned()
             };
         }
-        // The fixture's temporary path and session id vary each launch. Only
-        // that suffix is masked; model, prompt and menu stay exact.
-        let line = line
-            .split_once(" | /")
-            .map_or(line.as_str(), |(status, _)| status);
-        let line = mask_durations(&mask_estimates(line));
+        let line = mask_durations(&mask_estimates(&line));
         writeln!(snapshot, "{row:02}|{line}|").expect("snapshot row");
     }
     snapshot
@@ -314,6 +302,8 @@ fn four_row_compact_mode_message_matches_provider_traffic() {
         let input = grid.row_text(grid.cursor().row);
         if capture.stage == "compact-draft" {
             assert_eq!(input, "> narrow height");
+        } else if capture.stage == "compact-idle" {
+            assert_eq!(input, "> say what to change, or ask about this project");
         } else {
             assert_eq!(input, ">");
         }
@@ -367,7 +357,10 @@ fn completion_selection_survives_resize_and_ignored_keys_but_resets_on_edit() {
                 );
             }
             "completion-cleared" => {
-                assert_eq!(input, ">", "{screen}");
+                assert_eq!(
+                    input, "> say what to change, or ask about this project",
+                    "{screen}"
+                );
                 assert!(!screen.contains("> /model"), "{screen}");
             }
             _ => {
@@ -404,7 +397,7 @@ fn help_opens_in_the_viewer_and_leaves_scrollback_alone_at_40_and_80_columns() {
             }
             let screen = grid.text();
             if index == 0 {
-                assert!(screen.contains("commands and keys"), "{cols}: {screen}");
+                assert!(screen.contains("First steps"), "{cols}: {screen}");
                 assert!(screen.contains("/model"), "{cols}: {screen}");
                 for row in screen.lines() {
                     assert!(
@@ -416,7 +409,10 @@ fn help_opens_in_the_viewer_and_leaves_scrollback_alone_at_40_and_80_columns() {
                 // The grid has no alternate screen, so the viewer's cells stay;
                 // the prompt is back under the caret.
                 let cursor = grid.cursor();
-                assert_eq!(grid.row_text(cursor.row), ">");
+                assert!(
+                    grid.row_text(cursor.row)
+                        .starts_with("> say what to change")
+                );
                 assert_eq!(cursor.col, 2);
             }
         }
@@ -562,7 +558,7 @@ fn approval_prompt_grids() {
     assert!(open.contains("  n     do not run it"), "{actual}");
     let cancelled = stage_rows(&actual, "approval-cancelled").join("\n");
     // What the user stopped is said once.
-    assert!(cancelled.contains("[interrupted]"), "{actual}");
+    assert!(cancelled.contains("  interrupted"), "{actual}");
     assert!(!cancelled.contains("refused"), "{actual}");
     let write = stage_rows(&actual, "approval-write").join("\n");
     assert!(write.contains("Create grid-notes.dat?"), "{actual}");
@@ -892,7 +888,7 @@ fn resizing_during_a_stream_leaves_no_ghosts() {
         assert_eq!(hints, 1, "{stage}: hint rows: {screen:#?}");
         let status = screen
             .iter()
-            .filter(|row| row.starts_with("replay-fixture"))
+            .filter(|row| row.starts_with("auto · replay-fixture"))
             .count();
         assert_eq!(status, 1, "{stage}: status rows: {screen:#?}");
         assert!(

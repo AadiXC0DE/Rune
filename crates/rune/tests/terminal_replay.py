@@ -543,7 +543,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
                     repaint=b"\x1b[?25l\r\x1b[3G\x1b[?25h")
             time.sleep(0.4)
             cancelled_at = len(transcript)
-            capture("approval-cancelled", b"\x03", "[interrupted]")
+            capture("approval-cancelled", b"\x03", "  interrupted")
             # The interrupted turn ends before the next prompt is typed.
             wait_for("/ commands", cancelled_at)
             capture("approval-write", b"write\r", "say what to do instead",

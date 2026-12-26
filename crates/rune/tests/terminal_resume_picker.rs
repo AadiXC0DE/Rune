@@ -106,7 +106,8 @@ fn the_resume_picker_filters_toggles_scope_and_switches_sessions() {
             }
             "picker-working" => {
                 assert!(shown.contains("> working  take your time"), "{shown}");
-                assert!(shown.contains("done     beta task"), "{shown}");
+                // One that is done says nothing of it.
+                assert!(shown.contains("           beta task"), "{shown}");
             }
             "picker-stopped" => {
                 assert!(shown.contains("> stopped  take your time"), "{shown}");

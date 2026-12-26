@@ -1,25 +1,25 @@
-edit-finished: 80x24, caret 2,20
-00|rune <version> · replay-fixture · full access · <workspace>|
-01|tip: @ mentions a file; tab completes it|
-02|session ************|
+edit-finished: 80x24, caret 2,19
+00|rune <version> in <workspace>|
+01||
+02|▌ edit|
 03||
-04|▌ edit|
-05||
-06|  ✓ edit_file app.dat                                                     +2 -1|
-07|    2   - beta|
-08|      2 + BETA|
-09|      3 + beta two|
+04|  ✓ edited   app.dat                                                      +2 -1|
+05|    2   - beta|
+06|      2 + BETA|
+07|      3 + beta two|
+08||
+09|EDIT-DONE|
 10||
-11|EDIT-DONE|
+11|  not tested yet; Rune asked for a test run|
 12||
-13|[no full check has passed since the change; Rune asked the model for one]|
+13|EDIT-CHECKED|
 14||
-15|EDIT-CHECKED|
-16|  1 file +2 -1 · <t>|
-17|  not verified: nothing checked app.dat after it changed|
-18|/ commands   @ files   shift-tab mode   ctrl-j newline|
-19|full access · replay-fixture · ctx ###k|
-20|>|
+15|  1 file +2 -1 · <t>|
+16|  ! not verified: nothing checked app.dat after it changed|
+17|/ commands   @ files   shift-tab mode   ? keys   ctrl-j newline|
+18|full access · replay-fixture · ctx ###k|
+19|>|
+20||
 21||
 22||
 23||

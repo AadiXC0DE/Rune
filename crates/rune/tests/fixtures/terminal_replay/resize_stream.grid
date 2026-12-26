@@ -20,7 +20,7 @@ streaming: 80x24, caret 2,23
 18|STREAM-14|
 19||
 20|STREAM-15|
-21|ctrl-c interrupt   enter steer   tab queue|
+21|esc stop   enter tell it now   tab send later|
 22|auto · replay-fixture · ctx ###k|
 23|>|
 shrunk: 40x24, caret 2,21
@@ -43,7 +43,7 @@ shrunk: 40x24, caret 2,21
 16|STREAM-13|
 17||
 18|STREAM-14|
-19|ctrl-c interrupt   enter steer|
+19|esc stop   enter tell it now|
 20|auto · replay-fixture · ctx ###k|
 21|>|
 22||
@@ -68,7 +68,7 @@ grown: 100x24, caret 2,21
 16|STREAM-13|
 17||
 18|STREAM-14|
-19|ctrl-c interrupt   enter steer   tab queue|
+19|esc stop   enter tell it now   tab send later|
 20|auto · replay-fixture · ctx ###k|
 21|>|
 22||
@@ -95,6 +95,6 @@ finished: 100x24, caret 2,23
 18|STREAM-29|
 19||
 20|STREAM-30|
-21|/ commands   @ files   shift-tab mode   ctrl-j newline|
+21|/ commands   @ files   shift-tab mode   ? keys   ctrl-j newline|
 22|auto · replay-fixture · ctx ###k|
 23|>|

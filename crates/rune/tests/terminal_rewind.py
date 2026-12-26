@@ -282,7 +282,11 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
 
     try:
         wait_for("/ commands")
-        found = re.search(rb"session ([A-Za-z0-9_-]{8,})", bytes(transcript))
+        settle()
+        os.write(master, b"/status\r")
+        wait_for("session        ", 0)
+        settle()
+        found = re.search(rb"session {2,}([A-Za-z0-9_-]{8,})", bytes(transcript))
         assert found, transcript.decode(errors="replace")
         original = found.group(1).decode()
         settle()

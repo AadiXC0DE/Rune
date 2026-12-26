@@ -463,11 +463,8 @@ fn a_host_that_cannot_be_reached_is_named_while_it_is_tried_again() {
     );
     expect(&mut console, "/ commands");
     submit(&mut console, "hello there");
-    let screen = expect(
-        &mut console,
-        "cannot reach api.example.invalid, trying again in",
-    );
-    assert!(screen.contains("esc stops"), "{screen}");
+    let screen = expect(&mut console, "cannot reach api.example.invalid; again in");
+    assert!(screen.contains("esc stop"), "{screen}");
     assert!(!screen.contains("provider error"), "{screen}");
     console.write(b"\x1b").expect("escape");
     expect(&mut console, "interrupted");

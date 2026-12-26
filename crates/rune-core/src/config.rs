@@ -6995,7 +6995,12 @@ theme = 3
     #[test]
     fn statusline_setting_lists_known_fields_from_the_profile() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(Settings::default().statusline, STATUSLINE_FIELDS);
+        // The folder and the session are told at the start and by `/status`.
+        let shown = Settings::default().statusline;
+        for name in STATUSLINE_FIELDS {
+            let told_elsewhere = matches!(name, "workspace" | "session");
+            assert_ne!(shown.iter().any(|field| field == name), told_elsewhere);
+        }
         let user = write(
             &dir,
             "config.toml",
@@ -7010,7 +7015,7 @@ theme = 3
                 && diagnostic
                     .hint
                     .as_deref()
-                    .is_some_and(|hint| hint.contains("model, mode, unsandboxed"))
+                    .is_some_and(|hint| hint.contains("mode, queued, agents, model"))
         }));
         let row = settings
             .explain()
@@ -7024,7 +7029,7 @@ theme = 3
         );
         let project = write(&dir, ".rune.toml", "statusline = [\"model\"]\n");
         let settings = load(Some(&project), None, &empty_env());
-        assert_eq!(settings.statusline, STATUSLINE_FIELDS);
+        assert_eq!(settings.statusline, shown);
     }
 
     #[test]

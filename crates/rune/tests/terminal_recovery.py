@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             until = time.monotonic() + 10
             while second >= first and time.monotonic() < until:
                 read_some(0.2)
-                if b"s (attempt" in transcript[mark:]:
+                if b" of 5)" in transcript[mark:]:
                     second = countdown(mark)
             assert second < first, (first, second)
             interrupted = len(transcript)

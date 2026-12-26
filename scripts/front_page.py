@@ -148,10 +148,14 @@ class Program:
         # An endpoint nobody listens at: the session opens and is asked for nothing else.
         ran = self.run(typed="/help\n/quit\n", RUNE_PROVIDER="chat_completions", RUNE_MODEL="none",
                        RUNE_BASE_URL="http://127.0.0.1:9/v1", RUNE_API_KEY_ENV="RUNE_PAGE_KEY", RUNE_PAGE_KEY="none")
-        rows = re.findall(r"(?:^|\x1b\[J)/([a-z-]+)(.*?)(?:   |$)", ran.stdout, re.M)
+        rows = re.findall(r"^ {2}/([a-z-]+)(.*?)(?: {2,}|$)", ran.stdout, re.M)
         if not rows:
             raise SystemExit(f"front_page: /help listed nothing:\n{ran.stdout}{ran.stderr}")
-        return {name: usage for name, usage in rows}
+        # The first steps name some commands once more, without what can follow them.
+        listed = {}
+        for name, usage in rows:
+            listed[name] = usage or listed.get(name, "")
+        return listed
 
     def takes_a_prompt(self):
         """Whether text alone starts a session: without a provider that is what is missing."""
