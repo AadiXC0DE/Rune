@@ -324,6 +324,8 @@ fn a_name_in_a_line_is_compared_with_the_list_too() {
     let server = gateway();
     let home = Home::new(&server);
     let said = home.lines("hello\n/model sonnet\n/model opus\n/model big-opsu-5\n/quit\n");
+    // A long line is wrapped to the width that is there.
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
         "the model stays big-sonnet-5: sonnet is in 2 names, as in big-sonnet-5, small-sonnet-5",
         "model set to big-opus-5 for this session",
