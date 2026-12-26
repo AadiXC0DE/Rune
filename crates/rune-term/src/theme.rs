@@ -1199,7 +1199,7 @@ const fn high_contrast_color(slot: Slot) -> (Color, Ansi16) {
         Slot::Operator => (rgb(0x5f_d7ff), Ansi16::Cyan),
         Slot::Warning => (rgb(0xff_d75f), Ansi16::Yellow),
         Slot::Heading => (rgb(0x5f_d7ff), Ansi16::Cyan),
-        Slot::CodeBg => (rgb(0x1c_1c1c), Ansi16::Default),
+        Slot::CodeBg => (rgb(0x26_2626), Ansi16::Default),
         Slot::DiffAddedBg => (rgb(0x00_5f00), Ansi16::Default),
         Slot::DiffRemovedBg => (rgb(0x5f_0000), Ansi16::Default),
         Slot::DiffAddedWord => (rgb(0x00_8700), Ansi16::Default),
@@ -1231,7 +1231,7 @@ const fn dark_color(slot: Slot) -> (Color, Ansi16) {
         Slot::Operator => (rgb(0x89_ddff), Ansi16::Cyan),
         Slot::Warning => (rgb(0xe0_af68), Ansi16::Yellow),
         Slot::Heading => (rgb(0x7a_a2f7), Ansi16::Cyan),
-        Slot::CodeBg => (rgb(0x1a_1b26), Ansi16::Default),
+        Slot::CodeBg => (rgb(0x24_283b), Ansi16::Default),
         Slot::DiffAddedBg => (rgb(0x1f_3326), Ansi16::Default),
         Slot::DiffRemovedBg => (rgb(0x3b_1f24), Ansi16::Default),
         Slot::DiffAddedWord => (rgb(0x2f_5a3a), Ansi16::Default),
@@ -1263,7 +1263,7 @@ const fn light_color(slot: Slot) -> (Color, Ansi16) {
         Slot::Operator => (rgb(0x05_50ae), Ansi16::Blue),
         Slot::Warning => (rgb(0x9a_6700), Ansi16::Magenta),
         Slot::Heading => (rgb(0x09_69da), Ansi16::Blue),
-        Slot::CodeBg => (rgb(0xf6_f8fa), Ansi16::Default),
+        Slot::CodeBg => (rgb(0xea_eef2), Ansi16::Default),
         Slot::DiffAddedBg => (rgb(0xda_fbe1), Ansi16::Default),
         Slot::DiffRemovedBg => (rgb(0xff_ebe9), Ansi16::Default),
         Slot::DiffAddedWord => (rgb(0xac_eebb), Ansi16::Default),
@@ -2036,6 +2036,16 @@ mod tests {
                     assert!(
                         ratio >= 4.5,
                         "{name}: {slot} on {ground:x?} is {ratio:.2}:1"
+                    );
+                }
+            }
+            // Code in a sentence has no other mark than what is behind it.
+            if matches!(name, "dark" | "light" | "colorblind") {
+                for ground in if on_light { &light[..] } else { &dark[..] } {
+                    let ratio = contrast(rgb_of(theme.get(Slot::CodeBg)), *ground);
+                    assert!(
+                        ratio >= 1.04,
+                        "{name}: code is not to be told from {ground:x?}, {ratio:.2}:1"
                     );
                 }
             }

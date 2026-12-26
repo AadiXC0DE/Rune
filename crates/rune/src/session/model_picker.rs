@@ -559,7 +559,6 @@ fn pick(
     models: &mut Models,
     answers: &channel::Receiver<(usize, Result<rune_net::catalog::Catalog>)>,
 ) -> Result<Option<Chosen>> {
-    let marker = rune_term::shell::prompt();
     let mut level = Level {
         wanted: host.effective_effort().1,
         moved: false,
@@ -661,7 +660,14 @@ fn pick(
                 &level,
                 slow,
             );
-            draw_prompt(query, host, out, &menu, marker, None)?;
+            draw_prompt(
+                query,
+                host,
+                out,
+                &menu,
+                &super::composer::open_marker(host),
+                None,
+            )?;
         }
 
         let due = models

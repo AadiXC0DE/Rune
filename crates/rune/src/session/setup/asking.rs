@@ -33,7 +33,7 @@ fn draw(
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
     let (rows, caret) = transcript::render_draft_at(
-        rune_term::shell::prompt(),
+        &crate::session::composer::open_marker(host),
         shown,
         column,
         usize::from(host.width()),

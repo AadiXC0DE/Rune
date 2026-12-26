@@ -11,8 +11,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   black is the hardest to read.
 - A colour means one thing. Green is only what is done or added; code in a sentence has the
   background of code instead, the context reading is grey, amber from 80% and red from 95%, and
-  the prompt sign no longer changes with the mode. Headings below the second level are bold
-  without a colour.
+  the prompt sign no longer changes with the mode and looks the same in every list. Headings
+  below the second level are bold without a colour. The background of code can be seen on light
+  terminals and in VS Code.
 - The status row begins with what limits the session, the mode and what waits, then says where it
   is and what it used, with `·` between: `auto · claude-sonnet-5-6 · main · ctx 12% · $0.06`. Set
   `statusline` for another order.
@@ -32,7 +33,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   that the row above the prompt names.
 - Every list names its keys in one row under it, in one way: `↑↓ choose   enter switch   esc
   back`, with what else it can do between. While the model works the row says `esc stop   enter
-  tell it now   tab send later`.
+  tell it now   tab send later`. A window too low for that row has the keys above the prompt.
 - `/help` and `?` open one page: the first steps, the commands in five groups, then the keys,
   where `?` begins. Headings stand out, explanations are grey, and keys are written as the row
   above the prompt has them (`shift-tab`). `/help` while the model works opens the page too, where

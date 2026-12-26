@@ -437,6 +437,7 @@ pub fn pick_styled(
     let draft = reader.line().to_owned();
     reader.replace(query);
     let dim = theme.sgr(Slot::Dim, depth);
+    let open = theme.sgr(Slot::Accent, depth);
     let (mut cols, _) = rune_term::shell::terminal_size().unwrap_or((80, 24));
     let mut everywhere = false;
     let mut listed = Listed::read(paths, Some(workspace));
@@ -454,7 +455,10 @@ pub fn pick_styled(
             picker.set_query(reader.line());
         }
         picker.set_window(DEFAULT_WINDOW.min(usize::from(height).saturating_sub(FRAME_ROWS)));
-        let mut frame = vec![picker.title().to_owned(), format!("> {}", reader.line())];
+        let mut frame = vec![
+            format!("{}{}", styled(&open, "> "), reader.line()),
+            picker.title().to_owned(),
+        ];
         if listed.rows.is_empty() {
             frame.push(styled(&dim, &format!("  {EMPTY}")));
         } else if let Some(count) = listed.looking_through().filter(|_| !picker.has_matches()) {
@@ -489,7 +493,7 @@ pub fn pick_styled(
             &rune_term::footer::list_keys("enter open", &more, "esc back", width, ascii),
         ));
         let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
-        draw(&frame, (1, column))?;
+        draw(&frame, (0, column))?;
 
         // The draft's keys, and the one that stops what runs.
         reader.set_context(rune_term::keys::Context::Turn);

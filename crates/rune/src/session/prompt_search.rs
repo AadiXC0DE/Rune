@@ -52,7 +52,14 @@ pub(super) fn search_prompt_history(
                     styled(&host.theme().sgr(slot, host.depth), &preview)
                 })
                 .collect::<Vec<_>>();
-            draw_prompt(query, host, out, &rows, rune_term::shell::prompt(), None)?;
+            draw_prompt(
+                query,
+                host,
+                out,
+                &rows,
+                &super::composer::open_marker(host),
+                None,
+            )?;
             match query.read_key() {
                 KeyAction::Suspend => suspend_session(host, out)?,
                 KeyAction::Submit | KeyAction::Complete => {

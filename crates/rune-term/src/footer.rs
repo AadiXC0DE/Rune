@@ -47,7 +47,7 @@ pub enum UiState {
     Idle,
     /// A turn is running.
     Running,
-    /// A completion menu, path menu or picker is open.
+    /// A list is open on a screen too low for the row of keys under it.
     Menu,
     /// A list or a question is open that says its keys itself.
     Card,
@@ -96,8 +96,9 @@ pub const fn hints(ui: UiState) -> &'static str {
     match ui {
         UiState::Idle => "/ commands",
         UiState::Running => "esc stop   enter tell it now",
-        // A list has its keys under it.
-        UiState::Menu | UiState::Card => "",
+        UiState::Menu => "esc back   enter choose",
+        // Has its keys under it.
+        UiState::Card => "",
         UiState::Approval => "enter confirm   esc back",
         UiState::Viewer => "q close   / search   n/N next   e expand   v pager   G follow",
         UiState::Review => {
@@ -1137,7 +1138,7 @@ mod tests {
         for (ui, expected) in [
             (UiState::Idle, "/ commands"),
             (UiState::Running, "esc stop   enter tell it now"),
-            (UiState::Menu, ""),
+            (UiState::Menu, "esc back   enter choose"),
             (UiState::Approval, "enter confirm   esc back"),
         ] {
             state.ui = ui;

@@ -129,7 +129,13 @@ impl SessionHost {
             return;
         }
         let dim = self.theme().sgr(Slot::Dim, self.depth);
-        self.commit_lines(&[styled(&dim, &format!("  tip: {text}"))]);
+        let room = usize::from(self.width()).saturating_sub(3).max(1);
+        let lines = rune_term::width::wrap(&format!("tip: {text}"), room);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| styled(&dim, &format!("  {line}")))
+            .collect();
+        self.commit_lines(&rows);
     }
 
     /// Forgets the saved draft: it was sent, or the session is ending.
@@ -847,8 +853,14 @@ pub(super) fn draw_prompt_as(
             styled(&dim, &shorten(FIRST_WORDS, room, host.ascii))
         );
     }
-    // Whatever stands under the prompt says its keys itself.
-    let ui = (!menu.is_empty()).then_some(UiState::Card);
+    // Whatever stands under the prompt says its keys itself, where there is room.
+    let ui = (!menu.is_empty()).then(|| {
+        if host.menu_room() < super::completing::KEYS_FROM {
+            UiState::Menu
+        } else {
+            UiState::Card
+        }
+    });
     let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
@@ -891,13 +903,19 @@ pub(super) fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> 
 /// plan mode here as well, since it changes what a message does.
 pub(super) fn prompt_marker(host: &SessionHost) -> String {
     let planning = host.planning.load(std::sync::atomic::Ordering::Relaxed);
-    let open = host.theme().sgr(Slot::Accent, host.depth());
-    let marker = rune_term::shell::prompt();
+    let marker = open_marker(host);
     if planning {
-        format!("{} {}", styled(&open, "plan"), styled(&open, marker))
+        let open = host.theme().sgr(Slot::Accent, host.depth());
+        format!("{} {marker}", styled(&open, "plan"))
     } else {
-        styled(&open, marker)
+        marker
     }
+}
+
+/// The sign in front of whatever one types, also where it narrows a list.
+pub(super) fn open_marker(host: &SessionHost) -> String {
+    let open = host.theme().sgr(Slot::Accent, host.depth());
+    styled(&open, rune_term::shell::prompt())
 }
 
 /// Runs `/image <path>`: puts the file in the draft as an image chip.

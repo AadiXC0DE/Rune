@@ -48,7 +48,8 @@ fn going_back_to_a_session_is_told_in_whole_lines() {
 #[test]
 fn each_answer_of_a_command_stands_under_the_command() {
     let place = Place::new(vec![Turn::text("Hello.")]);
-    for (columns, rows) in [(80, 40), (50, 60)] {
+    // A tip is told once, so the narrow screen comes first.
+    for (columns, rows) in [(50, 60), (80, 40)] {
         let mut session = place.start(&["--permission-mode", "ask"], columns, rows);
         session.see("/ commands");
         session.submit("/tasks");
@@ -56,7 +57,14 @@ fn each_answer_of_a_command_stands_under_the_command() {
         session.submit("/undo");
         session.see("nothing to undo");
         session.submit("/permissions");
-        let screen = session.see("permission mode: ask");
+        session.see("permission mode: ask");
+        session.submit("/goal ship it");
+        let told = if columns == 50 {
+            "goal is met"
+        } else {
+            "goal: ship it"
+        };
+        let screen = session.see(told);
         let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
         for (command, answer) in [
             ("/tasks", "  no commands are running"),
@@ -419,6 +427,10 @@ fn what_a_turn_ends_with_stands_apart_and_undo_names_the_message() {
     let mut session = place.start(&["-r"], 100, 30);
     let screen = session.see("enter open");
     assert!(!screen.contains("done "), "{screen}");
+    // The prompt, the title, the list: in the order of every other list.
+    let mut lines = screen.lines().map(str::trim_end);
+    assert!(lines.any(|line| line == ">"), "{screen}");
+    assert_eq!(lines.next(), Some("sessions in this workspace"), "{screen}");
     assert!(
         row(&screen, "make it two").contains("  2 turns  "),
         "{screen}"

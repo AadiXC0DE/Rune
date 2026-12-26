@@ -81,7 +81,7 @@ pub(super) fn read_line_field(
                 return None;
             }
             let (rows, caret) = transcript::render_draft_at(
-                rune_term::shell::prompt(),
+                &super::composer::open_marker(host),
                 field.line(),
                 field.column(),
                 usize::from(host.width()),
@@ -165,7 +165,7 @@ pub(super) fn confirm_choice(
                     RuneError::new(ErrorCode::Internal, "the output lock was poisoned")
                 })?;
                 let (rows, caret) = transcript::render_draft_at(
-                    rune_term::shell::prompt(),
+                    &super::composer::open_marker(host),
                     "",
                     0,
                     usize::from(host.width()),
@@ -228,7 +228,6 @@ pub(super) fn run_picker(
     mut picker: rune_term::picker::Picker,
     catalog: &rune_net::catalog::Catalog,
 ) -> Result<Option<String>> {
-    let marker = rune_term::shell::prompt();
     // The draft is set aside whole, so a half-typed prompt is not lost to a
     // look at the list, nor are the pastes and images in it.
     reader.with_temporary_line(|reader| {
@@ -255,7 +254,14 @@ pub(super) fn run_picker(
             {
                 "  type a model id".clone_into(row);
             }
-            draw_prompt(reader, host, out, &below, marker, None)?;
+            draw_prompt(
+                reader,
+                host,
+                out,
+                &below,
+                &super::composer::open_marker(host),
+                None,
+            )?;
 
             let Some(key) = next_key(reader, host) else {
                 continue;
@@ -339,11 +345,17 @@ pub(super) fn pick_index(
 ) -> Result<Option<usize>> {
     let mut picker =
         rune_term::picker::Picker::new(title, items.to_vec(), rune_term::picker::DEFAULT_WINDOW);
-    let marker = rune_term::shell::prompt();
     loop {
         let room = host.menu_room();
         let below = picker_menu(&mut picker, enter, &host.menu_look(), room);
-        draw_prompt(reader, host, out, &below, marker, None)?;
+        draw_prompt(
+            reader,
+            host,
+            out,
+            &below,
+            &super::composer::open_marker(host),
+            None,
+        )?;
         let Some(key) = next_key(reader, host) else {
             continue;
         };

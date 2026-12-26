@@ -146,7 +146,7 @@ impl SessionHost {
             .then_some("esc stops waiting"),
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
                 self.gesture_hint()
-            } else if matches!(ui, Some(UiState::Approval | UiState::Card)) {
+            } else if matches!(ui, Some(UiState::Approval | UiState::Card | UiState::Menu)) {
                 approval_hint
             } else {
                 None
