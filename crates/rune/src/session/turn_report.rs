@@ -413,16 +413,24 @@ pub(super) fn report_failed_turn(
         }
         // The row below says it, and says how here.
         let hint = err.hint().filter(|hint| *hint != turn::OVERFLOW_HINT);
+        // What it means comes first, and the vendor's words behind it.
+        let said = match &recovery {
+            Recovery::Connect(provider) if !crate::chatgpt::signs_in(provider) => {
+                let key = host.key_in_use();
+                crate::connect_flow::refused_words(provider, Some(&key), err)
+            }
+            _ => err.message().to_owned(),
+        };
         after.push(Entry::error(
-            err.message().to_owned(),
+            said,
             hint.and_then(rune_net::error::hint_in_session),
         ));
         // A line-mode session has no empty prompt for Enter to retry from.
         match &recovery {
             Recovery::Retry if host.accessible => Some("/retry sends the message again".to_owned()),
-            Recovery::Connect(provider) if host.accessible => Some(format!(
-                "{provider} refused the key; /connect {provider} takes another one"
-            )),
+            Recovery::Connect(provider) if host.accessible => {
+                Some(format!("/connect {provider} takes another one"))
+            }
             recovery => recovery_row(recovery, &host.model_name()),
         }
     };
@@ -536,9 +544,7 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
         Recovery::Account(provider) if crate::chatgpt::signs_in(provider) => {
             Some("/model picks a model of another provider; /connect adds one".to_owned())
         }
-        Recovery::Connect(provider) => Some(format!(
-            "{provider} refused the key; enter gives another one and sends the message"
-        )),
+        Recovery::Connect(_) => Some("enter gives another one and sends the message".to_owned()),
         Recovery::Account(provider) => Some(format!(
             "{provider} did not allow this; /connect adds another provider"
         )),

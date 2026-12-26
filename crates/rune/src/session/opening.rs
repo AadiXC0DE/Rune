@@ -485,7 +485,12 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let about = settings.banner.then(|| {
             version_row(
                 crate::version::VERSION,
-                &host.shown_model(),
+                // It stays on the screen, so it does not say what will soon be different.
+                &if config.connected {
+                    host.shown_model()
+                } else {
+                    String::new()
+                },
                 host.mode().label(),
                 &config.workspace,
                 rune_core::paths::home_directory().as_deref(),
@@ -702,7 +707,12 @@ fn version_row(
             },
         );
     let dot = if ascii { "-" } else { "\u{b7}" };
-    format!("rune {version} {dot} {model} {dot} {mode} {dot} {place}")
+    let model = if model.is_empty() {
+        String::new()
+    } else {
+        format!("{model} {dot} ")
+    };
+    format!("rune {version} {dot} {model}{mode} {dot} {place}")
 }
 
 /// The opening rows in `dim`: with the banner on the version line and a tip, then

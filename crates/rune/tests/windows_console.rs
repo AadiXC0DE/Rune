@@ -240,7 +240,7 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
     let fixture = Fixture::new(vec![Turn::text("ANSWERED-AFTER-CONNECTING")]);
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_in(&[binary], &unconnected(&fixture), 100, 30);
-    expect_screen(&mut console, "connect a model provider to start");
+    expect_screen(&mut console, "connect a model to start");
     submit(&mut console, "what does this do?");
     expect_screen(&mut console, "your message is kept");
     // Escape puts the card away, never the message or the session.

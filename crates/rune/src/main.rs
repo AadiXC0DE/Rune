@@ -1480,6 +1480,12 @@ fn run_auth(
                             serde_json::json!({ "name": name, "credential": credential })
                         })
                         .collect::<Vec<_>>(),
+                    "exported": provider_setup::unused_keys(settings, paths)
+                        .into_iter()
+                        .map(|(variable, name)| {
+                            serde_json::json!({ "name": name, "variable": variable })
+                        })
+                        .collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
@@ -1564,10 +1570,15 @@ fn run_connect(
         return Ok(ExitCode::from(EXIT_OK));
     }
     let answers = &mut connect_flow::StandardInput;
-    let mut named = launch
-        .args
-        .first()
-        .map(|value| connect_flow::connection_name(value));
+    let mut named = launch.args.first().map(|value| {
+        // A server the user gave this name keeps it.
+        let known = connections::Connections::load(paths);
+        if known.address(value).is_some() {
+            value.clone()
+        } else {
+            connect_flow::connection_name(value)
+        }
+    });
     if let Some(account) = launch.flag("--as") {
         let provider = named.ok_or_else(|| {
             RuneError::missing_field("provider")
@@ -3638,7 +3649,7 @@ fn run_acp(
         })
     };
     let usable = |settings: &Settings| {
-        settings.require_model()?;
+        provider_setup::require_model(settings)?;
         provider_setup::validate_controls(settings)?;
         provider_setup::configured_endpoint(settings, paths).map(drop)
     };

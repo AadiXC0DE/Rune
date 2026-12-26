@@ -306,9 +306,17 @@ above the list. With `--accessible` the choice is a numbered question that start
 itself; an empty answer or `/cancel` leaves it, and any other command is run. A run
 without a terminal is asked nothing: it says what is missing and exits 1.
 
-`/connect NAME` connects a provider from inside a session, or replaces its key. The
-session then goes on with it: the conversation, approvals, undo, running commands
-and MCP servers stay, and no restart is needed.
+`/connect NAME` connects a provider from inside a session, or replaces its key. A session
+that has a provider stays on it when another one is added: Enter goes on with the new one,
+here and in new sessions, and Escape leaves it for later, when `/model` goes there. The
+conversation, approvals, undo, running commands and MCP servers stay either way, and no
+restart is needed.
+
+A server of your own gets a name, which is proposed from its address: `corp` for
+`llm.corp.example`. It stands in `/model` and in the settings, and each server keeps its
+address, its key and its model. The same address again replaces its key. In a shell,
+`rune connect NAME --url ADDRESS` gives the name. Such a server may need no key: leave the
+question empty, and with `--json` the server is asked without one.
 
 ```sh
 rune connect                # the same choice, without starting a session
@@ -332,7 +340,8 @@ rune connect chatgpt        # sign in with a ChatGPT plan, without a key
 A connection always ends with a model, and says which. It is the first of these
 that applies:
 
-1. the model named with `--model`, or the one already saved for that provider;
+1. the model named with `--model`, or the one already saved for that provider at that
+   address;
 2. the preset's default model, when the account lists it;
 3. the first listed model that can call tools.
 
@@ -348,6 +357,10 @@ sent as it is.
 
 When a provider refuses the key in the middle of a session, Enter on the empty prompt asks
 for another one, and the message that failed is sent again once it is accepted.
+
+A run without a provider says which exported key it could use, and `rune auth` lists them.
+`--provider NAME` or `RUNE_PROVIDER` names it for one run, and so does a model written with
+its provider, as in `--model anthropic::claude-haiku-5-5`.
 
 A key the provider refuses is not a connection. In a terminal Rune asks for another
 one; elsewhere `rune connect` says what to do and exits 1. Nothing is saved until a key

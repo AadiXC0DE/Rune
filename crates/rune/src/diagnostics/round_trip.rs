@@ -195,7 +195,7 @@ pub fn provider_check(
     paths: &Paths,
     workspace: &Utf8Path,
 ) -> Result<ProviderReport> {
-    settings.require_model()?;
+    crate::provider_setup::require_model(settings)?;
     crate::provider_setup::validate_controls(settings)?;
     let base_url = crate::provider_setup::configured_base_url(settings).unwrap_or_default();
     let mut report = ProviderReport {

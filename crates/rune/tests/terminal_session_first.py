@@ -312,7 +312,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
     try:
         if scenario == "question":
             start()
-            terminal.expect("session ", "not connected", "connect a model provider to start")
+            terminal.expect("session ", "not connected", "connect a model to start")
             terminal.type(QUESTION)
             terminal.enter()
             terminal.expect("your message is kept")
@@ -430,7 +430,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("/ commands")
             terminal.type("hello there")
             terminal.enter()
-            terminal.expect("groq refused the key; enter gives another one")
+            terminal.expect("groq refused the key in GROQ_API_KEY", "enter gives another one")
             assert idle_wait(terminal.master, 20, terminal.seen), terminal.text()
             terminal.enter()
             terminal.expect("groq refused the key in GROQ_API_KEY",
@@ -680,7 +680,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
                 terminal.expect("asking groq for its models", "beta-2", "alpha-1")
                 terminal.capture("waiting")
                 alpha.release.set()
-                terminal.expect("could not list models from groq")
+                terminal.expect("groq: the endpoint returned HTTP 503")
                 terminal.capture("failed")
                 terminal.step(b"\x1b")
                 terminal.quit()

@@ -173,7 +173,8 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("interrupted", interrupted)
         else:
             wait_for("error: ", start)
-            wait_for("refused the key; enter gives another one", start)
+            wait_for("refused the key in RUNE_RECOVERY_TEST_KEY", start)
+            wait_for("enter gives another one", start)
             wait_for("/ commands", transcript.index(b"enter gives another one", start))
             time.sleep(0.2)
             # Enter on an empty draft asks for another key and sends nothing before it.

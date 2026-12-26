@@ -165,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
 
     def choose_own_service(child, master, transcript, port):
         """Chooses the row for a service of one's own and gives its address and key."""
-        wait_for(child, master, transcript, "connect a model provider to start")
+        wait_for(child, master, transcript, "connect a model to start")
         walk(child, master, transcript, "more")
         begin = len(transcript)
         os.write(master, b"\r")

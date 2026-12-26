@@ -15,6 +15,16 @@ Notable changes, newest first. Each entry describes what a user can observe.
   address you typed, and Enter tries again; Ctrl-S saves without a check.
 - A server in your own network, such as `http://192.168.1.20:8000`, can be connected from
   inside a session, after a yes to a connection without encryption. `https://` may be left out.
+- Adding a second provider with `/connect` no longer moves the session. Enter goes on with
+  it, Escape stays.
+- A server of your own gets a name, proposed from its address and changeable, so a second one
+  no longer takes the place of the first with its address, key and model.
+- `rune ask` with only an exported key says how to use it, `rune auth` lists such keys, and
+  `--model provider::model` names the provider too.
+- `rune connect claude` and `gpt` find their provider; for `aws`, `azure`, `vertex` and
+  `copilot` there is a sentence on what works.
+- A refused key is explained first and the provider's own words follow. Notes under the list of
+  models are wrapped instead of cut.
 - After a failure the mark in the list of providers stays on what you tried, and at the start it
   is on the provider that is configured.
 - Where a key is asked for stands the page where one is made, and Ctrl-O opens it. A last row,
@@ -28,6 +38,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   not sent any more, and Enter connects the provider it belongs to.
 - With `api_key_env` set for `chat_completions` and that variable missing, `OPENAI_API_KEY` was
   sent to the service instead.
+- `rune connect NAME --url ADDRESS` asked for a key although the server needs none.
 - A provider with an address of your own whose key was missing at the start was asked at its
   public address once you gave the key.
 - The `@` menu finds a file made a moment ago in a small folder too. It sometimes said that

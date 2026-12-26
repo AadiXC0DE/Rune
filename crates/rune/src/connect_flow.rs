@@ -287,11 +287,14 @@ pub fn propose_name(base_url: &str, taken: &dyn Fn(&str) -> bool) -> String {
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
         .take(24)
         .collect();
-    let numbered = (2..100).map(|at| format!("{name}-{at}"));
-    std::iter::once(name.clone())
-        .chain(numbered)
-        .find(|name| own_name(name).is_ok() && !taken(name))
-        .unwrap_or(name)
+    let mut proposed = name.clone();
+    for at in 2..100 {
+        if own_name(&proposed).is_ok() && !taken(&proposed) {
+            break;
+        }
+        proposed = format!("{name}-{at}");
+    }
+    proposed
 }
 
 /// The name of a server of the user's own, or why it cannot be one: a provider of the
@@ -321,16 +324,28 @@ pub fn is_taken(paths: &Paths, settings: &Settings, name: &str, base_url: &str) 
 
 /// The error for a name that is neither a preset nor a configured provider.
 pub fn unknown_provider(name: &str) -> RuneError {
-    let similar: Vec<String> = providers::similar(name)
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .collect();
-    let hint = if similar.is_empty() {
-        "run `rune connect` to see the list, or `rune connect chat_completions` for any other \
-         OpenAI-compatible service"
-            .to_owned()
-    } else {
-        format!("did you mean {}?", similar.join(" or "))
+    let hint = match name.trim().to_ascii_lowercase().as_str() {
+        "aws" | "bedrock" | "azure" | "foundry" | "vertex" => {
+            "clouds have no entry of their own; an address there that speaks the protocol of \
+             OpenAI connects as `rune connect <name> --url <address>`"
+                .to_owned()
+        }
+        "copilot" => {
+            "Rune cannot use a Copilot plan; `rune connect` shows what it can use".to_owned()
+        }
+        name => {
+            let similar: Vec<String> = providers::similar(name)
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect();
+            if similar.is_empty() {
+                "run `rune connect` to see the list, or `rune connect chat_completions` for any \
+                 other OpenAI-compatible service"
+                    .to_owned()
+            } else {
+                format!("did you mean {}?", similar.join(" or "))
+            }
+        }
     };
     RuneError::new(
         ErrorCode::InvalidConfiguration,
@@ -359,7 +374,14 @@ pub fn resolve_choice(answer: &str) -> Option<&'static KnownProvider> {
             .checked_sub(1)
             .and_then(|position| providers::KNOWN_PROVIDERS.get(position));
     }
-    providers::lookup(answer)
+    providers::lookup(answer).or_else(|| {
+        // What people call them, which is no name of theirs in the settings.
+        providers::lookup(match answer.to_ascii_lowercase().as_str() {
+            "claude" => "anthropic",
+            "gpt" => "openai",
+            _ => return None,
+        })
+    })
 }
 
 /// Returns the entry of a provider named inside a session: one of the table, one of
@@ -371,7 +393,8 @@ pub fn known_entry(
     name: &str,
 ) -> Option<&'static KnownProvider> {
     let name = name.trim();
-    resolve_choice(name).or_else(|| {
+    // A server the user called so comes first.
+    let own = || {
         let own = matches!(
             rune_core::config::parse_provider(name),
             rune_core::config::Provider::Named(_)
@@ -380,8 +403,9 @@ pub fn known_entry(
             || crate::connections::Connections::load(paths)
                 .address(name)
                 .is_some();
-        (own && known).then(|| providers::own_server(name))
-    })
+        (own && known && providers::lookup(name).is_none()).then(|| providers::own_server(name))
+    };
+    own().or_else(|| resolve_choice(name))
 }
 
 /// Where a server the user gave a name of its own is, when it was connected before.
@@ -559,10 +583,13 @@ impl Key {
             .filter(|text| text.contains(char::is_whitespace))
             .and_then(key_among)
             .unwrap_or_else(|| unwrapped(text));
+        // Only what is known to be no secret of its own is shown.
         let around = (value != text && !value.is_empty()).then(|| {
-            let line: Vec<&str> = text.split_whitespace().collect();
-            let line = line.join(" ").replace(value, "...");
-            line.chars().take(60).collect()
+            if unwrapped(text) == value {
+                format!("`{}`", text.replace(value, "..."))
+            } else {
+                "the text it was in".to_owned()
+            }
         });
         Self {
             around,
@@ -580,7 +607,7 @@ impl Key {
     fn taken_out(&self) -> Option<String> {
         self.around
             .as_ref()
-            .map(|around| format!("took the key out of `{around}`"))
+            .map(|around| format!("took the key out of {around}"))
     }
 
     /// The variable the key was read from.
@@ -793,13 +820,23 @@ fn no_yes(name: &str, base_url: &str, host: &str) -> RuneError {
     ))
 }
 
+/// What the vendor said, without the status before it: that is said in words.
+#[must_use]
+pub fn vendor_words(err: &RuneError) -> &str {
+    err.message()
+        .strip_prefix("the endpoint returned HTTP ")
+        .and_then(|said| said.split_once(": "))
+        .map_or(err.message(), |(_, said)| said)
+}
+
 /// Says that a provider refused a key, and which.
 #[must_use]
 pub fn refused_words(name: &str, key: Option<&Key>, err: &RuneError) -> String {
+    let why = vendor_words(err);
     let said = match key.and_then(Key::variable) {
-        Some(variable) => format!("{name} refused the key in {variable}: {}", err.message()),
-        None if key.is_none() => format!("{name} asked for a key: {}", err.message()),
-        None => format!("{name} refused the key: {}", err.message()),
+        Some(variable) => format!("{name} refused the key in {variable}: {why}"),
+        None if key.is_none() => format!("{name} asked for a key: {why}"),
+        None => format!("{name} refused the key: {why}"),
     };
     match key.and_then(Key::taken_out) {
         Some(out) => format!("{said} (Rune {out})"),
@@ -1027,7 +1064,12 @@ fn ask_name(
 pub fn report(connected: &Connected) {
     let provider = &connected.provider;
     if connected.checked {
-        println!("connected {provider}");
+        let done = if connected.added {
+            "added"
+        } else {
+            "connected"
+        };
+        println!("{done} {provider}");
     } else {
         println!("saved {provider} without checking it (offline)");
     }
@@ -1038,7 +1080,7 @@ pub fn report(connected: &Connected) {
     if let Some(note) = &connected.note {
         println!("{note}");
     }
-    if crate::chatgpt::signs_in(provider) {
+    if crate::chatgpt::signs_in(provider) && !connected.added {
         println!("requests now use your ChatGPT plan; manage usage at {USAGE_PAGE}");
     }
     if connected.model.is_some() {
@@ -1541,6 +1583,9 @@ pub fn choose_model(
 ) -> Choice {
     let name = target.provider.as_str();
     let default = provider_setup::default_model(name).map(str::to_owned);
+    // A server of the user's own has no accounts.
+    let own = providers::lookup(name).is_none_or(|entry| entry.base_url.is_none());
+    let account = if own { "" } else { " for this account" };
     let name = spoken(name);
     // `models.default` is the user's own choice for whatever has none of its
     // own, but only an endpoint that lists it can serve it.
@@ -1579,7 +1624,7 @@ pub fn choose_model(
             .is_some()
     };
     if let Some(id) = wanted {
-        let note = (!listed(&id)).then(|| format!("{name} does not list {id} for this account."));
+        let note = (!listed(&id)).then(|| format!("{name} does not list {id}{account}."));
         return Choice::Model { id, note };
     }
     if let Some(id) = any
@@ -1604,7 +1649,7 @@ pub fn choose_model(
             .unwrap_or_else(|| first.id.clone());
         return Choice::Model {
             note: Some(format!(
-                "{name} does not list {default} for this account, so {id} was chosen."
+                "{name} does not list {default}{account}, so {id} was chosen."
             )),
             id,
         };
@@ -1725,7 +1770,10 @@ mod tests {
         ] {
             assert_eq!(propose_name(url, &|_| false), name, "{url}");
         }
-        assert_eq!(propose_name("https://corp.example", &|name| name == "corp"), "corp-2");
+        assert_eq!(
+            propose_name("https://corp.example", &|name| name == "corp"),
+            "corp-2"
+        );
         assert_eq!(own_name(" Lab_2 ").as_deref(), Ok("lab_2"));
         for wrong in ["", "a b", "me@work", "ollama", "x/y"] {
             assert!(own_name(wrong).is_err(), "{wrong}");

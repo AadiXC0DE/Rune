@@ -418,14 +418,14 @@ impl Card {
                 "an account and a key; models ending in :free cost nothing",
             ),
         ];
-        let (rows, items) = ways
-            .iter()
-            .filter_map(|(name, how)| {
-                let entry = providers::lookup(name)?;
-                Some((Row::Provider(entry), format!("{name:<10}  {how}")))
-            })
-            .unzip();
-        self.rows = rows;
+        self.rows.clear();
+        let mut items = Vec::new();
+        for (name, how) in ways {
+            if let Some(entry) = providers::lookup(name) {
+                self.rows.push(Row::Provider(entry));
+                items.push(format!("{name:<10}  {how}"));
+            }
+        }
         self.picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
         self.problem = None;
         self.again = None;
@@ -502,13 +502,11 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         } else {
             format!("enter connect {name} with it")
         };
-        let keys = styled(
-            &theme.sgr(Slot::Dim, host.depth),
-            &format!("{used}   esc forget it"),
-        );
+        let dim = theme.sgr(Slot::Dim, host.depth);
+        let keys = asking::key_rows(&format!("{used}   esc forget it"), width);
         return problem
             .into_iter()
-            .chain(rune_term::width::wrap(&keys, width))
+            .chain(keys.iter().map(|row| styled(&dim, row)))
             .collect();
     }
     // A choice stays visible even where the words around it do not fit.
@@ -530,11 +528,11 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         let title = if card.free {
             "two ways to a model without a bill"
         } else if holding {
-            "your message is kept; choose a provider to send it"
+            "your message is kept; choose who answers it"
         } else if host.setup.is_connected() {
             "add a provider"
         } else {
-            "connect a model provider to start; choose what you have"
+            "connect a model to start; choose what you have"
         };
         rows.splice(0..0, std::iter::once(title.to_owned()).chain(problem));
         rows.push(styled(
@@ -673,6 +671,18 @@ fn receiver(host: &SessionHost, kind: Option<&str>) -> Option<&'static KnownProv
     };
     let any = refused.is_some() && entry.base_url.is_none();
     (its_own || any).then_some(entry)
+}
+
+impl SessionHost {
+    /// The key of the provider in use, with the variable it was read from.
+    pub(super) fn key_in_use(&self) -> Key {
+        let settings = &self.permission_settings;
+        let paths = self.usage_paths.clone().unwrap_or_else(Paths::from_process);
+        connect_flow::exported_key(&paths, settings, false).map_or_else(
+            || Key::given(lock_value(&self.endpoint).credential.clone()),
+            |(key, _)| key,
+        )
+    }
 }
 
 /// The entry of a provider in the table, or of a server the user named.
@@ -1129,7 +1139,13 @@ pub(super) fn connect(
     let saved = if adds {
         connect_flow::add(&target, &config.paths, key.as_ref(), chosen.clone())
     } else {
-        connect_flow::save(&target, &config.paths, key.as_ref(), variable, chosen.clone())
+        connect_flow::save(
+            &target,
+            &config.paths,
+            key.as_ref(),
+            variable,
+            chosen.clone(),
+        )
     };
     let used = match saved {
         Ok(used) => used,
@@ -1326,7 +1342,12 @@ fn ask_until_answered(
             }
             // Nothing is called connected that has not answered.
             Some(Ok(Answer::Silent(err))) => {
-                let why = plan_sign_in::words(&err);
+                let mut why = plan_sign_in::words(&err);
+                let url = target.base_url.as_deref().unwrap_or_default();
+                let place = rune_net::transport::authority(url);
+                if !why.contains(place) {
+                    why = format!("{place} was not reached: {why}");
+                }
                 if key.is_none() || entry.base_url.is_none() {
                     return Ok(Asked::Unreached(key, why));
                 }
@@ -1418,14 +1439,18 @@ pub(super) fn connect_by_number(
     if connected.added {
         let model = connected.model.as_deref().unwrap_or(NO_MODEL);
         let stays = format!("this session stays on {}", host.model_name());
-        let question = format!(
-            "Use {model} from {} now? [Y/n] ",
-            connected.provider
-        );
-        let answer = connect_flow::Answers::line(&mut connect_flow::SessionLines(source), &question);
-        let yes = matches!(&answer, Ok(Some(line)) if matches!(line.to_ascii_lowercase().as_str(), "" | "y" | "yes"));
-        if !yes {
-            return After::Stay(vec![stays]);
+        let question = format!("Use {model} from {} now? [Y/n] ", connected.provider);
+        let answer =
+            connect_flow::Answers::line(&mut connect_flow::SessionLines(source), &question);
+        let answer = answer.ok().flatten();
+        match answer.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("" | "y" | "yes") => {}
+            None | Some("n" | "no") => return After::Stay(vec![stays]),
+            // A message or a command, which is not lost for having been typed here.
+            Some(_) => {
+                source.put_back(answer.unwrap_or_default());
+                return After::Stay(vec![stays]);
+            }
         }
         let chosen = connected.model.clone();
         if let Err(err) = connect_flow::select(&target, &config.paths, None, chosen) {

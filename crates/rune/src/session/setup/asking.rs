@@ -3,6 +3,7 @@
 
 use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::secrets::{key_among, may_be_key};
 use rune_term::footer::UiState;
 use rune_term::input::{KeyAction, KeyReader};
 use rune_term::theme::Slot;
@@ -46,6 +47,21 @@ fn draw(
     Ok(())
 }
 
+/// Lays out keys, `enter connect   esc back`, without parting a key from what it does.
+pub(super) fn key_rows(keys: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for key in keys.split("   ") {
+        match rows.last_mut() {
+            Some(row) if row.len().saturating_add(key.len()).saturating_add(3) <= width => {
+                row.push_str("   ");
+                row.push_str(key);
+            }
+            _ => rows.push(key.to_owned()),
+        }
+    }
+    rows
+}
+
 /// The rows of a question: the reason it is asked again, what is asked, what helps, and
 /// its keys. Nothing of it is cut but on a terminal too low for all.
 fn rows(
@@ -68,9 +84,12 @@ fn rows(
         .map(|line| styled(&warning, line))
         .collect();
     rows.extend(wrap(title));
-    for text in notes.iter().map(String::as_str).chain([keys]) {
-        rows.extend(wrap(text).iter().map(|line| styled(&dim, line)));
-    }
+    let helps = notes.iter().flat_map(|note| wrap(note));
+    rows.extend(
+        helps
+            .chain(key_rows(keys, width))
+            .map(|line| styled(&dim, &line)),
+    );
     fitted(rows, width, host.ascii)
 }
 
@@ -252,6 +271,9 @@ pub(super) fn ask_address(
     loop {
         let failed = problem.is_some();
         let check = |value: &str| {
+            if key_among(value).is_some() || may_be_key(value) {
+                return Err("that looks like an API key, not an address".to_owned());
+            }
             let address = provider_setup::typed_address(value);
             let private = rune_net::transport::private_http_host(&address);
             rune_net::transport::validate_url_agreed(&address, private.as_deref())
@@ -298,8 +320,7 @@ pub(super) fn ask_name(
     config: &Standing,
     url: &str,
 ) -> Result<Option<String>> {
-    let taken =
-        |name: &str| connect_flow::is_taken(&config.paths, config.to_connect(), name, url);
+    let taken = |name: &str| connect_flow::is_taken(&config.paths, config.to_connect(), name, url);
     let check = |typed: &str| {
         let name = connect_flow::own_name(typed)?;
         if taken(&name) {
