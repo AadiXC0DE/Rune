@@ -33,6 +33,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   nothing matched and looked again only after the next key.
 - A turn that changed a file and ran the tests in one command is no longer told that no test
   ran.
+- `/undo` no longer says that the workspace is restored when it is not. Files git ignores, files
+  in a repository of their own and files over 2 MiB are in no checkpoint, and it left
+  them changed without a word. It now puts them back too, `/redo` brings them forward again,
+  also after `rune -c`, and one it cannot put back is named with the reason, to the model as
+  well. The same holds for `/rewind`, `rune session restore` and editors.
+- `auto` no longer says of a file in another repository that git ignores it, and names the file
+  of the command it asks about.
 
 ## 0.2.0
 

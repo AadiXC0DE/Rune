@@ -609,7 +609,7 @@ fn restore_pushes_a_context_update() {
     );
     let preview = host.restore_before_turn(1, true, false).expect("preview");
     assert!(
-        matches!(&preview, crate::checkpoint::RestoreReport::Done(changes) if changes.len() == 1)
+        matches!(&preview, crate::checkpoint::RestoreReport::Done(would) if would.changes.len() == 1)
     );
     assert_eq!(std::fs::read_to_string(&file).expect("read"), "two\n");
     host.restore_before_turn(1, false, false).expect("restore");

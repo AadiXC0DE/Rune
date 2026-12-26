@@ -300,8 +300,8 @@ impl SessionHost {
         let Some((_, report)) = outcome else {
             return Err(no_checkpoint(turn));
         };
-        if !dry_run && matches!(report, RestoreReport::Done(_)) {
-            let line = format!("Files were restored to their state before turn {turn}.");
+        if !dry_run && let RestoreReport::Done(restored) = &report {
+            let line = restored.told(&format!("before turn {turn}"));
             queue(&self.prefix.updates, PendingUpdate::files(line));
             self.index_files();
         }
@@ -453,15 +453,15 @@ impl SessionHost {
             return;
         }
         let context = self.turn_context();
-        let files = crate::checkpoint::changes_of(&context, &self.hooks, name, arguments);
-        self.before_changing(checkpoints, files);
+        let change = crate::checkpoint::changes_of(&context, &self.hooks, name, arguments);
+        self.before_changing(checkpoints, change);
     }
 
-    /// The same before `files` are changed, or any when it is not known which.
+    /// The same before a `change` that is known.
     pub(super) fn before_changing(
         &self,
         checkpoints: &crate::checkpoint::Checkpoints,
-        files: Option<Vec<String>>,
+        change: crate::checkpoint::Change,
     ) {
         let turn = checkpoints.turn();
         let waited = self
@@ -469,7 +469,7 @@ impl SessionHost {
             .waited
             .swap(turn, std::sync::atomic::Ordering::SeqCst);
         let workspace = self.context.workspace();
-        checkpoints.before_change(waited != turn, workspace, files, |line| {
+        checkpoints.before_change(waited != turn, workspace, change, |line| {
             self.checkpoint_notice(line);
         });
         self.show_checkpoint_notices();

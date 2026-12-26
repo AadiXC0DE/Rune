@@ -1494,7 +1494,7 @@ impl crate::subagent::Home for AskHost<'_> {
                 text: format!("undo does not cover what {by} changed: {why}"),
             });
         }
-        self.wait_for_checkpoint(Some(files.to_vec()));
+        self.wait_for_checkpoint(crate::checkpoint::Change::of(files.to_vec()));
         self.changed
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1509,14 +1509,13 @@ impl AskHost<'_> {
         }
     }
 
-    /// Waits once for the snapshot the turn started with, before a change of `files`,
-    /// or of any.
-    fn wait_for_checkpoint(&self, files: Option<Vec<String>>) {
+    /// Waits once for the snapshot the turn started with, before a change.
+    fn wait_for_checkpoint(&self, change: crate::checkpoint::Change) {
         if let Some(checkpoints) = self.checkpoints() {
             let first = !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst);
-            checkpoints.before_change(first, self.context.workspace(), files, |line| {
+            checkpoints.before_change(first, self.context.workspace(), change, |line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
@@ -2544,8 +2543,10 @@ impl Host for AskHost<'_> {
             .is_some_and(|tool| !tool.is_read_only())
         {
             let hooks = &self.settings.hooks;
-            let files = crate::checkpoint::changes_of(context, hooks, name, arguments);
-            self.wait_for_checkpoint(files);
+            if self.checkpoints().is_some() {
+                let change = crate::checkpoint::changes_of(context, hooks, name, arguments);
+                self.wait_for_checkpoint(change);
+            }
         }
         if name == "shell" {
             self.note_unsandboxed();

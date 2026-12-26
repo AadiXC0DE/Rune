@@ -19,6 +19,7 @@ mod attachments;
 mod auto_review;
 mod background;
 mod bench;
+mod beside;
 mod cache_warming;
 mod capabilities;
 mod chatgpt;
@@ -2359,19 +2360,24 @@ fn run_session_restore(
             None => Ok(()),
         })
     };
-    let report = checkpoint::restore_to(
-        &shadow,
-        id.as_str(),
-        &mut timeline,
-        &request,
-        force,
-        dry_run,
-        &record,
-    )?;
-    let (changes, refused) = match &report {
-        RestoreReport::Done(changes) => (changes, false),
-        RestoreReport::OutsideChanges(changes) => (changes, true),
+    let stores = checkpoint::Stores {
+        shadow: &shadow,
+        session: id.as_str(),
+        beside: &mut checkpoint::beside_of(&shadow, id.as_str()),
+        record: &record,
     };
+    let report = checkpoint::restore_to(stores, &mut timeline, &request, force, dry_run)?;
+    let (restored, refused) = match report {
+        RestoreReport::Done(restored) => (restored, false),
+        RestoreReport::OutsideChanges(changes) => (
+            checkpoint::Restored {
+                changes,
+                missed: Vec::new(),
+            },
+            true,
+        ),
+    };
+    let changes = &restored.changes;
     if output.json {
         let listed: Vec<serde_json::Value> = changes
             .iter()
@@ -2380,7 +2386,7 @@ fn run_session_restore(
                 let action = match change.kind {
                     ChangeKind::Added => "delete",
                     ChangeKind::Modified | ChangeKind::Deleted => "restore",
-                    ChangeKind::Kept => "keep",
+                    ChangeKind::Kept | ChangeKind::Repository => "keep",
                 };
                 let mut listed = serde_json::json!({
                     "path": change.path,
@@ -2389,6 +2395,7 @@ fn run_session_restore(
                         ChangeKind::Modified => "modified",
                         ChangeKind::Deleted => "deleted",
                         ChangeKind::Kept => "ignored",
+                        ChangeKind::Repository => "repository",
                     },
                     "added": change.added,
                     "removed": change.removed,
@@ -2407,6 +2414,12 @@ fn run_session_restore(
         if refused {
             value["outside_changes"] = serde_json::Value::Bool(true);
         }
+        if !restored.missed.is_empty() {
+            let missed = restored.missed.iter();
+            value["not_restored"] = missed
+                .map(|missed| serde_json::json!({ "path": missed.path, "why": missed.why }))
+                .collect();
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         let heading = if refused {
@@ -2414,18 +2427,11 @@ fn run_session_restore(
         } else if dry_run {
             format!("undo preview: going back to {place} would")
         } else {
-            format!("restored the workspace to {place}")
+            restored.heading(&place)
         };
         println!("{heading}");
-        for change in changes {
-            println!(
-                "{}",
-                if refused {
-                    change.line()
-                } else {
-                    change.undo_line(!dry_run)
-                }
-            );
+        for line in restored.lines(refused, !dry_run) {
+            println!("{line}");
         }
         if refused {
             println!("run this command again with --force to restore anyway");

@@ -2469,10 +2469,22 @@ files as they were are kept in any case, and `/redo` brings them back.
 `rune session restore --dry-run` says the same, and with
 `--json` gives it as each change's `action`. It goes back to before a turn with
 `--turn <n>`, or to one checkpoint with `--checkpoint <id>`, the id Rune prints when
-it takes one in the middle of a turn. A file git ignores is in no checkpoint. When a
+it takes one in the middle of a turn. When a
 turn changed the ignore rules, going back keeps what the older rules cover, and the
 list says `keep` for each such file. A restored file has the permissions it had, so one
 only you could read is not opened to others.
+
+Some files are in no checkpoint: those git ignores, those in a repository inside the project
+such as a submodule, those over 2 MiB, private ones, and files outside the project.
+Before a file tool changes one, or a command that names it deletes or overwrites it, Rune keeps
+what it holds in the session's folder, up to 64 MiB for a turn and 256 MiB for a session, and
+the same `/undo` and `/redo` cover it. Of a private file and of a `.env` file nothing is
+written there: they are kept in memory, so only until you leave. A file that cannot be put
+back is listed as `not restored`, with the reason, the first line then counts the files
+(`restored 1 of 2 files to before turn 3`), and the model is told which ones. `--json` has them
+under `not_restored`. A nested repository itself is never put back to another commit, which is
+said too. Rune cannot know what a command does to files git ignores that it does not name,
+such as build output.
 
 A session starts its first checkpoint as it opens. What git tracks is taken over from
 the project's own repository, which is only read: the objects the checkpoint needs are
@@ -3401,8 +3413,8 @@ private_files = ["~/vault", "deploy/secrets", ".env"]
   A search of the project itself (`grep -r key .`) as a command does not, and prints what
   it finds there; `grep_files` leaves private files out.
 - `grep_files`, `glob_files`, `git_diff` and `rune review` pass it over and say so.
-- No checkpoint holds it, so undo does not bring it back, and a command that would
-  remove it asks.
+- No checkpoint holds it. What a file tool changed in it can be undone until you leave, and a
+  command that would remove it asks.
 
 A project that needs a private file at run time, such as `.env`, cannot read it from a
 sandboxed command once it is on the list.
