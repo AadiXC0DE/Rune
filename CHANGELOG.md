@@ -4,6 +4,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Changed
+- In a long conversation the model is told that what it has seen still holds, so it does not read
+  the same files again with every message. The answer to an edit says that all of it was done.
+
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
   stood in the prompt with its Enter made a line break, elsewhere its Enter was dropped, and

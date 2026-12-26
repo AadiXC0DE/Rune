@@ -127,6 +127,8 @@ impl Tool for EditFile {
             .filter(|(_, edit)| edit.old == edit.new)
             .map(|(index, _)| format!("edits[{index}]"))
             .collect();
+        // One that changes nothing is named by itself and counts as none.
+        let done = edits.len().saturating_sub(idle.len());
         let idle = if idle.is_empty() {
             String::new()
         } else {
@@ -136,9 +138,9 @@ impl Tool for EditFile {
             )
         };
         let mut output = ToolOutput::success(format!(
-            "Edited `{}` ({}, {}{relaxed}{idle})",
+            "Edited `{}` ({}{}{relaxed}{idle})",
             shown_path(context, applied.path()),
-            count_phrase(applied.replacements()),
+            count_phrase(done, applied.replacements()),
             mutation::detail(&applied)
         ));
         output.diff = diff;
@@ -243,12 +245,14 @@ fn selector(tool: &str, arguments: &serde_json::Value) -> Result<Occurrence> {
     }
 }
 
-/// Describes how many matches an edit replaced.
-fn count_phrase(count: usize) -> String {
-    if count == 1 {
-        "1 occurrence".to_owned()
-    } else {
-        format!("{count} occurrences")
+/// Says that everything asked for was done, where that is more than one thing. A bare
+/// count of matches made models read the file again to see what it meant.
+fn count_phrase(edits: usize, count: usize) -> String {
+    match (edits, count) {
+        (1, 1) => String::new(),
+        (1, count) => format!("{count} places, "),
+        (edits, count) if edits == count => format!("all {edits} edits, "),
+        (edits, count) => format!("all {edits} edits in {count} places, "),
     }
 }
 
@@ -341,7 +345,7 @@ mod tests {
             )
             .expect("call");
         assert!(!output.is_error);
-        assert!(output.text.contains("1 occurrence"), "{}", output.text);
+        assert!(output.text.contains("` (+"), "{}", output.text);
         assert!(output.text.contains("line 2"), "{}", output.text);
         assert_eq!(std::fs::read(&path).expect("read"), b"alpha\nBETA\n");
     }
@@ -369,7 +373,7 @@ mod tests {
             .call("edit_file", &arguments, &context)
             .expect("call");
         assert!(!output.is_error, "{}", output.text);
-        assert!(output.text.contains("2 occurrences"), "{}", output.text);
+        assert!(output.text.contains("(all 2 edits, +"), "{}", output.text);
         assert!(output.text.contains("lines 1-3"), "{}", output.text);
         assert_eq!(
             std::fs::read(&path).expect("read"),
@@ -431,7 +435,11 @@ mod tests {
                 &context,
             )
             .expect("ordered edits");
-        assert!(output.text.contains("4 occurrences"), "{}", output.text);
+        assert!(
+            output.text.contains("(all 3 edits in 4 places, +"),
+            "{}",
+            output.text
+        );
         assert_eq!(
             std::fs::read(&path).expect("read"),
             b"remaining BETA remaining\n"
@@ -546,7 +554,11 @@ mod tests {
                 &context,
             )
             .expect("call");
-        assert!(output.text.contains("3 occurrences"), "{}", output.text);
+        assert!(
+            output.text.contains("` (3 places, +1 -1"),
+            "{}",
+            output.text
+        );
         assert_eq!(std::fs::read(&path).expect("read"), b"x b x b x\n");
     }
 
@@ -565,7 +577,7 @@ mod tests {
                 &context,
             )
             .expect("call");
-        assert!(output.text.contains("1 occurrence"), "{}", output.text);
+        assert!(output.text.contains("` (+"), "{}", output.text);
         assert_eq!(std::fs::read(&path).expect("read"), b"a b x b a\n");
     }
 
@@ -703,7 +715,7 @@ mod tests {
             std::fs::read_to_string(path).expect("read"),
             "fn f() {\n        call(1);\n}\n"
         );
-        assert!(output.text.contains("(1 occurrence"), "{}", output.text);
+        assert!(output.text.contains("` (+1 -1, line 2)"), "{}", output.text);
         let _ = output;
         let path = seed(
             &dir,
@@ -939,7 +951,7 @@ mod tests {
         let idle = json!({ "old_string": "alpha", "new_string": "alpha" });
         let output = edit(json!([idle, { "old_string": "beta", "new_string": "BETA" }]))
             .expect("the other one runs");
-        assert!(output.text.contains("1 occurrence"), "{}", output.text);
+        assert!(output.text.contains("` (+"), "{}", output.text);
         assert!(output.text.contains("edits[0]"), "{}", output.text);
         assert_eq!(std::fs::read(&path).expect("read"), b"alpha\nBETA\n");
         // Alone, or beside an empty search, it is a mistake to be told of.
