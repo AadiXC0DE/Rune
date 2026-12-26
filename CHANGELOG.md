@@ -4,6 +4,16 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+## 0.2.1
+
+This release is worth installing soon: an API key pasted at the prompt of 0.2.0 could be sent
+to the model as a message and saved with the session. Now it is kept out, and Enter uses it for
+the provider. Connecting got easier in other ways too: a refused key can be given again on the
+spot, a second server of your own no longer replaces the first, and exported keys are not copied
+to disk. Permissions, questions and finished plans stand on one kind of card that says what
+would be done. `/undo` also brings back files git ignores, and names what it cannot bring back.
+`/quit` always quits. Ctrl-C works in `rune ask` on Windows.
+
 ### Added
 - A finished plan asks whether to carry it out: Enter does, `a` and Enter does with a
   question before each command, Escape keeps planning, and what you type is what should be
