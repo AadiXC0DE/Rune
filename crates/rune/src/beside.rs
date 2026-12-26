@@ -137,7 +137,7 @@ impl Content {
     }
 }
 
-/// By hand, since a derived reader takes ten times the room in the program.
+/// By hand, which takes less room in the program than a derived reader.
 impl Kept {
     fn to_json(&self) -> Value {
         json!({
