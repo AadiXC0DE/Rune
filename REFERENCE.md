@@ -2937,8 +2937,8 @@ described nowhere else here:
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
 | `session_titles` | `true`, `false` | name a session after its first prompt |
-| `banner` | `true`, `false` | open a session with the version and a tip |
-| `statusline` | every field | the fields of the status row, the most important first: `mode`, `queued`, `agents`, `model`, `effort`, `branch`, `context` (amber from 80%, red from 95%), `cost`, `unsandboxed` (shown as `no sandbox`), `net`, `mcp`, `tasks`, `workspace`, `session` |
+| `banner` | `true`, `false` | open a session with the version, the folder, the instruction files that are read and the last session here |
+| `statusline` | all but `workspace` and `session` | the fields of the status row, the most important first: `mode`, `queued`, `agents`, `model`, `effort`, `branch`, `context` (amber from 80%, red from 95%), `cost`, `unsandboxed` (shown as `no sandbox`), `net`, `mcp`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
 | `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |

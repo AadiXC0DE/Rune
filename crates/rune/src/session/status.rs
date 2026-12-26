@@ -114,7 +114,12 @@ impl SessionHost {
                 let mut hints = if self.accessible {
                     vec![self.caps.newline_hint()]
                 } else {
-                    vec!["@ files", "shift-tab mode", self.caps.newline_hint()]
+                    vec![
+                        "@ files",
+                        "shift-tab mode",
+                        "? keys",
+                        self.caps.newline_hint(),
+                    ]
                 };
                 if self
                     .drafts
@@ -146,7 +151,14 @@ impl SessionHost {
             } else {
                 None
             },
-            fields: Some(lock_value(&self.statusline).clone()),
+            // Without a model there is no window to fill.
+            fields: Some(
+                lock_value(&self.statusline)
+                    .iter()
+                    .copied()
+                    .filter(|field| *field != StatusField::Context || self.setup.is_connected())
+                    .collect(),
+            ),
             branch: lock_value(&self.branch).clone(),
             effort: (effort != Effort::Auto).then(|| effort.to_string()),
             queued: lock_value(&self.lanes.queued).len(),

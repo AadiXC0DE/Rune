@@ -155,7 +155,7 @@ impl Keys {
         )
         .expect("the console starts");
         let mut keys = Self(console);
-        keys.see("session ");
+        keys.see("/ commands");
         keys
     }
 

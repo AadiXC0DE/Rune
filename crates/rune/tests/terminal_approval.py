@@ -181,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         return start
 
     try:
-        wait_for("session ")
+        wait_for("/ commands")
         start = permission()
         assert not side_effect.exists(), "shell ran before approval"
         confirmed_at = len(transcript)

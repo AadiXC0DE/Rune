@@ -1462,7 +1462,12 @@ impl Default for Settings {
             notify: NOTIFY_VALUES[0].to_owned(),
             terminal_title: true,
             terminal_status: true,
-            statusline: STATUSLINE_FIELDS.map(str::to_owned).to_vec(),
+            // The folder and the session are named elsewhere.
+            statusline: STATUSLINE_FIELDS
+                .into_iter()
+                .filter(|field| !matches!(*field, "workspace" | "session"))
+                .map(str::to_owned)
+                .collect(),
             ascii: false,
             auto_upgrade: AutoUpgrade::Notify,
             offline: false,

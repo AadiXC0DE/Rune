@@ -287,3 +287,31 @@ fn a_command_known_from_elsewhere_does_what_it_is_called_for() {
     let screen = session.see("auto (current)");
     assert_eq!(row(&screen, "> /"), "> /permissions", "{screen}");
 }
+
+#[test]
+fn the_start_tells_what_is_known_of_the_project_and_then_makes_room() {
+    let place = Place::new(vec![Turn::text("Fixed."), Turn::text("Hello.")]);
+    std::fs::write(place.project().join("AGENTS.md"), "Be short.\n").expect("file");
+    let output = place.run(&["ask", "fix the login page"], "");
+    assert!(output.status.success(), "{output:?}");
+    for columns in [100, 50] {
+        let mut session = place.start(&[], columns, 30);
+        let screen = session.see("> say what to change, or ask about");
+        let said = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            said.contains(
+                "AGENTS.md is read · last here, just now: \"fix the login page\", /resume"
+            ),
+            "{screen}"
+        );
+        // The words go with the first letter, and do not come back after a message.
+        session.press("h");
+        session.until("the letter alone", |screen| {
+            screen.lines().any(|row| row.trim_end() == "> h")
+        });
+        session.press("\u{15}");
+        session.see("> say what to change");
+        session.submit("/quit");
+        session.ended();
+    }
+}

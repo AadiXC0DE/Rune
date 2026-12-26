@@ -41,6 +41,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `/resume`) where they only told what to type. `/skills` lists the skills.
 - `/settings` is a list, and Enter on an entry leads to where it is changed. `/statusline` shows
   its fields with ticks.
+- The start says where Rune runs, which instruction files are read and what you did there last;
+  the prompt says what you can write. Model, mode and folder stood there twice, with a tip and a
+  session id nobody could use yet. The id is in `/status`, and the row above the prompt no longer
+  repeats the folder; `statusline` brings it back.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

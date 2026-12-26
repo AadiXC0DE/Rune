@@ -27,7 +27,7 @@ use super::permissions::cycle_mode;
 use super::plan_ready::{PlanCard, PlanKey};
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
-use super::text::styled;
+use super::text::{shorten, styled};
 use super::turn_report::{Recovery, retry_on_enter};
 use super::turns::Queued;
 use super::viewer::{TranscriptScreen, view_transcript};
@@ -782,6 +782,18 @@ pub(super) fn idle_key(
     }
 }
 
+/// What stands in the prompt of a conversation nothing was said in yet.
+const FIRST_WORDS: &str = "say what to change, or ask about this project";
+
+impl SessionHost {
+    /// Whether nothing was said in this conversation.
+    fn is_untouched(&self) -> bool {
+        !self.had_turn.load(std::sync::atomic::Ordering::Relaxed)
+            && lock_value(&self.transcript).is_empty()
+            && !self.accessible
+    }
+}
+
 /// Draws the prompt row, with any rows that belong below it.
 ///
 /// The visible draft scrolls with the caret so the terminal's cursor is where
@@ -813,12 +825,27 @@ pub(super) fn draw_prompt_as(
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (rows, caret) = transcript::render_draft_at(
+    let (mut rows, caret) = transcript::render_draft_at(
         marker,
         reader.line(),
         reader.column(),
         usize::from(host.width()),
     );
+    // What one can do here, until something was said or is being typed.
+    if reader.line().is_empty()
+        && menu.is_empty()
+        && host.is_untouched()
+        && let Some(row) = rows.first_mut()
+    {
+        let room = usize::from(host.width())
+            .saturating_sub(rune_term::width::str_width(marker))
+            .saturating_sub(1);
+        let dim = host.theme().sgr(Slot::Dim, host.depth);
+        *row = format!(
+            "{marker}{}",
+            styled(&dim, &shorten(FIRST_WORDS, room, host.ascii))
+        );
+    }
     // Whatever stands under the prompt says its keys itself.
     let ui = (!menu.is_empty()).then_some(UiState::Card);
     let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
@@ -946,7 +973,7 @@ mod tests {
         };
         assert!(
             wide.contains(&format!(
-                "/ commands   @ files   shift-tab mode   {newline}"
+                "/ commands   @ files   shift-tab mode   ? keys   {newline}"
             )),
             "{wide:?}"
         );

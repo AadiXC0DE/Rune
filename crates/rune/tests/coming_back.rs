@@ -72,7 +72,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
     .expect("file");
     let arguments = ["--permission-mode", "full-access"];
     let mut evening = place.start(&arguments, 100, 60);
-    evening.see("session ");
+    evening.see("/ commands");
     evening.submit("fix the sum");
     evening.see("There is nothing to run here.");
     evening.until("the turn to end", |screen| {
@@ -103,7 +103,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
 
     // Somebody looks in and leaves again without a word.
     let mut look = place.start(&arguments, 100, 60);
-    look.see("session ");
+    look.see("/ commands");
     look.submit("/quit");
     assert_eq!(look.ended(), Some(0));
     let screen = look.screen();
@@ -243,7 +243,7 @@ fn an_editor_lists_no_session_that_was_opened_and_left_without_a_word() {
 fn a_command_typed_before_a_message_is_shown_as_it_was() {
     let place = Place::new(vec![Turn::text("I saw it.")]);
     let mut first = place.start(&["--permission-mode", "full-access"], 100, 50);
-    first.see("session ");
+    first.see("/ commands");
     first.submit("! echo SEEN-BY-BOTH");
     first.until("the command to end", |screen| {
         screen.contains("✓ ran") && screen.contains("/ commands")
@@ -289,7 +289,7 @@ fn what_is_said_to_a_running_turn_stays_where_it_was_delivered() {
     ]);
     let arguments = ["--permission-mode", "full-access"];
     let mut first = place.start(&arguments, 100, 50);
-    first.see("session ");
+    first.see("/ commands");
     first.submit("run it");
     first.see("running  echo SLOW");
     first.submit("use tabs please");
@@ -358,7 +358,7 @@ fn the_next_day_says_what_was_denied() {
         Turn::text("Not installed."),
     ]);
     let mut first = place.start(&["--permission-mode", "ask"], 100, 50);
-    first.see("session ");
+    first.see("/ commands");
     first.submit("install it");
     first.see("do not, and say what to do instead");
     std::thread::sleep(std::time::Duration::from_millis(1000));

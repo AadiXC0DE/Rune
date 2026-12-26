@@ -18,20 +18,27 @@ fn row_of(screen: &str, what: &str) -> usize {
 }
 
 #[test]
-fn the_opening_says_what_runs_where_before_the_session_id() {
+fn the_opening_says_where_it_runs_and_what_one_can_do() {
     let place = Place::new(Vec::new());
     let mut session = place.start(&[], 100, 30);
-    let screen = session.until("the prompt", |screen| {
-        screen.contains("session ") && screen.contains("/ commands")
-    });
+    let screen = session.see("> say what to change, or ask about this project");
     assert!(
         screen
             .lines()
             .next()
-            .is_some_and(|row| row.starts_with("rune ")),
+            .is_some_and(|row| row.starts_with("rune ") && row.contains(" in ~")),
         "{screen}"
     );
-    assert!(row_of(&screen, "session ") > 0, "{screen}");
+    // Each fact stands there once, and an id nobody can use yet not at all.
+    for once in ["scripted", "auto", "project"] {
+        let found = screen
+            .lines()
+            .filter(|row| !row.starts_with('>') && row.contains(once))
+            .count();
+        assert_eq!(found, 1, "{once} in:\n{screen}");
+    }
+    assert!(!screen.contains("session "), "{screen}");
+    assert!(!screen.contains("tip: "), "{screen}");
     assert!(!screen.contains("counts as the project"), "{screen}");
     let status = screen
         .lines()
@@ -66,7 +73,7 @@ fn asked(command: &str) -> (Place, Terminal, String) {
     ]);
     std::fs::write(place.project().join("old.txt"), "words\n").expect("file");
     let mut session = place.start(&["--permission-mode", "ask"], 100, 40);
-    session.see("session ");
+    session.see("/ commands");
     session.submit("go on");
     let screen = session.see("do not, and say what to do instead");
     (place, session, screen)
@@ -103,7 +110,7 @@ fn what_cannot_be_undone_says_why_and_how_to_run_it() {
     ]);
     std::fs::write(place.project().join("old.txt"), "words\n").expect("file");
     let mut session = place.start(&["--permission-mode", "auto"], 100, 40);
-    session.see("session ");
+    session.see("/ commands");
     session.submit("go on");
     let screen = session.see("do not, and say what to do instead");
     assert!(
@@ -352,7 +359,7 @@ fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
 
     // A list of names that Tab completes says so still.
     let mut session = place.start(&[], 100, 30);
-    session.see("session ");
+    session.see("/ commands");
     session.press("/mod");
     session.see("↑↓ choose   enter take   esc back");
 }
