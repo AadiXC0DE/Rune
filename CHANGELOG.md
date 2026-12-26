@@ -132,6 +132,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `/mcp` lists a server added while the session is open, and `/mcp reconnect NAME` connects it where
   tools are found by search. `/reload` names servers and hooks it does not take up.
 - A command you stop stays on the screen with what it printed last.
+- The `@` list has a file made in another window when it opens again. It could be missing for 30
+  seconds.
 
 ## 0.2.0
 

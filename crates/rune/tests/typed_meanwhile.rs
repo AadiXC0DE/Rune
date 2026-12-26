@@ -461,3 +461,23 @@ fn a_stopped_command_stays_on_the_screen_with_what_it_printed() {
         "{screen}"
     );
 }
+
+#[test]
+fn a_file_another_program_made_is_in_the_list_when_it_opens_again() {
+    let place = Place::new(Vec::new());
+    std::fs::write(place.project().join("note-old.md"), "old").expect("file");
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.press("@note");
+    session.see("note-old.md");
+    session.press("\u{1b}");
+    session.until("the list to close", |screen| {
+        !screen.contains("note-old.md")
+    });
+    session.press("\u{15}");
+    session.until("an empty prompt", |screen| !screen.contains("@note"));
+    std::fs::write(place.project().join("note-new.md"), "new").expect("file");
+    session.press("@note");
+    let screen = session.see("note-new.md");
+    assert!(screen.contains("note-old.md"), "{screen}");
+}

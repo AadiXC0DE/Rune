@@ -1564,7 +1564,8 @@ and then runs. A message typed while a `!` command runs is sent when that has en
 it printed; if you stop the command, the message comes back into the prompt.
 
 The list under `@` holds up to 50,000 files of the workspace. It is read again in the
-background after a turn that may have changed files, and once more when nothing in it
+background after a turn that may have changed files, each time the list opens where that
+takes less than 0.2 seconds, and once more when nothing in it
 matches what you type, so a file made a moment ago is found too.
 
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,

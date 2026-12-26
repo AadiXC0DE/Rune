@@ -215,6 +215,8 @@ pub(super) struct Mentions {
     looking: bool,
     /// It was read once more for this menu.
     looked: bool,
+    /// The folder is being read again, which may change what matches.
+    reading: bool,
 }
 
 impl Mentions {
@@ -224,8 +226,8 @@ impl Mentions {
     }
 
     /// The menu for the `@` token at the caret, `before` being the one drawn
-    /// last. The index is read again, never waited for, when the menu opens on
-    /// an old one, and once for each menu when nothing in it matches: the file
+    /// last. The index is read again, never waited for, when the menu opens, unless
+    /// that takes long and it is not old, and once for each menu when nothing in it matches: the file
     /// may have been made a moment ago.
     pub(super) fn follow(
         before: Option<Self>,
@@ -263,6 +265,7 @@ impl Mentions {
             paths,
             looking: walks || (empty && building),
             looked: looked || empty,
+            reading: building,
             matches,
             truncated: host.files.truncated(),
         })
@@ -270,7 +273,7 @@ impl Mentions {
 
     /// Whether what is shown may change without a key.
     pub(super) const fn waits(&self) -> bool {
-        self.matches.is_none() || self.looking
+        self.matches.is_none() || self.looking || self.reading
     }
 }
 
@@ -710,14 +713,17 @@ mod tests {
         let mut host = test_host();
         host.files = crate::file_index::SharedIndex::start(root.clone());
         host.files.wait();
-        std::fs::write(root.join("later.txt"), "").expect("file");
 
         let rows =
             |menu: &Mentions| mention_rows(menu, 0, &Theme::no_color(), ColorDepth::Ansi256, 8);
         let follow = |before, line: &str| Mentions::follow(before, &host, line, line.len());
-        // A name that is there needs no walk.
+        // A name that is there is shown at once. The folder is read beside it, for
+        // others that match.
         let menu = follow(None, "@app").expect("menu");
-        assert!(!menu.waits() && !menu.looked);
+        assert!(!menu.looked);
+        assert_eq!(rows(&menu), ["> app.py"]);
+        host.files.wait();
+        std::fs::write(root.join("later.txt"), "").expect("file");
         let menu = follow(Some(menu), "@lat").expect("menu");
         assert!(menu.waits() && menu.looked, "{menu:?}");
         assert_eq!(rows(&menu), ["  looking for new files that match @lat..."]);

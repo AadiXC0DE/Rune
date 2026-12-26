@@ -11,14 +11,18 @@ use rune_tools::workspace::Walker;
 
 /// Files walked before the index stops.
 pub const INDEX_CAP: usize = 50_000;
-/// Age after which opening the menu rebuilds the index.
+/// Age after which opening the menu rebuilds the index of a large project.
 pub const REFRESH_AFTER: Duration = Duration::from_secs(30);
+/// A walk that took no longer than this is made each time the menu opens.
+const QUICK: Duration = Duration::from_millis(200);
 
 /// Workspace-relative paths with `/` separators; directories end in `/`.
 #[derive(Debug)]
 pub struct FileIndex {
     paths: Arc<Vec<String>>,
     built: Instant,
+    /// How long the walk took.
+    took: Duration,
     /// The wall-clock start of the walk, to tell files made after it.
     started: std::time::SystemTime,
     truncated: bool,
@@ -32,6 +36,7 @@ impl FileIndex {
             return Self {
                 paths: Arc::new(Vec::new()),
                 built,
+                took: built.elapsed(),
                 started,
                 truncated: false,
             };
@@ -63,6 +68,7 @@ impl FileIndex {
         Self {
             paths: Arc::new(paths),
             built,
+            took: built.elapsed(),
             started,
             truncated,
         }
@@ -112,13 +118,14 @@ impl SharedIndex {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Rebuilds in the background when the index is older than [`REFRESH_AFTER`].
+    /// Rebuilds in the background when the index is older than [`REFRESH_AFTER`], or
+    /// at any age where that is quick: another program may have made files.
     pub fn refresh_if_stale(&self, named: &SortedSet<String>) {
         let stale = self
             .state()
             .index
             .as_ref()
-            .is_some_and(|index| index.built.elapsed() >= REFRESH_AFTER);
+            .is_some_and(|index| index.took <= QUICK || index.built.elapsed() >= REFRESH_AFTER);
         if stale {
             self.refresh(named);
         }
@@ -215,6 +222,7 @@ impl SharedIndex {
         index.state().index = Some(FileIndex {
             paths: Arc::new(paths),
             built: Instant::now(),
+            took: Duration::ZERO,
             started: std::time::SystemTime::now(),
             truncated: false,
         });
