@@ -29,9 +29,10 @@ fn rows(screen: &str, from: &str, to: &str) -> Vec<String> {
         // The line that closes a turn says what it cost and how long it took, and
         // what cannot be undone is said once for each start.
         .filter(|row| {
-            !row.contains(" out \u{b7} ")
-                && !row.contains("verified: ")
-                && !row.contains("(no git repository)")
+            let summary = row.strip_prefix("  ").is_some_and(|row| {
+                row.starts_with(|first: char| first == '$' || first.is_ascii_digit())
+            });
+            !summary && !row.contains("verified: ") && !row.contains("(no git repository)")
         })
         .map(|row| {
             // A time at the end moves what stands before it.
@@ -148,7 +149,7 @@ fn a_change_that_was_undone_is_said_to_be_when_the_work_is_opened_again() {
     let output = place.run(&arguments, lines);
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        shown.contains("restored the workspace to before turn 1"),
+        shown.contains("restored the workspace to before \"fix the sum\""),
         "{shown}"
     );
 

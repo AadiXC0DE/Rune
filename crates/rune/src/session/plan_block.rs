@@ -214,7 +214,7 @@ fn plan_rows(
             .unwrap_or(0);
         (anchor.min(steps.len().saturating_sub(window)), window)
     };
-    let room = width.saturating_sub(6);
+    let room = width.saturating_sub(4);
     let mut rows: Vec<String> = steps
         .iter()
         .skip(start)
@@ -485,7 +485,7 @@ mod tests {
         statuses.extend([Status::Pending; 6]);
         let rows = plain(plan_rows(&plan(&statuses), 80, "", "", true));
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0], "  ○ step 2");
+        assert_eq!(rows[0], "  o step 2");
         assert_eq!(rows[4], "  ... 4 more steps");
         // A step is cut to the width.
         let wide = rune_tools::PlanUpdate {

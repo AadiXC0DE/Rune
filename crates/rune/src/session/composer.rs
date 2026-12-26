@@ -217,6 +217,7 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
 /// `recall` supplies earlier prompts for the up and down arrows. Passing an
 /// empty slice leaves those keys doing nothing, which is what a session with no
 /// recorded history wants.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn await_submission(
     commands: &[CommandCandidate<'_>],
     discovered: &rune_context::commands::Discovery,

@@ -75,13 +75,13 @@ pub(super) fn told(name: &str, target: &str, output: &ToolOutput) -> Told {
             return of_a_command(&printed);
         }
         if !printed_nothing(whole) {
-            return reason(error_line(&output.text));
+            return reason(&error_line(&output.text));
         }
         return Told::default();
     }
     let said = words(target, &output.text);
     // The number is what the person knows it by.
-    reason(if name == "subagent" {
+    reason(&if name == "subagent" {
         said.replace("child-", "subagent ")
     } else {
         said
@@ -93,9 +93,9 @@ fn printed_nothing(text: &str) -> bool {
     text.starts_with("$ ")
 }
 
-fn reason(words: String) -> Told {
+fn reason(words: &str) -> Told {
     Told {
-        lines: vec![shorten(&words, REASON_SHOWN, true)],
+        lines: vec![shorten(words, REASON_SHOWN, true)],
         ..Told::default()
     }
 }

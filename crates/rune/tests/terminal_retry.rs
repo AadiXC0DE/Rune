@@ -39,7 +39,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
         if status == "completed" {
             assert!(!screen.contains("provider retry"), "{screen}");
             assert!(screen.contains("RETRY-RECOVERED"), "{screen}");
-        } else if status.contains("retrying in") {
+        } else if status.contains("again in") {
             // A waiting retry is counted down on the activity row, not the
             // status row.
             assert!(!screen.contains("provider retry"), "{screen}");
@@ -47,7 +47,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
             let attempt = status.split_once(" (").map_or("", |(_, rest)| rest);
             let row = screen
                 .lines()
-                .find(|row| row.contains(", retrying in ") && row.contains(attempt))
+                .find(|row| row.contains("again in ") && row.contains(attempt))
                 .unwrap_or_else(|| panic!("activity row: {screen}"));
             assert!(!row.contains("auto ·"), "{screen}");
             assert!(screen.contains("esc stop"), "{screen}");

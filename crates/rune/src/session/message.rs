@@ -444,7 +444,12 @@ impl Conversation<'_> {
             if let Some(diagnostic) = &ran.diagnostic {
                 transcript.push(Entry::notice(diagnostic));
             }
-            transcript.push(Entry::notice(err.message()));
+            // In the words of the conversation.
+            transcript.push(Entry::notice(if err.code() == ErrorCode::Cancelled {
+                "interrupted"
+            } else {
+                err.message()
+            }));
         }
         if !keys.reader.is_active() && !host.accessible {
             return Err(err);
@@ -590,7 +595,7 @@ impl Conversation<'_> {
                 .join(summary_separator(host.ascii));
             let mut rows = vec![format!("{dim}  {summary}{reset}")];
             if let Some(proof) = &proof {
-                rows.push(host.proof_row(proof, outcome.verification));
+                rows.extend(host.proof_rows(proof, outcome.verification));
             }
             lines.extend(host.spaced(RowKind::Summary, &rows));
         }

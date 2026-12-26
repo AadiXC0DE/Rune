@@ -355,3 +355,72 @@ fn a_plan_stands_in_the_conversation_once() {
     // A turn that had nothing to do with it does not speak of it.
     assert_eq!(screen.matches("plan 3/3").count(), 1, "{screen}");
 }
+
+#[test]
+fn what_a_turn_ends_with_stands_apart_and_undo_names_the_message() {
+    let edit = serde_json::json!({
+        "path": "app.py", "old_string": "one", "new_string": "two",
+    });
+    let shell = serde_json::json!({
+        "action": "run", "command": "echo up; sleep 60", "yield_time_ms": 500,
+    });
+    let place = Place::new(vec![
+        Turn::call("e", "edit_file", &edit.to_string()),
+        Turn::text("Changed."),
+        Turn::text("Nothing to run."),
+        Turn::call("s", "shell", &shell.to_string()),
+        Turn::text("It runs."),
+    ]);
+    std::fs::write(place.project().join("app.py"), "one\n").expect("file");
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(place.project())
+        .status();
+    let has_git = made.is_ok_and(|status| status.success());
+    let mut session = place.start(&["--permission-mode", "full-access"], 50, 60);
+    session.see("> say what");
+    session.submit("make it two");
+    let screen = session.see("! not verified: ");
+    let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let at = rows
+        .iter()
+        .position(|row| row.starts_with("  1 file +1 -1 · "))
+        .unwrap_or_else(|| panic!("no line of the turn:\n{screen}"));
+    assert_eq!(rows[at - 1], "", "{screen}");
+    assert!(
+        !rows[at].contains(" in ") && !rows[at].contains(" out"),
+        "{screen}"
+    );
+    // What matters wraps where it does not fit.
+    assert_eq!(
+        rows[at + 1],
+        "  ! not verified: nothing checked app.py after it",
+        "{screen}"
+    );
+    assert_eq!(rows[at + 2], "    changed", "{screen}");
+    session.until("the prompt", |screen| screen.contains("/ commands"));
+    session.submit("/undo");
+    if has_git {
+        let screen = session.see("/redo brings it back");
+        assert!(screen.contains("before \"make it two\""), "{screen}");
+    } else {
+        session.see("restored app.py");
+    }
+    session.submit("start it");
+    let screen = session.see("It runs.");
+    assert!(
+        row(&screen, "started ").starts_with("● started  echo up; "),
+        "{screen}"
+    );
+    session.until("the prompt", |screen| screen.contains("/ commands"));
+    session.submit("/quit");
+    session.ended();
+    // A list says how a session is only where that is something to know.
+    let mut session = place.start(&["-r"], 100, 30);
+    let screen = session.see("enter open");
+    assert!(!screen.contains("done "), "{screen}");
+    assert!(
+        row(&screen, "make it two").contains("  2 turns  "),
+        "{screen}"
+    );
+}

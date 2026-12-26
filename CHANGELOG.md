@@ -48,6 +48,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A plan stands in the conversation whole once; afterwards each step that was finished is one
   line, `✓ step 1 of 3: Read the code`. How far it is is said only under turns that had to do with
   it.
+- The line under a turn has an empty line above it and says what one looks for: `1 file +1 -1 · 1
+  of 4 tests failed · $0.04 · 1.6s`, a failure in the colour of errors. Tokens are in `/cost`.
+  What was not verified has a `!` before it and wraps in a narrow window.
+- `/undo` and `/redo` name the message they went back to, and `/undo` says that `/redo` brings it
+  back.
+- The list of `/resume` says how a session is only where it waits, works or ended badly.
+- While a provider is asked again the row names it: `anthropic limits requests; again in 4s (3 of
+  10)`.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
@@ -95,6 +103,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   and subagents cost. It was lower than what the session's total rose by.
 - The list of `/resume` said that Tab completes; it shows the sessions of all workspaces, and says
   so now.
+- A command typed after `!` that fails is told once, not three times. Ctrl-X without a running
+  subagent says so. An interrupted turn is called the same in the conversation and in Ctrl-O.
 
 ## 0.2.1
 

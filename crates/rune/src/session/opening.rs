@@ -872,7 +872,7 @@ mod tests {
             start_rows("~/src/app", &files, None, (width, false), "")
         };
         let first = format!("rune {} in ~/src/app", crate::version::VERSION);
-        assert_eq!(rows(&[], 80), [first.clone()]);
+        assert_eq!(rows(&[], 80), std::slice::from_ref(&first));
         assert_eq!(
             rows(&["AGENTS.md"], 80),
             [first.clone(), "AGENTS.md is read".to_owned()]

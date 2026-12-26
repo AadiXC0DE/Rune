@@ -14,23 +14,29 @@ use super::{SessionHost, go_on, lock_value};
 use crate::when;
 
 impl SessionHost {
-    /// The row under a turn's summary that says what its result rests on.
-    pub(super) fn proof_row(&self, proof: &str, verdict: turn::Verification) -> String {
-        const INDENT: usize = 2;
-        let theme = self.theme();
-        let slot = match verdict {
-            turn::Verification::Failed => Slot::Error,
-            turn::Verification::Partial | turn::Verification::Unverified => Slot::Warning,
-            _ => Slot::Dim,
+    /// The rows under a turn's summary that say what its result rests on, with a
+    /// sign where that is not enough.
+    pub(super) fn proof_rows(&self, proof: &str, verdict: turn::Verification) -> Vec<String> {
+        let (slot, sign) = match verdict {
+            turn::Verification::Failed => (Slot::Error, "! "),
+            turn::Verification::Partial | turn::Verification::Unverified => (Slot::Warning, "! "),
+            _ => (Slot::Dim, ""),
         };
-        let text = transcript::sanitize(proof);
-        let width = usize::from(self.width()).saturating_sub(INDENT);
-        let (shown, _) = rune_term::width::truncate_to_width(&text, width);
-        format!(
-            "{}  {shown}{}",
-            theme.sgr(slot, self.depth),
-            rune_term::engine::Style::RESET
-        )
+        let open = self.theme().sgr(slot, self.depth);
+        let indent = sign.len().saturating_add(2);
+        let width = usize::from(self.width()).saturating_sub(indent).max(1);
+        rune_term::width::wrap(&transcript::sanitize(proof), width)
+            .iter()
+            .enumerate()
+            .map(|(at, row)| {
+                let before = if at == 0 { sign } else { "" };
+                format!(
+                    "{open}  {before:<pad$}{row}{}",
+                    rune_term::engine::Style::RESET,
+                    pad = sign.len()
+                )
+            })
+            .collect()
     }
 
     /// Returns the line the activity line should show for a finished turn.
@@ -58,14 +64,8 @@ pub(super) struct SummarySegment {
     pub(super) slot: Option<Slot>,
 }
 
-/// Bytes the model is taken to read as one token.
-const BYTES_PER_TOKEN: usize = 4;
-
-/// Saved tokens below this are not worth a segment.
-const SAVED_SHOWN_FROM: usize = 5_000;
-
 /// Summarizes a finished turn in one line: what changed, whether it was
-/// tested and verified, what it cost and how long it took.
+/// tested, what it cost and how long it took. What it read and wrote is in `/cost`.
 ///
 /// Omitted for a turn that used no tool and reported no usage, where the
 /// answer is the whole story. The session paints `summary_segments` itself;
@@ -163,62 +163,20 @@ pub(super) fn summary_segments(
         } else {
             String::new()
         };
-        push!(
-            2,
-            format!(
-                "tests {passed}/{} passed{more}",
-                passed.saturating_add(*failed)
-            ),
-            None,
-        );
+        let total = passed.saturating_add(*failed);
+        if *failed > 0 {
+            let failed = format!("{failed} of {} failed{more}", plural(total, "test"));
+            push!(2, failed, Some(Slot::Error));
+        } else {
+            push!(2, format!("{} passed{more}", plural(total, "test")), None);
+        }
     }
     if let Some(judge) = &outcome.judge {
-        push!(4, format!("judge {}", judge.rounds), None);
+        let times = plural(usize::try_from(judge.rounds).unwrap_or(usize::MAX), "time");
+        push!(4, format!("goal checked {times}"), None);
     }
-    if let Some(input) = outcome.usage.input_tokens {
-        let cached = outcome
-            .usage
-            .cache_read_tokens
-            .filter(|cached| *cached > 0 && input > 0)
-            .map(|cached| {
-                format!(
-                    " ({}% cached)",
-                    cached
-                        .saturating_mul(100)
-                        .checked_div(input)
-                        .unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        push!(
-            7,
-            format!("{} in{cached}", footer::format_tokens(input)),
-            None,
-        );
-    }
-    if let Some(output) = outcome.usage.output_tokens {
-        push!(8, format!("{} out", footer::format_tokens(output)), None);
-    }
-    let saved = outcome
-        .calls
-        .iter()
-        .filter_map(|call| {
-            let full = call.output.full_text.as_ref()?;
-            Some(full.len().saturating_sub(call.output.text.len()))
-        })
-        .fold(0usize, usize::saturating_add)
-        / BYTES_PER_TOKEN;
-    if saved >= SAVED_SHOWN_FROM {
-        push!(
-            9,
-            format!(
-                "saved {}",
-                footer::format_tokens(u64::try_from(saved).unwrap_or(u64::MAX))
-            ),
-            None,
-        );
-    }
-    if executed.is_empty() && segments.is_empty() && plan.is_none() {
+    let counted = outcome.usage.input_tokens.or(outcome.usage.output_tokens);
+    if executed.is_empty() && segments.is_empty() && plan.is_none() && counted.is_none() {
         return None;
     }
     if cost.known.is_some()
@@ -578,6 +536,7 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
 /// seconds, with the host by name while it cannot be reached.
 pub(super) fn retry_row(
     retry: &ProviderRetry,
+    provider: &str,
     base_url: &str,
     now: std::time::SystemTime,
 ) -> String {
@@ -596,13 +555,16 @@ pub(super) fn retry_row(
             )
         }
         "rate_limited" | "quota_exceeded" => {
-            format!("rate limited, retrying in {seconds}s (attempt {attempt} of {max})")
+            format!("{provider} limits requests; again in {seconds}s ({attempt} of {max})")
         }
         "unreachable" => format!(
-            "cannot reach {}, trying again in {seconds}s; esc stops",
+            "cannot reach {}; again in {seconds}s ({attempt} of {max})",
             rune_net::transport::authority(base_url)
         ),
-        _ => format!("provider error, retrying in {seconds}s (attempt {attempt} of {max})"),
+        "unavailable" => {
+            format!("{provider} is overloaded or down; again in {seconds}s ({attempt} of {max})")
+        }
+        _ => format!("{provider} did not answer well; again in {seconds}s ({attempt} of {max})"),
     }
 }
 

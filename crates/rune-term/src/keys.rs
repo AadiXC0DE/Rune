@@ -5,6 +5,8 @@
 //! current [`Context`], so the defaults here are the only description of what
 //! those keys do.
 
+use std::fmt::Write as _;
+
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -174,7 +176,7 @@ pub fn help_text(keymap: &Keymap) -> String {
             let mut summary = info.summary.to_owned();
             if !others.is_empty() {
                 let others: Vec<String> = others.iter().map(|key| shown(key)).collect();
-                summary.push_str(&format!(" (also {})", others.join(", ")));
+                let _ = write!(summary, " (also {})", others.join(", "));
             }
             let key = format!("  {}", shown(first));
             out.push_str(&crate::commands::help_row(&key, &summary));
@@ -185,7 +187,7 @@ pub fn help_text(keymap: &Keymap) -> String {
     // The groups that have no other keys.
     for (heading, _, _) in FIXED {
         if !out.contains(&format!("\n{heading}\n")) {
-            out.push_str(&format!("\n{heading}\n"));
+            let _ = write!(out, "\n{heading}\n");
             fixed(&mut out, heading);
         }
     }

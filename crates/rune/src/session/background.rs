@@ -204,7 +204,7 @@ pub(super) fn choose_agent(
                 reader.set_context(rune_term::keys::Context::Menu);
             }
             ChoiceKey::Char('s') => {
-                said = Some(format!("subagent {} has ended", called(&chosen.name)))
+                said = Some(format!("subagent {} has ended", called(&chosen.name)));
             }
             ChoiceKey::Char('q')
             | ChoiceKey::Action(

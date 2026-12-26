@@ -668,7 +668,7 @@ fn turns_are_separated_by_one_blank_row() {
     host.commit(&[Entry::user("second question")]);
     let mut grid = rune_term::Grid::new(80, 40).expect("grid");
     grid.feed(&bytes.lock().expect("bytes")).expect("replay");
-    let rows: Vec<String> = (0..12).map(|row| grid.row_text(row)).collect();
+    let rows: Vec<String> = (0..13).map(|row| grid.row_text(row)).collect();
     assert_eq!(
         rows,
         [
@@ -681,6 +681,7 @@ fn turns_are_separated_by_one_blank_row() {
             "  tool two",
             "",
             "the answer",
+            "",
             "  summary",
             "",
             "\u{258c} second question",

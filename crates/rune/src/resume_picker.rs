@@ -241,18 +241,35 @@ pub fn rows(paths: &Paths, workspace: Option<&Utf8Path>) -> Vec<ResumeRow> {
     rows
 }
 
-/// Renders one row: state, title and age, then the folder when the list is of
-/// every folder, or turns and model where there is room for them.
+/// The state of a session where it says something: that it waits, works or ended
+/// badly. Nearly all are done, and one that is new has not begun.
+fn telling_state(row: &ResumeRow) -> Option<&'static str> {
+    let state = row.summary.status.state;
+    (!matches!(state, State::Done | State::New)).then(|| state.label())
+}
+
+/// Renders one row: state, where the list has `states`, title and age, then the
+/// folder when the list is of every folder, or turns and model where there is room.
 #[must_use]
-pub fn row_text(row: &ResumeRow, everywhere: bool, now_ms: u64, width: usize) -> String {
+pub fn row_text(
+    row: &ResumeRow,
+    (states, everywhere): (bool, bool),
+    now_ms: u64,
+    width: usize,
+) -> String {
     let summary = &row.summary;
-    let head = format!("{:7}  ", summary.status.state.label());
+    let head = if states {
+        format!("{:7}  ", telling_state(row).unwrap_or_default())
+    } else {
+        String::new()
+    };
     let mut tail = format!("  {}", age_of(summary, now_ms));
     if !everywhere && width >= WIDE {
         let _ = write!(
             tail,
-            "  {} turns  {}",
+            "  {} {}  {}",
             summary.turns,
+            if summary.turns == 1 { "turn" } else { "turns" },
             summary.model.as_deref().unwrap_or("-"),
         );
     }
@@ -334,10 +351,11 @@ fn picker_for(listed: &Listed, everywhere: bool, width: usize) -> Picker {
     };
     let listed = &listed.rows;
     let now = now_ms();
+    let states = listed.iter().any(|row| telling_state(row).is_some());
     // The picker draws a two-column marker before each item.
     let items: Vec<String> = listed
         .iter()
-        .map(|row| row_text(row, everywhere, now, width.saturating_sub(2)))
+        .map(|row| row_text(row, (states, everywhere), now, width.saturating_sub(2)))
         .collect();
     let haystack = items
         .iter()
@@ -703,20 +721,20 @@ mod tests {
         let minute = 60_000;
         let hour = 60 * minute;
         assert_eq!(
-            row_text(&row, false, then + 5_000, 80),
-            "new      parser work  now  0 turns  fixture-model"
+            row_text(&row, (false, false), then + 5_000, 80),
+            "parser work  now  0 turns  fixture-model"
         );
-        assert!(row_text(&row, false, then + 7 * minute, 80).contains("  7m  "));
-        assert!(row_text(&row, false, then + 47 * hour, 80).contains("  47h  "));
-        assert!(row_text(&row, false, then + 72 * hour, 80).contains("  3d  "));
+        assert!(row_text(&row, (false, false), then + 7 * minute, 80).contains("  7m  "));
+        assert!(row_text(&row, (false, false), then + 47 * hour, 80).contains("  47h  "));
+        assert!(row_text(&row, (false, false), then + 72 * hour, 80).contains("  3d  "));
 
         let mut unnamed = row.clone();
         unnamed.summary.model = None;
-        assert!(row_text(&unnamed, false, then, 80).ends_with("0 turns  -"));
+        assert!(row_text(&unnamed, (false, false), then, 80).ends_with("0 turns  -"));
 
         let mut long = row.clone();
         long.summary.title = Some("x".repeat(100));
-        let text = row_text(&long, false, then, 40);
+        let text = row_text(&long, (false, false), then, 40);
         assert_eq!(str_width(&text), 40, "{text}");
         assert!(text.contains("x…  now"), "{text}");
     }
@@ -758,11 +776,11 @@ mod tests {
     fn untitled_sessions_use_the_first_prompt() {
         let untitled = row(None, Some("fix the lexer\nwith detail"));
         let then = untitled.summary.updated_at_ms();
-        let text = row_text(&untitled, false, then, 80);
-        assert!(text.starts_with("new      fix the lexer  now"), "{text}");
+        let text = row_text(&untitled, (false, false), then, 80);
+        assert!(text.starts_with("fix the lexer  now"), "{text}");
         let titled = row(Some("renamed"), Some("fix the lexer"));
-        assert!(row_text(&titled, false, then, 80).starts_with("new      renamed  now"));
+        assert!(row_text(&titled, (false, false), then, 80).starts_with("renamed  now"));
         let bare = row(None, None);
-        assert!(row_text(&bare, false, then, 80).starts_with("new      untitled  now"));
+        assert!(row_text(&bare, (false, false), then, 80).starts_with("untitled  now"));
     }
 }

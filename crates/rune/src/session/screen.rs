@@ -212,8 +212,8 @@ impl RowKind {
         match (self, next) {
             (_, Start) => false,
             (_, User | Answer) => true,
-            (_, Summary) => false,
             (Start, _) => false,
+            (_, Summary) => true,
             (User | Summary | Answer, _) => true,
             (Reasoning, next) => next == Tool,
             (Assistant, next) => matches!(next, Tool | Notice),

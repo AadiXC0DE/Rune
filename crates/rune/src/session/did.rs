@@ -132,7 +132,9 @@ pub(super) fn words(
             ("asked", "asking")
         }
         "capability_search" => {
-            object = text("query").unwrap_or("more tools").to_owned();
+            text("query")
+                .unwrap_or("more tools")
+                .clone_into(&mut object);
             ("looked for", "looking for")
         }
         "install_skill" => ("installed", "installing"),
@@ -161,7 +163,7 @@ pub(super) fn words(
         // Nobody chose a verb for a tool of a server or of the user's own.
         _ => {
             let tool = name.strip_prefix("mcp_").unwrap_or(name);
-            object = format!("{tool} {first}").trim_end().to_owned();
+            format!("{tool} {first}").trim_end().clone_into(&mut object);
             match activity {
                 Some(Activity::Read) => ("read", "reading"),
                 Some(Activity::List) => ("listed", "listing"),

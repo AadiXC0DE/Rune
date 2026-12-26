@@ -678,6 +678,10 @@ pub(super) fn run_steerable<T: Send>(
             KeyAction::Agents => {
                 gesture.disarm();
                 host.arm_escape_hint(false);
+                if host.footer_agents() == 0 {
+                    host.draw_notice_with("no subagent is working", reader.line(), reader.column());
+                    return;
+                }
                 choose_agent(host, reader, &mut || {
                     if stashed.is_none() {
                         stashed = pending.try_recv().ok();

@@ -88,9 +88,9 @@ with tempfile.TemporaryDirectory(prefix="rune-undo-") as directory:
         assert made.read_text() == "x\n"
         command("/undo preview", "delete made-by-command")
         assert made.exists(), "a preview changes nothing"
-        command("/undo", "restored the workspace to before turn 1")
+        command("/undo", "restored the workspace to before \"")
         assert not made.exists()
-        command("/redo", "restored the workspace to after turn 1")
+        command("/redo", "restored the workspace to after \"")
         assert made.read_text() == "x\n"
         command("/redo", "nothing to redo")
         print("RESTORED", flush=True)

@@ -482,7 +482,7 @@ mod tests {
             assert_eq!(
                 screen
                     .matches(&format!(
-                        "rate limited, retrying in 0s (attempt {attempt} of 3)"
+                        "unconfigured limits requests; again in 0s ({attempt} of 3)"
                     ))
                     .count(),
                 1,
