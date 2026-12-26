@@ -461,6 +461,16 @@ pub(super) fn run_steerable<T: Send>(
             KeyAction::Submit => {
                 let text = lane_text(reader);
                 gesture.disarm();
+                // Leaving waits for the turn, or for a command of the user's, and
+                // then happens by itself: a /quit typed as an answer finishes would
+                // otherwise sit in the draft until a second Enter.
+                if leaves(&text.clone().into()) {
+                    lock_value(&host.lanes.queued).push_back("/quit".to_owned().into());
+                    lanes.push(Lane::Queue);
+                    reader.clear();
+                    host.draw_notice_with(&turn_quit_queued(), "", 0);
+                    return;
+                }
                 // A command name runs now or waits for the turn; anything
                 // else, such as a path written with a leading slash, steers.
                 if let Some(context) = commands
@@ -494,16 +504,6 @@ pub(super) fn run_steerable<T: Send>(
                             }
                             host.commit_lines(&lines);
                             host.draw_stream_with("", 0);
-                            return;
-                        }
-                        // Leaving waits for the turn and then happens by
-                        // itself: a /quit typed as an answer finishes would
-                        // otherwise sit in the draft until a second Enter.
-                        TurnCommandKind::Later if matches!(name.as_str(), "quit" | "exit") => {
-                            lock_value(&host.lanes.queued).push_back("/quit".to_owned().into());
-                            lanes.push(Lane::Queue);
-                            reader.clear();
-                            host.draw_notice_with(&turn_quit_queued(), "", 0);
                             return;
                         }
                         TurnCommandKind::Later => {

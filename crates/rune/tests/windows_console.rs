@@ -784,6 +784,16 @@ fn quit_typed_during_a_turn_leaves_when_the_turn_fails() {
         let left = console.wait_exit(WAIT);
         assert_eq!(left, Some(0), "{asked}: {}", console.screen());
     }
+
+    // A command of the user's takes no message in, and is no reason to stay either.
+    let fixture = Fixture::new(Vec::new());
+    let mut console = fixture.spawn(&["--allow-unsandboxed"], 110, 30);
+    expect_screen(&mut console, "/ commands");
+    submit(&mut console, "!Start-Sleep 6; exit 3");
+    std::thread::sleep(Duration::from_secs(1));
+    submit(&mut console, "/quit");
+    expect_screen(&mut console, "the session ends when this turn finishes");
+    assert_eq!(console.wait_exit(WAIT), Some(0), "{}", console.screen());
 }
 
 #[test]

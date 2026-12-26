@@ -64,9 +64,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `/exit` typed while a turn runs ends the session with the turn, as `/quit` does, and no longer
   goes to the model. `/settings`, `/login` and `/models` say that they wait for the turn, and a
   mistyped command is answered with the nearest one and stays in the prompt.
-- `/quit` and `/exit` typed while a turn runs end the session also when that turn fails or is
-  stopped. The command stood in the prompt then and the session stayed open. What was not sent
-  is in the prompt of the next session.
+- `/quit` and `/exit` typed while a turn or a `!` command runs end the session also when that
+  fails or is stopped. They stood in the prompt then and the session stayed open. What was not
+  sent is in the prompt of the next session.
 
 ## 0.2.0
 
