@@ -652,7 +652,7 @@ pub enum OnError {
 }
 
 /// One configured hook.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hook {
     /// Point of the session the hook runs at.

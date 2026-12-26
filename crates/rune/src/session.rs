@@ -339,6 +339,12 @@ struct SessionHost {
     undo: Undo,
     /// Failures of hooks run on their own thread, not yet in the transcript.
     hook_notices: Arc<Mutex<Vec<String>>>,
+    /// How often each hook has failed in this session.
+    hook_failures: Mutex<rune_core::SortedMap<String, u64>>,
+    /// The `session_start` hooks, until they were waited for.
+    starting: Mutex<Option<hooks::Starting>>,
+    /// Commands left running that have ended, until `/tasks` showed them.
+    ended: Mutex<Vec<rune_tools::EndedTask>>,
     /// Whether the session on screen has had a turn here, which makes it the
     /// one that `rune -c` opens.
     had_turn: std::sync::atomic::AtomicBool,
@@ -583,6 +589,7 @@ fn converse(live: Live) -> Result<Ended> {
                 pick_first = host.setup.is_connected();
                 continue;
             }
+            hooks::wait_for_start(&host, &mut reader, &out, &input)?;
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
@@ -693,6 +700,7 @@ fn converse(live: Live) -> Result<Ended> {
             } else if let Some(text) = host.ask_about_plan(&mut *source) {
                 Input::Prompt(text)
             } else {
+                host.look_around();
                 host.show(&transcript::append_lines(&[
                     "Input: enter a prompt or slash command".to_owned(),
                 ]));

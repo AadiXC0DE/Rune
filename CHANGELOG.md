@@ -4,6 +4,39 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Fixed
+- A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
+  stood in the prompt with its Enter made a line break, elsewhere its Enter was dropped, and
+  nothing was said. Where an Enter still becomes a line break, as at the end of a paste, a
+  line says so.
+- A `session_start` hook no longer holds the keyboard. You can type while it runs, and the
+  first message waits for it.
+- What you type with Enter while a `!` command or `/compact` runs is sent when that has ended. It
+  was called a correction and then lay in the prompt.
+- A line that begins with `!`, or a `#` note, typed while a turn runs is kept for after the turn
+  and runs then. It went to the model as a correction.
+- A command left running that ends by itself, such as a server that crashed, is told within a
+  second, with its status and its last line, and the model hears of it with your next message.
+  It counted as running until a key was pressed. `/tasks` shows what it printed last.
+- A tool server that fails after the start or ends by itself is named at once, `/mcp` no longer
+  calls it connected, and a branch changed in another window is in the status row.
+- `/resume` and `rune -r` find every session. They knew the newest 50 and said "no match" for the
+  rest. `/resume some words` opens the list with that search.
+- A session opened by its id in another folder than its own no longer goes on there without a
+  word. A terminal asks where; `rune ask` refuses it unless `--here` is given. The model is told of
+  the new folder.
+- After a project was renamed or moved, `rune -c` offers its last session. The session belongs to
+  the new folder from then on, and `/undo` says why turns of the old one cannot be undone.
+- A hook that fails says so in the conversation, once and then after 10, 100 and more failures. It
+  was on the screen for a moment only, and its words spoke of permissions.
+- `/mcp reconnect` no longer freezes the terminal while the server starts. What you type is shown
+  and sent afterwards, and Escape stops waiting.
+- `/mcp` lists a server added while the session is open, and `/mcp reconnect NAME` connects it where
+  tools are found by search. `/reload` names servers and hooks it does not take up.
+- A command you stop stays on the screen with what it printed last.
+- The `@` list has a file made in another window when it opens again. It could be missing for 30
+  seconds.
+
 ## 0.2.1
 
 This release is worth installing soon: an API key pasted at the prompt of 0.2.0 could be sent

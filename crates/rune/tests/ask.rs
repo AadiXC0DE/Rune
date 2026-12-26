@@ -2702,7 +2702,7 @@ fn post_tool_timeout_and_nonzero_exit_preserve_completed_results_and_continue() 
         assert_eq!(event["is_error"], false);
         let stderr = String::from_utf8(output.stderr).expect("stderr");
         assert!(
-            stderr.contains("post-tool hook `fixture observer` failed"),
+            stderr.contains("hook \"fixture observer\" failed"),
             "{stderr}"
         );
         assert!(stderr.contains(expected), "{stderr}");

@@ -41,6 +41,8 @@ pub(super) struct Drafts {
     cleared: Mutex<std::collections::VecDeque<String>>,
     /// When a first Escape over a typed draft armed the interrupt.
     escape_armed: Mutex<Option<std::time::Instant>>,
+    /// When an Enter pressed during a turn became a line break of the draft.
+    line_broken: Mutex<Option<std::time::Instant>>,
     /// Whether the idle caret touches a paste chip, which Ctrl-O expands.
     pub(super) on_chip: std::sync::atomic::AtomicBool,
     /// What the next submitted prompt is echoed as, when not its own text.
@@ -83,11 +85,25 @@ impl SessionHost {
         *lock_value(&self.drafts.escape_armed) = armed.then(std::time::Instant::now);
     }
 
-    /// The hint row's text while a first Escape waits for its second.
-    pub(super) fn escape_hint(&self) -> Option<&'static str> {
-        lock_value(&self.drafts.escape_armed)
-            .is_some_and(|armed| armed.elapsed() <= rune_term::shell::ESCAPE_CANCEL_WINDOW)
-            .then_some("esc again to interrupt")
+    /// Says for a moment during a turn that an Enter did not send, when it did not.
+    pub(super) fn note_line_break(&self, kept: bool) {
+        *lock_value(&self.drafts.line_broken) = kept.then(std::time::Instant::now);
+    }
+
+    /// The hint row's text while a first Escape waits for its second, or after an
+    /// Enter that did not send.
+    pub(super) fn gesture_hint(&self) -> Option<&'static str> {
+        let within = |since: &Mutex<Option<std::time::Instant>>, long| {
+            lock_value(since).is_some_and(|at: std::time::Instant| at.elapsed() <= long)
+        };
+        if within(
+            &self.drafts.escape_armed,
+            rune_term::shell::ESCAPE_CANCEL_WINDOW,
+        ) {
+            Some("esc again to interrupt")
+        } else {
+            within(&self.drafts.line_broken, LINE_BREAK_NOTICE).then_some(ENTER_WAS_PASTE)
+        }
     }
 
     /// Shows a one-time hint as a dim committed row, at most one per turn.
@@ -231,6 +247,11 @@ pub(super) fn await_submission(
     let mut values: Option<(String, CommandValues)> = None;
     // The card of a plan that waits for its answer.
     let mut plan: Option<PlanCard> = None;
+    // When it was last looked at what goes on beside the prompt.
+    let mut looked: Option<std::time::Instant> = None;
+    // Whether the last wait brought no key. A terminal nobody types at is written to
+    // only when something changed, since some programs mark one that is.
+    let mut idle = false;
 
     loop {
         let typed = value_query(reader.line())
@@ -292,6 +313,10 @@ pub(super) fn await_submission(
             )
         };
         host.show_asides();
+        if looked.is_none_or(|at: std::time::Instant| at.elapsed() >= LOOK_AROUND) {
+            host.look_around();
+            looked = Some(std::time::Instant::now());
+        }
         let typed = (reader.line(), reader.typed_at());
         PlanCard::follow(&mut plan, host, typed, !rows.is_empty());
         // The setup card takes the place under the prompt that no menu needs.
@@ -305,29 +330,27 @@ pub(super) fn await_submission(
         host.drafts
             .on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
-        draw_prompt(reader, host, out, below, &prompt_marker(host), notice)?;
+        let marker = prompt_marker(host);
+        draw_prompt_as(reader, host, out, below, &marker, notice, idle)?;
 
         let draft = reader.line().to_owned();
         let caret = reader.cursor_byte();
         reader.set_menu_open(!below.is_empty());
         reader.set_images_allowed(host.image_refusal().is_none());
         // A size that has not settled yet is drawn once it has, so the wait
-        // for a key ends then.
-        let mut wait = host.resize_wait();
+        // for a key ends then. What goes on beside the prompt is looked at all the
+        // same, since nobody may press a key for hours.
+        let mut wait = host.resize_wait().unwrap_or(LOOK_AROUND).min(LOOK_AROUND);
         if let Some((_, until)) = &flash {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            wait = Some(wait.map_or(left, |wait| wait.min(left)));
+            wait = wait.min(until.saturating_duration_since(std::time::Instant::now()));
         }
         if let Some(due) = host.setup.wait() {
-            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+            wait = wait.min(due);
         }
-        // An index build the menu waits for is drawn when it lands, without a key.
-        if mention.as_ref().is_some_and(Mentions::waits) {
-            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
-        }
-        // An answer on the side is printed when it lands.
-        if host.asides.pending() {
-            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
+        // An index build the menu waits for is drawn when it lands, without a key,
+        // and an answer on the side is printed then.
+        if mention.as_ref().is_some_and(Mentions::waits) || host.asides.pending() {
+            wait = wait.min(INDEX_POLL);
         }
         // A draft change not yet saved is saved once its interval has passed,
         // even when no further key arrives.
@@ -335,13 +358,11 @@ pub(super) fn await_submission(
             .as_mut()
             .and_then(|autosave| autosave.due_in(&reader.expanded_line()))
         {
-            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+            wait = wait.min(due);
         }
         reader.set_context(rune_term::keys::Context::Editor);
-        let key = match wait {
-            Some(wait) => reader.poll_key(wait),
-            None => Some(reader.read_key()),
-        };
+        let key = reader.read_key_within(Some(wait));
+        idle = key.is_none();
         reader.set_context(rune_term::keys::Context::Menu);
         reader.set_menu_open(false);
         let Some(key) = key else {
@@ -401,7 +422,7 @@ pub(super) fn await_submission(
         }
         if reader.took_enter_for_paste() {
             flash = std::time::Instant::now()
-                .checked_add(std::time::Duration::from_secs(3))
+                .checked_add(LINE_BREAK_NOTICE)
                 .map(|until| (ENTER_WAS_PASTE.to_owned(), until));
         }
         match setup::card_key(host, reader, key, !rows.is_empty()) {
@@ -606,8 +627,14 @@ pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std
     }
 }
 
-/// Said where Enter came so soon after a paste that it became a line of it.
-const ENTER_WAS_PASTE: &str = "that enter came with the paste; enter again sends";
+/// Said where Enter came with a paste, or so soon after it that it became a line of it.
+const ENTER_WAS_PASTE: &str = "that enter became a line break; enter again sends";
+
+/// How often it is looked at what goes on beside a prompt nobody types at.
+const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long that is said.
+const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Opens the list of keys in the viewer, where all of it can be reached and searched.
 fn show_keys(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {
@@ -788,6 +815,19 @@ pub(super) fn draw_prompt(
     marker: &str,
     notice: Option<&str>,
 ) -> Result<()> {
+    draw_prompt_as(reader, host, out, menu, marker, notice, false)
+}
+
+/// The same, and with `if_changed` only when that changes the screen.
+pub(super) fn draw_prompt_as(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    menu: &[String],
+    marker: &str,
+    notice: Option<&str>,
+    if_changed: bool,
+) -> Result<()> {
     // A size that settled is applied before the draft is wrapped for it.
     host.refresh_size();
     sync_layout(reader, host, marker);
@@ -815,7 +855,7 @@ pub(super) fn draw_prompt(
             UiState::Menu
         }
     });
-    let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, false)?;
+    let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
         sink.flush()?;

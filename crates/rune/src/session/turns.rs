@@ -452,6 +452,7 @@ pub(super) fn run_steerable<T: Send>(
             }
             return;
         };
+        host.note_line_break(reader.took_enter_for_paste());
         // A key is no correction either. What to do with it is asked after the turn.
         let sent = matches!(key, KeyAction::Submit | KeyAction::Queue);
         if let Some(words) = setup::take_pasted_key(host, reader, sent) {
@@ -484,6 +485,24 @@ pub(super) fn run_steerable<T: Send>(
                     lanes.push(Lane::Queue);
                     reader.clear();
                     host.draw_notice_with(&turn_quit_queued(), "", 0);
+                    return;
+                }
+                // Nothing is there to correct where no turn runs, and a command or a
+                // note of the user's own is never a correction.
+                let own = matches!(
+                    Input::parse(&text),
+                    Input::Shell(_) | Input::LocalShell(_) | Input::Memory(_)
+                );
+                if own || commands.is_none() && !text.is_empty() {
+                    lock_value(&host.lanes.queued).push_back(Queued::of(reader, text));
+                    lanes.push(Lane::Queue);
+                    reader.clear();
+                    let words = match (own, commands.is_some()) {
+                        (true, true) => OWN_WAITS_FOR_TURN,
+                        (true, false) => OWN_WAITS,
+                        (false, _) => MESSAGE_WAITS,
+                    };
+                    host.draw_notice_with(words, "", 0);
                     return;
                 }
                 // A command name runs now or waits for the turn; anything
@@ -839,6 +858,15 @@ impl Queued {
             .collect()
     }
 }
+
+/// Said when a line that is not for the model is typed while a turn runs.
+const OWN_WAITS_FOR_TURN: &str = "queued: it runs when this turn has finished";
+
+/// The same while something else runs, such as a command of the user's.
+const OWN_WAITS: &str = "queued: it runs when this has ended";
+
+/// Said when a message is typed while something else than a turn runs.
+const MESSAGE_WAITS: &str = "queued: sent when this has ended";
 
 /// Said when a message with an image is sent while a turn runs.
 const IMAGE_WAITS: &str = "a message with an image is sent when this turn has finished";

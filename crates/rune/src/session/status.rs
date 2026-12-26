@@ -144,7 +144,7 @@ impl SessionHost {
                 hints
             },
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
-                self.escape_hint()
+                self.gesture_hint()
             } else if matches!(ui, Some(UiState::Approval | UiState::Card)) {
                 approval_hint
             } else {

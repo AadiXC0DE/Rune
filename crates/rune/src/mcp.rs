@@ -757,12 +757,82 @@ impl Panel {
             .ok_or_else(|| unknown_server(name))
     }
 
-    /// Stops and restarts one server's connection.
-    pub fn reconnect(&mut self, name: &str) -> Result<String> {
+    /// Whether the session considered no server at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.servers.is_empty()
+    }
+
+    /// The servers `settings` and the project name that this session did not start with.
+    #[must_use]
+    pub fn added(&self, settings: &Settings, workspace: &Utf8Path) -> Vec<String> {
+        let workspace = trust::canonical_workspace(workspace);
+        let entries = all_entries(&workspace, settings, &mut Vec::new()).unwrap_or_default();
+        entries
+            .into_iter()
+            .filter(|(name, entry, _)| {
+                let transport = transport_kind(entry);
+                matches!(transport, "stdio" | "http" | "sse")
+                    && !(settings.offline && transport != "stdio")
+                    && entry.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && !self.servers.iter().any(|server| server.name == *name)
+            })
+            .map(|(name, _, _)| name)
+            .collect()
+    }
+
+    /// Takes in a server that was added while the session runs, for it to be connected.
+    /// A server of the project has to be approved as it is at the start of one.
+    pub fn take_up(
+        &mut self,
+        name: &str,
+        settings: &Settings,
+        paths: &Paths,
+        workspace: &Utf8Path,
+    ) -> Result<()> {
+        let workspace = trust::canonical_workspace(workspace);
+        let client = self.client.clone().ok_or_else(|| unknown_server(name))?;
+        let (_, entry, source) = all_entries(&workspace, settings, &mut Vec::new())?
+            .into_iter()
+            .find(|(known, _, _)| known == name)
+            .ok_or_else(|| unknown_server(name))?;
+        if source == "project" {
+            let trust = TrustStore::load(&paths.trust_file())?;
+            let approvals = crate::project_trust::load(paths)?;
+            if decision(&trust, &approvals, &workspace, name, &entry) != Decision::Approved {
+                return Err(RuneError::new(
+                    ErrorCode::PermissionDenied,
+                    format!("MCP server {name} is {WAITS}"),
+                ));
+            }
+        }
+        let secrets = RefCell::new(Vec::new());
+        let config = resolve(name, &entry, &workspace, settings, &secrets).map_err(|error| {
+            RuneError::new(
+                error.code(),
+                redact(error.message(), &mut secrets.borrow_mut()),
+            )
+        })?;
+        if let Some(tools) = entry_tools(&entry) {
+            client.restrict_tools(name, tools);
+        }
+        attach_login(&client, name, &config, paths);
+        client.add(config)?;
+        self.servers.push(Configured {
+            name: name.to_owned(),
+            source,
+            state: None,
+        });
+        Ok(())
+    }
+
+    /// The client that connects one server again, for [`Client::reconnect`] on a thread
+    /// that may wait for it.
+    pub fn begin_reconnect(&mut self, name: &str) -> Result<Arc<Client>> {
         let configured = self.find(name)?;
         let client = self
             .client
-            .as_ref()
+            .clone()
             .filter(|client| client.server(name).is_some())
             .ok_or_else(|| {
                 RuneError::new(
@@ -773,30 +843,31 @@ impl Panel {
                     ),
                 )
             })?;
-        let result = client.reconnect(name);
-        let state = match &result {
-            Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
-                Some("needs login".to_owned())
-            }
-            _ => None,
-        };
-        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
-            server.state = state;
+        self.set_state(name, None);
+        Ok(client)
+    }
+
+    /// Notes how connecting one server again ended, and says so.
+    pub fn reconnected(&mut self, name: &str, result: Result<()>) -> Result<String> {
+        if let Err(error) = &result
+            && error.code() == ErrorCode::AuthenticationRequired
+        {
+            self.set_state(name, Some("needs login"));
         }
         result.map(|()| format!("reconnected MCP server {name}"))
     }
 
-    /// After a login, sends the stored token to the server and reconnects it.
-    pub fn logged_in(
-        &mut self,
-        name: &str,
-        config: &ServerConfig,
-        paths: &Paths,
-    ) -> Result<String> {
+    fn set_state(&mut self, name: &str, state: Option<&str>) {
+        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
+            server.state = state.map(str::to_owned);
+        }
+    }
+
+    /// After a login, sends the stored token to the server from its next connection on.
+    pub fn logged_in(&self, name: &str, config: &ServerConfig, paths: &Paths) {
         if let Some(client) = &self.client {
             attach_login(client, name, config, paths);
         }
-        self.reconnect(name)
     }
 
     /// Refuses every later call to one server's tools for this session.
@@ -805,9 +876,7 @@ impl Panel {
         if let Some(client) = &self.client {
             client.disable(name);
         }
-        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
-            server.state = Some("disabled".to_owned());
-        }
+        self.set_state(name, Some("disabled"));
         Ok(format!("MCP server {name} is disabled for this session"))
     }
 }

@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use camino::Utf8Path;
 use rune_agent::history::History;
 use rune_agent::turn::Event;
 use rune_core::error::{ErrorCode, Result, RuneError};
@@ -20,6 +21,7 @@ use super::turn_report::Recovery;
 use super::undo::load_preimages;
 use super::{SessionHost, lock_value};
 use crate::left_running::Left;
+use crate::session_folder::Other;
 use crate::session_log::{self, Recorder};
 
 impl SessionHost {
@@ -49,7 +51,9 @@ impl SessionHost {
             .as_mut()
             .map(|dir| {
                 *dir = paths.session_dir(id).join("preimages");
-                load_preimages(dir)
+                let mut loaded = load_preimages(dir);
+                loaded.keep_those_of(paths, id);
+                loaded
             })
             .unwrap_or_default();
         for notice in loaded.notices {
@@ -208,8 +212,13 @@ impl Conversation<'_> {
     ) -> Result<Option<std::result::Result<String, String>>> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
         let mut back = None;
+        let is_session = |text: &str| {
+            text.parse::<SessionId>()
+                .is_ok_and(|id| config.paths.session_dir(&id).exists())
+        };
         let chosen = match requested {
-            Some(id) => Some(id),
+            // Words are looked for in the list where one can be shown.
+            Some(id) if is_session(&id) || !keys.reader.is_active() => Some(id),
             None if !keys.reader.is_active() => {
                 let mut rows = session_log::list_scoped(&config.paths, Some(&config.workspace));
                 crate::overview::waiting_first(&mut rows);
@@ -218,7 +227,7 @@ impl Conversation<'_> {
                 note(format!("\n{RESUME_USAGE}"));
                 None
             }
-            None => {
+            query => {
                 let stream = Arc::clone(&sink.stream);
                 let mut draw = |rows: &[String], caret: (u16, u16)| -> Result<()> {
                     let painted = host.paint_in(
@@ -245,8 +254,8 @@ impl Conversation<'_> {
                     &mut draw,
                     &config.paths,
                     &config.workspace,
-                    &host.theme(),
-                    host.depth,
+                    query.as_deref().unwrap_or_default(),
+                    (&host.theme(), host.depth),
                 ) {
                     Ok(chosen) => chosen,
                     Err(err) => {
@@ -260,10 +269,14 @@ impl Conversation<'_> {
         match chosen {
             None => {}
             Some(id) if id == previous => note(format!("already in session {id}")),
-            Some(id) => match open_saved(&config.paths, &id) {
+            Some(id) => match open_saved(&config.paths, &id, &config.workspace) {
                 Err(err) => note(err),
                 Ok((key, loaded, resumed, state)) => {
                     host.note_choice(false)?;
+                    let moved = Other::than(&config.workspace, state.workspace.as_deref());
+                    if moved.is_some() {
+                        loaded.set_workspace(&config.workspace)?;
+                    }
                     // Before it is saved as one of the connection in use.
                     back = crate::accounts::back_to(
                         &host.permission_settings,
@@ -291,6 +304,10 @@ impl Conversation<'_> {
                         &state,
                         false,
                     )?;
+                    if let Some(other) = &moved {
+                        host.queue_update(other.update(&config.workspace));
+                        note(format!("{}\n", other.moved_line()));
+                    }
                     // A resumed session keeps the title it was given.
                     *self.is_first_prompt = false;
                     // Replayed only where the opening of a resumed
@@ -453,6 +470,7 @@ const RESUME_USAGE: &str =
 pub(super) fn open_saved(
     paths: &Paths,
     raw: &str,
+    workspace: &Utf8Path,
 ) -> std::result::Result<
     (
         SessionId,
@@ -466,6 +484,14 @@ pub(super) fn open_saved(
     let id: SessionId = raw.parse().map_err(|_| unknown())?;
     if !paths.session_dir(&id).exists() {
         return Err(unknown());
+    }
+    // Another project's files are not the ones it is about.
+    let folder = session_log::folder_of(paths, &id);
+    if let Some(other) = Other::than(workspace, folder.as_deref()).filter(|other| !other.gone) {
+        return Err(format!(
+            "session {id} belongs to {}; run rune --resume {id} in that folder",
+            other.folder
+        ));
     }
     let (recorder, history, state) = session_log::load(paths, &id)
         .map_err(|err| format!("could not resume: {}", error_note(&err)))?;
@@ -670,7 +696,7 @@ mod tests {
             data_root: root.join("data"),
         };
         for raw in ["AbCdEf123456", "not an id"] {
-            let Err(message) = open_saved(&paths, raw) else {
+            let Err(message) = open_saved(&paths, raw, Utf8Path::new("/tmp")) else {
                 panic!("{raw} opened");
             };
             assert_eq!(message, format!("no session `{raw}`"));

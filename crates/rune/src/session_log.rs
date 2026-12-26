@@ -978,6 +978,12 @@ pub fn list_scoped(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
     list_matching(paths, scope, None, Wanted::Newest(LIST_LIMIT))
 }
 
+/// The same without a limit, for a search among all of them. With thousands of
+/// sessions it takes a while the first time.
+pub fn list_every(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
+    list_matching(paths, scope, None, Wanted::Newest(usize::MAX))
+}
+
 /// Every stored session, those nothing was said in too, for what removes them.
 pub fn list_all(paths: &Paths) -> Vec<Summary> {
     list_matching(paths, None, None, Wanted::Every)
@@ -1609,6 +1615,12 @@ pub fn timestamp(millis: u64) -> Option<String> {
     rune_core::time::second(millis)
 }
 
+/// Returns the folder a stored session worked in last.
+#[must_use]
+pub fn folder_of(paths: &Paths, id: &SessionId) -> Option<String> {
+    look(&paths.session_dir(id)).ok()?.0.workspace
+}
+
 /// Returns the session identifier a resume target names.
 pub fn resolve_target(
     target: &crate::cli::ResumeTarget,
@@ -1621,8 +1633,11 @@ pub fn resolve_target(
         crate::cli::ResumeTarget::Latest | crate::cli::ResumeTarget::Picker => {
             latest_in(paths, workspace)
                 .ok_or_else(|| {
-                    RuneError::new(ErrorCode::NotFound, NONE_HERE)
-                        .with_hint("`rune sessions --all` lists those of every folder")
+                    let hint =
+                        crate::session_folder::before_hint(paths, workspace).unwrap_or_else(|| {
+                            "`rune sessions --all` lists those of every folder".to_owned()
+                        });
+                    RuneError::new(ErrorCode::NotFound, NONE_HERE).with_hint(hint)
                 })
                 .and_then(|row| {
                     // Going on with an older one would be another conversation.

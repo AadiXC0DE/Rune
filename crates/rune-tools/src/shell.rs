@@ -20,7 +20,7 @@ use rune_core::budget::BudgetSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{
-    Activity, BackgroundTask, CheckRun, ExecutionContext, Printed, Tool, ToolOutput,
+    Activity, BackgroundTask, CheckRun, EndedTask, ExecutionContext, Printed, Tool, ToolOutput,
     validate_closed_arguments,
 };
 use crate::hosts::tell_refused;
@@ -312,6 +312,8 @@ struct Session {
     owner: Option<Arc<str>>,
     /// Whether the model has been told this session ended.
     reported: AtomicBool,
+    /// Whether the user has.
+    shown: AtomicBool,
 }
 
 impl Session {
@@ -353,6 +355,7 @@ impl Session {
             started: Instant::now(),
             owner: None,
             reported: AtomicBool::new(false),
+            shown: AtomicBool::new(false),
         }
     }
 
@@ -557,6 +560,8 @@ impl Shell {
             ));
         }
         let scratch = self.scratch(context);
+        // Not when the call stopped waiting, which can be ten minutes later.
+        let started = Instant::now();
         let (process, held) = start(&command, cwd.as_deref(), cap, context, input, scratch)?;
         if let Some(timeout) = timeout {
             process
@@ -631,6 +636,7 @@ impl Shell {
         }
         let mut session = Session::new(id.clone(), command, process, seen, input, held);
         session.timeout_ms = timeout;
+        session.started = started;
         session.owner = context.owner().map(Arc::from);
         let session = Arc::new(session);
         watch(Watched::Session(Arc::downgrade(&session)));
@@ -928,6 +934,39 @@ impl Tool for Shell {
             .collect();
         rune_core::sort::by_key(&mut tasks, |task| task.started);
         tasks
+    }
+
+    fn ended(&self, lines: usize) -> Vec<EndedTask> {
+        let sessions: Vec<Arc<Session>> = lock(&self.state).sessions.values().cloned().collect();
+        let mut ended: Vec<EndedTask> = Vec::new();
+        for session in sessions {
+            let Some(exit) = session.process.exit() else {
+                continue;
+            };
+            if session.shown.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            // Its last words may still be on the way.
+            session.process.drain_output(DRAIN_WINDOW);
+            let at = session.process.ended().unwrap_or_else(Instant::now);
+            let how = match session.timeout_ms {
+                Some(timeout) if session.process.timed_out() => {
+                    format!("ended after {} s, its timeout_ms", seconds(timeout))
+                }
+                _ => exit.describe(),
+            };
+            ended.push(EndedTask {
+                id: session.id.clone(),
+                command: session.command.clone(),
+                how,
+                ran: at.saturating_duration_since(session.started),
+                tail: session
+                    .process
+                    .stdout()
+                    .last_lines(lines, BACKGROUND_WINDOW),
+            });
+        }
+        ended
     }
 
     fn started(&self, id: &str, context: &ExecutionContext) -> bool {
@@ -2736,6 +2775,41 @@ mod tests {
             context,
             &serde_json::json!({ "action": "stop", "session_id": id }),
         )
+    }
+
+    #[test]
+    fn a_command_that_ended_by_itself_is_told_once_with_all_of_its_time() {
+        let tool = shell(4, TEST_CAP);
+        let (_dir, context) = workspace();
+        let started = text(
+            &tool,
+            &context,
+            &serde_json::json!({
+                "action": "run",
+                "command": "sleep 3; echo last-words; exit 3",
+                "yield_time_ms": 1_500,
+            }),
+        );
+        let (id, _group) = running(&started);
+        let mut ended = tool.ended(5);
+        assert!(ended.is_empty(), "{ended:?}");
+        let told = wait_until(
+            || {
+                ended.extend(tool.ended(5));
+                !ended.is_empty()
+            },
+            Duration::from_secs(30),
+        );
+        assert!(told, "it never ended");
+        let task = &ended[0];
+        assert_eq!((task.id.as_str(), ended.len()), (id.as_str(), 1));
+        assert_eq!(task.how, "exited with status 3");
+        assert_eq!(task.tail, ["last-words"]);
+        // The call waited for part of it.
+        assert!(task.ran >= Duration::from_secs(3), "{:?}", task.ran);
+        assert!(tool.ended(5).is_empty());
+        // The model is still told of it.
+        assert_eq!(tool.notices(&context).len(), 1);
     }
 
     #[cfg(unix)]

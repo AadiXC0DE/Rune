@@ -691,6 +691,10 @@ file can say about a server. A name that is taken is refused. Neither command wr
 project's `.mcp.json`, and the servers it declares still start only after
 `rune projects approve`.
 
+A session connects the servers there were when it started. `/mcp` lists one that was added
+since, and where the model finds tools by search `/mcp reconnect <name>` connects it; else it
+takes a new start. The same holds for hooks, which `/reload` names when they differ.
+
 `rune mcp import claude-desktop <file>` converts Claude Desktop's local stdio
 `mcpServers` JSON into a validated Rune project configuration printed to stdout.
 Save the reviewed JSON as `.mcp.json` at the workspace root to configure those servers.
@@ -978,8 +982,9 @@ with `action: "interact"`, give input, or stop. `wait_for` returns once the
 output matches a pattern, and `until: "exit"` waits for the command to end
 however much it prints meanwhile, so a long build costs one call. A session
 that ends while no call is waiting on it is announced once, in a
-`<context-update>` after the next tool result, with how much of its output is
-unread. In an editor connection each session's commands are its own: another
+`<context-update>` after the next tool result or, in the terminal, with your next message,
+with how much of its output is unread. The terminal says it within a second, also
+while nobody types. In an editor connection each session's commands are its own: another
 session can neither read nor stop them.
 
 What the model reads of a command's output has no carriage returns before line
@@ -1367,11 +1372,19 @@ goes with the prompt.
 
 `rune -c` opens the latest session of this folder, `rune -c "..."`
 continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r`, or
-`rune --resume` without an id, lists the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune --resume` without an id, lists the sessions to choose from. The newest 50 are there
+at once and the older ones a moment later. A session you said nothing in is in none of these, nor in
 `rune sessions`; `rune sessions prune` still removes it. In a folder without a session
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`. Commands that still run then are stopped and named, and when
 the session is opened again you and the model are told that they ended.
+
+A session belongs to the folder it last worked in. Opened by its id in another one, a
+terminal asks whether to go there or to go on here; without a terminal it is refused unless
+`--here` is given. When its folder is gone, because the project was renamed or moved, it goes
+on here and belongs to this folder from then on, and `rune -c` in a folder without a session
+offers the last one of a folder that is gone and had the same name or stood in the same place.
+You and the model are told of the new folder. `/undo` takes back only what was done in it.
 
 The folder Rune is started in is the project. In a subfolder of a repository it has sessions
 of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
@@ -1526,6 +1539,11 @@ the terminal caret follows the line being edited. Long lines scroll horizontally
 and tall drafts scroll vertically to keep the caret visible. An unsent draft of a session
 that ends without leaving, as in a crash, comes back in the next one opened in that folder.
 
+What you type while Rune starts or is busy is not lost: one line with its Enter is sent as
+soon as it can be. On Windows a paste arrives as single keys, so more lines than one that
+waited together are taken for a paste: they stay in the prompt, and a line above it says
+that Enter became a line break.
+
 At the idle prompt, Tab completes the workspace path at the caret. A unique
 match is inserted immediately; multiple matches open a menu where Up/Down
 select and Tab or Enter inserts one path without submitting. Escape closes
@@ -1541,10 +1559,13 @@ spend a step reading them (at most 400 lines; the block says where the rest
 is). A line that starts with `!` runs a command in the workspace under the same
 policy as the model's commands and hands what it printed to the next prompt;
 `!!` runs it the same way and keeps the output on the screen only. Both print the last 40
-lines of what the command printed.
+lines of what the command printed. Typed while something runs, such a line waits for its end
+and then runs. A message typed while a `!` command runs is sent when that has ended, with what
+it printed; if you stop the command, the message comes back into the prompt.
 
 The list under `@` holds up to 50,000 files of the workspace. It is read again in the
-background after a turn that may have changed files, and once more when nothing in it
+background after a turn that may have changed files, each time the list opens where that
+takes less than 0.2 seconds, and once more when nothing in it
 matches what you type, so a file made a moment ago is found too.
 
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
@@ -1588,7 +1609,7 @@ with the keys.
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
 | `/agent [name]` | list agent profiles, or switch to one |
-| `/tasks` | list the commands still running, show their output or stop them; leaving the session ends them |
+| `/tasks` | list the commands still running, show their output or stop them, and show once what those that ended printed last; leaving the session ends them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
@@ -1596,7 +1617,7 @@ with the keys.
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although you changed one of them since |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
 | `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
-| `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
+| `/new`, `/fork`, `/resume [id\|words]`, `/rename <title>` | start, branch, open or name a session; words search the list |
 | `/tree`, `/history [here\|session-id\|clear]` | the turns of this session; recorded prompts |
 | `/compact [preview]`, `/context` | summarize older turns, which Escape stops as it stops a turn; show what fills the context window |
 | `/reload` | read instructions, skills and the repository map again |
@@ -1879,7 +1900,8 @@ session came from `rune ask`, a terminal or an editor: the exchange is added to 
 log, and the run opens with the instructions and tools the session was started with,
 so the provider's prompt cache still applies. What changed on disk since, such as an
 edited `AGENTS.md`, is told in the new message. Another model or provider, chosen on
-the command line or in the configuration, builds the instructions anew. A session
+the command line or in the configuration, builds the instructions anew. A session of
+another folder is refused unless `--here` is given. A session
 that another process has open is refused with `locked`, and `--no-save` cannot be
 combined with it. `--max-cost` and `session_spend_cents` count this run alone, while a
 limit that `/budget` gave the session counts all of it: see
@@ -3605,7 +3627,8 @@ timeout_ms = 5000
 | `on_error` | `deny` or `allow`: what a failing hook means |
 | `tools` | Tool names a `pre_tool` or `post_tool` hook applies to; absent means all |
 
-Hooks run as you, outside the sandbox, with a minimal environment.
+Hooks run as you, outside the sandbox, with a minimal environment. In the terminal a
+`session_start` hook runs beside the prompt, and the first message waits until it has ended.
 
 To run a formatter after each edit, give a `post_tool` hook the tools that edit. The program
 finds the file under `arguments.path` of what it reads:
@@ -3656,7 +3679,8 @@ A hook fails when it cannot start, passes its deadline, exits with any other
 nonzero status, prints something that is not an accepted reply, or prints too much. A failure denies
 the call or blocks the prompt when `on_error` is `deny`, the default for
 `pre_tool` and `user_prompt`; for every other event the default is `allow`,
-and a failure only shows a warning.
+and a failure is a warning in the conversation, with the reason the first time and
+with the number of failures after 10, 100 and more of them.
 
 ## Skills
 

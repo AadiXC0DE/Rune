@@ -20,7 +20,7 @@ use super::permissions::{set_network, set_permissions};
 use super::pickers::confirm_choice;
 use super::profile::set_agent;
 use super::screen::{LockedSink, flush_lines};
-use super::servers::{mcp_command, mcp_login};
+use super::servers::{self, mcp_command, mcp_login};
 use super::status::{SessionInfo, render_settings, render_status, set_statusline};
 use super::text::{error_note, output_lines};
 use super::theme::{set_theme_named, theme_names};
@@ -206,6 +206,9 @@ impl Conversation<'_> {
                 note(
                     "instructions reloaded; the next request rebuilds the cached prefix".to_owned(),
                 );
+                if let Some(left) = servers::not_taken_up(host, config) {
+                    note(left);
+                }
             }
             Handled::Context => {
                 for row in context_view(host, self.history)? {
@@ -286,17 +289,20 @@ impl Conversation<'_> {
             Handled::Network(requested) => note(set_network(host, requested.as_deref())),
             Handled::Mcp(Some(requested)) if requested.starts_with("login ") => {
                 let name = requested.trim_start_matches("login ").trim();
-                note(mcp_login(
-                    host,
-                    &config.settings,
-                    &config.paths,
-                    &config.workspace,
-                    name,
-                ));
+                let (settings, paths) = (&config.settings, &config.paths);
+                match mcp_login(host, settings, paths, &config.workspace, name) {
+                    Ok(said) => {
+                        note(said);
+                        note(servers::reconnect(host, config, name, &sink.stream, keys)?);
+                    }
+                    Err(said) => note(said),
+                }
             }
-            Handled::Mcp(requested) => {
-                note(mcp_command(&host.mcp_panel, requested.as_deref()));
-            }
+            Handled::Mcp(requested) => match servers::to_reconnect(requested.as_deref()) {
+                Some(name) => note(servers::reconnect(host, config, name, &sink.stream, keys)?),
+                None if requested.is_none() => note(servers::list(host, config)),
+                None => note(mcp_command(&host.mcp_panel, requested.as_deref())),
+            },
             Handled::StatusLine(requested) => {
                 note(set_statusline(host, requested.as_deref()));
             }

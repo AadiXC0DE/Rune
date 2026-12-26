@@ -4,11 +4,11 @@ use rune_agent::turn::Event;
 use super::*;
 use crate::session::approval::collect_approval;
 use crate::session::card::{Card, Shown};
-use crate::session::composer::draw_prompt;
+use crate::session::composer::{draw_prompt, draw_prompt_as};
 use crate::session::doing::Doing;
 use crate::session::questions::collect_questions;
 use crate::session::test_support::{
-    SharedSink, end_frame_interval, fixture_question, request, test_host,
+    SharedSink, capture_output, end_frame_interval, fixture_question, request, test_host,
 };
 use crate::session::turns::close_turn;
 
@@ -343,6 +343,22 @@ fn a_card(about: usize) -> Card {
         answers: vec![answer("y", "yes"), answer("n", "no")],
         ..Card::default()
     }
+}
+
+#[test]
+fn a_prompt_nobody_types_at_writes_only_what_changed() {
+    let host = test_host();
+    let bytes = capture_output(&host);
+    let out = lock_value(&host.screen.live_out).clone().expect("output");
+    let mut reader = rune_term::input::KeyReader::new();
+    let written = || std::mem::take(&mut *bytes.lock().expect("bytes"));
+    let mut draw = |notice| {
+        draw_prompt_as(&mut reader, &host, &out, &[], "> ", notice, true).expect("drawn");
+        written()
+    };
+    assert!(!draw(None).is_empty());
+    assert!(draw(None).is_empty());
+    assert!(!draw(Some("a notice")).is_empty());
 }
 
 #[test]

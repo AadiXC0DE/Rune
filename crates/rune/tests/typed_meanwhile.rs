@@ -1,0 +1,485 @@
+//! What is typed while the program starts, waits or works is never lost, and what
+//! happens while nobody types is shown all the same.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::time::Duration;
+
+use rune_testkit::scripted::Turn;
+use support::terminal::{Place, Terminal};
+
+/// Types as a person does, one key after the other.
+fn type_on(session: &mut Terminal, keys: &str) {
+    for key in keys.chars() {
+        session.press(&key.to_string());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The words of a command that waits this long and then makes the file `done`.
+fn slow(seconds: u32, done: &Path) -> Vec<String> {
+    let done = done.display();
+    let words: [String; 3] = if cfg!(windows) {
+        [
+            "powershell".to_owned(),
+            "-NoProfile".to_owned(),
+            format!("Start-Sleep {seconds}; Set-Content -Path '{done}' -Value done"),
+        ]
+    } else {
+        [
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            format!("sleep {seconds}; echo done > '{done}'"),
+        ]
+    };
+    words.to_vec()
+}
+
+/// Has a hook run at `event`.
+fn with_hook(place: &Place, event: &str, words: &[String]) {
+    let words = serde_json::to_string(words).expect("words");
+    std::fs::write(
+        place.root.path().join("config/rune/config.toml"),
+        format!(
+            "auto_upgrade = false\n[[hooks]]\nevent = \"{event}\"\nname = \"slow\"\n\
+             timeout_ms = 30000\nargv = {words}\n"
+        ),
+    )
+    .expect("config");
+}
+
+#[test]
+fn a_message_typed_while_it_starts_is_sent() {
+    let place = Place::new(vec![Turn::text("FIXED")]);
+    let mut session = place.start(&[], 100, 30);
+    type_on(&mut session, "fix it\r");
+    session.see("FIXED");
+    let sent = place.provider.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body.contains("fix it"), "{}", sent[0].body);
+}
+
+#[test]
+fn the_prompt_is_alive_while_a_start_hook_runs_and_the_message_waits_for_it() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    let done = place.root.path().join("done");
+    with_hook(&place, "session_start", &slow(5, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    type_on(&mut session, "go on");
+    session.see("> go on");
+    assert!(!done.exists(), "it was shown only after the hook");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\r");
+    session.see("waits for the session_start hook");
+    assert_eq!(place.provider.request_count(), 0);
+    session.see("ANSWERED");
+    assert!(done.exists(), "it was sent before the hook had ended");
+    assert_eq!(place.provider.request_count(), 1);
+}
+
+/// It is over at once, whatever still runs at its start.
+#[test]
+fn leaving_does_not_wait_for_a_start_hook() {
+    let place = Place::new(Vec::new());
+    let done = place.root.path().join("done");
+    with_hook(&place, "session_start", &slow(25, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("/exit");
+    assert_eq!(session.ended(), Some(0));
+    assert!(!done.exists());
+}
+
+#[test]
+fn a_message_typed_while_a_prompt_hook_runs_is_sent() {
+    let place = Place::new(vec![Turn::text("FIRST"), Turn::text("SECOND")]);
+    let done = place.root.path().join("done");
+    with_hook(&place, "user_prompt", &slow(2, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("one");
+    type_on(&mut session, "and this\r");
+    assert!(!done.exists(), "typed too late to say anything");
+    session.until("both to be sent", |screen| {
+        screen.contains("SECOND") || screen.contains("returned") || screen.contains("press Enter")
+    });
+    let sent = place.provider.requests();
+    assert!(
+        sent.last()
+            .is_some_and(|last| last.body.contains("and this")),
+        "{}",
+        session.screen()
+    );
+}
+
+/// A command the default shell of the tests understands on every system.
+fn sleep(seconds: u32, word: &str) -> String {
+    format!("sleep {seconds}; echo {word}")
+}
+
+#[test]
+fn what_is_typed_during_a_command_of_ones_own_follows_it_by_itself() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit(&format!("!{}", sleep(4, "FIRST-OUT")));
+    session.see("Running sleep 4");
+    session.submit("!!echo SECOND-OUT");
+    session.see("queued 1: !!echo SECOND-OUT");
+    session.submit("next");
+    session.see("queued 2: next");
+    let screen = session.see("ANSWERED");
+    assert!(screen.contains("echo SECOND-OUT"), "{screen}");
+    let sent = place.provider.requests();
+    assert_eq!(sent.len(), 1);
+    // With what the first one printed; the second one is not for the model.
+    assert!(sent[0].body.contains("FIRST-OUT"), "{}", sent[0].body);
+    assert!(!sent[0].body.contains("SECOND-OUT"), "{}", sent[0].body);
+}
+
+#[test]
+fn a_command_of_ones_own_typed_during_a_turn_is_no_correction() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(4, "SLOW") }).to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::text("TURN-DONE"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("Running sleep 4");
+    session.submit("!echo OWN-OUT");
+    session.see("queued 1: !echo OWN-OUT");
+    session.see("TURN-DONE");
+    session.until("the command to run", |screen| {
+        screen.lines().any(|row| row.trim() == "OWN-OUT")
+    });
+    let sent = place.provider.requests();
+    assert_eq!(sent.len(), 2);
+    assert!(!sent[1].body.contains("OWN-OUT"), "{}", sent[1].body);
+}
+
+#[test]
+fn what_waits_for_a_stopped_command_comes_back_into_the_prompt() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit(&format!("!{}", sleep(30, "NEVER")));
+    session.see("Running sleep 30");
+    session.submit("next");
+    session.see("queued 1: next");
+    session.press("\u{1b}");
+    session.until("the message in the prompt", |screen| {
+        screen.lines().any(|row| row.trim_end() == "> next") && !screen.contains("queued 1")
+    });
+    assert_eq!(place.provider.request_count(), 0);
+}
+
+/// Whether a row of the screen says how many commands run.
+fn counts_one(screen: &str) -> bool {
+    screen.contains("| 1 running")
+}
+
+#[test]
+fn a_command_that_ends_while_nobody_types_is_told_to_the_user_and_the_model() {
+    let call = serde_json::json!({
+        "action": "run",
+        "command": "echo up; sleep 6; echo 'crashed: port in use'; exit 3",
+        "yield_time_ms": 500,
+    })
+    .to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::text("STARTED"),
+        Turn::text("IT-CRASHED"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("start the server");
+    session.until("the server to run", |screen| {
+        screen.contains("STARTED") && counts_one(screen)
+    });
+    // No key is pressed from here on.
+    let screen = session.see("` exited with status 3 after ");
+    assert!(screen.contains("s: crashed: port in use"), "{screen}");
+    session.until("the count to go", |screen| !counts_one(screen));
+    session.submit("/tasks");
+    let screen = session.see("ended since you last looked:");
+    assert!(screen.contains("no commands are running"), "{screen}");
+    session.submit("/tasks");
+    session.until("it to be shown once", |screen| {
+        screen.matches("no commands are running").count() == 2
+    });
+    assert_eq!(
+        session
+            .screen()
+            .matches("ended since you last looked")
+            .count(),
+        1
+    );
+    session.submit("how is it?");
+    session.see("IT-CRASHED");
+    let sent = place.provider.requests();
+    let last = sent.last().expect("a request");
+    assert!(last.body.contains("exited with status 3"), "{}", last.body);
+}
+
+/// A tool server: `late` fails after a while, `short` answers and then ends.
+const SERVER: &str = r#"
+import json, os, sys, threading, time
+if sys.argv[1] == "late":
+    time.sleep(5)
+    sys.stderr.write("DATABASE_URL is not set\n")
+    sys.exit(4)
+def end():
+    time.sleep(5)
+    os._exit(1)
+threading.Thread(target=end, daemon=True).start()
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": asked["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    else:
+        result = {"tools": [{"name": "add", "description": "Add", "inputSchema": {"type": "object", "properties": {}}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+
+/// Has tool servers by these names, each given its own.
+fn with_servers(place: &Place, script: &str, names: &[&str]) {
+    let path = place.root.path().join("server.py");
+    std::fs::write(&path, script).expect("server");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let mut config = String::from("auto_upgrade = false\n");
+    for name in names {
+        let words = serde_json::to_string(&[path.to_string_lossy().as_ref(), name]).expect("words");
+        let _ = writeln!(
+            config,
+            "[mcp_servers.{name}]\ncommand = \"{python}\"\nargs = {words}"
+        );
+    }
+    std::fs::write(place.root.path().join("config/rune/config.toml"), config).expect("config");
+}
+
+#[test]
+fn a_tool_server_that_fails_or_ends_while_nobody_types_is_named() {
+    let place = Place::new(Vec::new());
+    with_servers(&place, SERVER, &["late", "short"]);
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    let screen = session.until("both servers", |screen| {
+        screen.contains("MCP server `late`") && screen.contains("MCP server short: it ended")
+    });
+    assert!(screen.contains("DATABASE_URL is not set"), "{screen}");
+    session.submit("/mcp");
+    session.see("short  failed: it ended by itself; the next call starts it again");
+}
+
+#[test]
+fn another_branch_is_shown_without_a_key() {
+    let place = Place::new(Vec::new());
+    let git = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "branch-one"])
+        .current_dir(place.project())
+        .status()
+        .expect("git");
+    assert!(git.success());
+    let mut session = place.start(&[], 120, 30);
+    session.see("branch-one");
+    let head = place.project().join(".git/HEAD");
+    std::fs::write(head, "ref: refs/heads/branch-two\n").expect("HEAD");
+    session.see("branch-two");
+}
+
+#[test]
+fn a_hook_that_fails_is_kept_in_the_conversation_once() {
+    let call = |id: &str| {
+        let arguments = serde_json::json!({ "action": "run", "command": format!("echo {id}") });
+        Turn::call(id, "shell", &arguments.to_string())
+    };
+    let place = Place::new(vec![call("s1"), call("s2"), Turn::text("ALL-DONE")]);
+    let words: [&str; 3] = if cfg!(windows) {
+        ["cmd", "/C", "echo jq: command not found 1>&2 & exit 7"]
+    } else {
+        ["/bin/sh", "-c", "echo 'jq: command not found' >&2; exit 7"]
+    };
+    with_hook(&place, "post_tool", &words.map(str::to_owned));
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("go");
+    let screen = session.see("ALL-DONE");
+    let line = "hook \"slow\" failed: exited with status 7: jq: command not found";
+    assert_eq!(screen.matches(line).count(), 1, "{screen}");
+    // It is in the whole transcript too.
+    session.press("\u{f}");
+    session.until("the transcript", |screen| {
+        screen.contains(line) && !screen.contains("/ commands")
+    });
+}
+
+/// A tool server that is there at once the first time and takes its time after that.
+const SLOW_AGAIN: &str = r#"
+import json, os, sys, time
+seen = os.path.join(os.path.dirname(os.path.abspath(__file__)), "started")
+if os.path.exists(seen):
+    time.sleep(8)
+open(seen, "w").close()
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": asked["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    else:
+        result = {"tools": [{"name": "add", "description": "Add", "inputSchema": {"type": "object", "properties": {}}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn the_prompt_is_alive_while_a_server_is_connected_again() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    with_servers(&place, SLOW_AGAIN, &["notes"]);
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.until("the server to be there", |screen| {
+        screen.contains("mcp 1/1")
+    });
+    session.submit("/mcp reconnect notes");
+    session.see("reconnecting notes...");
+    session.press("fix it");
+    let screen = session.see("> fix it");
+    assert!(!screen.contains("reconnected MCP server"), "{screen}");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\r");
+    let screen = session.see("ANSWERED");
+    assert!(screen.contains("reconnected MCP server notes"), "{screen}");
+    // Somebody who does not want to wait has the prompt back at once.
+    session.submit("/mcp reconnect notes");
+    session.see("esc stops waiting");
+    session.press("\u{1b}");
+    session.see("still connecting notes; /mcp says when it is there");
+}
+
+/// Adds this to the configuration file while a session is open.
+fn add_to_config(place: &Place, text: &str) {
+    let path = place.root.path().join("config/rune/config.toml");
+    let before = std::fs::read_to_string(&path).expect("config");
+    std::fs::write(&path, format!("{before}{text}")).expect("config");
+}
+
+/// A tool server that is there at once.
+const SERVES: &str = r#"
+import json, sys
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": asked["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": sys.argv[1], "version": "1"}}
+    else:
+        result = {"tools": [{"name": "add", "description": "Add", "inputSchema": {"type": "object", "properties": {}}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn a_server_or_hook_added_while_a_session_is_open_is_named() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 120, 40);
+    session.see("/ commands");
+    add_to_config(
+        &place,
+        "[mcp_servers.second]\ncommand = \"never-run\"\n\
+         [[hooks]]\nevent = \"pre_tool\"\nname = \"guard\"\nargv = [\"never-run\"]\n",
+    );
+    session.submit("/mcp");
+    session.see("second  added after this session started; start rune again for that");
+    session.submit("/reload");
+    session.see("not taken up: MCP server second, hook \"guard\"; start rune again for that");
+}
+
+#[test]
+fn a_server_added_while_a_session_is_open_connects_when_it_is_asked_for() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    with_servers(&place, SERVES, &["first"]);
+    let written =
+        std::fs::read_to_string(place.root.path().join("config/rune/config.toml")).expect("config");
+    let second = written
+        .split_once("[mcp_servers.first]")
+        .expect("a server")
+        .1
+        .replace("\"first\"", "\"second\"");
+    let config = place.root.path().join("config/rune/config.toml");
+    std::fs::write(&config, format!("mcp_tools = \"deferred\"\n{written}")).expect("config");
+    let mut session = place.start(&[], 120, 40);
+    session.see("/ commands");
+    add_to_config(&place, &format!("[mcp_servers.second]{second}"));
+    session.submit("/mcp");
+    session.see("/mcp reconnect second connects it");
+    session.submit("/mcp reconnect second");
+    session.see("reconnected MCP server second");
+    session.submit("/mcp");
+    session.see("second  connected  1 tools");
+    session.submit("use it");
+    session.see("ANSWERED");
+    let sent = place.provider.requests();
+    assert!(
+        sent[0]
+            .body
+            .contains("The user added the MCP server second"),
+        "{}",
+        sent[0].body
+    );
+}
+
+#[test]
+fn a_stopped_command_stays_on_the_screen_with_what_it_printed() {
+    let command = format!("echo part-one; {}", sleep(30, "part-two"));
+    let call = serde_json::json!({ "action": "run", "command": command }).to_string();
+    let place = Place::new(vec![Turn::call("s1", "shell", &call), Turn::text("NEVER")]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("build it");
+    session.until("its first output", |screen| {
+        screen.lines().any(|row| row.trim() == "part-one")
+    });
+    session.press("\u{1b}");
+    let screen = session.see("[interrupted]");
+    let row = screen
+        .lines()
+        .find(|row| row.contains("shell echo part-one;"))
+        .unwrap_or_else(|| panic!("no row of the command in:\n{screen}"));
+    assert!(row.contains("interrupted"), "{row}");
+    assert!(
+        screen.lines().any(|row| row.trim() == "part-one"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_file_another_program_made_is_in_the_list_when_it_opens_again() {
+    let place = Place::new(Vec::new());
+    std::fs::write(place.project().join("note-old.md"), "old").expect("file");
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.press("@note");
+    session.see("note-old.md");
+    session.press("\u{1b}");
+    session.until("the list to close", |screen| {
+        !screen.contains("note-old.md")
+    });
+    session.press("\u{15}");
+    session.until("an empty prompt", |screen| !screen.contains("@note"));
+    std::fs::write(place.project().join("note-new.md"), "new").expect("file");
+    session.press("@note");
+    let screen = session.see("note-new.md");
+    assert!(screen.contains("note-old.md"), "{screen}");
+}

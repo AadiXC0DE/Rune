@@ -42,8 +42,8 @@ pub mod workspace;
 pub mod write_file;
 
 pub use contract::{
-    Activity, BackgroundTask, Cancellation, CheckRun, ExecutionContext, Printed, Tool, ToolImage,
-    ToolOutput,
+    Activity, BackgroundTask, Cancellation, CheckRun, EndedTask, ExecutionContext, Printed, Tool,
+    ToolImage, ToolOutput,
 };
 pub use create_directory::CreateDirectory;
 pub use edit_file::EditFile;

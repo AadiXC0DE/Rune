@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
+use rune_core::id::SessionId;
 use rune_core::paths::Paths;
 use rune_term::transcript::Entry;
 
@@ -694,6 +695,39 @@ pub(super) struct LoadedPreimages {
     pub(super) count: usize,
     /// One line for each record whose bytes are missing.
     pub(super) notices: Vec<String>,
+}
+
+impl LoadedPreimages {
+    /// Leaves out the files of folders the session worked in before the one it is in
+    /// now: they are not what it changes here.
+    pub(super) fn keep_those_of(&mut self, paths: &Paths, id: &SessionId) {
+        if self.undo.is_empty() && self.theirs.is_empty() {
+            return;
+        }
+        let Ok(log) = rune_session::store::load_read_only(&paths.session_dir(id)) else {
+            return;
+        };
+        let mut before: Vec<String> = log
+            .events
+            .into_iter()
+            .filter_map(|frame| match frame.event {
+                rune_session::event::SessionEvent::WorkspaceSet { workspace } => {
+                    Some(rune_core::paths::display_path(&workspace))
+                }
+                _ => None,
+            })
+            .collect();
+        let Some(here) = before.pop() else {
+            return;
+        };
+        let elsewhere = |path: &Utf8Path| {
+            let path = Utf8PathBuf::from(rune_core::paths::display_path(path.as_str()));
+            !path.starts_with(&here) && before.iter().any(|folder| path.starts_with(folder))
+        };
+        self.undo.retain(|path, _| !elsewhere(path));
+        self.theirs.retain(|path, _| !elsewhere(path));
+        self.left.retain(|(path, _)| !elsewhere(path));
+    }
 }
 
 /// One line of `preimages/index.jsonl`.

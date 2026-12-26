@@ -182,6 +182,10 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
         "--ascii",
         "Use ASCII terminal decorations, preserving message text.",
     ),
+    flag(
+        "--here",
+        "Go on with a saved session of another folder in this one.",
+    ),
     option("--theme", "name", "Override the theme for this process."),
     option(
         "--provider-order",

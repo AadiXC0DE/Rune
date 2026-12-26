@@ -175,7 +175,7 @@ impl Conversation<'_> {
             let original = host.session_id_name();
             let forked = forked
                 .unwrap_or_else(|| fork(index))
-                .and_then(|id| open_saved(&config.paths, id.as_str()));
+                .and_then(|id| open_saved(&config.paths, id.as_str(), &config.workspace));
             match forked {
                 Err(err) => note(format!("could not rewind: {err}")),
                 Ok((key, loaded, resumed, state)) => {

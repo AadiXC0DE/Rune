@@ -239,6 +239,8 @@ pub fn is_light(rgb: (u8, u8, u8)) -> bool {
 pub struct Probe {
     pub caps: TerminalCaps,
     pub typed: String,
+    /// Whether that was pasted, so that no line break in it is an Enter.
+    pub pasted: bool,
     /// Whether the queries were written.
     pub ran: bool,
 }
@@ -505,13 +507,12 @@ fn collect(mut read: impl FnMut(Duration) -> Read, caps: &mut TerminalCaps) -> V
 
 /// Turns the bytes typed during the probe into draft text.
 ///
-/// Escape sequences and control characters are removed, and line breaks are
-/// dropped so an early Enter never submits.
+/// Escape sequences and control characters are removed. An Enter arrives as either
+/// line break, by the mode the terminal was in, and is one here.
 fn type_ahead(bytes: &[u8]) -> String {
-    crate::transcript::sanitize(&String::from_utf8_lossy(bytes))
-        .chars()
-        .filter(|ch| *ch != '\r' && *ch != '\n')
-        .collect()
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    crate::transcript::sanitize(&text)
 }
 
 /// Queries the terminal once and waits briefly for the replies.
@@ -532,6 +533,7 @@ pub fn run(env: TerminalEnv, enabled: bool) -> Probe {
         return Probe {
             caps,
             typed: String::new(),
+            pasted: false,
             ran: false,
         };
     }
@@ -539,6 +541,7 @@ pub fn run(env: TerminalEnv, enabled: bool) -> Probe {
     Probe {
         caps,
         typed: type_ahead(&typed),
+        pasted: typed.windows(6).any(|bytes| bytes == b"\x1b[200~"),
         ran: true,
     }
 }
@@ -661,7 +664,7 @@ mod tests {
 
         // A paste during the probe keeps its text and loses its markers.
         let (_, typed, _) = parse_all(&[b"\x1b[200~pasted\r\nline\x1b[201~\x1b[?62c"]);
-        assert_eq!(type_ahead(&typed), "pastedline");
+        assert_eq!(type_ahead(&typed), "pasted\nline");
 
         // Device attributes alone: replied, and no colour.
         let mut caps = TerminalCaps::default();
