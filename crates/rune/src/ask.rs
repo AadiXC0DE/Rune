@@ -3321,6 +3321,13 @@ pub fn run(
     let signal = shutdown.received();
     let asked = listener.and_then(crate::background::Listener::finish);
     let stopped = signal.map(crate::shutdown::stopped_by).or(asked);
+    let stopped = stopped.map(|stopped| match &host.log {
+        Some(log) => stopped.with_hint(format!(
+            "`rune ask --resume {} <prompt>` goes on from there",
+            log.id
+        )),
+        None => stopped,
+    });
     let outcome = match (stopped, outcome) {
         // The cancellation was the signal's; a run that finished as it
         // arrived keeps its own ending.
