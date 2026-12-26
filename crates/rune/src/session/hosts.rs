@@ -15,14 +15,13 @@ impl SessionHost {
         let asked = crate::sandbox::project_asks_for(&self.permission_settings, host);
         // A child may be deciding a call meanwhile.
         let _one = self.subagent.as_ref().map(|bridge| bridge.one_decision());
-        let (outcome, _) = self.request_approval_with(
+        let (outcome, _) = self.request_approval(
             TOOL,
             host,
             format!(
                 "the command failed after it was refused this host{asked}; it runs again if you \
                  allow it"
             ),
-            Some("let the command reach this host?"),
         );
         let lasting = self
             .approvals

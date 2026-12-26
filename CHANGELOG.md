@@ -4,6 +4,18 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Changed
+- What Rune asks you stands on a card with a coloured bar, above the status row: permissions,
+  questions of the model and finished plans look alike and like nothing else. The first line
+  says what would be done, a subagent's task and the whole address of a page are shown, and
+  there is one set of keys.
+- For a command with a dangerous part that part gives the reason and is marked, wherever it
+  stands in the line.
+- After an answer one line stays: the row of the call with `allowed by you`, or what was not
+  done and what you said instead.
+- A question of the model shows each answer with its meaning once, and afterwards the answer
+  you chose.
+
 ### Fixed
 - In `ask` mode the model's question to you no longer asks first whether it may be asked.
 - The `@` menu finds a file made a moment ago in a small folder too. It sometimes said that

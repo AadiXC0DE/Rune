@@ -167,11 +167,10 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         wait_for(text + "\r\n", start)
 
     def menu(start):
-        wait_for("permission required", start)
-        wait_for("shell wants to run:", start)
+        wait_for("Run this command?", start)
         wait_for(f"  {COMMAND}", start)
-        wait_for("y  run once", start)
-        wait_for("n  deny", start)
+        wait_for("run it once", start)
+        wait_for("do not, and say what to do instead", start)
         # A request takes no answer before 300 ms without a key.
         time.sleep(0.4)
 
@@ -207,17 +206,17 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         # Tab denies with a message; Escape in the field goes back to the menu.
         start = permission()
         send(b"\t")
-        wait_for("tell the model what to do instead (enter sends, esc goes back)", start)
+        wait_for("say no, and send it", start)
         send(b"\x1b")
         back = len(transcript)
-        wait_for("y  run once", back)
+        wait_for("run it once", back)
         send(b"\t")
         send(b"use make test instead\r")
         settled_reply("FIXTURE_REPLY_3", start)
         assert (
             "the user denied this command and said: use make test instead" in results[2]
         ), results
-        wait_for("denied: use make test instead", start)
+        wait_for("You said: use make test instead", start)
         assert side_effect.read_bytes() == b"x", "denied shell ran"
 
         # Escape denies and the turn goes on.
@@ -265,7 +264,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         send(b"permission-quarantine\r")
         assert event_wait(quarantine_call, master, 10, transcript), "no quarantine call"
         send(b"y")
-        wait_for("permission required", start)
+        wait_for("Run this command?", start)
         time.sleep(1.2)
         assert side_effect.read_bytes() == b"xx", "type-ahead approved the command"
         send(b"y")
@@ -278,19 +277,19 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         # `p` shows the exact rule, saves it on yes, and the call runs.
         start = len(transcript)
         send(b"permission-always\r")
-        wait_for("p  always allow in this project", start)
+        wait_for("always allow git status * in this project", start)
         time.sleep(0.4)
         send(b"p")
-        wait_for("save this rule to your user configuration?", start)
+        wait_for("Save this rule to your user configuration?", start)
         wait_for('allow shell "git status *" in ', start)
         assert "git status" not in config_file.read_text(), "rule saved before yes"
         # No goes back to the menu and saves nothing.
         back = len(transcript)
         send(b"n")
-        wait_for("y  run once", back)
+        wait_for("run it once", back)
         assert "git status" not in config_file.read_text(), "rule saved after no"
         send(b"p")
-        wait_for("save this rule to your user configuration?", back)
+        wait_for("Save this rule to your user configuration?", back)
         send(b"y")
         settled_reply("FIXTURE_REPLY_7", start)
         saved = config_file.read_text()

@@ -176,14 +176,13 @@ fn should_notify(focus: Tri, ran: std::time::Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use rune_core::channel;
 
     use rune_policy::approval::ApprovalOutcome;
 
     use super::*;
-    use crate::session::approval::{ApprovalRequest, collect_approval};
+    use crate::session::approval::collect_approval;
     use crate::session::questions::collect_questions;
-    use crate::session::test_support::{capture_output, fixture_question, test_host};
+    use crate::session::test_support::{capture_output, fixture_question, request, test_host};
 
     #[test]
     fn should_notify_rules() {
@@ -211,18 +210,7 @@ mod tests {
         *host.turn_started.lock().expect("started") =
             std::time::Instant::now().checked_sub(std::time::Duration::from_secs(30));
         host.cancellation.cancel();
-        let (answer, _response) = channel::bounded(1);
-        let request = ApprovalRequest {
-            tool: "shell".to_owned(),
-            target: "printf SECRET_PROMPT".to_owned(),
-            reason: "no rule allows it".to_owned(),
-            rememberable: true,
-            project_pattern: None,
-            preview: Vec::new(),
-            header: None,
-            cwd: None,
-            answer,
-        };
+        let request = request("shell", "printf SECRET_PROMPT", "no rule allows it");
         let mut reader = rune_term::input::KeyReader::line_mode();
         assert_eq!(
             collect_approval(&request, &host, &mut reader).outcome,

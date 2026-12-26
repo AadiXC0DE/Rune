@@ -1,14 +1,15 @@
-use rune_core::channel;
-
 use rune_agent::Host;
 use rune_agent::turn::Event;
 
 use super::*;
-use crate::session::approval::{ApprovalRequest, collect_approval, draw_choice};
+use crate::session::approval::collect_approval;
+use crate::session::card::{Card, Shown};
 use crate::session::composer::draw_prompt;
 use crate::session::doing::Doing;
 use crate::session::questions::collect_questions;
-use crate::session::test_support::{SharedSink, end_frame_interval, fixture_question, test_host};
+use crate::session::test_support::{
+    SharedSink, end_frame_interval, fixture_question, request, test_host,
+};
 use crate::session::turns::close_turn;
 
 #[test]
@@ -58,18 +59,7 @@ fn a_wait_for_the_user_pauses_the_progress_indicator() {
     let mut host = test_host();
     host.screen.progress_supported = true;
     host.cancellation.cancel();
-    let (answer, _response) = channel::bounded(1);
-    let request = ApprovalRequest {
-        tool: "shell".to_owned(),
-        target: "touch file".to_owned(),
-        reason: "no rule allows it".to_owned(),
-        rememberable: true,
-        project_pattern: None,
-        preview: Vec::new(),
-        header: None,
-        cwd: None,
-        answer,
-    };
+    let request = request("shell", "touch file", "no rule allows it");
     let mut reader = rune_term::input::KeyReader::line_mode();
     let _ = collect_approval(&request, &host, &mut reader);
     let _ = collect_questions(&[fixture_question()], &host, &mut reader);
@@ -335,58 +325,96 @@ fn deltas_inside_the_frame_interval_mark_the_frame_dirty() {
     );
 }
 
-#[test]
-fn an_idle_choice_redraw_that_changes_nothing_writes_nothing() {
-    let host = test_host();
+/// A host that draws on `width` by `height`, and what it wrote.
+fn card_host(width: u16, height: u16) -> (SessionHost, Arc<Mutex<Vec<u8>>>) {
+    let mut host = test_host();
+    host.screen = Screen::pinned(width, height);
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let out: LiveSink = Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes))));
     *host.screen.live_out.lock().expect("output lock") = Some(out);
+    (host, bytes)
+}
+
+fn a_card(about: usize) -> Card {
+    let answer = |key: &str, text: &str| (key.to_owned(), text.to_owned());
+    Card {
+        title: "Run this?".to_owned(),
+        about: (1..=about).map(|line| format!("line {line}")).collect(),
+        answers: vec![answer("y", "yes"), answer("n", "no")],
+        ..Card::default()
+    }
+}
+
+#[test]
+fn an_idle_card_redraw_that_changes_nothing_writes_nothing() {
+    let (host, bytes) = card_host(80, 24);
     let written = || std::mem::take(&mut *bytes.lock().expect("bytes"));
-    let mut picker = rune_term::picker::Picker::new(
-        "permission required",
-        vec!["run once".to_owned(), "deny".to_owned()],
-        2,
-    );
-    draw_choice(
-        &host,
-        picker.title(),
-        &picker.rows(&host.theme(), host.depth),
-        &["shell ls".to_owned()],
-        false,
-    )
-    .expect("drawn");
-    assert!(String::from_utf8_lossy(&written()).contains("permission required"));
-    // The settled lines scrolled the region, so the first redraw repaints it.
-    draw_choice(
-        &host,
-        picker.title(),
-        &picker.rows(&host.theme(), host.depth),
-        &[],
-        true,
-    )
-    .expect("drawn");
-    assert!(!written().is_empty());
+    let mut card = a_card(1);
+    let mut shown = Shown::new(&host);
+    shown.draw(&card, ("", 0), false).expect("drawn");
+    assert!(String::from_utf8_lossy(&written()).contains("Run this?"));
     for _ in 0..3 {
-        draw_choice(
-            &host,
-            picker.title(),
-            &picker.rows(&host.theme(), host.depth),
-            &[],
-            true,
-        )
-        .expect("drawn");
+        shown.draw(&card, ("", 0), true).expect("drawn");
         assert!(written().is_empty());
     }
-    assert!(picker.to(1));
-    draw_choice(
-        &host,
-        picker.title(),
-        &picker.rows(&host.theme(), host.depth),
-        &[],
-        true,
-    )
-    .expect("drawn");
+    card.marked = Some(1);
+    shown.draw(&card, ("", 0), true).expect("drawn");
     assert!(!written().is_empty());
+}
+
+#[test]
+fn a_card_stands_above_the_status_row_and_is_gone_when_answered() {
+    let (host, bytes) = card_host(80, 24);
+    host.commit_lines(&["said before".to_owned()]);
+    {
+        let mut shown = Shown::new(&host);
+        shown
+            .draw(&a_card(2), ("a draft", 7), false)
+            .expect("drawn");
+        // What another thread draws meanwhile leaves the card where it is.
+        host.commit_lines(&["said meanwhile".to_owned()]);
+        let mut grid = rune_term::Grid::new(80, 24).expect("grid");
+        grid.feed(&bytes.lock().expect("bytes")).expect("feed");
+        let screen = grid.text();
+        let row = |part: &str| {
+            let at = screen.lines().position(|row| row.contains(part));
+            at.unwrap_or_else(|| panic!("no {part}: {screen}"))
+        };
+        assert!(row("said before") < row("said meanwhile"));
+        assert!(row("said meanwhile") < row("Run this?"));
+        assert!(row("line 2") < row("y   yes"));
+        assert!(row("n   no") < row("test | "), "{screen}");
+        assert!(row("test | ") < row("> a draft"), "{screen}");
+        assert_eq!(screen.matches("/ commands").count(), 0, "{screen}");
+    }
+    host.draw_stream();
+    let mut grid = rune_term::Grid::new(80, 24).expect("grid");
+    grid.feed(&bytes.lock().expect("bytes")).expect("feed");
+    let screen = grid.text();
+    assert!(!screen.contains("Run this?") && !screen.contains("line 1"));
+    assert!(screen.contains("said meanwhile") && screen.contains("> a draft"));
+}
+
+/// A command longer than the screen is read by scrolling up, and never cut.
+#[test]
+fn a_card_taller_than_the_screen_keeps_its_answers_in_view() {
+    let (host, bytes) = card_host(60, 16);
+    let mut shown = Shown::new(&host);
+    let card = a_card(30);
+    for paced in [false, true, true] {
+        shown.draw(&card, ("", 0), paced).expect("drawn");
+    }
+    let text = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
+    let mut grid = rune_term::Grid::new(60, 60).expect("grid");
+    grid.feed(text.as_bytes()).expect("feed");
+    let screen = grid.text();
+    for line in 1..=30 {
+        let row = screen
+            .lines()
+            .filter(|row| row.ends_with(&format!(" line {line}")));
+        assert_eq!(row.count(), 1, "line {line}: {screen}");
+    }
+    assert!(screen.contains("y   yes") && screen.contains("n   no"));
 }
 
 #[test]

@@ -642,6 +642,12 @@ const EXECUTABLE_CONFIG_PATHS: &[&str] = &[
     "Start Menu/Programs/Startup/*",
 ];
 
+/// Whether the pattern of a shipped rule is about a file that a program runs.
+pub fn runs_by_itself(pattern: &str) -> bool {
+    let path = pattern.strip_prefix("*/").unwrap_or(pattern);
+    EXECUTABLE_CONFIG_PATHS.contains(&path)
+}
+
 /// Returns the shipped rules, with the web tools offered when `web` is set.
 ///
 /// Without the configuration the web tools are refused, so a caller that

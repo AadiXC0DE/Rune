@@ -331,9 +331,9 @@ fn an_approval_can_be_answered() {
     );
     expect_screen(&mut console, "session ");
     submit(&mut console, "run it");
-    expect_screen(&mut console, "permission required");
+    expect_screen(&mut console, "Run this command?");
     expect_screen(&mut console, "echo APPROVAL_RAN");
-    expect_screen(&mut console, "y  run once");
+    expect_screen(&mut console, "y     run it once");
     // Keys in the first moments of a question do not answer it.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(fixture.provider.request_count(), 1, "ran before approval");
@@ -381,7 +381,7 @@ fn a_message_being_typed_approves_nothing() {
         }
     };
     type_on(&mut console, message);
-    expect_screen(&mut console, "y  run once");
+    expect_screen(&mut console, "y     run it once");
     // A longer pause, and then on again: the first letter would answer.
     std::thread::sleep(Duration::from_millis(1_500));
     type_on(&mut console, " and always");
@@ -389,7 +389,7 @@ fn a_message_being_typed_approves_nothing() {
     assert_eq!(fixture.provider.request_count(), 1, "typing approved it");
     console.write(b"y").expect("approve");
     let screen = expect_screen(&mut console, "APPROVAL_DONE");
-    assert!(screen.contains("allowed once"), "{screen}");
+    assert!(screen.contains("allowed by you"), "{screen}");
     // Every letter is in the message.
     let whole = format!("{message} and always");
     expect_screen(&mut console, &whole);
@@ -421,7 +421,7 @@ fn a_command_leaves_the_sandbox_only_with_a_yes() {
     let mut console = fixture.spawn_in(&argv, &environment, 100, 30);
     expect_screen(&mut console, "session ");
     submit(&mut console, "run it");
-    expect_screen(&mut console, "run this command outside the sandbox?");
+    expect_screen(&mut console, "Run this outside the sandbox?");
     std::thread::sleep(Duration::from_millis(400));
     assert!(!written.exists(), "ran before the answer");
     console.write(b"y").expect("yes");

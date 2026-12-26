@@ -3110,7 +3110,7 @@ elapsed time, tokens, model when that is not the session's, and task. Enter show
 chosen child's transcript, kept
 current while it works; `k` stops that child alone, and the parent hears that
 it was stopped; `s` sends it one line of steering, read at its next step. An
-approval a child raises names it in the prompt. Accessible output has no chip
+approval a child raises names it on its card. Accessible output has no chip
 or list; it prints `Notice: agent <name> started: <task>` and a line when the
 child finishes, fails or is stopped, with its time and tokens.
 
@@ -3230,6 +3230,24 @@ The permission mode says what happens to an action no rule decides:
 
 A question of the model with its `ask_user_question` tool needs no approval in any mode; a
 `deny` or `ask` rule for it holds.
+
+**What Rune asks you stands on a card**, with a coloured bar at the left, above the status
+row. A permission, a question of the model and a [finished plan](#objectives-plans-and-approvals)
+look alike, and nothing else has that look.
+
+- The first line says what would be done. For a command that destroys something, publishes
+  it or changes the machine it also says what the command does, and that part is marked in
+  the command (named under the question where there are no colours). The line breaks before
+  `&&` and `||` are only for the eye.
+- `y` runs it once, `a` allows it for the session, `p` always in this project, `n` or
+  Escape does not, and Tab says what to do instead. Nothing is chosen for you: Enter does
+  nothing until an arrow has marked an answer. What cannot be remembered, such as a push or
+  a deletion, runs with `y` and then Enter.
+- Keys typed as a card appears answer nothing. They stay in your message.
+- Afterwards one line stays: the row of what was done, with `allowed by you`, or
+  `not run: ...` with what you said instead.
+- A request taller than the screen leaves its text in the scrollback, whole, and keeps the
+  answers in view.
 
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
@@ -3448,7 +3466,7 @@ A clear covers exactly the call that was reviewed; one changed argument is
 another call. Arguments over 64 KiB are shown without their middle, and such a
 call is never cleared by the reviewer.
 
-In a terminal session a held action shows the usual approval prompt with the
+In a terminal session a held action shows the usual card with the
 reviewer's reason, and you decide. So does a command that destroys data, changes
 the machine or publishes (`sudo`, `git push`, `docker push`, `kubectl delete`, `rm` of
 a file no checkpoint holds), which is never sent to the reviewer. After several holds in one turn the session says once that

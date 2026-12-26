@@ -69,8 +69,10 @@ use warming::Warming;
 
 mod approval;
 mod aside;
+mod asked;
 mod background;
 mod calls;
+mod card;
 mod commands;
 mod compaction;
 mod completing;
@@ -384,6 +386,9 @@ impl SessionHost {
         output: &ToolOutput,
         elapsed: std::time::Duration,
     ) -> Vec<String> {
+        if call.name == "ask_user_question" && !output.is_error {
+            return self.answered_rows(&output.text);
+        }
         let row = self.finished_row(call, output, elapsed);
         if self.accessible {
             // Words for glyphs, and the plain separators with them.

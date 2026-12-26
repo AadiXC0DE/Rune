@@ -180,7 +180,6 @@ with tempfile.TemporaryDirectory(prefix="rune-r008-") as directory:
     def question(prompt="question"):
         start = len(transcript)
         send(prompt.encode() + b"\r")
-        wait_for("answer required (1/1)", start)
         wait_for("Which choice should Rune use?", start)
         wait_for("Use the second choice", start)
         wait_for("> Alpha", start)
@@ -206,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r008-") as directory:
         start = len(transcript)
         send(b"question-multiple\r")
         for index in range(1, 5):
-            wait_for(f"answer required ({index}/4)", start)
+            wait_for(f"{index} of 4", start)
             settle()
             send(b"\x1b[B" * 5 + b"\r")
         wait_for_committed("QUESTION_REPLY_3", start)
@@ -232,7 +231,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r008-") as directory:
         send(b"correction\x1b[D\x1b[D\x1b[D")
         wait_for("correction", start)
         release_draft.set()
-        wait_for("answer required (1/1)", start)
+        wait_for("> Alpha", start)
         # The correction was typed a moment ago, so the question waits longer.
         time.sleep(1.2)
         send(b"\x1b[200~SHOULD_NOT_STEER\x1b[201~\x15\x1b[B\r")

@@ -290,6 +290,10 @@ impl SessionHost {
     /// Each row carries a turning glyph and the time spent so far, so a long
     /// call or a slow first token is visibly alive rather than a frozen screen.
     pub(super) fn live_rows(&self) -> Vec<String> {
+        // While a card is open the person is waited for, not the model.
+        if self.card_is_open() {
+            return Vec::new();
+        }
         let dim = self.theme().sgr(Slot::Dim, self.depth);
         let reset = rune_term::engine::Style::RESET;
         let row = |label: &str, started: std::time::Instant| {
@@ -409,6 +413,15 @@ impl SessionHost {
             self.glyphs(),
         );
         row.link = self.target_link(call);
+        let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let target = turn::permission_target_for(&self.registry, &call.name, &arguments);
+        if self.was_allowed(&call.name, target.as_deref().unwrap_or(&call.name)) {
+            if !row.result.is_empty() {
+                row.result
+                    .push_str(if self.ascii { " - " } else { " \u{b7} " });
+            }
+            row.result.push_str("allowed by you");
+        }
         row
     }
 
@@ -466,6 +479,7 @@ impl SessionHost {
             running.clear();
         }
         lock_value(&self.calls.held).clear();
+        lock_value(&self.approvals.allowed).clear();
         if let Ok(mut started) = self.turn_started.lock() {
             *started = None;
         }

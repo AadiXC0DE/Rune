@@ -681,25 +681,33 @@ fn first_for_a_person(commands: &[Judged]) -> Option<String> {
 ///
 /// A line that cannot be read as commands is treated as one that does.
 pub fn needs_a_person(line: &str) -> Option<String> {
+    let (part, why) = parts_for_a_person(line).into_iter().next()?;
+    Some(format!("`{part}`{NEEDS_A_PERSON}: {why}"))
+}
+
+/// Every part of a command line that only a person may approve, with the reason,
+/// in the order they stand in the line.
+pub fn parts_for_a_person(line: &str) -> Vec<(String, &'static str)> {
     let commands = rune_policy::command_line::split(line);
     if commands.is_empty() {
-        return Some(format!(
-            "`{}`{NEEDS_A_PERSON}: it could not be read as commands",
-            line.trim()
-        ));
+        return vec![(line.trim().to_owned(), "it could not be read as commands")];
     }
-    let mut found: Option<(&str, &'static str)> = None;
+    let mut parts: Vec<(String, &'static str)> = Vec::new();
     for command in &commands {
         let Some(why) = rune_policy::command::consequence(command) else {
             continue;
         };
-        // The first such command, or the one inside it when it is a shell
-        // handed a script.
-        if found.is_none_or(|(outer, _)| outer.contains(command.raw.as_str())) {
-            found = Some((command.raw.as_str(), why));
+        // A command in a script handed to a shell stands for that shell,
+        // whichever of the two is listed first.
+        let raw = command.raw.as_str();
+        let outer = parts.iter_mut().find(|(part, _)| part.contains(raw));
+        if let Some(outer) = outer {
+            *outer = (command.raw.clone(), why);
+        } else if !parts.iter().any(|(part, _)| raw.contains(part.as_str())) {
+            parts.push((command.raw.clone(), why));
         }
     }
-    found.map(|(part, why)| format!("`{part}`{NEEDS_A_PERSON}: {why}"))
+    parts
 }
 
 /// Locks review state, recovering it if a panicking holder poisoned it: a

@@ -664,11 +664,11 @@ mod tests {
             let request: ApprovalRequest = pending
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("request");
-            assert_eq!(request.header.as_deref(), Some("agent explore-4 asks:"));
+            assert_eq!(request.who.as_deref(), Some("explore-4"));
             assert_eq!(shared.rows()[0].state, AgentState::Approval);
             assert_eq!(
-                approval_lines(&request, 80).first().map(String::as_str),
-                Some("agent explore-4 asks:")
+                approval_lines(&request)[..2],
+                ["Read /etc/hosts?", "Subagent explore-4 asks"]
             );
             request
                 .answer
@@ -676,15 +676,18 @@ mod tests {
                 .expect("answer");
             let (outcome, _) = asked.join().expect("thread");
             assert_eq!(outcome, Outcome::Allow);
-            // A question of its own keeps it, behind the name of who asks.
+            // What is asked about a host says who asks as well.
             let asked = scope
                 .spawn(|| rune_agent::acting::as_child(4, || host.ask_about_host("a.test:443")));
             let request: ApprovalRequest = pending
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("request");
             assert_eq!(
-                request.header.as_deref(),
-                Some("agent explore-4 asks: let the command reach this host?")
+                approval_lines(&request)[..2],
+                [
+                    "Let commands reach this address?",
+                    "Subagent explore-4 asks"
+                ]
             );
             request
                 .answer
@@ -703,7 +706,7 @@ mod tests {
             let request: ApprovalRequest = pending
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("request");
-            assert_eq!(request.header, None);
+            assert_eq!(request.who, None);
             request
                 .answer
                 .send(ApprovalOutcome::Deny.into())

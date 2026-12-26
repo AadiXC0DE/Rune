@@ -19,9 +19,7 @@ use rune_term::transcript::{self, Entry};
 use rune_tools::ask_user::Answer;
 use rune_tools::contract::ExecutionContext;
 
-use super::approval::{
-    ApprovalRequest, approval_lines, approved_row, collect_approval, denial_row,
-};
+use super::approval::{ApprovalRequest, approval_lines, collect_approval};
 use super::background::choose_agent;
 use super::commands::{
     TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
@@ -30,7 +28,7 @@ use super::commands::{
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
-use super::text::{output_lines, styled};
+use super::text::output_lines;
 use super::viewer::view_transcript;
 use super::{SessionHost, lock_value};
 
@@ -225,7 +223,7 @@ pub(super) fn run_accessible<T: Send>(
                 &request.tool,
                 &request.target,
             ));
-            let mut lines = approval_lines(&request, usize::MAX);
+            let mut lines = approval_lines(&request);
             lines.push(if request.rememberable {
                 "type y to run once, a to allow for this session, or anything else to deny"
                     .to_owned()
@@ -401,15 +399,9 @@ pub(super) fn run_steerable<T: Send>(
             gesture.disarm();
             host.arm_escape_hint(false);
             let answer = collect_approval(&request, host, reader);
-            let row = match approved_row(answer.outcome) {
-                Some(row) => Some(row.to_owned()),
-                None => (answer.outcome == ApprovalOutcome::Deny
-                    && !host.cancellation.is_cancelled())
-                .then(|| denial_row(answer.message.as_deref())),
-            };
-            if let Some(row) = row {
-                let dim = host.theme().sgr(Slot::Dim, host.depth);
-                host.commit_lines(&[styled(&dim, &row)]);
+            let rows = host.after_answer(&request, &answer);
+            if !rows.is_empty() {
+                host.commit_lines(&rows);
             }
             let _ = request.answer.send(answer);
             host.draw_stream_with(reader.line(), reader.column());

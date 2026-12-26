@@ -145,7 +145,7 @@ impl SessionHost {
             },
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
                 self.escape_hint()
-            } else if ui == Some(UiState::Approval) {
+            } else if matches!(ui, Some(UiState::Approval | UiState::Card)) {
                 approval_hint
             } else {
                 None
@@ -182,7 +182,9 @@ impl SessionHost {
             .lines()
             .map(str::to_owned)
             .collect();
-        rows.extend(self.pinned_plan(width));
+        if !self.card_is_open() {
+            rows.extend(self.pinned_plan(width));
+        }
         rows.extend(self.lane_rows(width));
         rows
     }
