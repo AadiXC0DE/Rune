@@ -1102,7 +1102,7 @@ mod tests {
         assert!(matches!(
             outcome,
             PreToolOutcome::Veto(HookVeto { ref reason, .. })
-                if reason == "hook failed: too_large: hook output exceeds 16384 bytes"
+                if reason == "hook failed: output exceeds 16384 bytes"
         ));
         let mut long = hook(
             HookEvent::PostTool,
