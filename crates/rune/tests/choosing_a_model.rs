@@ -89,11 +89,15 @@ impl Home {
 
     /// Opens a session that knows what the gateway lists.
     fn start(&self) -> Terminal {
+        self.start_in(110, 30)
+    }
+
+    fn start_in(&self, columns: u16, rows: u16) -> Terminal {
         let project = self.0.path().join("project");
-        let mut terminal = Terminal::start(&[], &self.environment(), &project, 110, 30);
+        let mut terminal = Terminal::start(&[], &self.environment(), &project, columns, rows);
         terminal.see("/ commands");
         terminal.submit("/model");
-        terminal.see("small-sonnet-5");
+        terminal.see("big-opus-5");
         leave(&mut terminal);
         terminal
     }
@@ -135,7 +139,7 @@ fn narrow(terminal: &mut Terminal, text: &str) {
 
 fn leave(terminal: &mut Terminal) {
     terminal.press("\x1b");
-    terminal.until("the prompt", |screen| !screen.contains("type to narrow"));
+    terminal.until("the prompt", |screen| !screen.contains("enter use, also"));
 }
 
 /// Presses Enter once what was typed no longer looks like a paste.
@@ -273,8 +277,26 @@ fn a_model_without_tools_is_named_so_and_used_only_after_a_yes() {
 }
 
 fn leave_and_list(terminal: &mut Terminal) {
-    terminal.until("the prompt", |screen| !screen.contains("type to narrow"));
+    terminal.until("the prompt", |screen| !screen.contains("enter use, also"));
     terminal.submit("/model");
+}
+
+/// Nothing around the list pushes the prompt or the marked row away where there is no room.
+#[test]
+fn the_list_fits_a_small_terminal() {
+    let server = gateway();
+    let home = Home::new(&server);
+    let mut terminal = home.start_in(40, 12);
+    terminal.submit("/model");
+    let screen = terminal.see("enter use, also for new sessions");
+    assert!(screen.contains("> big-sonnet-5 (current)"), "{screen}");
+    assert!(screen.contains("  big-opus-5"), "{screen}");
+    assert!(screen.lines().any(|row| row.trim_end() == ">"), "{screen}");
+    leave(&mut terminal);
+    terminal.submit("/model big-opsu-5");
+    let screen = terminal.see("the nearest name");
+    assert!(screen.contains("> big-opsu-5"), "{screen}");
+    assert!(screen.contains("use big-opsu-5 (not listed)"), "{screen}");
 }
 
 /// A gateway names its prices, and no published list is there: they are shown, and what an

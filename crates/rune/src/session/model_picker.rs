@@ -1002,12 +1002,12 @@ fn menu(
         .collect();
     notes.truncate(spare);
     // The keys take two rows on a narrow terminal, and what was typed has one of its own.
-    let keys = key_rows(KEYS, width);
-    let more = keys
-        .len()
-        .saturating_sub(1)
-        .saturating_add(usize::from(typed.is_some()));
+    // A low terminal shows the first of them, below a title and four rows of the list.
     let left = room.saturating_sub(notes.len());
+    let own = usize::from(typed.is_some());
+    let mut keys = key_rows(KEYS, width);
+    keys.truncate(left.saturating_sub(own.saturating_add(5)).max(1));
+    let more = keys.len().saturating_sub(1).saturating_add(own);
     let mut rows = picker_menu(
         picker,
         &theme,
@@ -1047,7 +1047,7 @@ fn menu(
 }
 
 /// The keys of the list.
-const KEYS: &str = "type to narrow   enter use, also for new sessions   tab only here   esc close";
+const KEYS: &str = "enter use, also for new sessions   tab only here   esc close   type to narrow";
 
 /// The effort line under the list.
 fn effort_note(efforts: &[Effort], level: &Level) -> String {
