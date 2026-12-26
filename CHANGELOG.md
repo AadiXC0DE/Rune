@@ -39,6 +39,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - What a command says about several things stands in lines of its own. After `/resume` two
   sentences had grown together; now it says `resumed "why is the build slow?" with MODEL, auto`
   and how to go back.
+- A command that failed says how it ended (`exit 3`, in the colour of errors) and shows up to
+  three lines of what it printed: the first that names an error, then the last ones, and how many
+  more there are. It showed only the last line, which often said nothing. One that worked no
+  longer says `exit 0`.
+- Why a file could not be read or changed is told in full and in plain words, such as `outside
+  this project; start Rune with --add-dir <folder> to allow it`. The reason stood behind a long
+  path and was cut away.
 
 ## 0.2.1
 

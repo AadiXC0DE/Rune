@@ -10,9 +10,9 @@ use rune_term::transcript;
 use rune_tools::contract::ToolOutput;
 
 use super::screen::RowKind;
-use super::text::{error_line, format_elapsed, plural, shorten, shorten_middle};
+use super::text::{format_elapsed, plural, shorten, shorten_middle};
 use super::turn_report::retry_row;
-use super::{SessionHost, lock_value};
+use super::{SessionHost, lock_value, went_wrong};
 
 /// The tool calls whose rows can still change.
 pub(super) struct Calls {
@@ -114,6 +114,7 @@ impl SessionHost {
         let theme = self.theme();
         let style = RowStyle {
             status: theme.sgr(if failed { Slot::Error } else { Slot::Success }, self.depth),
+            error: theme.sgr(Slot::Error, self.depth),
             dim: theme.sgr(Slot::Dim, self.depth),
             ascii: self.ascii,
             links: self.hyperlinks,
@@ -275,7 +276,8 @@ impl SessionHost {
 
     /// Returns what a running call is doing, such as `Reading src/app.js`.
     fn running_label(&self, call: &turn::PreparedCall, activity: rune_tools::Activity) -> String {
-        let target = self.call_target(call);
+        let width = usize::from(self.width()).saturating_sub(40).clamp(16, 72);
+        let target = shorten_middle(&self.call_target(call), width, self.ascii);
         let subject = if target.is_empty() {
             &call.name
         } else {
@@ -338,6 +340,7 @@ impl SessionHost {
         }
         let style = RowStyle {
             status: String::new(),
+            error: String::new(),
             dim: String::new(),
             ascii: self.ascii,
             links: false,
@@ -383,7 +386,7 @@ impl SessionHost {
             let output = ToolOutput::failure("interrupted");
             let elapsed = running.started.elapsed();
             let mut row = self.finished_row(&running.call, &output, elapsed);
-            row.failure = None;
+            row.failure = went_wrong::Told::default();
             "interrupted".clone_into(&mut row.result);
             rows.extend(if self.accessible {
                 transcript::accessible_lines(&[transcript::Entry::tool(row.plain(true))])
@@ -476,15 +479,14 @@ impl SessionHost {
         Some(rune_term::width::file_uri(absolute.as_str()))
     }
 
-    /// Returns what a call acts on, such as a path or a command, cut to fit.
+    /// Returns what a call acts on, such as a path or the first line of a command.
     fn call_target(&self, call: &turn::PreparedCall) -> String {
         let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
         let target = handed_over(&call.name, &arguments)
             .map(str::to_owned)
             .or_else(|| turn::permission_target_for(&self.registry, &call.name, &arguments))
             .unwrap_or_default();
-        let width = usize::from(self.width()).saturating_sub(40).clamp(16, 72);
-        shorten_middle(target.lines().next().unwrap_or_default(), width, self.ascii)
+        target.lines().next().unwrap_or_default().to_owned()
     }
 
     /// Clears retry state when a request advances or the turn is finalized.
@@ -587,14 +589,16 @@ pub(super) struct ToolRow {
     glyph: &'static str,
     /// The tool, or what a group of calls did.
     label: String,
-    /// What the call acted on, already cut to fit.
+    /// What the call acted on, whole: it is cut to the room its row leaves.
     target: String,
-    /// What the call produced; empty for a failure.
+    /// How a command that failed ended, such as `exit 3`.
+    ended: String,
+    /// What the call produced; empty for most failures.
     result: String,
     /// How long it ran; empty when too short to matter.
     elapsed: String,
-    /// The first line of a failed call's error.
-    failure: Option<String>,
+    /// What went wrong, for a call that failed.
+    failure: went_wrong::Told,
     /// The `file://` URI the target links to, when it is a file.
     link: Option<String>,
 }
@@ -606,16 +610,12 @@ impl ToolRow {
         let mut row = format!("{} {}", self.glyph, self.label);
         if !self.target.is_empty() {
             row.push(' ');
-            row.push_str(&self.target);
+            row.push_str(&shorten_middle(&self.target, 72, ascii));
         }
-        let failure = self
-            .failure
-            .as_deref()
-            .filter(|failure| !failure.is_empty())
-            .map(|failure| shorten(failure, 96, ascii));
-        let details: Vec<String> = failure
+        let failure = shorten(self.failure.reason(), 160, ascii);
+        let details: Vec<&str> = [&self.ended, &failure, &self.result, &self.elapsed]
             .into_iter()
-            .chain([self.result.clone(), self.elapsed.clone()])
+            .map(String::as_str)
             .filter(|part| !part.is_empty())
             .collect();
         if !details.is_empty() {
@@ -630,6 +630,8 @@ impl ToolRow {
 struct RowStyle {
     /// Escape for the status glyph.
     status: String,
+    /// Escape for how a failed command ended.
+    error: String,
     /// Escape for the result and the elapsed time.
     dim: String,
     /// Whether only ASCII is drawn.
@@ -642,59 +644,93 @@ struct RowStyle {
 /// wide terminal.
 const TOOL_ROW_MAX_WIDTH: usize = 100;
 
+/// Fewest columns of what a call acted on beside its result. With less, the
+/// result has a row of its own.
+const TARGET_LEAST: usize = 16;
+
 /// Draws a tool row: `  {glyph} {label} {target}`, then its result and time.
 ///
-/// The result and time end one column short of the row's width when they fit
-/// with three spaces to spare, and follow the call after a separator
-/// otherwise. A failure's first error line is the row below.
+/// The result and time end one column short of the row's width, and what the
+/// call acted on is cut to the room they leave. Where that is too little they
+/// stand on the row below. What went wrong follows.
 fn render_tool_row(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String> {
     let reset = rune_term::engine::Style::RESET;
     let separator = if style.ascii { " - " } else { " \u{b7} " };
-    let mut left = format!("  {} {}", row.glyph, row.label);
-    let mut styled = format!("  {}{}{reset} {}", style.status, row.glyph, row.label);
-    if !row.target.is_empty() {
-        left.push(' ');
-        left.push_str(&row.target);
-        styled.push(' ');
-        match row.link.as_deref() {
-            Some(uri) if style.links => styled.push_str(&rune_term::width::hyperlink(
-                uri,
-                &row.target,
-                &rune_term::width::link_id(),
-            )),
-            _ => styled.push_str(&row.target),
-        }
-    }
-    let right = [row.result.as_str(), row.elapsed.as_str()]
+    let limit = width.min(TOOL_ROW_MAX_WIDTH).saturating_sub(1);
+    let columns = rune_term::width::str_width;
+    let start = columns(&row.label).saturating_add(4);
+    let facts = [row.result.as_str(), row.elapsed.as_str()]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(separator);
-    let mut rows = Vec::with_capacity(2);
-    if right.is_empty() {
-        rows.push(styled);
+    let between = if row.ended.is_empty() || facts.is_empty() {
+        ""
     } else {
-        let limit = width.min(TOOL_ROW_MAX_WIDTH).saturating_sub(1);
-        let (left_width, right_width) = (
-            rune_term::width::str_width(&left),
-            rune_term::width::str_width(&right),
-        );
-        let gap = if left_width.saturating_add(3).saturating_add(right_width) <= limit {
-            " ".repeat(limit.saturating_sub(left_width).saturating_sub(right_width))
+        separator
+    };
+    let right_width = columns(&row.ended)
+        .saturating_add(columns(between))
+        .saturating_add(columns(&facts));
+    let ended = if row.ended.is_empty() {
+        String::new()
+    } else {
+        format!("{}{}{reset}", style.error, row.ended)
+    };
+    let right = format!("{ended}{}{between}{facts}{reset}", style.dim);
+    // The space before the target, and three before the result.
+    let taken = start.saturating_add(right_width).saturating_add(3);
+    let target_width = columns(&row.target);
+    let beside = right_width == 0
+        || taken.saturating_add(if target_width == 0 {
+            0
         } else {
-            separator.to_owned()
-        };
-        rows.push(format!("{styled}{}{gap}{right}{reset}", style.dim));
+            target_width.min(TARGET_LEAST).saturating_add(1)
+        }) <= limit;
+    let room = if beside && right_width > 0 {
+        limit.saturating_sub(taken).saturating_sub(1)
+    } else {
+        limit.saturating_sub(start).saturating_sub(1)
+    };
+    let target = shorten_middle(&row.target, room, style.ascii);
+    let mut line = format!("  {}{}{reset} {}", style.status, row.glyph, row.label);
+    let mut line_width = start;
+    if !target.is_empty() {
+        line.push(' ');
+        line_width = start.saturating_add(columns(&target)).saturating_add(1);
+        match row.link.as_deref() {
+            Some(uri) if style.links => line.push_str(&rune_term::width::hyperlink(
+                uri,
+                &target,
+                &rune_term::width::link_id(),
+            )),
+            _ => line.push_str(&target),
+        }
     }
-    if let Some(failure) = row.failure.as_deref().filter(|failure| !failure.is_empty()) {
-        let cut = shorten(failure, width.saturating_sub(4), style.ascii);
-        rows.push(format!("{}    {cut}{reset}", style.dim));
+    let mut rows = Vec::new();
+    if right_width > 0 && beside {
+        let gap = limit.saturating_sub(line_width).saturating_sub(right_width);
+        line.push_str(&" ".repeat(gap));
+        line.push_str(&right);
+        rows.push(line);
+    } else {
+        rows.push(line);
+        if right_width > 0 {
+            rows.push(format!("    {right}"));
+        }
     }
+    let under = width.saturating_sub(4).max(1);
+    rows.extend(
+        row.failure
+            .rows(under, style.ascii)
+            .into_iter()
+            .map(|text| format!("{}    {text}{reset}", style.dim)),
+    );
     rows
 }
 
 /// Builds the row for a finished call: status, tool, target, and what it
-/// produced, or for a failure the first line of its error.
+/// produced, or for a failure how it ended and why.
 ///
 /// The body is what the model asked for and already has, so only its outcome
 /// reaches the conversation; printing it again would bury the answer under the
@@ -714,25 +750,75 @@ fn tool_row(
         && printed_lines(&output.text).is_empty()
         && is_search(target);
     let failed = output.is_error && !nothing_found;
+    let command = failed && name == "shell";
     ToolRow {
         glyph: row_glyph(!failed, glyphs),
         label: transcript::sanitize(name),
         target: transcript::sanitize(target),
+        ended: if command {
+            transcript::sanitize(&command_end(&output.text, ascii))
+        } else {
+            String::new()
+        },
         result: if nothing_found {
             "no match".to_owned()
+        } else if command {
+            failed_tests(&output.text).unwrap_or_default()
         } else if failed {
             String::new()
         } else {
             transcript::sanitize(&result_summary(name, output, ascii))
         },
         elapsed: shown_elapsed(elapsed),
-        failure: failed.then(|| match (name, printed_lines(&output.text).last()) {
-            // What went wrong is at the end of what a command prints.
-            ("shell", Some(last)) => transcript::sanitize(last.trim()),
-            _ => error_line(&output.text),
-        }),
+        failure: if failed {
+            went_wrong::told(name, target, output)
+        } else {
+            went_wrong::Told::default()
+        },
         link: None,
     }
+}
+
+/// How a command ended, from the line in brackets under what it printed: nothing
+/// for one that worked, `exit 3` for one that did not.
+fn command_end(text: &str, ascii: bool) -> String {
+    let state = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix('[')?.strip_suffix(']'))
+        .find(|state| !state.starts_with("tests: ") && !state.starts_with("note: "));
+    let Some(state) = state else {
+        return String::new();
+    };
+    // The rest of it is for the model, which has to name the command.
+    if state.starts_with("still running after ") {
+        return "running in the background".to_owned();
+    }
+    // One that was started earlier is named by its session, for the model.
+    let state = match state.split_once(" ended: ") {
+        Some((session, state)) if session.starts_with("session ") => state,
+        _ => state,
+    };
+    match state.strip_prefix("exited with status ") {
+        Some("0") => String::new(),
+        Some(code) => format!("exit {code}"),
+        None => shorten(state, 48, ascii),
+    }
+}
+
+/// The counts in the `[tests: ...]` line of a command that ran tests.
+fn tests_of(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("[tests: ")?.strip_suffix(']'))
+}
+
+/// How many tests failed: `1 failed` out of `3 passed, 1 failed`.
+fn failed_tests(text: &str) -> Option<String> {
+    tests_of(text)?
+        .split(", ")
+        .find(|count| count.ends_with(" failed") && !count.starts_with("0 "))
+        .map(str::to_owned)
 }
 
 /// The line a session of plain lines has for a finished call, for a run that has
@@ -743,14 +829,11 @@ pub(crate) fn call_line(
     output: &ToolOutput,
     elapsed: std::time::Duration,
 ) -> String {
-    /// The most columns of a command or a path in it.
-    const TARGET: usize = 72;
     let mut lines = target.lines();
-    let mut first = lines.next().unwrap_or_default().to_owned();
+    let mut target = lines.next().unwrap_or_default().to_owned();
     if lines.next().is_some() {
-        first.push_str(" ...");
+        target.push_str(" ...");
     }
-    let target = shorten_middle(&first, TARGET, true);
     let row = tool_row(name, &target, output, elapsed, RowGlyphs::Words);
     format!("Tool: {}", row.plain(true))
 }
@@ -771,7 +854,11 @@ pub(super) fn printed_lines(text: &str) -> Vec<&str> {
     let Some((_, printed)) = text.strip_prefix("$ ").and_then(|it| it.split_once('\n')) else {
         return Vec::new();
     };
-    let mut lines: Vec<&str> = printed.lines().collect();
+    // The counts of a test run are Rune's as well.
+    let mut lines: Vec<&str> = printed
+        .lines()
+        .skip_while(|line| line.starts_with("[tests: ") && line.ends_with(']'))
+        .collect();
     while let Some(last) = lines.last()
         && (last.trim().is_empty() || last.starts_with('[') && last.ends_with(']'))
     {
@@ -854,9 +941,10 @@ fn group_row(held: &[HeldRow], glyphs: RowGlyphs) -> ToolRow {
         glyph: row_glyph(true, glyphs),
         label: parts.join(", "),
         target: String::new(),
+        ended: String::new(),
         result: String::new(),
         elapsed: shown_elapsed(elapsed),
-        failure: None,
+        failure: went_wrong::Told::default(),
         link: None,
     }
 }
@@ -1011,36 +1099,13 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
             .filter(|line| !line.is_empty())
     };
     let headline = lines().next().unwrap_or_default();
-    if output.is_error {
-        return shorten(headline, 96, ascii);
-    }
     if output.text.starts_with(turn::REPEAT_MARKER) {
         return "unchanged, not re-run".to_owned();
     }
     match name {
         "shell" => {
-            let state = output
-                .text
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| line.starts_with('[') && line.ends_with(']'))
-                .map(|state| {
-                    let state = &state[1..state.len().saturating_sub(1)];
-                    // The rest of it is for the model, which has to name the command.
-                    if state.starts_with("still running after ") {
-                        return "running in the background".to_owned();
-                    }
-                    state
-                        .strip_prefix("exited with status ")
-                        .map_or_else(|| shorten(state, 48, ascii), |code| format!("exit {code}"))
-                })
-                .unwrap_or_default();
-            let tests = output
-                .text
-                .lines()
-                .find_map(|line| line.strip_prefix("[tests: ")?.strip_suffix(']'));
-            match tests {
+            let state = command_end(&output.text, ascii);
+            match tests_of(&output.text) {
                 Some(tests) if !state.is_empty() => {
                     format!("{state}{}{tests}", if ascii { ", " } else { " \u{b7} " })
                 }

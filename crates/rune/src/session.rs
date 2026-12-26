@@ -122,6 +122,7 @@ mod typed;
 mod undo;
 mod viewer;
 mod warming;
+mod went_wrong;
 
 pub(crate) use calls::{call_line, handed_over, refusal_line};
 pub(crate) use export::call_subject;

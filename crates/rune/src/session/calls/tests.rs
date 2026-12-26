@@ -233,6 +233,9 @@ fn a_test_run_row_shows_its_exit_status_and_counts() {
         result_summary("shell", &output, false),
         "exit 1 \u{b7} 3 passed, 1 failed"
     );
+    // The tick says that it worked.
+    let output = ToolOutput::success("$ npm test\n[tests: 4 passed]\nok\n[exited with status 0]\n");
+    assert_eq!(result_summary("shell", &output, false), "4 passed");
 }
 
 #[test]
@@ -350,9 +353,10 @@ fn sample_row(target: &str) -> ToolRow {
         glyph: "\u{2713}",
         label: "read_file".to_owned(),
         target: target.to_owned(),
+        ended: String::new(),
         result: "3 lines".to_owned(),
         elapsed: "1.2s".to_owned(),
-        failure: None,
+        failure: went_wrong::Told::default(),
         link: None,
     }
 }
@@ -368,6 +372,7 @@ fn drawn(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String> {
 fn plain_style() -> RowStyle {
     RowStyle {
         status: String::new(),
+        error: String::new(),
         dim: String::new(),
         ascii: false,
         links: false,
@@ -393,22 +398,30 @@ fn results_align_at_the_right_when_they_fit() {
     // A wide terminal still lays the row out within a hundred columns.
     let at_140 = drawn(&row, 140, &plain_style());
     assert_eq!(rune_term::width::str_width(&at_140[0]), 99);
-    // Too narrow for three spaces of gap: the result follows the call.
-    let long = sample_row(&"x".repeat(30));
-    let at_40 = drawn(&long, 40, &plain_style());
+    // What the call acted on gives way to its result, down to a few columns.
+    let long = sample_row(&"x".repeat(60));
+    let at_50 = drawn(&long, 50, &plain_style());
     assert_eq!(
-        at_40[0],
-        format!(
-            "  \u{2713} read_file {} \u{b7} 3 lines \u{b7} 1.2s",
-            "x".repeat(30)
-        )
+        at_50,
+        [format!(
+            "  \u{2713} read_file {}\u{2026}{}   3 lines \u{b7} 1.2s",
+            "x".repeat(8),
+            "x".repeat(9)
+        )]
     );
+    // With less than that the result has its own row, and nothing is lost.
     let ascii = RowStyle {
         ascii: true,
         ..plain_style()
     };
     let at_40 = drawn(&long, 40, &ascii);
-    assert!(at_40[0].ends_with(" - 3 lines - 1.2s"), "{}", at_40[0]);
+    assert_eq!(
+        at_40,
+        [
+            format!("  \u{2713} read_file {}...{}", "x".repeat(11), "x".repeat(11)),
+            "    3 lines - 1.2s".to_owned()
+        ]
+    );
     // No result and no time: nothing is padded.
     let bare = ToolRow {
         result: String::new(),
@@ -439,9 +452,10 @@ fn targets_are_cut_in_the_middle() {
         arguments: serde_json::json!({ "path": format!("{}/end.rs", "d".repeat(40)) }).to_string(),
     };
     let target = host.call_target(&call);
-    assert!(target.starts_with("ddd"), "{target}");
-    assert!(target.ends_with("/end.rs"), "{target}");
-    assert_eq!(rune_term::width::str_width(&target), 40);
+    let row = drawn(&sample_row(&target), 60, &plain_style());
+    assert!(row[0].contains(" ddd"), "{row:?}");
+    assert!(row[0].contains("/end.rs   "), "{row:?}");
+    assert_eq!(rune_term::width::str_width(&row[0]), 59);
 }
 
 #[test]
@@ -514,7 +528,7 @@ fn a_failure_ends_a_group() {
     let bytes = capture_output(&host);
     emit_read(&host, "one.rs", None);
     emit_read(&host, "two.rs", None);
-    emit_read(&host, "three.rs", Some("three.rs does not exist"));
+    emit_read(&host, "three.rs", Some("it is gone"));
     emit_read(&host, "four.rs", None);
     emit_read(&host, "five.rs", None);
     host.emit(Event::TextDelta {
@@ -530,7 +544,7 @@ fn a_failure_ends_a_group() {
         at("read_file one.rs"),
         at("read_file two.rs"),
         at("\u{2717} read_file three.rs"),
-        at("    three.rs does not exist"),
+        at("    it is gone"),
         at("read_file four.rs"),
         at("read_file five.rs"),
     ];
@@ -563,8 +577,8 @@ fn a_failed_call_shows_its_error_on_the_next_row() {
     );
     assert!(rows[0].ends_with(" 1.5s"), "only the time: {rows:#?}");
     assert!(!rows[0].contains("exist"), "{rows:#?}");
-    assert_eq!(rows[1], "    `missing.txt` does not exist");
-    // A plain error keeps its first non-empty line, cut to the width.
+    assert_eq!(rows[1], "    it does not exist");
+    // A plain error keeps its first non-empty line, whole.
     let output = ToolOutput::failure(format!("\n{}\nsecond line", "e".repeat(60)));
     let row = tool_row(
         "shell",
@@ -575,7 +589,8 @@ fn a_failed_call_shows_its_error_on_the_next_row() {
     );
     let rows = drawn(&row, 40, &plain_style());
     assert_eq!(rows[0], "  \u{2717} shell make");
-    assert_eq!(rows[1], format!("    {}\u{2026}", "e".repeat(35)));
+    assert_eq!(rows[1], format!("    {}", "e".repeat(36)));
+    assert_eq!(rows[2], format!("    {}", "e".repeat(24)));
     // Accessible output keeps the error on the row.
     let words = tool_row(
         "shell",
@@ -598,7 +613,7 @@ fn a_failed_call_shows_its_error_on_the_next_row() {
 /// The first line of a command's result is the command, which says nothing of
 /// what went wrong.
 #[test]
-fn a_failed_command_shows_the_end_of_what_it_printed() {
+fn a_failed_command_says_how_it_ended_and_what_it_printed() {
     let row = |command: &str, printed: &str, code: i32| {
         let mut output = ToolOutput::failure(format!(
             "$ {command}\n{printed}[exited with status {code}]\n"
@@ -611,20 +626,42 @@ fn a_failed_command_shows_the_end_of_what_it_printed() {
             "shell",
             command,
             &output,
-            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(2),
             RowGlyphs::Words,
         )
-        .plain(true)
     };
     let failed = row("make", "cc a.c\na.c:1: error: no such thing\n\n", 2);
-    assert!(
-        failed.starts_with("failed shell make - a.c:1: error: no such thing"),
-        "{failed}"
+    assert_eq!(
+        failed.plain(true),
+        "failed shell make - exit 2, a.c:1: error: no such thing, 2.0s"
     );
+    let style = RowStyle {
+        error: "<red>".to_owned(),
+        dim: "<dim>".to_owned(),
+        ..plain_style()
+    };
+    let drawn = render_tool_row(&failed, 60, &style);
+    assert!(
+        drawn[0].ends_with("<red>exit 2\u{1b}[0m<dim> \u{b7} 2.0s\u{1b}[0m"),
+        "{drawn:?}"
+    );
+    assert_eq!(
+        drawn[1..],
+        [
+            "<dim>    cc a.c\u{1b}[0m",
+            "<dim>    a.c:1: error: no such thing\u{1b}[0m"
+        ]
+    );
+    let tests = row("make", "[tests: 3 passed, 1 failed]\nFAILED test_add\n", 1);
+    assert_eq!(
+        tests.plain(true),
+        "failed shell make - exit 1, FAILED test_add, 1 failed, 2.0s"
+    );
+    let row = |command: &str, printed: &str, code: i32| row(command, printed, code).plain(true);
     // A search says with 1 that it found nothing.
     for search in ["grep -rn todo src", "cat a | rg todo", "git grep todo"] {
         let row = row(search, "", 1);
-        assert_eq!(row, format!("done shell {search} - no match"));
+        assert_eq!(row, format!("done shell {search} - no match, 2.0s"));
     }
     assert!(row("grep x missing", "grep: missing: No such file\n", 2).starts_with("failed"));
     assert!(row("make", "", 1).starts_with("failed"));
