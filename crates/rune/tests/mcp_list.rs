@@ -375,7 +375,8 @@ fn malformed_declarations_do_not_echo_secret_values_or_hide_other_errors() {
 #[test]
 fn approved_stdio_can_start_during_offline_listing() {
     let workspace = Workspace::new();
-    let script = r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'; cat >/dev/null"#;
+    // Each answer waits for its question: one that comes before it belongs to none.
+    let script = r#"read a; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}'; read b; read c; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'; cat >/dev/null"#;
     workspace.configure(&json!({"local": {"command": "sh", "args": ["-c", script]}}));
     workspace.approve(&["local"]);
     let report = workspace.list(&["--offline"]);
@@ -394,7 +395,8 @@ fn offline_stdio_mcp_can_send_network_traffic() {
     // Send bytes before the MCP handshake. A connected report therefore proves
     // startup did not apply the shell tool's offline network sandbox.
     let script = format!(
-        r#"printf LOCAL_MCP_EGRESS > /dev/tcp/127.0.0.1/{port} || exit 1; printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-11-25"}}}}' '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[]}}}}'; cat >/dev/null"#
+        // Each answer waits for its question: one that comes before it belongs to none.
+        r#"printf LOCAL_MCP_EGRESS > /dev/tcp/127.0.0.1/{port} || exit 1; read a; printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-11-25"}}}}'; read b; read c; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[]}}}}'; cat >/dev/null"#
     );
     workspace.configure(&json!({"local": {"command": "/bin/bash", "args": ["-c", script]}}));
     workspace.approve(&["local"]);
@@ -609,7 +611,8 @@ fn check_unknown_name_does_not_start_other_servers_and_errors_are_redacted() {
 #[test]
 fn check_local_stdio_works_offline_without_a_provider() {
     let workspace = Workspace::new();
-    let script = r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'; cat >/dev/null"#;
+    // Each answer waits for its question: one that comes before it belongs to none.
+    let script = r#"read a; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}'; read b; read c; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'; cat >/dev/null"#;
     workspace.configure(&json!({"local": {"command": "sh", "args": ["-c", script]}}));
     workspace.approve(&["local"]);
     let output = workspace.run(&["mcp", "check", "local", "--json", "--offline"]);
