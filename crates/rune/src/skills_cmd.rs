@@ -116,6 +116,29 @@ pub fn render_list(skills: &[Listed]) -> String {
     out
 }
 
+/// Renders the names with what each skill is for, a line each, for a session.
+#[must_use]
+pub fn render_names(skills: &[Listed]) -> String {
+    if skills.is_empty() {
+        return "no skills are found here; `rune skills add <repository>` in a shell adds some\n"
+            .to_owned();
+    }
+    let names = skills.iter().map(|skill| skill.name.chars().count());
+    let width = names.max().unwrap_or(0);
+    let mut out = String::new();
+    for skill in skills {
+        let what = skill.description.as_deref().unwrap_or_default();
+        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        let _ = writeln!(
+            out,
+            "{}",
+            format!("{:<width$}  {what}", skill.name).trim_end()
+        );
+    }
+    out.push_str("the model reads one when it is needed; name it to have it read\n");
+    out
+}
+
 /// What to add.
 #[derive(Clone, Debug)]
 pub struct AddRequest {

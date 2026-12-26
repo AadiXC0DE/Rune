@@ -37,6 +37,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   where `?` begins. Headings stand out, explanations are grey, and keys are written as the row
   above the prompt has them (`shift-tab`). `/help` while the model works opens the page too, where
   it filled the conversation.
+- `/usage`, `/config` and `/sessions` do what they are called for (`/cost`, `/settings`,
+  `/resume`) where they only told what to type. `/skills` lists the skills.
+- `/settings` is a list, and Enter on an entry leads to where it is changed. `/statusline` shows
+  its fields with ticks.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

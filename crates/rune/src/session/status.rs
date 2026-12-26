@@ -265,17 +265,22 @@ pub(super) fn set_statusline(host: &SessionHost, requested: Option<&str>) -> Str
                 order
             })
             .into_iter()
-            .map(|field| {
-                let state = if shown.contains(&field) { "on" } else { "off" };
-                format!("{} {state}", field.name())
-            })
-            .collect::<Vec<_>>();
+            .map(|field| (shown.contains(&field), field.name()));
         // Accessible output is one line per event, so the list is one line.
-        return if host.accessible {
-            format!("status line: {}", fields.join(", "))
-        } else {
+        if host.accessible {
+            let fields: Vec<String> = fields
+                .map(|(on, name)| format!("{name} {}", if on { "on" } else { "off" }))
+                .collect();
+            return format!("status line: {}", fields.join(", "));
+        }
+        let tick = if host.ascii { "+" } else { "\u{2713}" };
+        let fields: Vec<String> = fields
+            .map(|(on, name)| format!("{} {name}", if on { tick } else { " " }))
+            .collect();
+        return format!(
+            "{}\n/statusline <field> turns one on or off",
             fields.join("\n")
-        };
+        );
     };
     let Some(field) = StatusField::from_name(name) else {
         let names: Vec<&str> = StatusField::ALL.iter().map(|field| field.name()).collect();
@@ -691,11 +696,18 @@ mod tests {
     fn statusline_command_toggles_a_field() {
         let host = test_host();
         let listed = set_statusline(&host, None);
-        assert_eq!(listed.lines().count(), StatusField::ALL.len(), "{listed}");
-        assert!(listed.starts_with("mode on\nqueued on\n"), "{listed}");
+        assert_eq!(
+            listed.lines().count(),
+            StatusField::ALL.len() + 1,
+            "{listed}"
+        );
+        assert!(
+            listed.starts_with("\u{2713} mode\n\u{2713} queued\n"),
+            "{listed}"
+        );
         assert!(host.status_line(200).contains("auto"));
         assert_eq!(set_statusline(&host, Some("mode")), "mode off");
-        assert!(set_statusline(&host, None).contains("mode off"));
+        assert!(set_statusline(&host, None).starts_with("  mode\n"));
         assert!(!host.status_line(200).contains("auto"), "mode hidden");
         assert_eq!(set_statusline(&host, Some("Mode")), "mode on");
         assert_eq!(

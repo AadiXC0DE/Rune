@@ -1600,6 +1600,8 @@ history. Press Alt with lowercase `r`.
 
 Type `/` to see them, what is used most first, with those of your project and your own. What
 can follow a name is shown once the name is complete. `/help` has the list with the keys.
+`/usage`, `/config`, `/sessions`, `/models`, `/login` and `/exit` work too: they are `/cost`,
+`/settings`, `/resume`, `/model`, `/connect` and `/quit`.
 
 | Command | What it does |
 | --- | --- |
@@ -1629,6 +1631,8 @@ can follow a name is shown once the name is complete. `/help` has the list with 
 | `/export [html] [path] [--json \| --html]` | write the conversation to a file |
 | `/cost`, `/budget [dollars\|off]` | what the session has spent, and its limit |
 | `/status`, `/statusline [field]` | show the setup; turn a field of the status row on or off for this session |
+| `/settings` | what the session is set to, as a list whose entries can be changed |
+| `/skills` | the skills the model can use here |
 | `/theme [name]`, `/terminal-setup` | colours; make Shift-Enter insert a newline |
 | `/help`, `/quit` | commands and keys; leave. `exit`, `quit` or `:q` alone at the prompt leaves too |
 

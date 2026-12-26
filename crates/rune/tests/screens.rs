@@ -258,3 +258,32 @@ fn help_is_one_page_and_a_question_mark_opens_it_at_the_keys() {
     session.press("q");
     session.see("/ commands");
 }
+
+#[test]
+fn a_command_known_from_elsewhere_does_what_it_is_called_for() {
+    let place = Place::new(vec![Turn::text("Hello.")]);
+    let skill = place.project().join("skills/release-notes");
+    std::fs::create_dir_all(&skill).expect("skill folder");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: release-notes\ndescription: Write the notes of a release.\n---\nText.\n",
+    )
+    .expect("skill");
+    let mut session = place.start(&[], 100, 50);
+    session.see("/ commands");
+    session.submit("/usage");
+    session.see("no requests have been made in this session yet");
+    session.submit("/skills");
+    session.see("  release-notes  Write the notes of a release.");
+    session.submit("/statusline");
+    session.see("  ✓ mode");
+    // The settings are a list, and what is chosen there can be changed at once.
+    session.submit("/config");
+    session.see("↑↓ choose   enter change   type to search   esc back");
+    session.press("perm");
+    session.see("> permissions");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    session.press("\r");
+    let screen = session.see("auto (current)");
+    assert_eq!(row(&screen, "> /"), "> /permissions", "{screen}");
+}

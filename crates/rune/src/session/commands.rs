@@ -15,7 +15,7 @@ use super::export::{copy_command, no_conversation};
 use super::line::{Conversation, Keys};
 use super::models::set_effort;
 use super::permissions::{set_network, set_permissions};
-use super::pickers::confirm_choice;
+use super::pickers::{confirm_choice, pick_index};
 use super::profile::set_agent;
 use super::screen::{LockedSink, flush_lines};
 use super::servers::{self, mcp_command, mcp_login};
@@ -92,6 +92,12 @@ impl Conversation<'_> {
                 return Ok(Step::Continue);
             }
             captured = help_page(None, self.commands).into_bytes();
+        }
+        if rune_term::commands::canonical(name) == "settings"
+            && keys.reader.is_active()
+            && !host.accessible
+        {
+            return self.change_setting(&info, sink, keys);
         }
         // Each note is a line of its own, however many a command writes.
         let mut note = |text: String| {
@@ -183,7 +189,8 @@ impl Conversation<'_> {
                 self.history.freeze_pins();
                 host.forget_context();
                 note(
-                    "instructions reloaded; the next request rebuilds the cached prefix".to_owned(),
+                    "instructions, skills and the map are read again, for the next message"
+                        .to_owned(),
                 );
                 if let Some(left) = servers::not_taken_up(host, config) {
                     note(left);
@@ -312,6 +319,56 @@ impl Conversation<'_> {
             host.offer_hint(crate::hints::Hint::Judge);
         }
         Ok(next)
+    }
+
+    /// `/settings` where a list can be shown: what the session is set to, each
+    /// with the command that changes it.
+    fn change_setting(
+        &self,
+        info: &SessionInfo<'_>,
+        sink: &LockedSink,
+        keys: &mut Keys<'_>,
+    ) -> Result<Step> {
+        let host = self.host;
+        let theme = lock_value(&host.theme_name).clone();
+        let shown = lock_value(&host.statusline).len();
+        let settings = [
+            ("model", info.model.clone(), "/model"),
+            ("provider", info.provider.to_owned(), "/connect"),
+            ("effort", info.effort.to_string(), "/effort "),
+            ("permissions", info.mode.label().to_owned(), "/permissions "),
+            ("colours", theme, "/theme"),
+            (
+                "row above the prompt",
+                format!("{shown} fields"),
+                "/statusline ",
+            ),
+        ];
+        let rows: Vec<String> = settings
+            .iter()
+            .map(|(name, value, _)| format!("{name:<22}{value}"))
+            .collect();
+        let title = "what this session is set to";
+        let chosen = pick_index(
+            keys.reader,
+            host,
+            &sink.stream,
+            title,
+            "enter change",
+            &rows,
+        )?;
+        keys.reader.clear();
+        Ok(match chosen.and_then(|at| settings.get(at)) {
+            None => Step::Continue,
+            Some((_, _, "/model")) => Step::PickModel,
+            Some((_, _, "/theme")) => Step::PickTheme,
+            Some((_, _, "/connect")) => Step::Connect(None),
+            // Its values are offered as if it had been typed.
+            Some((_, _, command)) => {
+                keys.reader.replace(command);
+                Step::Continue
+            }
+        })
     }
 
     /// `/terminal-setup`: shows what a terminal needs for its newline key, and
@@ -994,6 +1051,11 @@ pub(super) fn handle_command<W: std::io::Write>(
         }
         "settings" => {
             let _ = writeln!(output, "{}", render_settings(info));
+            Ok(Handled::Continue)
+        }
+        "skills" => {
+            let found = crate::skills_cmd::list(&Paths::from_process(), self_workspace)?;
+            let _ = write!(output, "{}", crate::skills_cmd::render_names(&found));
             Ok(Handled::Continue)
         }
         "history" => {

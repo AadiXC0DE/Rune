@@ -235,7 +235,13 @@ pub const BUILTINS: &[Builtin] = &[
         name: "settings",
         arguments: "",
         group: Group::Rune,
-        summary: "the settings in use",
+        summary: "what this session is set to, and change it",
+    },
+    Builtin {
+        name: "skills",
+        arguments: "",
+        group: Group::Rune,
+        summary: "the skills the model can use here",
     },
     Builtin {
         name: "theme",
@@ -279,13 +285,10 @@ pub const BUILTINS: &[Builtin] = &[
 const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
     (&["clear", "reset"], "/new starts a fresh conversation"),
     (
-        &["config", "preferences"],
+        &["preferences"],
         "/settings shows the settings in use, and `rune config set` in a shell changes them",
     ),
-    (
-        &["usage", "stats"],
-        "/cost shows what this session has spent",
-    ),
+    (&["stats"], "/cost shows what this session has spent"),
     (&["review"], "`rune review` in a shell reviews your changes"),
     (&["doctor"], "`rune doctor` in a shell checks this setup"),
     (
@@ -303,17 +306,10 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
     (&["memory", "remember"], "# <note> adds a note to AGENTS.md"),
     (&["agents", "subagents"], "/agent lists the agent profiles"),
     (
-        &["skills"],
-        "`rune skills list` in a shell lists the skills found here",
-    ),
-    (
         &["mode", "approvals", "allowed-tools", "sandbox"],
         "/permissions shows the mode and the saved rules",
     ),
-    (
-        &["sessions", "continue"],
-        "/resume switches to a saved session",
-    ),
+    (&["continue"], "/resume switches to a saved session"),
     (
         &["compress", "summarize"],
         "/compact summarizes older turns",
@@ -335,7 +331,14 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
 ];
 
 /// Other names of commands. They work, and are offered once they are typed.
-pub const ALIASES: &[(&str, &str)] = &[("models", "model"), ("exit", "quit"), ("login", "connect")];
+pub const ALIASES: &[(&str, &str)] = &[
+    ("models", "model"),
+    ("exit", "quit"),
+    ("login", "connect"),
+    ("usage", "cost"),
+    ("config", "settings"),
+    ("sessions", "resume"),
+];
 
 /// The name a command is known by, for another name of it.
 #[must_use]
@@ -579,8 +582,8 @@ mod tests {
                 "there is no `/clear` here; /new starts a fresh conversation",
             ),
             (
-                "usage",
-                "there is no `/usage` here; /cost shows what this session has spent",
+                "stats",
+                "there is no `/stats` here; /cost shows what this session has spent",
             ),
             (
                 "review",
@@ -666,6 +669,8 @@ mod tests {
     fn something_that_is_not_a_command_offers_nothing() {
         assert!(matching("zzz").is_empty());
         assert!(matching("usage").is_empty());
+        // It works all the same.
+        assert_eq!(canonical("usage"), "cost");
     }
 
     #[test]
