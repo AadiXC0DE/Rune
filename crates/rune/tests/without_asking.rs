@@ -335,12 +335,19 @@ impl Terminal {
     }
 
     fn ends(&mut self) {
-        let mut code = None;
-        until("the session to end", || {
-            code = self.child.try_wait().expect("child");
-            code.is_some()
-        });
-        assert!(code.is_some_and(|code| code.success()), "{code:?}");
+        let started = Instant::now();
+        let code = loop {
+            if let Some(code) = self.child.try_wait().expect("child") {
+                break code;
+            }
+            assert!(
+                started.elapsed() < WAIT,
+                "the session did not end: {:?}",
+                String::from_utf8_lossy(&self.drawn.lock().expect("lock"))
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(code.success(), "{code:?}");
     }
 }
 
@@ -508,6 +515,8 @@ fn a_session_contacts_two_places_and_leaves_nothing_running() {
         vec![
             Turn::call("c1", "shell", &call.to_string()),
             Turn::text("It is running."),
+            // Asked for when the command had written its file before the answer came.
+            Turn::text("Nothing to check."),
         ],
     );
     let mut terminal = machine.open();
