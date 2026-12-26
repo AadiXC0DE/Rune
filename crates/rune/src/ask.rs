@@ -143,6 +143,8 @@ pub struct Options {
     pub continue_turn: Option<SessionId>,
     /// A saved session the prompt is sent to as its next message.
     pub resume: Option<SessionId>,
+    /// Go on with it here although it belongs to another folder.
+    pub here: bool,
     /// The schema the final answer has to match.
     pub output_schema: Option<OutputSchema>,
     /// Where the final answer is written, besides standard output.
@@ -200,13 +202,17 @@ impl SessionLimit {
 
 impl Resumed {
     /// Opens the session. With `unfinished` its last turn is what is continued,
-    /// and one that cannot be is refused.
-    fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
+    /// and one that cannot be is refused. So is one of another folder, unless it is
+    /// gone or the session is wanted `here`.
+    fn open(paths: &Paths, id: &SessionId, unfinished: bool, here: bool) -> Result<Self> {
         let (store, state) = crate::session_log::open_to_go_on(paths, id)?;
         let moved = crate::session_folder::Other::than(
             &crate::current_workspace()?,
             state.workspace.as_deref(),
         );
+        if let Some(other) = moved.as_ref().filter(|other| !other.gone && !here) {
+            return Err(other.refusal(id.as_str()));
+        }
         let mut history = crate::session_log::history_from(&state);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.freeze_pins();
@@ -2768,7 +2774,7 @@ pub fn run(
         .continue_turn
         .as_ref()
         .or(options.resume.as_ref())
-        .map(|id| Resumed::open(paths, id, options.continue_turn.is_some()))
+        .map(|id| Resumed::open(paths, id, options.continue_turn.is_some(), options.here))
         .transpose()?;
     // Validate before touching the network so a missing credential or an
     // unselected model is reported immediately and names the remedy.

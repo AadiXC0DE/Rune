@@ -63,6 +63,18 @@ fn a_run_goes_on_with_a_session_of_another_folder_only_when_told_to() {
     );
     assert!(said.contains("project"), "{said}");
     assert!(said.contains("--here"), "{said}");
+    // As JSON where that was asked for, and before a run in the background begins.
+    let refused = run_in(&place, &other, &["ask", "--json", "--resume", &id, "more"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let result: serde_json::Value = serde_json::from_slice(&refused.stdout).expect("JSON");
+    let why = result["error"].to_string();
+    assert!(why.contains("belongs to"), "{result}");
+    let refused = run_in(
+        &place,
+        &other,
+        &["ask", "--background", "--resume", &id, "more"],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert_eq!(place.provider.request_count(), 1);
 
     let output = run_in(&place, &other, &["ask", "--resume", &id, "--here", "more"]);

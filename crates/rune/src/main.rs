@@ -964,6 +964,7 @@ fn run_ask(
         no_save: launch.has_flag("--no-save"),
         continue_turn,
         resume,
+        here: launch.here,
         goal,
         judge,
         context_report,

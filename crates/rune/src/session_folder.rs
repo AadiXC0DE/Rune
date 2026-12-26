@@ -135,7 +135,9 @@ pub fn settle(launch: &mut Launch, paths: &Paths, workspace: &Utf8Path) -> Resul
         return Ok(Settled::Here);
     }
     let asks = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let once = launch.command.answers_once();
+    // Such a run says it itself, as JSON where that was asked for.
+    let once = launch.command.answers_once()
+        || crate::has_prompt(launch) && !crate::interactive_stdin() && !launch.accessible;
     let named = launch
         .flag("--continue-turn")
         .map(crate::cli::classify_resume);
@@ -165,6 +167,9 @@ pub fn settle(launch: &mut Launch, paths: &Paths, workspace: &Utf8Path) -> Resul
     else {
         return Ok(Settled::Here);
     };
+    if once && !launch.has_flag("--background") {
+        return Ok(Settled::Here);
+    }
     if once || !asks {
         return Err(other.refusal(id.as_str()));
     }
