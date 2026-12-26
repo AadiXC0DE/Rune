@@ -60,7 +60,7 @@ impl SessionHost {
         lock_value(&self.calls.live_tail).clear();
         if let Ok(mut running) = self.calls.running.lock() {
             running.push(Running {
-                id: call.id.clone(),
+                call: call.clone(),
                 label: self.running_label(call, activity),
                 started: std::time::Instant::now(),
                 tail: call.name == "shell" || call.name.starts_with("mcp_"),
@@ -85,7 +85,7 @@ impl SessionHost {
             self.files.note_change();
         }
         if let Ok(mut running) = self.calls.running.lock() {
-            running.retain(|running| running.id != call.id);
+            running.retain(|running| running.call.id != call.id);
         }
         // A plan change is reported by its own event.
         if call.name == "update_plan" && !output.is_error {
@@ -371,6 +371,32 @@ impl SessionHost {
             .collect()
     }
 
+    /// The rows of the calls that ran when the turn was stopped, each with what it
+    /// printed last: they would go with the live region, and nothing would say what
+    /// was stopped.
+    pub(super) fn stopped_rows(&self) -> Vec<String> {
+        let stopped = std::mem::take(&mut *lock_value(&self.calls.running));
+        let dim = self.theme().sgr(Slot::Dim, self.depth);
+        let mut tail = Some(self.tail_rows(usize::from(self.width()), &dim));
+        let mut rows = Vec::new();
+        for running in stopped {
+            let output = ToolOutput::failure("interrupted");
+            let elapsed = running.started.elapsed();
+            let mut row = self.finished_row(&running.call, &output, elapsed);
+            row.failure = None;
+            "interrupted".clone_into(&mut row.result);
+            rows.extend(if self.accessible {
+                transcript::accessible_lines(&[transcript::Entry::tool(row.plain(true))])
+            } else {
+                self.styled_tool_rows(&row, true)
+            });
+            if running.tail {
+                rows.extend(tail.take().unwrap_or_default());
+            }
+        }
+        self.spaced(RowKind::Tool, &rows)
+    }
+
     /// Redraws the live region while a turn is quiet, at most four times a
     /// second, so the spinner and the elapsed time move. The pause between
     /// redraws is long enough that a reader waiting for a quiet terminal,
@@ -505,7 +531,7 @@ pub(super) fn held_lines(host: &SessionHost, held: &[HeldRow]) -> Vec<String> {
 /// A call that is running, as the live region shows it.
 #[derive(Clone, Debug)]
 pub(super) struct Running {
-    pub(super) id: String,
+    pub(super) call: turn::PreparedCall,
     pub(super) label: String,
     pub(super) started: std::time::Instant,
     /// Whether the call's newest output lines are drawn under it.

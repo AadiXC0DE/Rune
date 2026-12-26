@@ -131,6 +131,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   and sent afterwards, and Escape stops waiting.
 - `/mcp` lists a server added while the session is open, and `/mcp reconnect NAME` connects it where
   tools are found by search. `/reload` names servers and hooks it does not take up.
+- A command you stop stays on the screen with what it printed last.
 
 ## 0.2.0
 

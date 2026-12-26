@@ -437,3 +437,27 @@ fn a_server_added_while_a_session_is_open_connects_when_it_is_asked_for() {
         sent[0].body
     );
 }
+
+#[test]
+fn a_stopped_command_stays_on_the_screen_with_what_it_printed() {
+    let command = format!("echo part-one; {}", sleep(30, "part-two"));
+    let call = serde_json::json!({ "action": "run", "command": command }).to_string();
+    let place = Place::new(vec![Turn::call("s1", "shell", &call), Turn::text("NEVER")]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("build it");
+    session.until("its first output", |screen| {
+        screen.lines().any(|row| row.trim() == "part-one")
+    });
+    session.press("\u{1b}");
+    let screen = session.see("[interrupted]");
+    let row = screen
+        .lines()
+        .find(|row| row.contains("shell echo part-one;"))
+        .unwrap_or_else(|| panic!("no row of the command in:\n{screen}"));
+    assert!(row.contains("interrupted"), "{row}");
+    assert!(
+        screen.lines().any(|row| row.trim() == "part-one"),
+        "{screen}"
+    );
+}

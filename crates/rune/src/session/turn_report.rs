@@ -373,7 +373,8 @@ pub(super) fn report_turn(
         _ => {}
     }
 
-    let mut rows = host.entry_rows(&entries);
+    let mut rows = host.stopped_rows();
+    rows.extend(host.entry_rows(&entries));
     if let Some(answer) = answer {
         rows.extend(host.spaced(RowKind::Assistant, &answer));
     }
@@ -439,7 +440,7 @@ pub(super) fn report_failed_turn(
     {
         after.push(Entry::notice(text.clone()));
     }
-    let mut rows = Vec::new();
+    let mut rows = host.stopped_rows();
     if let Some(answer) = answer {
         rows.extend(host.spaced(RowKind::Assistant, &answer));
     }
