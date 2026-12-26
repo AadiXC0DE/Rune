@@ -196,6 +196,13 @@ fn give_key(console: &mut ConPty, key: &str) {
     enter(console);
 }
 
+/// Takes the name that is proposed for a server.
+fn take_name(console: &mut ConPty) {
+    expect(console, "name for this server");
+    expect(console, "> local");
+    enter(console);
+}
+
 /// Moves down the card to the row that starts with `target` and takes it.
 fn take_row(console: &mut ConPty, target: &str) {
     for _ in 0..30 {
@@ -326,6 +333,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             assert!(!screen.contains("works too"), "{screen}");
             give_key(&mut console, GOOD_KEY);
         }
+        take_name(&mut console);
         expect(&mut console, "this session uses house-model");
         assert!(
             service.keys().iter().all(|key| key == GOOD_KEY),
@@ -402,6 +410,7 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
     submit(&mut console, &service.url());
     expect(&mut console, "API key for");
     give_key(&mut console, GOOD_KEY);
+    take_name(&mut console);
     expect(&mut console, "HOUSE-ANSWER");
     let seen = service.seen.lock().expect("seen").clone();
     assert!(
@@ -511,9 +520,10 @@ fn a_server_of_ones_own_is_connected_without_v1_and_without_a_key() {
     submit(&mut console, &format!("http://127.0.0.1:{port}"));
     expect(&mut console, "enter alone if the server needs none");
     enter(&mut console);
+    take_name(&mut console);
     expect(
         &mut console,
-        "connected your own server; this session uses house-model",
+        "connected local; this session uses house-model",
     );
     submit(&mut console, "/quit");
     assert_eq!(console.wait_exit(WAIT), Some(0));

@@ -11,9 +11,9 @@ use rune_term::transcript;
 use super::super::composer::{next_key, suspend_session};
 use super::super::screen::LiveSink;
 use super::super::text::styled;
-use super::super::{SessionHost, lock_value};
+use super::super::{SessionHost, Standing, lock_value};
 use super::fitted;
-use crate::connect_flow::Key;
+use crate::connect_flow::{self, Key};
 use crate::provider_setup;
 
 /// Said beside a question that can be left without a check.
@@ -288,6 +288,31 @@ pub(super) fn ask_address(
             unchecked: filled.unchecked,
         }));
     }
+}
+
+/// Asks how a server is to be called. Enter takes the name that is proposed.
+pub(super) fn ask_name(
+    host: &SessionHost,
+    reader: &mut KeyReader,
+    out: &LiveSink,
+    config: &Standing,
+    url: &str,
+) -> Result<Option<String>> {
+    let taken =
+        |name: &str| connect_flow::is_taken(&config.paths, config.to_connect(), name, url);
+    let check = |typed: &str| {
+        let name = connect_flow::own_name(typed)?;
+        if taken(&name) {
+            return Err(format!("{name} is another server; choose another name"));
+        }
+        Ok(name)
+    };
+    let field = Field {
+        notes: vec!["it stands in /model and in the settings".to_owned()],
+        initial: connect_flow::propose_name(url, &taken),
+        ..Field::new("name for this server", &check)
+    };
+    Ok(ask(host, reader, out, field)?.map(|filled| filled.text))
 }
 
 /// What is known when a key is asked for.

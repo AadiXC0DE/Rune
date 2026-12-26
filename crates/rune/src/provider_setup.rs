@@ -148,6 +148,14 @@ pub fn agreed_plain_http(settings: &Settings, base_url: &str) -> Option<String> 
     rune_net::transport::private_http_host(base_url).filter(|host| *host == agreed)
 }
 
+/// The address the user's file says a provider may be reached at over plain HTTP.
+pub fn saved_plain_http(paths: &Paths, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_edit::user_file(paths)).ok()?;
+    let document: toml::Table = text.parse().ok()?;
+    let provider = document.get("providers")?.get(name)?;
+    provider.get("plain_http")?.as_str().map(str::to_owned)
+}
+
 /// The headers the active provider's `[providers.<name>.headers]` table adds.
 fn configured_headers(settings: &Settings) -> Vec<(String, String)> {
     let canonical = rune_net::compat::canonical_preset(settings.provider.as_str());
@@ -358,6 +366,13 @@ pub fn save_key(paths: &Paths, key: &str, value: Option<toml::Value>) -> Result<
 pub fn save_selection(paths: &Paths, selection: &Selection) -> Result<()> {
     config_edit::change(&config_edit::user_file(paths), |document| {
         selection_edits(document, selection)
+    })
+}
+
+/// Writes the model of a provider that is not selected with it.
+pub fn save_model(paths: &Paths, selection: &Selection) -> Result<()> {
+    config_edit::change(&config_edit::user_file(paths), |document| {
+        model_edit(document, selection).into_iter().collect()
     })
 }
 

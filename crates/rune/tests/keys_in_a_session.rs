@@ -35,17 +35,23 @@ struct Service {
 
 impl Service {
     fn taking(good: &str) -> Self {
+        Self::serving(good, "house-model")
+    }
+
+    /// An empty key stands for a service that looks at none.
+    fn serving(good: &str, model: &'static str) -> Self {
+        let any = good.is_empty();
         let good = format!("Bearer {good}");
         let held = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(AtomicBool::new(false));
         let (waits, arrived) = (Arc::clone(&held), Arc::clone(&asked));
         let server = RouteServer::start(move |asked: &Asked| {
-            if asked.header("authorization") != Some(good.as_str()) {
+            if !any && asked.header("authorization") != Some(good.as_str()) {
                 let why = json!({"error": {"message": "Incorrect API key provided."}});
                 return Reply::error(401, &why);
             }
             if asked.method == "GET" {
-                return Reply::json(&json!({"data": [{"id": "house-model"}]}));
+                return Reply::json(&json!({"data": [{"id": model}]}));
             }
             arrived.store(true, Ordering::Release);
             while waits.load(Ordering::Acquire) {
@@ -113,6 +119,10 @@ impl Home {
             "provider = \"groq\"\nbase_url = \"{}\"\n[models]\ngroq = \"house-model\"\n",
             service.url()
         ))
+    }
+
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.0.path().join("config.toml")).expect("config")
     }
 
     fn environment(&self, more: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
@@ -597,7 +607,9 @@ fn a_failed_address_comes_back_to_be_corrected_and_the_key_with_it() {
         !screen.contains(&format!("> http://{wrong}"))
     });
     terminal.submit(&service.url());
-    terminal.see("this session uses house-model");
+    terminal.see("name for this server");
+    enter(&mut terminal);
+    terminal.see("connected local; this session uses house-model");
 }
 
 /// The mark stays on what was tried, and Enter tries it again.
@@ -680,4 +692,163 @@ fn a_person_without_a_key_is_told_where_to_get_one() {
     terminal.see("> openrouter");
     enter(&mut terminal);
     terminal.see("make one at https://openrouter.ai/settings/keys   ctrl-o opens it");
+}
+
+/// Opens the question for the address of a server of one's own and answers it.
+fn give_address(terminal: &mut Terminal, url: &str) {
+    terminal.submit("your own server");
+    terminal.see("> your own server");
+    enter(terminal);
+    terminal.see("address of the server");
+    terminal.submit(url);
+}
+
+/// Each server keeps its address, its key and its model, and adding one is not going there.
+#[test]
+fn a_second_server_does_not_take_the_place_of_the_first() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model provider to start");
+    give_address(&mut terminal, &corp.url());
+    terminal.see("API key for your own server");
+    terminal.press("corp-secret-key");
+    terminal.see("(hidden, 15 characters)");
+    enter(&mut terminal);
+    // The name that is proposed can be changed.
+    terminal.see("> local");
+    terminal.press("\x15ollama");
+    terminal.see("> ollama");
+    enter(&mut terminal);
+    terminal.see("ollama is the name of a provider; choose another");
+    terminal.press("\x15corp");
+    terminal.see("> corp");
+    enter(&mut terminal);
+    terminal.see("connected corp; this session uses corp-large");
+
+    terminal.submit("/connect");
+    terminal.see("add a provider");
+    give_address(&mut terminal, &lab.url());
+    terminal.see("enter alone if the server needs none");
+    enter(&mut terminal);
+    terminal.see("> local");
+    enter(&mut terminal);
+    let screen = terminal.see("enter use lab-coder from local now   esc stay here");
+    assert!(
+        screen.contains("added local. this session stays on corp-large"),
+        "{screen}"
+    );
+    terminal.press("\x1b");
+    terminal.see("this session stays on corp-large; /model goes there");
+    assert!(home.config().contains("provider = \"corp\""), "{}", home.config());
+    terminal.submit("hello corp");
+    terminal.see("HOUSE-ANSWER");
+    assert_eq!((corp.messages().len(), lab.messages().len()), (1, 0));
+
+    // It is there when it is wanted, also without a restart.
+    terminal.submit("/model local::lab-coder");
+    terminal.see("model set to lab-coder on local");
+    terminal.submit("hello lab");
+    terminal.until("the lab is asked", |_| lab.messages().len() == 1);
+    // And the first one is where it was, with its key.
+    terminal.submit("/model corp::corp-large");
+    terminal.see("model set to corp-large on corp");
+    terminal.submit("hello again");
+    terminal.until("corp is asked", |_| corp.messages().len() == 2);
+    assert!(
+        corp.keys().iter().all(|key| key == "corp-secret-key"),
+        "{:?}",
+        corp.keys()
+    );
+    assert!(!lab.keys().contains(&"corp-secret-key".to_owned()));
+}
+
+/// Enter goes there, for this session and for new ones.
+#[test]
+fn enter_goes_on_with_the_provider_that_was_added() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::on(&corp);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "corp-secret-key")]);
+    terminal.see("/ commands");
+    terminal.submit("/connect");
+    terminal.see("add a provider");
+    give_address(&mut terminal, &lab.url());
+    terminal.see("enter alone if the server needs none");
+    enter(&mut terminal);
+    terminal.see("> local");
+    enter(&mut terminal);
+    terminal.see("enter use lab-coder from local now");
+    enter(&mut terminal);
+    terminal.see("connected local; this session uses lab-coder");
+    assert!(home.config().contains("provider = \"local\""), "{}", home.config());
+    terminal.submit("hello lab");
+    terminal.until("the lab is asked", |_| lab.messages().len() == 1);
+}
+
+/// `rune connect`, with a name of one's own, and with the numbered questions.
+#[test]
+fn a_named_server_may_need_no_key() {
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let url = lab.url();
+    let connected = home.run(&["connect", "gpu-box", "--url", &url, "--json"], &[]);
+    assert!(connected.status.success(), "{connected:?}");
+    let said = String::from_utf8_lossy(&connected.stdout).into_owned();
+    assert!(said.contains("gpu-box is used without a key"), "{said}");
+    let asked = home.run(&["ask", "hello"], &[]);
+    assert!(asked.status.success(), "{asked:?}");
+
+    // One that wants a key says so, and nothing is saved.
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let before = home.config();
+    let url = corp.url();
+    let refused = home.run(&["connect", "corp", "--url", &url, "--json"], &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(home.config(), before);
+}
+
+/// The questions of a shell keep the first server too.
+#[test]
+fn a_second_server_is_named_in_the_numbered_questions() {
+    let corp = Service::serving("corp-secret-key", "corp-large");
+    let lab = Service::serving("", "lab-coder");
+    let home = Home::new("");
+    let connect = |answers: String| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .arg("connect")
+            .env_clear()
+            .envs(home.environment(&[]))
+            .current_dir(home.0.path().join("project"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("rune");
+        let mut typed = child.stdin.take().expect("input");
+        std::io::Write::write_all(&mut typed, answers.as_bytes()).expect("typed");
+        drop(typed);
+        let output = child.wait_with_output().expect("output");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let said = connect(format!("chat_completions\n{}\ncorp-secret-key\n", corp.url()));
+    assert!(said.contains("connected chat_completions"), "{said}");
+    let said = connect(format!("chat_completions\n{}\nlab\n\n", lab.url()));
+    assert!(said.contains("name (press Enter for local)"), "{said}");
+    assert!(said.contains("connected lab"), "{said}");
+    assert!(said.contains("model     lab-coder"), "{said}");
+    let asked = home.run(
+        &["ask", "--provider", "chat_completions", "hello"],
+        &[],
+    );
+    assert!(asked.status.success(), "{asked:?}");
+    assert_eq!(corp.messages().len(), 1);
+
+    // Naming the first one with another address says what that does.
+    let url = lab.url();
+    let args = ["connect", "chat_completions", "--url", &url, "--json"];
+    let said = String::from_utf8_lossy(&home.run(&args, &[]).stdout).into_owned();
+    assert!(said.contains(&format!("it takes the place of {}", corp.url())), "{said}");
 }

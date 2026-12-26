@@ -255,7 +255,68 @@ const NO_KEY: &str = "none";
 /// Whether a server may need no key, so that an empty answer is one.
 #[must_use]
 pub fn may_need_no_key(name: &str) -> bool {
-    providers::lookup(name).is_some_and(|entry| entry.base_url.is_none())
+    providers::lookup(name).is_none_or(|entry| entry.base_url.is_none())
+}
+
+/// Proposes a name for a server from its address: `corp` for `llm.corp.example`, the
+/// number for one that has no name, `local` for this machine. `taken` says that another
+/// server has it.
+#[must_use]
+pub fn propose_name(base_url: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let place = rune_net::transport::authority(base_url);
+    let host = place.rsplit_once(':').map_or(place, |(host, _)| host);
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    let name = if rune_net::transport::is_loopback_url(base_url) {
+        "local"
+    } else if host.parse::<std::net::IpAddr>().is_ok() {
+        &host
+    } else {
+        // The name before the ending, which can have two parts, as in `corp.co.uk`.
+        let mut before = labels.iter().rev().skip(1);
+        let name = before.next().copied().unwrap_or(&host);
+        match before.next() {
+            Some(longer) if name.len() <= 3 && labels.last().is_some_and(|end| end.len() == 2) => {
+                longer
+            }
+            _ => name,
+        }
+    };
+    let name: String = name
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .take(24)
+        .collect();
+    let numbered = (2..100).map(|at| format!("{name}-{at}"));
+    std::iter::once(name.clone())
+        .chain(numbered)
+        .find(|name| own_name(name).is_ok() && !taken(name))
+        .unwrap_or(name)
+}
+
+/// The name of a server of the user's own, or why it cannot be one: a provider of the
+/// table is found by its name, and an account has an `@`.
+pub fn own_name(typed: &str) -> std::result::Result<String, String> {
+    let name = typed.trim().to_ascii_lowercase();
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+    if name.is_empty() || name.len() > providers::MAX_ACCOUNT_NAME || !name.bytes().all(plain) {
+        return Err("use letters, digits, - and _, at most 32 of them".to_owned());
+    }
+    if token_kind(typed.trim()).is_some() {
+        return Err("that looks like an API key, not a name".to_owned());
+    }
+    if providers::lookup(&name).is_some() {
+        return Err(format!("{name} is the name of a provider; choose another"));
+    }
+    Ok(name)
+}
+
+/// Whether another server than the one at this address has a name already.
+#[must_use]
+pub fn is_taken(paths: &Paths, settings: &Settings, name: &str, base_url: &str) -> bool {
+    let known = crate::connections::Connections::load(paths);
+    (known.has(name) || settings.provider.as_str() == name)
+        && !is_known(paths, settings, name, base_url)
 }
 
 /// The error for a name that is neither a preset nor a configured provider.
@@ -672,14 +733,15 @@ fn first_key(
         return match exported_key(paths, target, typed) {
             Some((key, None)) => Ok(key),
             Some((_, Some(host))) => Err(no_yes(name, base_url, &host)),
-            None => {
-                let found = rune_net::auth::resolve(paths, name, variable)?
-                    .ok_or_else(|| rune_net::auth::missing_credential_error(name, variable))?;
-                Ok(Key {
+            None => match rune_net::auth::resolve(paths, name, variable)? {
+                Some(found) => Ok(Key {
                     from: KeyFrom::Stored,
                     ..Key::given(found.expose().to_owned())
-                })
-            }
+                }),
+                // The server says itself whether it needs one.
+                None if variable.is_none() && may_need_no_key(name) => Ok(Key::none()),
+                None => Err(rune_net::auth::missing_credential_error(name, variable)),
+            },
         };
     };
     if let Some((key, host)) = exported_key(paths, target, typed) {
@@ -879,19 +941,23 @@ pub struct Connected {
     pub note: Option<String>,
     /// Whether the endpoint answered. An offline connection was not checked.
     pub checked: bool,
+    /// Whether it was only added beside the one in use.
+    pub added: bool,
 }
 
 /// Connects a provider in one flow and reports what was written.
 ///
 /// Returns what was connected, so the caller can act on it without deciding
-/// again which provider that was.
+/// again which provider that was. Beside the provider that is `in_use` another one is only
+/// added, and new sessions go on starting where they did.
 pub fn run(
     paths: &Paths,
     settings: &Settings,
     entry: &KnownProvider,
+    in_use: Option<&rune_core::config::Provider>,
     answers: &mut dyn Answers,
 ) -> Result<Connected> {
-    let name = entry.name.to_owned();
+    let mut name = entry.name.to_owned();
     let base_url = match entry.base_url {
         Some(_) if crate::chatgpt::signs_in(&name) => crate::chatgpt::api_url(),
         // Connecting the provider in use again, to replace its key, keeps an
@@ -907,8 +973,19 @@ pub fn run(
             None => ask_endpoint(&name, answers)?,
         },
     };
+    // The first one keeps its address and its key.
+    if name == OWN_SERVER && is_taken(paths, settings, &name, &base_url) {
+        name = match crate::connections::Connections::load(paths).server_at(&base_url) {
+            Some(known) => known.to_owned(),
+            None => ask_name(paths, settings, &base_url, answers)?,
+        };
+    }
     let settings = &agree_to_plain_http(settings, &name, &base_url, false, Some(&mut *answers))?;
+    let adds = in_use.is_some_and(|in_use| {
+        !rune_core::config::is_same(in_use, &rune_core::config::parse_provider(&name))
+    });
     let place = Place {
+        adds,
         typed: entry.base_url.is_none() && !is_known(paths, settings, &name, &base_url),
         base_url,
         key_env: None,
@@ -917,6 +994,33 @@ pub fn run(
     println!();
     report(&connected);
     Ok(connected)
+}
+
+/// Asks for the name of a second server. Enter takes the one that is proposed.
+fn ask_name(
+    paths: &Paths,
+    settings: &Settings,
+    base_url: &str,
+    answers: &mut dyn Answers,
+) -> Result<String> {
+    let taken = |name: &str| is_taken(paths, settings, name, base_url);
+    let proposed = propose_name(base_url, &taken);
+    println!();
+    println!("Another server is connected already, so this one needs a name.");
+    let typed = answers
+        .line(&format!("name (press Enter for {proposed}): "))?
+        .unwrap_or_default();
+    if typed.is_empty() {
+        return Ok(proposed);
+    }
+    let name = own_name(&typed).map_err(|why| RuneError::invalid_field("name", why))?;
+    if taken(&name) {
+        return Err(RuneError::invalid_field(
+            "name",
+            format!("{name} is another server; choose another name"),
+        ));
+    }
+    Ok(name)
 }
 
 /// Says what was connected and which model it starts on.
@@ -962,6 +1066,8 @@ pub struct Place<'a> {
     pub typed: bool,
     /// The variable they named for its key.
     pub key_env: Option<&'a str>,
+    /// Whether it is only added, and the one that is selected stays.
+    pub adds: bool,
 }
 
 /// Whether a provider is or was connected at an address already.
@@ -1004,6 +1110,7 @@ pub fn establish(
         mut base_url,
         typed,
         key_env,
+        adds,
     } = place;
     let mut target = target_settings(settings, name, &base_url);
     if let Some(variable) = key_env {
@@ -1095,7 +1202,7 @@ pub fn establish(
     let checked = matches!(answer, Some(Answer::Listed(_) | Answer::Unlisted(_)));
     let wanted = explicit
         .map(str::to_owned)
-        .or_else(|| chosen_before(settings, name));
+        .or_else(|| chosen_before(paths, settings, name, &base_url));
     let choice = choose_model(paths, &target, wanted, answer.as_ref());
     let (model, note) = match (choice, answers) {
         (Choice::Model { id, note }, _) => (Some(id), note),
@@ -1115,10 +1222,16 @@ pub fn establish(
         }
         (Choice::Unknown(why), _) => return Err(no_model(name, &why)),
     };
-    let used = save(&target, paths, key.as_ref(), key_env, model.clone())?;
+    let replaced = replaced(paths, settings, name, &base_url);
+    let used = if adds {
+        add(&target, paths, key.as_ref(), model.clone())?
+    } else {
+        save(&target, paths, key.as_ref(), key_env, model.clone())?
+    };
     let note = note
         .into_iter()
         .chain(used)
+        .chain(replaced)
         .reduce(|note, used| format!("{note}\n{used}"));
     if let Some(Answer::Listed(catalog)) = &answer {
         crate::connections::remember_models(paths, &target, &catalog.models);
@@ -1130,6 +1243,7 @@ pub fn establish(
         anonymous: target.anonymous,
         note,
         checked,
+        added: adds,
     })
 }
 
@@ -1196,6 +1310,19 @@ pub fn missing_key_words(settings: &Settings, err: &RuneError) -> String {
         )
 }
 
+/// Says that a server takes the place of another one of the same name.
+fn replaced(paths: &Paths, settings: &Settings, name: &str, base_url: &str) -> Option<String> {
+    let own = providers::lookup(name).is_none_or(|entry| entry.base_url.is_none());
+    let known = crate::connections::Connections::load(paths);
+    let before = known.address(name).filter(|_| own)?;
+    (!is_known(paths, settings, name, base_url)).then(|| {
+        format!(
+            "it takes the place of {before}. To keep both, give one a name of its own: \
+             `rune connect <name> --url <address>`"
+        )
+    })
+}
+
 /// Stores a connection that was tried with `target`: its key, then its
 /// selection. `key_env` is a variable the user named for this connection.
 ///
@@ -1207,6 +1334,29 @@ pub fn save(
     key_env: Option<&str>,
     model: Option<String>,
 ) -> Result<Vec<String>> {
+    let said = store(target, paths, key)?;
+    select(target, paths, key_env, model)?;
+    Ok(said)
+}
+
+/// Stores a connection beside the one that is selected: it can be chosen from now on, and
+/// nothing goes to it before that.
+pub fn add(
+    target: &Settings,
+    paths: &Paths,
+    key: Option<&Key>,
+    model: Option<String>,
+) -> Result<Vec<String>> {
+    let said = store(target, paths, key)?;
+    provider_setup::save_model(paths, &selection(target, model))?;
+    let mut place = target.clone();
+    place.model.clear();
+    crate::connections::remember(paths, &place);
+    Ok(said)
+}
+
+/// Stores the key of a connection and what was agreed about its address.
+fn store(target: &Settings, paths: &Paths, key: Option<&Key>) -> Result<Vec<String>> {
     let name = target.provider.as_str();
     let mut said: Vec<String> = key.and_then(Key::taken_out).into_iter().collect();
     if let Some(variable) = key.and_then(Key::variable) {
@@ -1226,7 +1376,25 @@ pub fn save(
                 format!("{name} uses this key from now on, not {variable}{back}")
             });
         said.extend(instead);
+        if key.is_none() {
+            said.push(format!("{name} is used without a key"));
+        }
     }
+    let agreed = target
+        .base_url
+        .as_deref()
+        .and_then(|url| provider_setup::agreed_plain_http(target, url));
+    save_plain_http(paths, name, agreed.as_deref())?;
+    Ok(said)
+}
+
+/// Makes a stored connection the one new sessions start on.
+pub fn select(
+    target: &Settings,
+    paths: &Paths,
+    key_env: Option<&str>,
+    model: Option<String>,
+) -> Result<()> {
     // A variable or an anonymous connection the user set stays as they set it,
     // wherever that was, so neither is written down here.
     provider_setup::save_selection(
@@ -1237,15 +1405,10 @@ pub fn save(
             ..selection(target, model.clone())
         },
     )?;
-    let agreed = target
-        .base_url
-        .as_deref()
-        .and_then(|url| provider_setup::agreed_plain_http(target, url));
-    save_plain_http(paths, name, agreed.as_deref())?;
     let mut saved = target.clone();
     saved.model = model.unwrap_or_default();
     crate::connections::remember(paths, &saved);
-    Ok(said)
+    Ok(())
 }
 
 /// What selecting the connection `target` describes writes, with a model.
@@ -1329,8 +1492,18 @@ fn no_model(name: &str, why: &str) -> RuneError {
 
 /// Returns the model the user already has for a provider.
 ///
-/// Another provider's model is never an answer: the endpoint does not serve it.
-pub fn chosen_before(settings: &Settings, name: &str) -> Option<String> {
+/// Another provider's model is never an answer: the endpoint does not serve it. Nor is the
+/// one that was chosen for another server of the same name.
+pub fn chosen_before(
+    paths: &Paths,
+    settings: &Settings,
+    name: &str,
+    base_url: &str,
+) -> Option<String> {
+    let own = providers::lookup(name).is_none_or(|entry| entry.base_url.is_none());
+    if own && is_taken(paths, settings, name, base_url) {
+        return None;
+    }
     let provider = rune_core::config::parse_provider(name);
     if settings.provider == provider && !settings.model.trim().is_empty() {
         return Some(settings.model.clone());
@@ -1536,6 +1709,27 @@ mod tests {
         let entry = providers::lookup("chat_completions").expect("known");
         assert!(entry.base_url.is_none());
         assert!(entry.key_variable.is_some());
+    }
+
+    #[test]
+    fn a_server_is_named_after_its_address() {
+        for (url, name) in [
+            ("https://llm.corp.example/v1", "corp"),
+            ("https://corp.example", "corp"),
+            ("https://ai.corp.co.uk/v1", "corp"),
+            ("https://gateway.big-corp.de", "big-corp"),
+            ("http://192.168.77.20:8000/v1", "192-168-77-20"),
+            ("http://127.0.0.1:1234/v1", "local"),
+            // The names of the table find what is in it.
+            ("https://proxy.openai.example", "openai-2"),
+        ] {
+            assert_eq!(propose_name(url, &|_| false), name, "{url}");
+        }
+        assert_eq!(propose_name("https://corp.example", &|name| name == "corp"), "corp-2");
+        assert_eq!(own_name(" Lab_2 ").as_deref(), Ok("lab_2"));
+        for wrong in ["", "a b", "me@work", "ollama", "x/y"] {
+            assert!(own_name(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

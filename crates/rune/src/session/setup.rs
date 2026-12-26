@@ -24,7 +24,7 @@ use rune_term::picker::Picker;
 use rune_term::shell::{Input, InputSource};
 use rune_term::theme::Slot;
 
-use asking::{Address, Field, Keys, Wanted, ask, ask_address, ask_key, decide};
+use asking::{Address, Field, Keys, Wanted, ask, ask_address, ask_key, ask_name, decide};
 
 use super::completing::menu_window;
 use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
@@ -998,7 +998,6 @@ pub(super) fn connect(
     };
     host.setup.mark(entry.name, true);
     let name = entry.name;
-    let said = connect_flow::spoken(name);
     let settings = config.to_connect();
     let mut given = host.setup.take_key(entry);
     let place = known_place(host, config, entry);
@@ -1063,7 +1062,34 @@ pub(super) fn connect(
             };
         }
     };
-    let wanted = connect_flow::chosen_before(settings, name);
+    // A server of the user's own gets a name, so that the next one does not take its place.
+    let (entry, target) = if place.is_none() && entry.name == connect_flow::OWN_SERVER {
+        let url = target.base_url.clone().unwrap_or_default();
+        let known = crate::connections::Connections::load(&config.paths);
+        let name = match known.server_at(&url) {
+            Some(name) => name.to_owned(),
+            None => match ask_name(host, reader, out, config, &url)? {
+                Some(name) => name,
+                None => return Ok(back(None)),
+            },
+        };
+        let mut named = connect_flow::target_settings(settings, &name, &url);
+        if let Some(agreed) = address.and_then(|address| address.agreed) {
+            connect_flow::allow_plain_http(&mut named, agreed);
+        }
+        if name == entry.name {
+            (entry, named)
+        } else {
+            // It has no variable of its own, so the one its key came from is named.
+            named.api_key_env = key.as_ref().and_then(Key::variable).map(str::to_owned);
+            (providers::own_server(&name), named)
+        }
+    } else {
+        (entry, target)
+    };
+    let (name, said) = (entry.name, connect_flow::spoken(entry.name));
+    let url = target.base_url.clone().unwrap_or_default();
+    let wanted = connect_flow::chosen_before(&config.paths, settings, name, &url);
     let choice = connect_flow::choose_model(&config.paths, &target, wanted, answer.as_ref());
     let (model, note) = match choice {
         Choice::Model { id, note } => (id, note),
@@ -1093,13 +1119,18 @@ pub(super) fn connect(
         Choice::Unknown(why) => return Ok(After::Card(Some(why))),
     };
 
-    let saved = connect_flow::save(
-        &target,
-        &config.paths,
-        key.as_ref(),
-        None,
-        Some(model.clone()),
-    );
+    // Beside a connection that works another one is only added. Going there is a choice.
+    let adds = host.can_send() && !is_in_use(host, entry);
+    let variable = target
+        .api_key_env
+        .as_deref()
+        .filter(|_| providers::lookup(name).is_none());
+    let chosen = Some(model.clone());
+    let saved = if adds {
+        connect_flow::add(&target, &config.paths, key.as_ref(), chosen.clone())
+    } else {
+        connect_flow::save(&target, &config.paths, key.as_ref(), variable, chosen.clone())
+    };
     let used = match saved {
         Ok(used) => used,
         Err(err) => {
@@ -1118,6 +1149,19 @@ pub(super) fn connect(
         }
         _ => None,
     };
+    if adds {
+        let stays = format!("added {said}. this session stays on {}", host.model_name());
+        let goes_on = format!("use {model} from {said} now");
+        let keys = Keys::Enter(&goes_on, "stay here");
+        if !decide(host, reader, out, &stays, false, &keys)? {
+            let mut lines = vec![format!("{stays}; /model goes there")];
+            lines.extend(note.into_iter().chain(used));
+            return Ok(After::Stay(lines));
+        }
+        if let Err(err) = connect_flow::select(&target, &config.paths, variable, chosen) {
+            return Ok(After::Stay(vec![error_note(&err)]));
+        }
+    }
     let mut lines = vec![if answer.is_some() {
         format!("connected {said}; this session uses {model}, and /model changes it")
     } else {
@@ -1371,6 +1415,23 @@ pub(super) fn connect_by_number(
             .find(|listed| listed.id == *model)
             .cloned()
     });
+    if connected.added {
+        let model = connected.model.as_deref().unwrap_or(NO_MODEL);
+        let stays = format!("this session stays on {}", host.model_name());
+        let question = format!(
+            "Use {model} from {} now? [Y/n] ",
+            connected.provider
+        );
+        let answer = connect_flow::Answers::line(&mut connect_flow::SessionLines(source), &question);
+        let yes = matches!(&answer, Ok(Some(line)) if matches!(line.to_ascii_lowercase().as_str(), "" | "y" | "yes"));
+        if !yes {
+            return After::Stay(vec![stays]);
+        }
+        let chosen = connected.model.clone();
+        if let Err(err) = connect_flow::select(&target, &config.paths, None, chosen) {
+            return After::Stay(vec![error_note(&err)]);
+        }
+    }
     let line = format!(
         "this session uses {}",
         connected.model.as_deref().unwrap_or(NO_MODEL)
@@ -1423,7 +1484,10 @@ fn number_flow(
             println!();
         }
     };
-    connect_flow::run(&config.paths, config.to_connect(), entry, answers).map(Some)
+    let in_use = host
+        .can_send()
+        .then_some(&host.permission_settings.provider);
+    connect_flow::run(&config.paths, config.to_connect(), entry, in_use, answers).map(Some)
 }
 
 /// The lines of a session, in which a command ends the questions.

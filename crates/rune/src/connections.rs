@@ -135,6 +135,23 @@ impl Connections {
         known.base_url.as_deref().filter(|_| !known.for_one_run)
     }
 
+    /// The server of the user's own that was connected at an address before.
+    #[must_use]
+    pub fn server_at(&self, base_url: &str) -> Option<&str> {
+        let own = |name: &str| {
+            name == crate::connect_flow::OWN_SERVER || rune_net::providers::lookup(name).is_none()
+        };
+        let address = base_url.trim_end_matches('/');
+        self.providers
+            .keys()
+            .filter(|name| own(name))
+            .find(|name| {
+                self.address(name)
+                    .is_some_and(|known| known.trim_end_matches('/') == address)
+            })
+            .map(String::as_str)
+    }
+
     /// Whether a provider was connected before.
     #[must_use]
     pub fn has(&self, provider: &str) -> bool {
@@ -212,6 +229,12 @@ impl Connections {
             Some(crate::provider_setup::own_address(name, usual))
         })?;
         let mut target = crate::connect_flow::target_settings(settings, name, &base_url);
+        // One that was added in this session was agreed to after its settings were read.
+        if let Some(host) = rune_net::transport::private_http_host(&base_url)
+            && crate::provider_setup::saved_plain_http(paths, name).as_ref() == Some(&host)
+        {
+            crate::connect_flow::allow_plain_http(&mut target, host);
+        }
         target.api_key_env = known.api_key_env;
         target.anonymous |= known.anonymous;
         target.model =

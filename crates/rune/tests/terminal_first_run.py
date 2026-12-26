@@ -190,7 +190,10 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         try:
             wait_for(child, master, transcript, "session ")
             begin = choose_own_service(child, master, transcript, server.server_port)
-            wait_for(child, master, transcript, "choose a model from your own server", begin)
+            wait_for(child, master, transcript, "name for this server", begin)
+            wait_for(child, master, transcript, "> local", begin)
+            os.write(master, b"\r")
+            wait_for(child, master, transcript, "choose a model from local", begin)
             assert b"fixture-key" not in transcript, "the key was drawn"
             os.write(master, b"\r")
             wait_for(child, master, transcript, "this session uses first-fixture", begin)

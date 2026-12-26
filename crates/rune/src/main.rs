@@ -1249,7 +1249,7 @@ fn run_interactive(
         // come before the session.
         let answers = &mut connect_flow::StandardInput;
         let entry = connect_flow::choose_first_provider(paths, answers)?;
-        let connected = connect_flow::run(paths, &settings, entry, answers)?;
+        let connected = connect_flow::run(paths, &settings, entry, None, answers)?;
         // Read back rather than patched in by hand: the session then runs on
         // exactly what a later run would load.
         settings = settings_for(
@@ -1585,7 +1585,7 @@ fn run_connect(
         } else {
             connect_flow::choose_first_provider(paths, answers)?
         };
-        connect_flow::run(paths, settings, entry, answers)?;
+        connect_flow::run(paths, settings, entry, None, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
 
@@ -1706,6 +1706,7 @@ fn run_connect(
             base_url,
             typed,
             key_env: launch.flag("--key-env"),
+            adds: false,
         },
         launch.model.as_deref(),
         asked,
@@ -3611,7 +3612,7 @@ fn run_acp(
         settings.require_valid_user_config()?;
         let answers = &mut connect_flow::StandardInput;
         let entry = connect_flow::choose_provider(answers)?;
-        connect_flow::run(paths, settings, entry, answers)?;
+        connect_flow::run(paths, settings, entry, None, answers)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     // A broken configuration or a setting the dialect cannot honour fails

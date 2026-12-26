@@ -267,6 +267,8 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
     // Enter right behind the key would be taken for the end of a paste.
     std::thread::sleep(Duration::from_millis(300));
     console.write(b"\r").expect("enter");
+    expect_screen(&mut console, "name for this server");
+    console.write(b"\r").expect("enter");
     let screen = expect_screen(&mut console, "ANSWERED-AFTER-CONNECTING");
     assert!(!screen.contains("fixture-key"), "{screen}");
     submit(&mut console, "/quit");
