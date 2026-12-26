@@ -1297,10 +1297,10 @@ pub const KEY_AS_MODEL: &str = "that looks like an API key, not the id of a mode
 pub fn has_saved_key(paths: &Paths, name: &str) -> bool {
     let stored = rune_net::auth::stored_providers(paths).unwrap_or_default();
     stored.iter().any(|stored| stored == name)
-        && !rune_net::auth::resolve(paths, name, None)
+        && rune_net::auth::resolve(paths, name, None)
             .ok()
             .flatten()
-            .is_some_and(|key| key.expose() == NO_KEY)
+            .is_none_or(|key| key.expose() != NO_KEY)
 }
 
 /// The variables a key that was given is stored in place of.
@@ -1669,15 +1669,14 @@ pub fn choose_model(
         };
     }
     // Nothing is known about a server of the user's own beyond what it says.
-    let (able, rest): (Vec<_>, Vec<_>) = catalog
-        .models
-        .iter()
-        .partition(|model| model.capabilities.tools);
-    let ids: Vec<String> = able
-        .into_iter()
-        .chain(rest)
-        .map(|model| model.id.clone())
-        .collect();
+    // What Rune can work with comes first, then what has too little room, then what calls
+    // no tools.
+    let mut models: Vec<_> = catalog.models.iter().collect();
+    rune_core::sort::by_key(&mut models, |model| {
+        let tight = crate::served_window::is_tight(target, model);
+        (!model.capabilities.tools, tight)
+    });
+    let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
     match ids.as_slice() {
         [only] => Choice::Model {
             id: only.clone(),

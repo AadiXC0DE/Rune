@@ -1,6 +1,8 @@
 //! What is connected, shown first in the card, and what can be done with each: go on with
 //! it, give it another key, or take it away.
 
+use std::fmt::Write as _;
+
 use rune_core::config::{Settings, provider_key};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
@@ -60,10 +62,10 @@ impl Linked {
         }
     }
 
-    /// What the row of it says: whether it is in use, where it is and with what.
+    /// What the row of it says: whether it is in use, with what, and where it is.
     pub(super) fn what(&self) -> String {
         let used = self.in_use.then_some("in use");
-        let parts = [used, self.address.as_deref(), Some(self.with.as_str())];
+        let parts = [used, Some(self.with.as_str()), self.address.as_deref()];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
 }
@@ -139,12 +141,7 @@ pub(super) fn go_to(host: &SessionHost, config: &Standing, name: &str) -> After 
     let to = move_to(host, config, &chosen, listed.as_ref(), None, vec![line]);
     // New sessions start there too, once the way is known to work.
     if matches!(to, After::Move(_))
-        && let Err(err) = connect_flow::select(
-            &target,
-            &config.paths,
-            target.api_key_env.as_deref(),
-            Some(model),
-        )
+        && let Err(err) = crate::provider_setup::save_selection(&config.paths, &chosen)
     {
         return After::Stay(vec![error_note(&err)]);
     }
@@ -174,22 +171,24 @@ pub(super) fn remove(
         words.push_str(" its key is deleted from this computer.");
     }
     if let Some(variable) = &linked.variable {
-        words.push_str(&format!(" {variable} stays as it is."));
+        let _ = write!(words, " {variable} stays as it is.");
     }
     let next = all
         .iter()
         .find(|other| !other.in_use && other.model.is_some());
     if linked.in_use {
-        words.push_str(&match next {
+        let _ = match next {
             Some(Linked {
                 name,
                 model: Some(model),
                 ..
-            }) => {
-                format!(" this session goes on with {model} on {}.", spoken(name))
-            }
-            _ => " this session has no model then.".to_owned(),
-        });
+            }) => write!(
+                words,
+                " this session goes on with {model} on {}.",
+                spoken(name)
+            ),
+            _ => write!(words, " this session has no model then."),
+        };
     }
     words.push_str(" saved sessions stay.");
     if !decide(host, reader, out, &words, true, &Keys::YesNo("no, keep it"))? {

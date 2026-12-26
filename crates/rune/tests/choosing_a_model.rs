@@ -368,11 +368,11 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
     enter(&mut terminal);
     let screen = terminal.see("choose a model from ollama");
     assert!(
-        screen.contains("> llama3.2:3b  4.0k context, too small for Rune"),
+        screen.contains("> llama3.2:3b  too small for Rune, 4.0k context"),
         "{screen}"
     );
     assert!(
-        screen.contains("gemma3:12b   131.0k context, no tools: it talks, but cannot change files"),
+        screen.contains("gemma3:12b   no tools: it only talks, 131.0k context"),
         "{screen}"
     );
     enter(&mut terminal);

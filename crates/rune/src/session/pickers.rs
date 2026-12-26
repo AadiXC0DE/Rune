@@ -256,6 +256,9 @@ pub(super) fn run_picker(
             {
                 "  type a model id".clone_into(row);
             }
+            // What is cut says so.
+            let width = usize::from(host.width()).saturating_sub(1).max(1);
+            let below = super::setup::fitted(below, width, host.ascii);
             draw_prompt(reader, host, out, &below, marker, None)?;
 
             let Some(key) = next_key(reader, host) else {

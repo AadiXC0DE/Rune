@@ -23,7 +23,7 @@ use rune_term::theme::Slot;
 use rune_term::{footer, transcript};
 
 use super::composer::{draw_prompt, next_key, suspend_session};
-use super::local_models::{is_tight, with_room};
+use super::local_models::with_room;
 use super::models::{MODEL_PICKER_TIMEOUT, known_vision, report_model_choice, set_effort};
 use super::pickers::picker_menu;
 use super::reconnect::{After, move_to};
@@ -104,7 +104,7 @@ impl Source {
     /// Whether a model is loaded with too little room for Rune.
     fn is_tight(&self, id: &str) -> bool {
         let told = self.models.iter().find(|model| model.id == id);
-        told.is_some_and(|model| is_tight(&self.settings, model))
+        told.is_some_and(|model| crate::served_window::is_tight(&self.settings, model))
     }
 
     /// Whether requests stay on this machine.
@@ -312,7 +312,7 @@ impl Models {
                 .map_or("", |source| source.name.as_str());
             parts.push(format!("{provider:<name_width$}"));
         }
-        parts.push(window.map_or_else(
+        let window = window.map_or_else(
             || "unknown context".to_owned(),
             |window| {
                 format!(
@@ -320,35 +320,33 @@ impl Models {
                     format!("{} context", footer::format_tokens(window))
                 )
             },
-        ));
-        let only_talks = self
-            .sources
-            .get(source)
-            .is_some_and(|source| source.only_talks(id));
-        parts.push(match prices {
-            _ if only_talks => "no tools".to_owned(),
-            _ if self
-                .sources
-                .get(source)
-                .is_some_and(|source| source.is_tight(id)) =>
-            {
-                "too small for Rune".to_owned()
-            }
-            Some(prices) => format!(
-                "${} in, ${} out",
-                dollars(prices.input),
-                dollars(prices.output)
-            ),
-            None if self
-                .sources
-                .get(source)
-                .is_some_and(|source| rune_net::chatgpt::is_plan(&source.name)) =>
-            {
-                "your ChatGPT plan".to_owned()
-            }
-            None if self.sources.get(source).is_some_and(Source::is_local) => "local".to_owned(),
-            None => "unknown price".to_owned(),
-        });
+        );
+        let source = self.sources.get(source);
+        let warning = if source.is_some_and(|source| source.only_talks(id)) {
+            Some("no tools")
+        } else if source.is_some_and(|source| source.is_tight(id)) {
+            Some("too small for Rune")
+        } else {
+            None
+        };
+        if let Some(warning) = warning {
+            // It goes last on a narrow terminal, so it stands before the size.
+            parts.extend([format!("{warning:<15}"), window]);
+        } else {
+            let price = match prices {
+                Some(prices) => format!(
+                    "${} in, ${} out",
+                    dollars(prices.input),
+                    dollars(prices.output)
+                ),
+                None if source.is_some_and(|source| rune_net::chatgpt::is_plan(&source.name)) => {
+                    "your ChatGPT plan".to_owned()
+                }
+                None if source.is_some_and(Source::is_local) => "local".to_owned(),
+                None => "unknown price".to_owned(),
+            };
+            parts.extend([window, price]);
+        }
         let mut text = format!("{name:<id_width$}");
         for part in parts {
             let wider = rune_term::width::str_width(&text)
@@ -871,11 +869,14 @@ fn pick(
                 &mut picker,
                 highlighted.as_ref(),
                 near.as_ref(),
-                typed.as_deref().map(|id| Typed {
-                    id,
-                    chosen: on_typed,
-                    asked: asked.as_deref() == Some(id),
-                }),
+                typed
+                    .as_deref()
+                    .map(|id| Typed {
+                        id,
+                        chosen: on_typed,
+                        asked: asked.as_deref() == Some(id),
+                    })
+                    .as_ref(),
                 &level,
                 slow,
             );
@@ -968,7 +969,7 @@ fn menu(
     picker: &mut Picker,
     highlighted: Option<&Row>,
     near: Option<&Row>,
-    typed: Option<Typed<'_>>,
+    typed: Option<&Typed<'_>>,
     level: &Level,
     slow: bool,
 ) -> Vec<String> {
@@ -1000,11 +1001,24 @@ fn menu(
         .flat_map(|note| rune_term::width::wrap(note, width))
         .collect();
     notes.truncate(spare);
-    let mut rows = picker_menu(picker, &theme, host.depth, room.saturating_sub(notes.len()));
-    if room >= 4 {
+    // The keys take two rows on a narrow terminal, and what was typed has one of its own.
+    let keys = key_rows(KEYS, width);
+    let more = keys
+        .len()
+        .saturating_sub(1)
+        .saturating_add(usize::from(typed.is_some()));
+    let left = room.saturating_sub(notes.len());
+    let mut rows = picker_menu(
+        picker,
+        &theme,
+        host.depth,
+        left.saturating_sub(more).max(4).min(left),
+    );
+    let decorated = rows.len() > 1 && left >= 4;
+    if decorated {
         rows.pop();
     }
-    if let Some(Typed { id, chosen, asked }) = typed {
+    if let Some(&Typed { id, chosen, asked }) = typed {
         let mark = if chosen { ">" } else { " " };
         let row = if asked && chosen {
             format!("> no model {id} is listed; enter uses it anyway, esc goes back")
@@ -1013,7 +1027,7 @@ fn menu(
         };
         // Where nothing is like it, the list has a row that says so.
         if picker.selected().is_none() {
-            rows.truncate(usize::from(room >= 4));
+            rows.truncate(usize::from(decorated));
         }
         if let Some(Row::Model { id, .. }) = near {
             let near = format!("{} {id}  the nearest name", if chosen { " " } else { ">" });
@@ -1023,11 +1037,11 @@ fn menu(
                 styled(&theme.sgr(Slot::Accent, host.depth), &near)
             });
         }
-        rows.push(row);
+        rows.extend(rune_term::width::wrap(&row, width));
     }
     rows.extend(notes.iter().map(|note| styled(&dim, note)));
-    if room >= 4 {
-        rows.extend(key_rows(KEYS, width).iter().map(|row| styled(&dim, row)));
+    if decorated {
+        rows.extend(keys.iter().map(|row| styled(&dim, row)));
     }
     fitted(rows, width, host.ascii)
 }
@@ -1101,6 +1115,7 @@ fn use_here(
     listed: bool,
 ) -> Result<()> {
     set_here(host, config, chosen, entry);
+    host.setup.prove(None);
     let mut sink = LockedSink {
         stream: Arc::clone(out),
     };

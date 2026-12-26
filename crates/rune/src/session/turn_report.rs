@@ -601,10 +601,7 @@ pub(super) fn retry_row(
             let why = match kind {
                 "unavailable" => format!("{name} is not available"),
                 "timeout" => format!("{name} did not answer in time"),
-                "network" => format!(
-                    "the connection to {} broke",
-                    rune_net::transport::authority(base_url)
-                ),
+                "network" => "the connection broke".to_owned(),
                 "incomplete_stream" => format!("the answer of {name} broke off"),
                 _ => format!("{name} had an error"),
             };

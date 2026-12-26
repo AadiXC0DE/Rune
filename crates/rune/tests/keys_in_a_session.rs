@@ -1154,13 +1154,10 @@ fn what_is_connected_is_shown_used_and_taken_away() {
     terminal.see("/ commands");
     let screen = choose(&mut terminal, &[(1, "enter do it   esc back")]);
     assert!(
-        screen.contains(&format!("lab   {lab_url} · no key")),
+        screen.contains(&format!("lab   no key · {lab_url}")),
         "{screen}"
     );
-    assert!(
-        screen.contains("this session goes on with lab-coder"),
-        "{screen}"
-    );
+    assert!(screen.contains("goes on with lab-coder"), "{screen}");
     // Escape leads back to the list, which names the one in use first.
     terminal.press("\x1b");
     let screen = terminal.see("add a provider");
@@ -1169,10 +1166,10 @@ fn what_is_connected_is_shown_used_and_taken_away() {
             .find(text)
             .unwrap_or_else(|| panic!("{text}: {screen}"))
     };
-    let used = format!("in use · {corp_url} · key from CORP_KEY");
+    let used = format!("in use · key from CORP_KEY · {corp_url}");
     assert!(at("connected") < at(&used), "{screen}");
-    assert!(at(&used) < at("· no key"), "{screen}");
-    assert!(at("· no key") < at("add a provider"), "{screen}");
+    assert!(at(&used) < at("no key ·"), "{screen}");
+    assert!(at("no key ·") < at("add a provider"), "{screen}");
     terminal.press("\x1b");
     terminal.until("the prompt", |screen| !screen.contains("add a provider"));
 

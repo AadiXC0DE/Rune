@@ -33,7 +33,7 @@ const REMOTE_ANSWER_HOLDS: Duration = Duration::from_hours(24);
 
 /// The shortest window work with tools is comfortable in. Below it the user is
 /// told how to get a longer one.
-pub const COMFORTABLE_WINDOW: u64 = 32_000;
+const COMFORTABLE_WINDOW: u64 = 32_000;
 
 /// A request this small, in estimated tokens, fits the shortest window any of
 /// these servers starts with, 4,096 tokens. Until one is larger, a server that
@@ -174,6 +174,17 @@ pub fn before_request(
         host.emit(Event::Notice { text });
     }
     Some(window)
+}
+
+/// Whether a model of a server on this computer or network is known to have less room than
+/// Rune needs.
+#[must_use]
+pub fn is_tight(settings: &Settings, model: &rune_net::catalog::ModelMetadata) -> bool {
+    crate::provider_setup::configured_base_url(settings)
+        .is_some_and(|url| rune_net::transport::is_own_network_url(&url))
+        && model
+            .context_window
+            .is_some_and(|window| window < COMFORTABLE_WINDOW)
 }
 
 /// The window the user configured for `model`, whatever the server says.

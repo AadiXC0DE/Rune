@@ -196,7 +196,7 @@ fn retry_row_text_counts_down() {
     retry.kind = "network";
     assert_eq!(
         retry_row(&retry, "anthropic", URL, now),
-        "the connection to api.example.com broke, retrying in 3s (attempt 2 of 3)"
+        "the connection broke, retrying in 3s (attempt 2 of 3)"
     );
     retry.kind = "unreachable";
     assert_eq!(

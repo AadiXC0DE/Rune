@@ -1,5 +1,4 @@
-//! Models of a server on this computer or network: whether one has room for Rune, and
-//! a copy with a longer window where Ollama serves it.
+//! A copy with a longer window of a model that Ollama loads with too little room.
 
 use rune_core::config::{Settings, account_of};
 use rune_core::error::Result;
@@ -12,23 +11,13 @@ use super::SessionHost;
 use super::screen::LiveSink;
 use super::setup::{Keys, decide, meanwhile};
 use crate::provider_setup;
-use crate::served_window::COMFORTABLE_WINDOW;
+use crate::served_window::is_tight;
 
 /// The window a copy gets, unless its model was made for less.
 const COPY_WINDOW: u64 = 65_536;
 
 /// How long Ollama may take to write a copy. It shares the files of the model.
 const COPY_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
-
-/// Whether a model is known to be loaded with less than Rune needs. What it was made for
-/// says nothing of how a server loads it, and is not counted.
-pub(super) fn is_tight(settings: &Settings, model: &ModelMetadata) -> bool {
-    provider_setup::configured_base_url(settings)
-        .is_some_and(|url| rune_net::transport::is_own_network_url(&url))
-        && model
-            .context_window
-            .is_some_and(|window| window < COMFORTABLE_WINDOW)
-}
 
 /// Offers a copy with a longer window in place of a model that has too little room.
 /// Returns the copy, or why there is none. `None` goes on with the model as it is.

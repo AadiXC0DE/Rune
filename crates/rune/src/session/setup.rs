@@ -32,7 +32,7 @@ use linked::{Act, Linked};
 use super::completing::menu_window;
 use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
 use super::line::typed_line;
-use super::local_models::{is_tight, with_room};
+use super::local_models::with_room;
 use super::pickers::{confirm_choice, run_picker};
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
@@ -525,7 +525,7 @@ impl Card {
         match &linked.model {
             _ if linked.in_use => add(Row::Models, "choose another model", "as /model does"),
             Some(model) => {
-                let how = format!("this session goes on with {model}");
+                let how = format!("goes on with {model}");
                 add(Row::Do(Act::Use), "use it now", &how);
             }
             None => {}
@@ -579,6 +579,11 @@ pub(super) fn fitted(rows: Vec<String>, width: usize, ascii: bool) -> Vec<String
     let mark = if ascii { "..." } else { "\u{2026}" };
     rows.into_iter()
         .map(|row| {
+            let row = if ascii {
+                row.replace('\u{b7}', "-")
+            } else {
+                row
+            };
             let cut = rune_term::width::truncate_to_width(&row, width).0.len();
             if cut == row.len() {
                 return row;
@@ -1556,7 +1561,10 @@ fn ask_until_answered(
             Some(Ok(Answer::Silent(err))) => {
                 let mut why = plan_sign_in::words(&err);
                 let url = target.base_url.as_deref().unwrap_or_default();
-                if local && let Some(start) = connect_flow::how_to_start(entry.name) {
+                if local
+                    && why.starts_with("nothing is listening")
+                    && let Some(start) = connect_flow::how_to_start(entry.name)
+                {
                     why = format!("{name} is not running: {}. {start}", err.message());
                 }
                 let place = rune_net::transport::authority(url);
@@ -1620,10 +1628,10 @@ fn ask_model(
             let window = model
                 .context_window
                 .map(|window| format!("{} context", rune_term::footer::format_tokens(window)));
-            let tight = is_tight(target, model).then(|| "too small for Rune".to_owned());
-            let talks = (!model.capabilities.tools)
-                .then(|| "no tools: it talks, but cannot change files".to_owned());
-            let said: Vec<String> = [window, tight, talks].into_iter().flatten().collect();
+            let tight = crate::served_window::is_tight(target, model)
+                .then(|| "too small for Rune".to_owned());
+            let talks = (!model.capabilities.tools).then(|| "no tools: it only talks".to_owned());
+            let said: Vec<String> = [tight, talks, window].into_iter().flatten().collect();
             format!("{:<wide$}  {}", model.id, said.join(", "))
                 .trim_end()
                 .to_owned()
