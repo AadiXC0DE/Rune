@@ -162,11 +162,13 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("(attempt 2 of 5)", start)
             first = countdown(start)
             mark = len(transcript)
-            time.sleep(1.1)
-            read_some(0.2)
-            while select.select([master], [], [], 0.05)[0]:
-                transcript.extend(os.read(master, 65536))
-            second = countdown(mark)
+            # What was drawn before may arrive late, so the lower number is waited for.
+            second = first
+            until = time.monotonic() + 10
+            while second >= first and time.monotonic() < until:
+                read_some(0.2)
+                if b"s (attempt" in transcript[mark:]:
+                    second = countdown(mark)
             assert second < first, (first, second)
             interrupted = len(transcript)
             os.write(master, b"\x1b")
