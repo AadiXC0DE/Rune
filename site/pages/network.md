@@ -51,6 +51,9 @@ hosts:
 | `chat_completions` | The `base_url` you set |
 | `ollama`, `lmstudio`, `llamacpp`, `vllm`, `sglang`, `jan` | `127.0.0.1` on the server's usual port, for `ollama` the one in `OLLAMA_HOST` |
 
+While you connect `openrouter` or `vercel`, Rune also asks `/api/v1/key` or `/v1/credits` at the same
+host, because the list of models there is open to anybody and says nothing about the key.
+
 Where Rune asks for a key it names the page that makes one, and Ctrl-O opens that page in your
 browser. Rune itself sends nothing there. The pages are at `platform.claude.com`,
 `platform.openai.com`, `aistudio.google.com`, `platform.deepseek.com`, `z.ai`, `platform.kimi.ai`,

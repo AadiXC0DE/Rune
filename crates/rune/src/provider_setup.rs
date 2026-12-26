@@ -834,13 +834,18 @@ pub fn fetch_catalog_quickly(
     Ok(catalog)
 }
 
-/// Fills in sizes and prices from what is on this machine, never the network.
-pub fn enrich_from_cache(settings: &Settings, paths: &Paths, models: &mut [ModelMetadata]) {
-    if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
-        let cached = read_cached_limits(&paths.models_cache_file(), key);
-        fill_in(cached.as_ref(), key, models);
-        without_plan_prices(settings, models);
-    }
+/// Fills in sizes and prices from what is on this machine, never the network, and
+/// returns the published list they came from.
+pub fn enrich_from_cache(
+    settings: &Settings,
+    paths: &Paths,
+    models: &mut [ModelMetadata],
+) -> Option<rune_net::models_dev::ProviderLimits> {
+    let key = rune_net::models_dev::catalog_key(settings.provider.as_str())?;
+    let cached = read_cached_limits(&paths.models_cache_file(), key);
+    fill_in(cached.as_ref(), key, models);
+    without_plan_prices(settings, models);
+    cached.or_else(|| rune_net::models_dev::built_in(key))
 }
 
 /// Downloads the published catalog when none is cached, for no longer than
@@ -914,7 +919,28 @@ pub fn ask_for_models(
     target.plain_http = agreed;
     let target = traced(settings, target)?;
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
-        Ok(catalog) => Answer::Listed(catalog),
+        Ok(catalog) => {
+            // A list that is open to anybody says nothing about the key.
+            let refused = providers::key_check(settings.provider.as_str())
+                .filter(|_| credential.is_some())
+                .and_then(|path| {
+                    let client = rune_net::transport::agent();
+                    let dialect = dialect_for(&settings.provider);
+                    rune_net::transport::check_key(
+                        &client,
+                        &target,
+                        dialect.as_ref(),
+                        path,
+                        timeout,
+                    )
+                    .err()
+                })
+                .filter(NetError::refuses_key);
+            match refused {
+                Some(err) => Answer::Refused(err.to_rune_error()),
+                None => Answer::Listed(catalog),
+            }
+        }
         Err(err)
             if matches!(err.status(), Some(407 | 502..=504))
                 || err.status().is_none()
@@ -1068,9 +1094,9 @@ fn fill_in(
         if model.max_output_tokens.is_none() {
             model.max_output_tokens = limit.output;
         }
-        if model.prices.is_none() {
-            model.prices = limit.prices;
-        }
+        // What is published has more to it than a list of models: the price of a long
+        // prompt, and of writing to a cache.
+        model.prices = limit.prices.or(model.prices);
     }
 }
 
@@ -1191,7 +1217,18 @@ pub fn prices_of(
             ..rune_net::models_dev::Prices::default()
         });
     }
-    published(settings, paths, model)?.0.prices
+    published(settings, paths, model)
+        .and_then(|(limits, _)| limits.prices)
+        // A gateway lists its prices, also those of models newer than what is published.
+        .or_else(|| {
+            let known = crate::connections::Connections::load(paths);
+            let name = rune_core::config::provider_key(&settings.provider);
+            known
+                .models(&name)
+                .iter()
+                .find(|listed| listed.id == model)?
+                .prices
+        })
 }
 
 /// Returns whether the configured model takes images, without the network.

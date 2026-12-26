@@ -227,7 +227,6 @@ pub(super) fn run_picker(
     host: &SessionHost,
     out: &LiveSink,
     mut picker: rune_term::picker::Picker,
-    catalog: &rune_net::catalog::Catalog,
 ) -> Result<Option<String>> {
     let marker = rune_term::shell::prompt();
     // The draft is set aside whole, so a half-typed prompt is not lost to a
@@ -236,14 +235,9 @@ pub(super) fn run_picker(
         loop {
             let room = host.menu_room();
             let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-            let typed = if picker.selected().is_none() {
-                match catalog.choose(picker.query()) {
-                    rune_net::catalog::ModelChoice::One(id) => Some(id),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let typed = (picker.selected().is_none()
+                && rune_net::catalog::looks_like_model_id(picker.query()))
+            .then(|| picker.query().to_owned());
             if let Some(id) = &typed
                 && let Some(row) = below.get_mut(usize::from(room >= 4))
             {
@@ -256,6 +250,9 @@ pub(super) fn run_picker(
             {
                 "  type a model id".clone_into(row);
             }
+            // What is cut says so.
+            let width = usize::from(host.width()).saturating_sub(1).max(1);
+            let below = super::setup::fitted(below, width, host.ascii);
             draw_prompt(reader, host, out, &below, marker, None)?;
 
             let Some(key) = next_key(reader, host) else {

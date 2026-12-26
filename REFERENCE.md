@@ -306,6 +306,13 @@ above the list. With `--accessible` the choice is a numbered question that start
 itself; an empty answer or `/cancel` leaves it, and any other command is run. A run
 without a terminal is asked nothing: it says what is missing and exits 1.
 
+`/connect` alone shows first what is connected: which one is in use, where it is and where
+its key comes from. Enter on one of them lets the session go on with it, gives it another
+key, or removes it after a question. Removing deletes its key and its address from this
+computer; saved sessions stay, and a key in a variable stays there. A session whose provider
+is removed goes on with the one used before it, or waits for another. The numbered questions
+list what is connected as well; `rune auth logout NAME` in a shell removes a key.
+
 `/connect NAME` connects a provider from inside a session, or replaces its key. A session
 that has a provider stays on it when another one is added: Enter goes on with the new one,
 here and in new sessions, and Escape leaves it for later, when `/model` goes there. The
@@ -504,9 +511,12 @@ all of them:
 
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
-  not known is called unknown. Type to narrow the list, by provider name too; an id
+  not known is called unknown. A gateway that lists its prices is believed where nothing is
+  published about a model. Type to narrow the list, by provider name too; an id
   that is not listed is used as typed, on the provider in use, after you press Enter
-  once more.
+  once more. The nearest listed name stands above it.
+- A model that calls no tools can talk, but not read or change files. It stands after the
+  others with `no tools` in place of a price, and Rune asks before it is used.
 - Left and right change the reasoning effort within what the highlighted model takes.
 - The list opens on what each provider listed before and is updated as they answer.
   One that is slow or does not answer is named under the list, and its earlier models
@@ -521,11 +531,16 @@ all of them:
   provider are used where the provider is
   known to serve them. After a move, one it did not list is set aside and named. So is
   one left over from an earlier provider when a session, an editor or `rune ask` starts.
-- The choice applies at once and is saved, per provider, for the next session.
+- Enter applies the choice at once and saves it, per provider, for new sessions. Tab
+  applies it to this session alone. An id that nobody lists is saved once it has answered.
 - The last row adds a provider.
 
-`/model ID` does the same without the list, and moves to another connected provider when
-only that one is known to serve the id. `/model provider::model` says which one. The
+`/model ID` does the same without the list, for this session, and moves to another connected
+provider when only that one is known to serve the id. `/model provider::model` says which
+one, and new sessions start there too. A part of a name, as in `/model opus`, is the one
+model of the provider in use that has it. Where several have it, or none, the list opens; a
+session without a terminal keeps its model when several are meant, and takes an id nobody
+lists as it is, with the nearest name beside it. The
 addresses, last models and last listings are kept in `connections.json` in the state
 directory, without keys.
 
@@ -612,6 +627,9 @@ get a longer window. For Ollama that is the context length slider in its app, or
 `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`; its OpenAI-compatible API has no field
 for it. One model alone can be given a longer window with a Modelfile holding
 `PARAMETER num_ctx 64000`. Ollama recommends at least 64,000 tokens for coding tools.
+Where the list of `/model` or the card of a new connection says `too small for Rune`, Rune
+offers to make such a copy: it is called `qwen3:8b-64k`, uses the same files on disk and
+needs more memory while it runs. `ollama rm qwen3:8b-64k` removes it.
 
 A model whose server does not separate its thinking sends it in the answer between
 `<think>` tags. Rune shows it as thinking and leaves it out of the answer, when the
@@ -1602,7 +1620,7 @@ with the keys.
 | Command | What it does |
 | --- | --- |
 | `/model [id]`, `/models` | choose a model, of any connected provider |
-| `/connect [provider]` | connect a provider or replace its key |
+| `/connect [provider]` | connect, change or remove a provider |
 | `/effort [level]` | show or set the reasoning effort |
 | `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
 | `/permissions [mode\|delete <n>]` | show the mode and the rules, switch the mode, delete a saved rule |

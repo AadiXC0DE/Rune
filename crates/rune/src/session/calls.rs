@@ -329,6 +329,7 @@ impl SessionHost {
             let frame = spinner_frame(since.elapsed(), self.ascii, still);
             let text = retry_row(
                 &retry,
+                self.provider_name(),
                 &lock_value(&self.endpoint).base_url,
                 crate::when::now(),
             );

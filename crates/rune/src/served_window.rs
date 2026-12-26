@@ -164,14 +164,27 @@ pub fn before_request(
         return None;
     }
 
+    let notice = notice(&served, configured, &model).filter(|_| first);
     let window = ServedWindow {
         server: served.server,
         tokens: configured.map_or(served.tokens, |own| own.min(served.tokens)),
+        told: notice.is_some(),
     };
-    if first && let Some(text) = notice(&served, configured, &model) {
+    if let Some(text) = notice {
         host.emit(Event::Notice { text });
     }
     Some(window)
+}
+
+/// Whether a model of a server on this computer or network is known to have less room than
+/// Rune needs.
+#[must_use]
+pub fn is_tight(settings: &Settings, model: &rune_net::catalog::ModelMetadata) -> bool {
+    crate::provider_setup::configured_base_url(settings)
+        .is_some_and(|url| rune_net::transport::is_own_network_url(&url))
+        && model
+            .context_window
+            .is_some_and(|window| window < COMFORTABLE_WINDOW)
 }
 
 /// The window the user configured for `model`, whatever the server says.

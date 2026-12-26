@@ -122,6 +122,70 @@ pub fn fetch_catalog(
     Ok(catalog)
 }
 
+/// The name of a copy of a model with another window, such as `qwen3:8b-64k`.
+#[must_use]
+pub fn copy_name(id: &str, window: u64) -> String {
+    let size = window / 1024;
+    if id.rsplit('/').next().is_some_and(|name| name.contains(':')) {
+        format!("{id}-{size}k")
+    } else {
+        format!("{id}:{size}k")
+    }
+}
+
+/// Makes a copy of a model that is loaded with `window` tokens, or with what the model
+/// was made for when that is less. The copy shares the files of the model. Returns its
+/// name and its window.
+///
+/// # Errors
+///
+/// Fails when the model was made for no more than it has, and when Ollama refuses.
+pub fn copy_with_window(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    id: &str,
+    window: u64,
+    timeout: Duration,
+) -> NetResult<(String, u64)> {
+    let started = Instant::now();
+    let root = endpoint.base_url.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let ask = |path: &str, body: String| {
+        let request = FetchRequest::post(format!("{root}{path}"), body.into_bytes())
+            .with_header("content-type", "application/json");
+        request_json(client, endpoint, request, started, timeout)
+    };
+    let asked = Value::from(id);
+    let mut show = ask("/api/show", format!(r#"{{"model":{asked}}}"#))?;
+    // What it is loaded with is left out: that is what is to change.
+    if let Some(show) = show.as_object_mut() {
+        show.remove("parameters");
+    }
+    let made_for = context_window(&show).0;
+    let window = made_for.map_or(window, |most| most.min(window));
+    if window < 32_000 {
+        return Err(NetError::new(
+            FailureKind::InvalidRequest,
+            format!("{id} was made for {window} tokens at most; choose a larger model"),
+        ));
+    }
+    let name = copy_name(id, window);
+    let called = Value::from(name.as_str());
+    let made = ask(
+        "/api/create",
+        format!(
+            r#"{{"model":{called},"from":{asked},"parameters":{{"num_ctx":{window}}},"stream":false}}"#
+        ),
+    )?;
+    if made.get("status").and_then(Value::as_str) != Some("success") {
+        return Err(NetError::new(
+            FailureKind::ProtocolViolation,
+            "Ollama did not say that it is done",
+        ));
+    }
+    Ok((name, window))
+}
+
 /// Asks for one JSON document within what is left of the shared budget.
 fn request_json(
     client: &dyn Fetch,
@@ -266,6 +330,33 @@ mod tests {
 
     fn endpoint() -> Endpoint {
         Endpoint::anonymous("http://127.0.0.1:11434/proxy/v1/").expect("local endpoint")
+    }
+
+    #[test]
+    fn a_copy_is_made_only_of_a_model_with_room_for_more() {
+        assert_eq!(copy_name("qwen3:8b", 65_536), "qwen3:8b-64k");
+        assert_eq!(copy_name("me/coder", 65_536), "me/coder:64k");
+        let make = |fixture: &Fixture| {
+            copy_with_window(fixture, &endpoint(), "m:1b", 65_536, Duration::from_secs(5))
+        };
+        let small = r#"{"model_info":{"general.architecture":"a","a.context_length":8192}}"#;
+        let fixture = Fixture::new(&[(200, small)]);
+        let said = make(&fixture).expect_err("nothing to gain");
+        assert!(
+            said.message()
+                .contains("m:1b was made for 8192 tokens at most"),
+            "{said:?}"
+        );
+        assert_eq!(fixture.requests.lock().expect("requests").len(), 1);
+
+        // One that was made for less than a copy usually gets has all of it.
+        let show = r#"{"model_info":{"general.architecture":"a","a.context_length":40960},
+            "parameters":"num_ctx 4096"}"#;
+        let fixture = Fixture::new(&[(200, show), (200, r#"{"status":"success"}"#)]);
+        let copy = make(&fixture).expect("a copy");
+        assert_eq!((copy.0.as_str(), copy.1), ("m:1b-40k", 40_960));
+        let fixture = Fixture::new(&[(200, show), (400, r#"{"error":"no space left"}"#)]);
+        assert!(make(&fixture).is_err());
     }
 
     #[test]

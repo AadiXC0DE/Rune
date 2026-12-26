@@ -4,11 +4,34 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Added
+- `/connect` shows what is connected, with where each key comes from, and lets you go on with one,
+  give it another key or remove it. Until now nothing could be removed inside a session.
+- A model that Ollama loads with too little room for Rune is marked before you choose it, and Rune
+  offers to make a copy with 64k of context.
+
 ### Changed
+- A local server that is not running, or has no model yet, is explained with the command that helps,
+  and Enter looks again. A window that is too short is explained once, not twice.
+- Asking for the key of a provider that has one already says that the new key takes its place.
+- The list of `/model` says that Enter also changes new sessions, and Tab chooses for this session
+  alone. `/model ID` says that it is for this session.
+- A model that calls no tools stands last in the list with `no tools`, and Rune asks before it is
+  used. It failed only with the first message.
 - The answer to an edit says that all of it was done instead of counting matches, which models
   took for a reason to look at the file again.
 
 ### Fixed
+- A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
+  anybody, so it was accepted, and the first message failed.
+- A proxy that does not answer is named, with the variable it comes from. Rune said that the
+  provider could not be reached. `rune doctor` gives the advice for an unknown certificate and for a
+  proxy that wants a password, and while Rune retries the row says who has the problem and which.
+- `/model` with a wrong or shortened name no longer sets a model that does not exist. One match is
+  taken, otherwise the list opens with the nearest name. An id nobody lists becomes the model of
+  new sessions only after it has answered.
+- Models of a gateway that lists its prices, such as OpenRouter, no longer show `unknown price`
+  while nothing is published about them, and a spending limit counts them.
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
   stood in the prompt with its Enter made a line break, elsewhere its Enter was dropped, and
   nothing was said. Where an Enter still becomes a line break, as at the end of a paste, a

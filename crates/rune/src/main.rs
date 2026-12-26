@@ -1544,7 +1544,7 @@ fn sign_out(
     use chatgpt::account::SignedOut;
 
     let done = chatgpt::account::sign_out(paths, name, settings.offline)?;
-    let unconfirmed = "OpenAI could not be told, so the sign-in may work until it expires; to end it now, disconnect Rune in ChatGPT's settings";
+    let unconfirmed = chatgpt::UNCONFIRMED;
     if output.json {
         let mut value = serde_json::json!({
             "provider": name,

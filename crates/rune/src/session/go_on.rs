@@ -49,7 +49,7 @@ pub(super) fn offer(
         }
         return Ok(here(send));
     }
-    let picked = model_picker::choose(reader, host, out, config, elsewhere, question)?;
+    let picked = model_picker::choose(reader, host, out, config, elsewhere, question, "")?;
     let (model, after) = match picked {
         Picked::Wait => {
             if let Some(until) = resets {
@@ -60,7 +60,7 @@ pub(super) fn offer(
         Picked::Nothing => (None, None),
         Picked::Here => (Some(host.model_name()), None),
         Picked::Add => {
-            host.setup.open_again();
+            host.setup.open_again(true);
             (None, None)
         }
         Picked::Elsewhere(after) => {

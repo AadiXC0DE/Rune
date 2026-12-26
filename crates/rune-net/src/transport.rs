@@ -2020,6 +2020,22 @@ fn read_bounded_text(body: Box<dyn Read + Send>, limit: u64) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
+/// Asks one address that needs the key, below that of the provider, to learn whether the
+/// key is taken. For a provider whose list of models is open to anybody.
+///
+/// # Errors
+///
+/// Fails when the request does; [`NetError::refuses_key`] says whether for the key.
+pub fn check_key(
+    client: &dyn Fetch,
+    endpoint: &Endpoint,
+    provider: &dyn Provider,
+    path: &str,
+    timeout: Duration,
+) -> NetResult<()> {
+    list_page(client, endpoint, provider, path, timeout).map(|_| ())
+}
+
 /// The error for a refused connection to a server on this machine.
 ///
 /// Nothing listens at the address, and a local server does not start by being
@@ -2053,12 +2069,43 @@ pub fn authority(url: &str) -> &str {
     place.rsplit_once('@').map_or(place, |(_, place)| place)
 }
 
+/// The proxy a request to `url` goes through, with the variable that names it.
+#[cfg(not(target_family = "wasm"))]
+fn proxy_before(url: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    // One is never given what goes across the user's own network.
+    if private_http_host(url).is_some() {
+        return None;
+    }
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    let (name, _) = proxy_variable(lookup)?;
+    let proxy = env_proxy(lookup)?;
+    (!proxy.is_no_proxy(&uri))
+        .then(|| format!("the proxy {}:{} (from {name})", proxy.host(), proxy.port()))
+}
+
+/// What a connection for `url` is made to: the proxy before it, or else its host.
+#[must_use]
+pub fn first_stop(url: &str) -> String {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(proxy) = proxy_before(url, &|name| std::env::var(name).ok()) {
+        return proxy;
+    }
+    authority(url).to_owned()
+}
+
 /// Maps a transport failure onto the taxonomy.
 ///
 /// A failed connection is said in plain words with the host it was for. What
 /// the platform said about it goes along as detail.
 #[cfg(not(target_family = "wasm"))]
 fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
+    let proxy = proxy_before(url, &|name| std::env::var(name).ok());
+    classify_behind(err, url, proxy.as_deref())
+}
+
+/// [`classify_transport_error`] for a request that goes through this proxy, if any.
+#[cfg(not(target_family = "wasm"))]
+fn classify_behind(err: &ureq::Error, url: &str, proxy: Option<&str>) -> NetError {
     let said = redact::redact(&err.to_string());
     let host = authority(url);
     if let Some((message, hint)) = refused_on_the_way(err, &said, host) {
@@ -2066,6 +2113,20 @@ fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
             .with_platform(said)
             .with_hint(hint)
             .with_should_retry(false);
+    }
+    if let ureq::Error::ConnectProxyFailed(answer) = err {
+        let proxy = proxy.unwrap_or("the proxy");
+        let status = answer
+            .split(|ch: char| !ch.is_ascii_digit())
+            .find(|word| word.len() == 3)
+            .map(|status| format!(": it answered {status}"))
+            .unwrap_or_default();
+        return NetError::new(
+            FailureKind::Network,
+            format!("{proxy} did not connect to {host}{status}"),
+        )
+        .with_platform(said)
+        .with_hint(PROXY_HINT);
     }
     let (kind, connected) = match err {
         ureq::Error::HostNotFound => (FailureKind::Unreachable, false),
@@ -2085,11 +2146,19 @@ fn classify_transport_error(err: &ureq::Error, url: &str) -> NetError {
     if connected {
         return NetError::new(kind, format!("the connection to {host} broke")).with_platform(said);
     }
-    NetError::new(kind, format!("cannot reach {host}"))
+    let (first, hint) = match proxy {
+        Some(proxy) => (proxy, PROXY_HINT),
+        None => (host, UNREACHED_HINT),
+    };
+    NetError::new(kind, format!("cannot reach {first}"))
         .with_platform(said)
         .never_connected()
-        .with_hint(UNREACHED_HINT)
+        .with_hint(hint)
 }
+
+/// What to do when the proxy is what does not work.
+const PROXY_HINT: &str = "check that the proxy runs and that the variable names the right one; NO_PROXY lists hosts \
+     that are reached without it";
 
 /// What to do when nothing says why an endpoint was not reached.
 pub const UNREACHED_HINT: &str = "check the network, the address, and the proxy if you use one";
@@ -3367,6 +3436,42 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_that_fails_is_named_and_not_the_host_behind_it() {
+        use std::io::{Error, ErrorKind};
+        let env = |name: &str| match name {
+            "HTTPS_PROXY" => Some("http://me:secret@proxy.corp:3128".to_owned()),
+            "NO_PROXY" => Some("inside.corp".to_owned()),
+            _ => None,
+        };
+        let url = "https://api.example.com/v1/models";
+        let proxy = proxy_before(url, &env);
+        let named = "the proxy proxy.corp:3128 (from HTTPS_PROXY)";
+        assert_eq!(proxy.as_deref(), Some(named));
+        for direct in [
+            "https://inside.corp/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://192.168.1.20:8000/v1",
+        ] {
+            assert_eq!(proxy_before(direct, &env), None, "{direct}");
+        }
+        assert_eq!(proxy_before(url, &|_| None), None);
+
+        let refused = ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused));
+        let failed = classify_behind(&refused, url, proxy.as_deref());
+        assert_eq!(failed.message(), format!("cannot reach {named}"));
+        assert_eq!(failed.retry_name(), "unreachable");
+        assert!(failed.hint().is_some_and(|hint| hint.contains("NO_PROXY")));
+        let answered =
+            ureq::Error::ConnectProxyFailed("proxy server responded 502/Bad Gateway".to_owned());
+        let failed = classify_behind(&answered, url, proxy.as_deref());
+        assert_eq!(
+            failed.message(),
+            format!("{named} did not connect to api.example.com: it answered 502")
+        );
+        assert_eq!(failed.should_retry(), None);
+    }
+
+    #[test]
     fn a_failed_connection_names_the_host_in_plain_words() {
         use std::io::{Error, ErrorKind};
         let url = "https://api.example.com/v1/models?limit=5";
@@ -3385,7 +3490,7 @@ mod tests {
             (refused, FailureKind::Network),
         ] {
             let said = io.to_string();
-            let failed = classify_transport_error(&ureq::Error::Io(io), url);
+            let failed = classify_behind(&ureq::Error::Io(io), url, None);
             assert_eq!(failed.message(), "cannot reach api.example.com", "{said}");
             assert_eq!(failed.kind(), kind, "{said}");
             assert_eq!(failed.retry_name(), "unreachable", "{said}");

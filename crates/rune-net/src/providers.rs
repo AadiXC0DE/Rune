@@ -699,6 +699,17 @@ pub fn is_hosted(url: &str) -> bool {
         .any(|known| crate::compat::host_from_url(known) == host)
 }
 
+/// Where a provider that lists its models to anybody says something about the key in use,
+/// by its own documentation: a wrong key is refused there, and nothing is charged.
+#[must_use]
+pub fn key_check(name: &str) -> Option<&'static str> {
+    match account_of(name) {
+        "openrouter" => Some("/key"),
+        "vercel" => Some("/credits"),
+        _ => None,
+    }
+}
+
 /// Returns the variable a credential for a provider is read from.
 ///
 /// Falls back to the credential layer for a provider that is not in the table,

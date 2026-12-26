@@ -44,6 +44,8 @@ pub struct Picker {
     /// Whether entries holding the query's characters in order also match,
     /// after the entries containing it.
     fuzzy: bool,
+    /// Whether the highlight is on a row the caller draws below these.
+    away: bool,
 }
 
 impl Picker {
@@ -63,7 +65,14 @@ impl Picker {
             window: window.max(1),
             current: None,
             fuzzy: false,
+            away: false,
         }
+    }
+
+    /// Takes the highlight off the list, for a row the caller adds below it, or puts
+    /// it back.
+    pub const fn set_away(&mut self, away: bool) {
+        self.away = away;
     }
 
     /// Also matches entries that hold the query's characters in order, so
@@ -255,6 +264,12 @@ impl Picker {
         true
     }
 
+    /// How many matches are above the first one that is shown.
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
     /// Moves the window so the highlight is inside it.
     fn follow(&mut self) {
         let last = self.offset.saturating_add(self.window);
@@ -293,7 +308,7 @@ impl Picker {
             let Some(item) = self.items.get(*index) else {
                 continue;
             };
-            let here = self.offset.saturating_add(position) == self.cursor;
+            let here = !self.away && self.offset.saturating_add(position) == self.cursor;
             let mut row = if here {
                 styled(&accent, &format!("> {item}"))
             } else {

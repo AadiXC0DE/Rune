@@ -483,7 +483,11 @@ fn listing_check(
             err.code(),
             format!("{base_url} is not reachable: {}", err.message()),
         )
-        .with_hint("check base_url, the network and proxy variables"),
+        // An unknown certificate and a proxy that wants a password say what helps.
+        .with_hint(
+            err.hint()
+                .unwrap_or("check base_url, the network and proxy variables"),
+        ),
         Ok(catalog)
             if !catalog
                 .models

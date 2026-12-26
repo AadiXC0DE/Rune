@@ -184,6 +184,10 @@ impl Conversation<'_> {
         match settled {
             Ok(outcome) => {
                 lock_value(&host.last_failed).take();
+                if let Some(model) = host.setup.proven(&host.model_name()) {
+                    // It was said when it was chosen that this follows.
+                    let _ = super::model_picker::keep_model(self.config, &model);
+                }
                 self.finished(&outcome, &ran, sink, keys)
             }
             // A cancelled or failed turn ends that exchange, not the

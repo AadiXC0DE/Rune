@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r075-") as directory:
         assert len(requests) == 1, requests
         capture("provider retry 2/3 |")
         release_second.set()
-        capture("provider error, retrying in 2s (attempt 3 of 3)", "attempt 3 of 3)")
+        capture("your own server is not available, retrying in 2s (attempt 3 of 3)", "attempt 3 of 3)")
         assert len(requests) == 2, requests
         capture("provider retry 3/3 |")
         release_third.set()

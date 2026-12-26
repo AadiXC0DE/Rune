@@ -86,6 +86,7 @@ mod hooks;
 mod host;
 mod hosts;
 mod line;
+mod local_models;
 mod mentions;
 mod message;
 mod model_picker;
@@ -508,7 +509,7 @@ fn converse(live: Live) -> Result<Ended> {
         return Err(rune_core::config::unconfigured_model_error());
     }
     if !config.connected && keyed {
-        host.setup.open(None);
+        host.open_card(None);
     }
 
     let mut completion_context = ExecutionContext::new(config.workspace.clone());
@@ -606,15 +607,23 @@ fn converse(live: Live) -> Result<Ended> {
                     reason = ExitReason::Requested;
                     break;
                 }
-                Step::PickModel | Step::UseModel { .. } if !host.setup.is_connected() => {
-                    host.setup.open(None);
+                Step::PickModel(_) | Step::UseModel { .. } if !host.setup.is_connected() => {
+                    host.open_card(None);
                 }
-                Step::PickModel => {
-                    match model_picker::choose(&mut reader, &host, &out, &config, false, None)? {
+                Step::PickModel(query) => {
+                    match model_picker::choose(
+                        &mut reader,
+                        &host,
+                        &out,
+                        &config,
+                        false,
+                        None,
+                        &query,
+                    )? {
                         // A message that waited for the model is a draft again.
                         model_picker::Picked::Nothing => host.setup.release(),
                         model_picker::Picked::Here | model_picker::Picked::Wait => {}
-                        model_picker::Picked::Add => host.setup.open_again(),
+                        model_picker::Picked::Add => host.setup.open_again(true),
                         model_picker::Picked::Elsewhere(after) => {
                             moving = follow(&host, &mut sink, after)?;
                         }
@@ -640,7 +649,7 @@ fn converse(live: Live) -> Result<Ended> {
                     moving = Some(to);
                     retry_next = Some(text);
                 }
-                Step::Connect(None) => host.setup.open_again(),
+                Step::Connect(None) => host.setup.open_again(false),
                 Step::Connect(Some(name)) => {
                     let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
                     moving = follow(&host, &mut sink, after)?;
@@ -750,7 +759,7 @@ fn converse(live: Live) -> Result<Ended> {
                         setup::connect_by_number(&host, &mut *source, &config, provider.as_deref());
                     moving = follow(&host, &mut sink, after)?;
                 }
-                Step::PickModel => {
+                Step::PickModel(_) => {
                     flush_lines(&host, &mut sink, &model_picker::as_lines(&host, &config))?;
                 }
                 Step::UseModel { model, keep } => {
@@ -805,7 +814,7 @@ fn converse(live: Live) -> Result<Ended> {
                     report_undo(&host, &mut sink, ask)?;
                     Ok(Action::Continue)
                 }
-                Step::PickModel => {
+                Step::PickModel(_) => {
                     let _ = writeln!(
                         sink,
                         "a model picker needs a terminal; use /model <id> and run `rune models` to list ids"
@@ -918,7 +927,7 @@ fn follow(
 ) -> Result<Option<Box<reconnect::Destination>>> {
     match after {
         reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
-        reconnect::After::Card(problem) => host.setup.open(problem),
+        reconnect::After::Card(problem) => host.open_card(problem),
         reconnect::After::Move(to) => {
             host.chose_model();
             return Ok(Some(to));

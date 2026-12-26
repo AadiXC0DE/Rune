@@ -568,9 +568,10 @@ fn recovery_row(recovery: &Recovery, model: &str) -> Option<String> {
 }
 
 /// The activity row while a provider retry waits: a countdown in whole
-/// seconds, with the host by name while it cannot be reached.
+/// seconds, with who it is waited for.
 pub(super) fn retry_row(
     retry: &ProviderRetry,
+    provider: &str,
     base_url: &str,
     now: std::time::SystemTime,
 ) -> String {
@@ -593,9 +594,19 @@ pub(super) fn retry_row(
         }
         "unreachable" => format!(
             "cannot reach {}, trying again in {seconds}s; esc stops",
-            rune_net::transport::authority(base_url)
+            rune_net::transport::first_stop(base_url)
         ),
-        _ => format!("provider error, retrying in {seconds}s (attempt {attempt} of {max})"),
+        kind => {
+            let name = crate::connect_flow::spoken(provider);
+            let (who, why) = match kind {
+                "unavailable" => (name, "is not available"),
+                "timeout" => (name, "did not answer in time"),
+                "network" => ("the connection", "broke"),
+                "incomplete_stream" => (name, "broke off its answer"),
+                _ => (name, "had an error"),
+            };
+            format!("{who} {why}, retrying in {seconds}s (attempt {attempt} of {max})")
+        }
     }
 }
 

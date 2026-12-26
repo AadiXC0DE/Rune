@@ -58,8 +58,13 @@ const FAR_AWAY: &str = "provider = \"groq\"\nbase_url = \"https://api.example.in
                         [limits]\nprovider_max_attempts = 2\n";
 
 #[test]
-fn a_host_that_cannot_be_reached_is_named_from_the_first_retry_on() {
+fn what_cannot_be_reached_is_named_from_the_first_retry_on() {
     let proxy = closed_proxy();
+    // The proxy is what does not answer, and not the host behind it.
+    let place = format!(
+        "the proxy {} (from HTTPS_PROXY)",
+        proxy.trim_start_matches("http://")
+    );
     let environment = [
         ("GROQ_API_KEY", "fixture-key"),
         ("HTTPS_PROXY", proxy.as_str()),
@@ -69,17 +74,15 @@ fn a_host_that_cannot_be_reached_is_named_from_the_first_retry_on() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let said = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        said.starts_with("rune: cannot reach api.example.invalid; retrying in "),
+        said.starts_with(&format!("rune: cannot reach {place}; retrying in ")),
         "{said}"
     );
     assert!(
         !said.contains("io: ") && !said.contains("os error"),
         "{said}"
     );
-    let last = said
-        .rfind("cannot reach api.example.invalid")
-        .expect("last");
-    assert!(said[last..].contains("check the network"), "{said}");
+    let last = said.rfind(&format!("cannot reach {place}")).expect("last");
+    assert!(said[last..].contains("check that the proxy runs"), "{said}");
 
     // What the platform said is there for whoever needs it.
     let output = run(FAR_AWAY, &["ask", "hello", "--json"], &environment, "");
@@ -90,7 +93,7 @@ fn a_host_that_cannot_be_reached_is_named_from_the_first_retry_on() {
     let output = run(FAR_AWAY, &["--accessible"], &environment, "hello\n/quit\n");
     let said = shown(&output);
     assert!(
-        said.contains("Error: cannot reach api.example.invalid"),
+        said.contains(&format!("Error: cannot reach {place}")),
         "{said}"
     );
     assert!(
@@ -292,4 +295,38 @@ fn a_server_that_fails_is_not_said_to_have_rejected_the_request() {
             "{status}: {shown}"
         );
     }
+}
+
+/// `rune doctor` gives the advice that belongs to the reason, not one for every reason.
+#[test]
+fn doctor_says_what_a_proxy_wants() {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let place = listener.local_addr().expect("address").to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            // The whole request first: closing on the rest of it would break the connection.
+            let mut asked = Vec::new();
+            let mut byte = [0; 1];
+            while !asked.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|read| read > 0)
+            {
+                asked.push(byte[0]);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+            );
+        }
+    });
+    let proxy = format!("http://{place}");
+    let environment = [
+        ("GROQ_API_KEY", "fixture-key"),
+        ("HTTPS_PROXY", proxy.as_str()),
+        ("https_proxy", proxy.as_str()),
+    ];
+    let said = shown(&run(FAR_AWAY, &["doctor"], &environment, ""));
+    assert!(said.contains("wants a name and a password"), "{said}");
+    assert!(said.contains("HTTPS_PROXY=http://name:password@"), "{said}");
+    assert!(!said.contains("check base_url"), "{said}");
 }
