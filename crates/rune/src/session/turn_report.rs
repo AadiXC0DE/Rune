@@ -78,6 +78,10 @@ fn turn_summary(
     width: usize,
     ascii: bool,
 ) -> Option<String> {
+    let cost = rune_net::cost::Cost {
+        known: cost,
+        ..rune_net::cost::Cost::default()
+    };
     let segments = summary_segments(outcome, elapsed, cost, plan, width, ascii)?;
     Some(
         segments
@@ -97,7 +101,7 @@ pub(super) fn summary_separator(ascii: bool) -> &'static str {
 pub(super) fn summary_segments(
     outcome: &turn::TurnOutcome,
     elapsed: Option<std::time::Duration>,
-    cost: Option<u64>,
+    cost: rune_net::cost::Cost,
     plan: Option<(usize, usize)>,
     width: usize,
     ascii: bool,
@@ -216,8 +220,10 @@ pub(super) fn summary_segments(
     if executed.is_empty() && segments.is_empty() && plan.is_none() {
         return None;
     }
-    if let Some(cost) = cost {
-        push!(6, rune_net::cost::short_dollars(cost), None);
+    if cost.known.is_some()
+        && let Some(cost) = cost.words(rune_net::cost::short_dollars)
+    {
+        push!(6, cost, None);
     }
     if let Some(elapsed) = elapsed {
         push!(5, format_elapsed(elapsed), None);

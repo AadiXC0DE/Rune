@@ -61,9 +61,33 @@ impl Costs {
 }
 
 impl SessionHost {
-    /// Counts what the main model used in the turn that just ended, however it
-    /// ended, and returns its estimated cost.
-    pub(super) fn settle_main_usage(&self) -> Option<u64> {
+    /// Counts what the turn that just ended used, however it ended, and returns
+    /// what all of it cost since `before`: the requests of the main model and those
+    /// of reviewers, subagents and other helpers.
+    pub(super) fn settle_turn(&self, before: Cost) -> Cost {
+        let main = self.settle_main_usage();
+        self.absorb_helper_usage();
+        let now = self.spend();
+        // A price that became known meanwhile is for what was asked earlier too.
+        if now.unpriced < before.unpriced {
+            return Cost {
+                known: main,
+                ..Cost::default()
+            };
+        }
+        Cost {
+            known: now
+                .known
+                .map(|known| known.saturating_sub(before.known.unwrap_or(0)))
+                .filter(|known| *known > 0 || main.is_some()),
+            unpriced: now.unpriced.saturating_sub(before.unpriced),
+            // What a plan covers has no price to show.
+            covered: 0,
+        }
+    }
+
+    /// Counts what the main model used in the turn, and returns its estimated cost.
+    fn settle_main_usage(&self) -> Option<u64> {
         self.write_main_usage();
         let written = std::mem::take(&mut *lock_value(&self.costs.written));
         if written.is_empty() {

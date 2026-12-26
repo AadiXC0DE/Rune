@@ -46,6 +46,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Why a file could not be read or changed is told in full and in plain words, such as `outside
   this project; start Rune with --add-dir <folder> to allow it`. The reason stood behind a long
   path and was cut away.
+- The cost under a turn counts everything the turn asked for, also what a reviewer of `auto` mode
+  and subagents cost. It was lower than what the session's total rose by.
 
 ## 0.2.1
 

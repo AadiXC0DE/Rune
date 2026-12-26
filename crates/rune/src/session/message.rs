@@ -31,8 +31,8 @@ use crate::session_log;
 /// A turn that has ended, whatever came of it.
 struct Ran {
     number: u64,
-    /// What it cost, where that is known.
-    cost: Option<u64>,
+    /// What it cost, as far as that is known.
+    cost: rune_net::cost::Cost,
     /// What a thread that failed left to say.
     diagnostic: Option<String>,
     /// What was typed meanwhile and never sent.
@@ -117,6 +117,8 @@ impl Conversation<'_> {
         };
         host.had_turn
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        host.absorb_helper_usage();
+        let before = host.spend();
         let totals = lock_value(&host.costs.totals).clone();
         lock_value(&host.costs.spending).turn_begins(turn_number, totals);
         if let Some(checkpoints) = &host.undo.checkpoints {
@@ -165,7 +167,7 @@ impl Conversation<'_> {
         }
         let ran = Ran {
             number: turn_number,
-            cost: host.settle_main_usage(),
+            cost: host.settle_turn(before),
             diagnostic: steered.diagnostic,
             unsent: steered.unsent,
             stopped: steered.interrupted || steered.failed,
