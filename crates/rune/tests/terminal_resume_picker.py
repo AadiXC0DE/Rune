@@ -205,7 +205,7 @@ with tempfile.TemporaryDirectory(prefix="rune-picker-") as directory:
         drain()
         send(b"/resume\r", "sessions in this workspace")
         send(b"alpha", "> alpha")
-        send(b"\r", "resumed session")
+        send(b"\r", " goes back")
         capture("slash-resumed")
         send(b"continue alpha\r", "REPLY continue alpha")
         sent = [message for message in requests[0]["messages"] if message["role"] == "user"]

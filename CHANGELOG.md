@@ -36,6 +36,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A command you stop stays on the screen with what it printed last.
 - The `@` list has a file made in another window when it opens again. It could be missing for 30
   seconds.
+- What a command says about several things stands in lines of its own. After `/resume` two
+  sentences had grown together; now it says `resumed "why is the build slow?" with MODEL, auto`
+  and how to go back.
 
 ## 0.2.1
 

@@ -314,7 +314,7 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         begin = len(transcript)
         os.write(master, b"\r")
         wait_for("forked into session", begin)
-        wait_for(f"/resume {original} returns", begin)
+        wait_for(f"/resume {original} goes back", begin)
         wait_for("> two", begin)
         settle()
         count = len(requests)
@@ -327,7 +327,7 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
 
         begin = len(transcript)
         os.write(master, f"/resume {original}\r".encode())
-        wait_for(f"resumed session {original}", begin)
+        wait_for('resumed "one"', begin)
         settle()
         send("four", "A4")
         assert conversation(requests[-1]) == [

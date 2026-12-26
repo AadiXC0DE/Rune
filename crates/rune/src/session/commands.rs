@@ -120,7 +120,13 @@ impl Conversation<'_> {
                 return Ok(Step::Continue);
             }
         }
-        let mut note = |text: String| captured.extend_from_slice(text.as_bytes());
+        // Each note is a line of its own, however many a command writes.
+        let mut note = |text: String| {
+            captured.extend_from_slice(text.as_bytes());
+            if !text.ends_with('\n') {
+                captured.push(b'\n');
+            }
+        };
         // A model chosen by a command belongs to the prompt right after
         // it, so any other command in between drops it.
         lock_value(&host.pending_model).take();
@@ -149,7 +155,7 @@ impl Conversation<'_> {
             Handled::Diff(path) => match review::diff_entries(host, path.as_deref(), false) {
                 Ok(entries) => {
                     for entry in entries {
-                        note(format!("{}\n", entry.text));
+                        note(entry.text);
                     }
                 }
                 Err(line) => note(line),
@@ -213,7 +219,6 @@ impl Conversation<'_> {
             Handled::Context => {
                 for row in context_view(host, self.history)? {
                     note(row);
-                    note("\n".to_owned());
                 }
             }
             Handled::Compact => {
@@ -425,14 +430,14 @@ impl Conversation<'_> {
             ));
             if let Some((budget, tokens)) = recorder.objective_budget() {
                 note(format!(
-                    "\nobjective tokens: {tokens}/{budget}; {} remaining",
+                    "objective tokens: {tokens}/{budget}; {} remaining",
                     budget.saturating_sub(tokens)
                 ));
             }
             if recorder.objective().is_some()
                 && host.goal_judge.load(std::sync::atomic::Ordering::Relaxed)
             {
-                note("\njudge: on".to_owned());
+                note("judge: on".to_owned());
             }
         }
         Ok(())
@@ -463,7 +468,7 @@ impl Conversation<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Entry::notice(&line));
-            note(format!("{line}\n"));
+            note(line);
         }
         let active = keys.reader.is_active();
         note(expand_into_draft(

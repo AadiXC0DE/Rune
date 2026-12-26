@@ -193,7 +193,7 @@ impl Conversation<'_> {
                     )?;
                     *self.is_first_prompt = false;
                     if let Some(notice) = results {
-                        note(format!("{notice}\n"));
+                        note(notice);
                     }
                     match action {
                         RewindAction::Edit => keys.reader.replace(&text),
@@ -205,10 +205,10 @@ impl Conversation<'_> {
                         ""
                     };
                     note(format!(
-                        "forked into session {key} before that message; /resume {original} returns{files}"
+                        "forked into session {key} before that message; /resume {original} goes back{files}"
                     ));
                     if !keys.reader.is_active() {
-                        note(format!("\nthat message was:\n{text}"));
+                        note(format!("that message was:\n{text}"));
                     }
                 }
             }

@@ -113,8 +113,7 @@ fn the_resume_picker_filters_toggles_scope_and_switches_sessions() {
                 assert!(!shown.contains("working"), "{shown}");
             }
             _ => {
-                assert!(shown.contains("resumed session"), "{shown}");
-                assert!(shown.contains("(alpha task); /resume "), "{shown}");
+                assert!(shown.contains("resumed \"alpha task\""), "{shown}");
                 assert!(shown.contains("REPLY alpha task"), "{shown}");
                 assert!(!shown.contains("sessions in this workspace"), "{shown}");
             }
