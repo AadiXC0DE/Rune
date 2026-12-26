@@ -4,7 +4,24 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ## Unreleased
 
+### Changed
+- An exported key is no longer copied into `credentials.json`. Rune reads it from its variable
+  each time. If you connected a provider with an exported key before, the copy is still there:
+  `rune auth logout NAME` removes it.
+- After a refused key, Enter on the empty prompt asks for another one, and the message goes
+  out again by itself.
+- A key is found in what it was copied with: quotes, `export NAME=...`, `Bearer`.
+
 ### Fixed
+- An API key pasted at the prompt of a connected session was sent to the model as a message
+  and written into the history and the session. It is now kept out, also while a turn runs, and
+  Enter uses it for the provider.
+- A key of one provider pasted where another's is asked for was sent to the other one. It is
+  not sent any more, and Enter connects the provider it belongs to.
+- With `api_key_env` set for `chat_completions` and that variable missing, `OPENAI_API_KEY` was
+  sent to the service instead.
+- A provider with an address of your own whose key was missing at the start was asked at its
+  public address once you gave the key.
 - The `@` menu finds a file made a moment ago in a small folder too. It sometimes said that
   nothing matched and looked again only after the next key.
 - A turn that changed a file and ran the tests in one command is no longer told that no test

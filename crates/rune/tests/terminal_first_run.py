@@ -177,7 +177,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         os.write(master, url.encode())
         wait_for(child, master, transcript, url)
         os.write(master, b"\r")
-        wait_for(child, master, transcript, "paste your API key for your own server")
+        wait_for(child, master, transcript, "API key for your own server")
         begin = len(transcript)
         os.write(master, b"fixture-key")
         wait_for(child, master, transcript, "(hidden, 11 characters)", begin)
@@ -252,7 +252,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
         try:
             begin = choose_own_service(child, master, transcript, port)
             wait_for(child, master, transcript, "your own server did not list its models", begin)
-            wait_for(child, master, transcript, "up/down choose, enter connect", begin)
+            wait_for(child, master, transcript, "up/down choose   enter connect", begin)
             begin = len(transcript)
             os.write(master, b"\x1b")
             wait_for(child, master, transcript, "\x1b[?25h", begin)

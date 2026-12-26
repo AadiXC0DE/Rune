@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use rune_agent::history::History;
 use rune_core::error::Result;
+use rune_core::secrets::key_in;
 use rune_term::shell::{Input, InputSource};
 
 use super::commands::{Step, report};
 use super::screen::LockedSink;
+use super::setup::KEY_NOT_SENT;
 use super::{SessionHost, Standing, lock_value};
 use crate::session_log::Recorder;
 
@@ -79,6 +81,15 @@ impl Conversation<'_> {
             Input::Command { name, arguments } => self.command(&name, &arguments, sink, keys),
             Input::Prompt(text) => match rune_term::commands::setting(&text) {
                 Some(words) => report(self.host, sink, &words),
+                // Where keys are read it never gets this far.
+                None if key_in(&text).is_some() => {
+                    let how = if self.host.setup.is_connected() {
+                        format!("/connect {} asks for one", self.provider_name)
+                    } else {
+                        "/connect asks for one".to_owned()
+                    };
+                    report(self.host, sink, &format!("{KEY_NOT_SENT}; {how}"))
+                }
                 None => self.message(text, sink, keys),
             },
             Input::Shell(command) => self.shell_line(&command, true, sink, keys),

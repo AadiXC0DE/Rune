@@ -486,11 +486,21 @@ pub(super) fn await_submission(
         {
             return Ok(Some(Input::Prompt(text)));
         }
+        // After a refused key it asks for another one.
+        if key == KeyAction::Submit
+            && reader.line().trim().is_empty()
+            && let Some((_, Recovery::Connect(provider))) = &last
+        {
+            return Ok(Some(Input::Command {
+                name: "connect".to_owned(),
+                arguments: provider.clone(),
+            }));
+        }
         if key == KeyAction::Escape
             && reader.line().is_empty()
-            && last
-                .as_ref()
-                .is_some_and(|(_, recovery)| *recovery == Recovery::Retry)
+            && last.as_ref().is_some_and(|(_, recovery)| {
+                matches!(recovery, Recovery::Retry | Recovery::Connect(_))
+            })
         {
             lock_value(&host.last_failed).take();
             continue;
@@ -772,7 +782,13 @@ pub(super) fn draw_prompt(
     );
     let ui = menu.last().map(|last| {
         // One that ends with its keys needs no second line of them above it.
-        let own = [", esc ", "esc stops ", "up/down choose"];
+        let own = [
+            ", esc ",
+            "   esc ",
+            "esc stops ",
+            "esc forget",
+            "up/down choose",
+        ];
         if own.iter().any(|keys| last.contains(keys)) {
             UiState::Card
         } else {

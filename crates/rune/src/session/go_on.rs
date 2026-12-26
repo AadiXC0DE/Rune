@@ -191,6 +191,15 @@ impl SessionHost {
         }
     }
 
+    /// Whether the last message failed because this provider refused its key.
+    pub(super) fn wanted_key_of(&self, provider: &rune_core::config::Provider) -> bool {
+        matches!(
+            &*lock_value(&self.last_failed),
+            Some((_, Recovery::Connect(name)))
+                if rune_core::config::is_same(&rune_core::config::parse_provider(name), provider)
+        )
+    }
+
     /// The message that failed, to send once more: empty when the conversation
     /// holds it already and the same request can go out again.
     pub(super) fn failed_message(&self) -> Option<String> {

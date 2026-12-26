@@ -337,7 +337,7 @@ fn unconnected(place: &Place, cols: u16, rows: u16) -> Terminal {
 fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
     let place = Place::new(Vec::new());
     let mut session = unconnected(&place, 50, 30);
-    let screen = session.see("up/down choose, enter connect, esc not now");
+    let screen = session.see("up/down choose   enter connect   esc not now");
     assert!(!screen.contains("up/down select"), "{screen}");
     let plan = screen
         .lines()

@@ -495,8 +495,6 @@ pub fn lookup(name: &str) -> Option<&'static KnownProvider> {
 /// or is not one people have accounts with.
 #[must_use]
 pub fn account(name: &str) -> Option<&'static KnownProvider> {
-    static NAMED: std::sync::Mutex<Vec<&'static KnownProvider>> = std::sync::Mutex::new(Vec::new());
-
     let name = name.trim().to_ascii_lowercase();
     let account = name.strip_prefix(account_of(&name))?.get(1..)?;
     let entry = lookup(&name)
@@ -505,21 +503,30 @@ pub fn account(name: &str) -> Option<&'static KnownProvider> {
     if account.len() > MAX_ACCOUNT_NAME || !account.bytes().all(plain) {
         return None;
     }
-    let name = format!("{}{ACCOUNT_SEPARATOR}{account}", entry.name);
+    Some(named(
+        format!("{}{ACCOUNT_SEPARATOR}{account}", entry.name),
+        entry,
+    ))
+}
+
+/// The entry `like` under another name and without its variable.
+fn named(name: String, like: &KnownProvider) -> &'static KnownProvider {
+    static NAMED: std::sync::Mutex<Vec<&'static KnownProvider>> = std::sync::Mutex::new(Vec::new());
+
     let mut named = NAMED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(known) = named.iter().find(|known| known.name == name) {
-        return Some(known);
+        return known;
     }
     // Kept for the process, as the table is: one for each name a person types.
     let made: &'static KnownProvider = Box::leak(Box::new(KnownProvider {
         name: Box::leak(name.into_boxed_str()),
         key_variable: None,
-        ..*entry
+        ..*like
     }));
     named.push(made);
-    Some(made)
+    made
 }
 
 /// Longest name of an account, in bytes.
@@ -538,6 +545,45 @@ pub fn issuer(kind: &str) -> Option<&'static KnownProvider> {
         "xAI key" => "xai",
         _ => return None,
     })
+}
+
+/// Whether a token of this kind is what some provider gives people as a key.
+#[must_use]
+pub fn is_provider_key(kind: &str) -> bool {
+    kind == PLAIN_KEY || issuer(kind).is_some()
+}
+
+/// What [`rune_core::secrets::token_kind`] calls a key of a shape that several
+/// services give theirs.
+pub const PLAIN_KEY: &str = "API key";
+
+/// Whether a provider may have issued a key of this kind: its keys have that shape,
+/// or both the key and the provider have none of their own.
+#[must_use]
+pub fn may_issue(entry: &KnownProvider, kind: &str) -> bool {
+    let name = account_of(entry.name);
+    match issuer(kind) {
+        Some(issuer) => issuer.name == name,
+        None => {
+            kind == PLAIN_KEY
+                && entry.credential == CredentialKind::ApiKey
+                // Theirs are always told apart. OpenAI's older ones are not.
+                && !["anthropic", "openrouter", "gemini", "groq", "xai"].contains(&name)
+        }
+    }
+}
+
+/// Returns an entry for a server the user gave a name of its own: what
+/// `chat_completions` is, under that name and without the variable.
+#[must_use]
+pub fn own_server(name: &str) -> &'static KnownProvider {
+    named(
+        name.to_owned(),
+        &KnownProvider {
+            base_url: None,
+            ..*lookup("chat_completions").unwrap_or(&KNOWN_PROVIDERS[0])
+        },
+    )
 }
 
 /// Returns the other names a provider answers to.

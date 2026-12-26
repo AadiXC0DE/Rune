@@ -328,6 +328,7 @@ pub fn connect(
     json: bool,
 ) -> Result<()> {
     let (name, label) = (service.name(), service.label());
+    let given = exported(paths, service).is_none();
     let key = match exported(paths, service) {
         Some(key) => key,
         None if json => auth::resolve(paths, name, None)?
@@ -363,7 +364,10 @@ pub fn connect(
                     .with_hint(format!("keys and plans are at {}", service.keys_page()))
             })?;
     }
-    crate::provider_setup::connect(paths, name, &key)?;
+    // An exported key stays where it is.
+    if given {
+        crate::provider_setup::connect(paths, name, &key)?;
+    }
     if json {
         let value = json!({ "search_service": name, "checked": checked });
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -372,6 +376,9 @@ pub fn connect(
         println!("web_search uses {label} from now on.");
     } else {
         println!("saved {name} without checking it (offline)");
+    }
+    if !given && !json {
+        println!("The key is read from its variable each time and is not saved.");
     }
     Ok(())
 }

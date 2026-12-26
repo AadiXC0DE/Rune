@@ -270,12 +270,12 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         return terminal
 
     def connected(name, url, key):
-        """Connects a provider the way a script does, at a scripted address."""
+        """Connects a provider at a scripted address, with a key that is saved."""
         text = f'auto_upgrade = false\nmodel_catalog = false\nprovider = "{name}"\n'
         config_file.write_text(text + f'base_url = "{url}"\n')
         result = subprocess.run(
-            [sys.argv[1], "connect", name, "--json"], cwd=workspace, capture_output=True,
-            env={**base, f"{name.upper()}_API_KEY": key}, stdin=subprocess.DEVNULL, text=True,
+            [sys.argv[1], "connect", name], cwd=workspace, capture_output=True,
+            env=base, input=key + "\n", text=True,
         )
         assert result.returncode == 0, result.stderr
 
@@ -300,7 +300,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.send(stranger)
             if stranger == "y":
                 return
-        terminal.expect("paste your API key for your own server")
+        terminal.expect("API key for your own server")
         terminal.send(key)
         terminal.expect(f"(hidden, {len(key)} characters)")
 
@@ -422,16 +422,14 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("/ commands")
             terminal.type("hello there")
             terminal.enter()
-            terminal.expect("groq refused the key; /connect groq takes another one")
-            terminal.type("/connect groq")
+            terminal.expect("groq refused the key; enter gives another one")
+            assert idle_wait(terminal.master, 20, terminal.seen), terminal.text()
             terminal.enter()
             terminal.expect("groq refused the key in GROQ_API_KEY",
-                            "paste another API key for groq, to use instead of GROQ_API_KEY")
+                            "API key for groq, in place of GROQ_API_KEY")
             terminal.send(GOOD_KEY)
             terminal.expect(f"(hidden, {len(GOOD_KEY)} characters)")
             terminal.enter()
-            terminal.expect("retry the failed message now?")
-            terminal.send("y")
             terminal.expect("groq uses this key from now on, not GROQ_API_KEY", "ANSWER-ALPHA")
             terminal.until("an idle prompt", lambda: idle_wait(terminal.master, 1, terminal.seen))
             terminal.quit()
@@ -471,7 +469,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             terminal.expect("esc not now")
             # Offered to the one provider that issues such keys, and to no other.
             terminal.send(f"\x1b[200~{ANTHROPIC_SHAPED}\x1b[201~")
-            terminal.expect("so it was not kept or sent", "> anthropic   with the key you gave")
+            terminal.expect("so it was not sent or kept", "> anthropic   with the key you gave")
             connect_with_card(alpha.url)
             terminal.enter()
             terminal.expect("> alpha-1")

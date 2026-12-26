@@ -261,7 +261,7 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
     take_row(&mut console, "your own server");
     expect_screen(&mut console, "address of the service");
     submit(&mut console, &fixture.provider.base_url());
-    expect_screen(&mut console, "paste your API key");
+    expect_screen(&mut console, "API key for your own server");
     console.write(b"fixture-key").expect("key");
     expect_screen(&mut console, "(hidden, 11 characters)");
     // Enter right behind the key would be taken for the end of a paste.

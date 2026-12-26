@@ -611,6 +611,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         config: Standing {
             accessible: config.accessible,
             connected: config.connected,
+            wanted: config.wanted,
             settings,
             paths: config.paths,
             workspace: config.workspace,

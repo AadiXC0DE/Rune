@@ -262,17 +262,12 @@ fn a_refused_variable_is_replaced_by_another_key_for_good() {
     // The hint is followed to the letter.
     expect(
         &mut console,
-        "groq refused the key; /connect groq takes another one",
+        "groq refused the key; enter gives another one",
     );
-    submit(&mut console, "/connect groq");
+    enter(&mut console);
     expect(&mut console, "groq refused the key in GROQ_API_KEY");
-    expect(
-        &mut console,
-        "paste another API key for groq, to use instead of GROQ_API_KEY",
-    );
+    expect(&mut console, "API key for groq, in place of GROQ_API_KEY");
     give_key(&mut console, GOOD_KEY);
-    expect(&mut console, "retry the failed message now?");
-    console.write(b"y").expect("yes");
     expect(
         &mut console,
         "groq uses this key from now on, not GROQ_API_KEY",
@@ -327,7 +322,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             console.write(b"y").expect("yes");
         } else {
             console.write(b"n").expect("no");
-            let screen = expect(&mut console, "paste your API key for your own server");
+            let screen = expect(&mut console, "API key for your own server");
             assert!(!screen.contains("works too"), "{screen}");
             give_key(&mut console, GOOD_KEY);
         }
@@ -362,7 +357,7 @@ fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
         })
         .unwrap_or_else(|message| panic!("{message}"));
     submit(&mut console, "/connect anthropic");
-    expect(&mut console, "paste your API key for anthropic");
+    expect(&mut console, "API key for anthropic");
     console.write(b"\x1b").expect("escape");
     expect(&mut console, "esc not now");
     assert_eq!(home.holding(&key), Vec::<String>::new());
@@ -405,7 +400,7 @@ fn a_key_nobody_can_be_named_for_is_not_the_first_message() {
     take_row(&mut console, "your own server");
     expect(&mut console, "address of the service");
     submit(&mut console, &service.url());
-    expect(&mut console, "paste your API key");
+    expect(&mut console, "API key for");
     give_key(&mut console, GOOD_KEY);
     expect(&mut console, "HOUSE-ANSWER");
     let seen = service.seen.lock().expect("seen").clone();
@@ -439,7 +434,7 @@ fn a_key_that_could_be_anybodys_goes_to_the_provider_that_is_chosen_for_it() {
         assert_eq!(home.holding(&key), Vec::<String>::new());
         take_row(&mut console, "deepseek");
         let screen = expect(&mut console, "saved deepseek without checking it");
-        assert!(!screen.contains("paste your API key"), "{screen}");
+        assert!(!screen.contains("API key for"), "{screen}");
         submit(&mut console, "/quit");
         assert_eq!(console.wait_exit(WAIT), Some(0));
         assert_eq!(home.holding(&key), ["credentials.json"]);
