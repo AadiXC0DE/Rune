@@ -2595,6 +2595,10 @@ resource limits, cancellation, a 30-second deadline, and bounded output. Optiona
 `max_bytes` lowers the host output budget; incomplete output has a truncation
 marker. Missing rustfmt returns an explicit checker startup error.
 
+`grep_files` shows at most 300 bytes of a line. Of a longer one it shows the part around the
+first match, and says how long the line is, at which byte the match begins and how many more
+the line has.
+
 `glob_files` and the `include` of `grep_files` take a glob that counts from the folder
 searched. `*` stays within one folder, `**` goes through any number of them, and a pattern
 without a `/`, such as `*.rs` or `tests`, holds at any depth. `./src/*.ts` is `src/*.ts`,

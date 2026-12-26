@@ -40,6 +40,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   well. The same holds for `/rewind`, `rune session restore` and editors.
 - `auto` no longer says of a file in another repository that git ignores it, and names the file
   of the command it asks about.
+- One minified line no longer fills the whole answer of a search: `grep_files` shows up to 300
+  bytes of a line, around the first match, with the length of the line and where the match is.
 
 ## 0.2.0
 
