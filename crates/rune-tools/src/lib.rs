@@ -35,6 +35,7 @@ pub mod syntax_diagnostics;
 pub mod test_report;
 pub mod tool_text;
 pub mod update_plan;
+mod utf16;
 pub mod vision;
 pub mod web;
 pub mod workspace;

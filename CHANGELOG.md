@@ -51,6 +51,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `/diff` shows a change in a file of up to 4 MiB, and lists one in a larger file. It said "no
   changes" when a file over 1 MiB kept its length. Files that no checkpoint holds are in it
   after `rune -c` too.
+- `grep_files` searches UTF-16 files, which it passed over as binary, and finds words with
+  letters such as `ö` in files of older Windows programs.
 
 ## 0.2.0
 

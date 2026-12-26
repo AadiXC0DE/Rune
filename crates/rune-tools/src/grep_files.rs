@@ -1,6 +1,7 @@
 //! Regular-expression and plain-text search with pagination, counts, and
 //! explicit truncation.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -11,6 +12,7 @@ use std::sync::{Mutex, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::channel::{Receiver, Sender, unbounded};
+use rune_core::encoding;
 use rune_core::error::{ErrorCode, Result, RuneError};
 
 use crate::contract::{Activity, ExecutionContext, Tool, ToolOutput, validate_closed_arguments};
@@ -447,7 +449,16 @@ impl Search<'_> {
             ScanError::Unreadable(format!("`{display}` could not be read: {err}"))
         })?;
         let mut reader = BufReader::with_capacity(PROBE_BYTES, opened);
-        read_matches(&mut reader, display, self.query, skip, hold, self.context)
+        let found = |mut reader: &mut dyn BufRead| {
+            read_matches(&mut reader, display, self.query, skip, hold, self.context)
+        };
+        // Its zero bytes would have it taken for no text.
+        if let Some(encoding) = encoding::utf16(reader.fill_buf().unwrap_or_default()) {
+            reader.consume(2);
+            let text = crate::utf16::Utf16::new(reader, encoding);
+            return found(&mut BufReader::with_capacity(PROBE_BYTES, text));
+        }
+        found(&mut reader)
     }
 }
 
@@ -793,7 +804,14 @@ fn read_matches<R: BufRead>(
             return Err(ScanError::Binary);
         }
         number = number.saturating_add(1);
-        let text = String::from_utf8_lossy(&buffer);
+        // In a file of an older program such a line is in a code page, and is searched and
+        // shown as the text it is.
+        let decoded = (std::str::from_utf8(&buffer).is_err() && encoding::utf16(&buffer).is_none())
+            .then(|| encoding::text(&buffer, line.length > buffer.len()))
+            .flatten();
+        let text = decoded
+            .as_deref()
+            .map_or_else(|| String::from_utf8_lossy(&buffer), Cow::Borrowed);
         let text = text.trim_end_matches(['\n', '\r']);
         let matched = match &query.matcher {
             Pattern::Regex(regex) => {
@@ -802,9 +820,19 @@ fn read_matches<R: BufRead>(
                     .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
                     .map_or(0, |index| index.saturating_add(1));
                 regex.is_match(&buffer[..end])
+                    || (decoded.is_some() && regex.is_match(text.as_bytes()))
             }
             // All source chunks are searched independently of the retained head.
-            Pattern::Literal => matching.is_some_and(MatchingLine::finish),
+            Pattern::Literal => {
+                matching.is_some_and(MatchingLine::finish)
+                    || (decoded.is_some()
+                        && !needle.is_ascii()
+                        && if query.case_insensitive {
+                            text.to_lowercase().contains(&needle)
+                        } else {
+                            text.contains(&needle)
+                        })
+            }
         };
         let mut recorded = false;
         if matched {
@@ -2606,6 +2634,48 @@ mod tests {
         );
         assert!(!output.text.contains("target/"), "{}", output.text);
         assert!(!output.text.contains(".git/"), "{}", output.text);
+    }
+
+    /// Such files were passed over as binary, and a word with an umlaut in an old file was
+    /// not found, which nobody was told.
+    #[test]
+    fn files_in_the_encodings_of_windows_are_searched() {
+        use rune_core::encoding::Encoding;
+        let repo = Repo::new();
+        let text = "\u{feff}first\r\nsetUser(\"Gr\u{f6}\u{df}e\")\r\n";
+        for (name, encoding) in [
+            ("w/le.sql", Encoding::Utf16Le),
+            ("w/be.rc", Encoding::Utf16Be),
+        ] {
+            repo.write_bytes(name, &encoding.encode(text).expect("bytes"));
+        }
+        let old = Encoding::Windows1252.encode(&text[3..]).expect("bytes");
+        repo.write_bytes("w/old.cs", &old);
+        // The mark of UTF-16 and no text: UTF-32, among others.
+        repo.write_bytes("w/raw.bin", b"\xff\xfe\0\0s\0\0\0");
+        let search = |arguments: serde_json::Value| {
+            let output = GrepFiles::new().call(&arguments, &repo.context());
+            output.expect("call").text
+        };
+        for (pattern, case_insensitive) in [
+            ("setUser", false),
+            ("Gr\u{f6}\u{df}e", false),
+            ("GR\u{d6}\u{df}E", true),
+            ("Gr.\u{df}e", false),
+            (r"^setUser\(.*\)$", false),
+        ] {
+            let found = search(serde_json::json!({
+                "pattern": pattern, "path": "w", "case_insensitive": case_insensitive,
+            }));
+            for name in ["w/be.rc", "w/le.sql", "w/old.cs"] {
+                let line = format!("{name}:     2:setUser(\"Gr\u{f6}\u{df}e\")\n");
+                assert!(found.contains(&line), "{pattern}: {found}");
+            }
+            assert!(
+                found.contains("[1 binary files skipped: w/raw.bin]"),
+                "{found}"
+            );
+        }
     }
 
     #[test]

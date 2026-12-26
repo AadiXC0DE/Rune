@@ -2606,7 +2606,8 @@ marker. Missing rustfmt returns an explicit checker startup error.
 
 `grep_files` shows at most 300 bytes of a line. Of a longer one it shows the part around the
 first match, and says how long the line is, at which byte the match begins and how many more
-the line has.
+the line has. UTF-16 files with a byte order mark are searched as text, and a line that is not
+UTF-8 is read as Windows-1252, as `read_file` does it.
 
 `glob_files` and the `include` of `grep_files` take a glob that counts from the folder
 searched. `*` stays within one folder, `**` goes through any number of them, and a pattern
