@@ -835,13 +835,13 @@ mod tests {
         let written = String::from_utf8_lossy(&bytes.lock().expect("lock")).into_owned();
         let lines: Vec<&str> = written.lines().collect();
         assert!(
-            lines.contains(&"Notice: agent child-1 started: find the parser"),
+            lines.contains(&"Notice: subagent 1 started: find the parser"),
             "{written}"
         );
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with("Notice: agent child-1 finished (")
+                .any(|line| line.starts_with("Notice: subagent 1 finished (")
                     && line.ends_with(" tokens)")),
             "{written}"
         );

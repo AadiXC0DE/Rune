@@ -989,13 +989,13 @@ fn what_was_not_allowed_is_named_on_standard_error() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "All done.");
     let said = stderr(&output);
     assert!(
-        said.contains("Notice: refused shell git push origin main: "),
+        said.contains("Notice: not run: git push origin main. "),
         "{said}"
     );
     // The records of a stream hold it themselves.
     let fixture = pushes();
     let output = fixture.run(&["--permission-mode", "ask", "ask", "--jsonl", "push it"]);
-    assert!(!stderr(&output).contains("refused shell"), "{output:?}");
+    assert!(!stderr(&output).contains("not run:"), "{output:?}");
 }
 
 #[test]

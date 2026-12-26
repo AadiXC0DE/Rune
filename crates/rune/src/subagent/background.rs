@@ -187,7 +187,7 @@ impl Bridge {
         let settled = runner.settle_copy(&mut ran.child, false);
         runner.release(ran.child);
         runner.parent.emit(Event::Notice {
-            text: format!("agent {name} {end}"),
+            text: format!("subagent {} {end}", crate::agent_board::called(&name)),
         });
         self.background.lock().left.push(Arrival {
             name,

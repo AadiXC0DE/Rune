@@ -111,3 +111,85 @@ fn the_menu_of_commands_explains_each_one_within_the_screen() {
         session.ended();
     }
 }
+
+#[test]
+fn a_row_says_what_was_done_and_a_failure_says_why() {
+    let command = "echo first-error; echo b; echo c; echo d; echo e; exit 3";
+    let calls = |id: &str, name: &str, arguments: serde_json::Value| {
+        Turn::call(id, name, &arguments.to_string())
+    };
+    let place = Place::new(vec![
+        calls("r", "read_file", serde_json::json!({"path": "app.txt"})),
+        calls(
+            "s",
+            "shell",
+            serde_json::json!({"action": "run", "command": command}),
+        ),
+        calls(
+            "e",
+            "edit_file",
+            serde_json::json!({"path": "app.txt", "old_string": "gone", "new_string": "two"}),
+        ),
+        calls(
+            "w",
+            "write_file",
+            serde_json::json!({"path": "new.txt", "content": "x\n"}),
+        ),
+        calls("o", "read_file", serde_json::json!({"path": "../far.txt"})),
+        Turn::text("All tried."),
+    ]);
+    std::fs::write(place.project().join("app.txt"), "one\n").expect("file");
+    std::fs::write(place.root.path().join("far.txt"), "far\n").expect("file");
+    let mut session = place.start(&["--permission-mode", "full-access"], 90, 50);
+    session.see("/ commands");
+    session.submit("go");
+    let screen = session.until("the end of the turn", |screen| {
+        screen.contains("All tried.") && screen.contains("/ commands")
+    });
+    assert!(
+        row(&screen, "read ").starts_with("✓ read     app.txt"),
+        "{screen}"
+    );
+    let ran = row(&screen, "ran ");
+    assert!(ran.starts_with("✗ ran      echo first-error;"), "{screen}");
+    assert!(ran.contains("   exit 3"), "{screen}");
+    let below: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.contains("✗ ran"))
+        .skip(1)
+        .take(4)
+        .collect();
+    assert_eq!(
+        below,
+        ["first-error", "d", "e", "… 2 more lines, ctrl-o"],
+        "{screen}"
+    );
+    assert!(
+        row(&screen, "edited").starts_with("✗ edited   app.txt"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("    the text to replace is not in the file"),
+        "{screen}"
+    );
+    assert!(
+        row(&screen, "created").starts_with("✓ created  new.txt"),
+        "{screen}"
+    );
+    // The reason is whole, and the folder of the test is not what it begins with.
+    assert!(
+        screen.contains("    outside this project; start Rune with --add-dir <folder> to allow it"),
+        "{screen}"
+    );
+    for inner in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "old_string",
+        "shell ",
+        "[",
+    ] {
+        assert!(!screen.contains(inner), "{inner}: {screen}");
+    }
+}

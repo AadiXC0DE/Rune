@@ -510,7 +510,11 @@ impl Runner<'_> {
             // Told to the person as well: the turn may end before the model
             // says a word about it.
             self.parent.emit(Event::Notice {
-                text: format!("agent {}: {}", child.name, settled.note),
+                text: format!(
+                    "subagent {}: {}",
+                    crate::agent_board::called(&child.name),
+                    settled.note
+                ),
             });
         }
         settled
@@ -679,7 +683,10 @@ impl Runner<'_> {
                 .insert(runs_on.to_owned())
         {
             self.parent.emit(Event::Notice {
-                text: format!("agent {} runs on {runs_on}", child.name),
+                text: format!(
+                    "subagent {} runs on {runs_on}",
+                    crate::agent_board::called(&child.name)
+                ),
             });
         }
     }

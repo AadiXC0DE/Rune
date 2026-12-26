@@ -473,6 +473,31 @@ pub(super) fn not_done(tool: &str, target: Option<&str>) -> String {
     }
 }
 
+/// What stays of a call that was not allowed: what was not done, and why.
+pub(super) fn refused(tool: &str, target: Option<&str>, reason: &str) -> String {
+    let first = target.and_then(|target| target.lines().next());
+    let what = not_done(tool, first.or(Some(tool)).filter(|_| tool != "subagent"));
+    let reason = transcript::sanitize(reason);
+    let rule = reason
+        .strip_prefix("deny: matched ")
+        .and_then(|rest| rest.strip_suffix(" layer")?.rsplit_once(" at the "));
+    let why = match rule {
+        Some(("`plan mode`", _)) => "Plan mode only reads".to_owned(),
+        Some((rule, "user")) => format!("Your rule {rule} forbids it"),
+        Some((rule, "project")) => format!("This project's rule {rule} forbids it"),
+        Some((rule, _)) => format!("The rule {rule} forbids it"),
+        None => {
+            let said = reason.strip_prefix("deny: ").unwrap_or(&reason);
+            // Nobody could be asked, which the rest of it says.
+            let said = said.strip_prefix("ask: ").map_or(said, |said| {
+                said.split_once("; ").map_or(said, |(_, rest)| rest)
+            });
+            sentence(said)
+        }
+    };
+    format!("{what}. {why}")
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;

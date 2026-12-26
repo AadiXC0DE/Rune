@@ -515,7 +515,11 @@ fn field_text(
             (state.queued > 0).then(|| styled(Slot::Dim, 0, &format!("queued {}", state.queued)))
         }
         StatusField::Agents => (state.agents > 0).then(|| {
-            let noun = if state.agents == 1 { "agent" } else { "agents" };
+            let noun = if state.agents == 1 {
+                "subagent"
+            } else {
+                "subagents"
+            };
             styled(Slot::Dim, 0, &format!("{} {noun}", state.agents))
         }),
         StatusField::Effort => state
@@ -1171,11 +1175,13 @@ mod tests {
         state.ascii = true;
         assert!(!status_of(&state, 200).contains("agent"));
         state.agents = 1;
-        assert!(status_of(&state, 200).starts_with("auto - queued 2 - 1 agent - replay-model-01"));
+        assert!(
+            status_of(&state, 200).starts_with("auto - queued 2 - 1 subagent - replay-model-01")
+        );
         state.agents = 3;
         // Lower fields go first; the chip outlasts the model and everything
         // after it.
-        assert_eq!(status_of(&state, 30), "auto - queued 2 - 3 agents");
+        assert_eq!(status_of(&state, 30), "auto - queued 2 - 3 subagents");
         assert_eq!(status_of(&state, 24), "auto - queued 2");
         state.fields = Some(vec![StatusField::Model, StatusField::Session]);
         assert!(!status_of(&state, 200).contains("agents"));

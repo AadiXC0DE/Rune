@@ -1673,13 +1673,12 @@ impl AskHost<'_> {
                     .map(str::to_owned)
                     .or_else(|| self.target_of(call))
                     .unwrap_or_default();
-                crate::session::call_line(&call.name, &target, output, *elapsed)
+                crate::session::call_line(&call.name, &arguments, &target, output, *elapsed)
             }
             // Said in a pipe too: nobody can be asked, and the answer may not mention it.
             Event::ToolDenied { call, reason } => {
-                let target = self.target_of(call).unwrap_or_default();
-                let what = format!("{} {target}", call.name);
-                crate::session::refusal_line(what.trim_end(), reason)
+                let target = self.target_of(call);
+                crate::session::refusal_line(&call.name, target.as_deref(), reason)
             }
             _ => return,
         };

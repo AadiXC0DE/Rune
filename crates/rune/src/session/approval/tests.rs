@@ -1068,7 +1068,7 @@ fn a_subagent_that_asks_is_named_on_the_card() {
     asks.who = Some("child-1".to_owned());
     assert_eq!(
         approval_lines(&asks),
-        ["Run this command?", "Subagent child-1 asks", "  npm test"]
+        ["Run this command?", "Subagent 1 asks", "  npm test"]
     );
 }
 
@@ -1093,7 +1093,7 @@ fn a_yes_leaves_no_line_of_its_own_and_a_no_leaves_one() {
     asked.who = Some("child-1".to_owned());
     assert_eq!(
         plain(host.after_answer(&asked, &yes)),
-        ["  \u{2713} allowed for subagent child-1: npm test"]
+        ["  \u{2713} allowed for subagent 1: npm test"]
     );
     host.cancellation.cancel();
     assert!(host.after_answer(&asked, &no).is_empty());

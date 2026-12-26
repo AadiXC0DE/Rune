@@ -33,6 +33,8 @@ struct Ran {
     number: u64,
     /// What it cost, as far as that is known.
     cost: rune_net::cost::Cost,
+    /// Whether its message named a file without `@`.
+    names_a_file: bool,
     /// What a thread that failed left to say.
     diagnostic: Option<String>,
     /// What was typed meanwhile and never sent.
@@ -73,6 +75,7 @@ impl Conversation<'_> {
         let offered = lock_value(&host.continue_offer).take();
         let continuing = offered.filter(|_| text.trim().is_empty());
         let retry_text = text.clone();
+        let names_a_file = names_a_file_without_a_mention(&text);
         // Images are read before anything is sent, so a bad file
         // keeps the draft and sends nothing.
         let image_files = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
@@ -168,6 +171,7 @@ impl Conversation<'_> {
         let ran = Ran {
             number: turn_number,
             cost: host.settle_turn(before),
+            names_a_file,
             diagnostic: steered.diagnostic,
             unsent: steered.unsent,
             stopped: steered.interrupted || steered.failed,
@@ -255,9 +259,6 @@ impl Conversation<'_> {
         sink.flush()?;
         host.hint_shown
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        if names_a_file_without_a_mention(&text) {
-            host.offer_hint(crate::hints::Hint::Mention);
-        }
 
         // Recorded before the turn runs, so a prompt that is interrupted
         // or blocked is still recallable.
@@ -618,6 +619,10 @@ impl Conversation<'_> {
         host.plan_block
             .finished
             .store(planned, std::sync::atomic::Ordering::Relaxed);
+        // After the work, never between a question and what comes of it.
+        if ran.names_a_file {
+            host.offer_hint(crate::hints::Hint::Mention);
+        }
         if tool_calls >= TRANSCRIPT_HINT_CALLS {
             host.offer_hint(crate::hints::Hint::Transcript);
         }

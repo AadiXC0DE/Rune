@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="rune-context-view-") as directory:
         mark = transcript.find(b"First.")
         wait_for("/ commands", mark)
         os.write(master, b"/context\r")
-        wait_for("tool schemas", mark)
+        wait_for("your messages", mark)
         view = transcript[mark:].decode(errors="replace")
         assert "%" in view, view
         mark = len(transcript)

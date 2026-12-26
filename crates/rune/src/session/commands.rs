@@ -425,12 +425,12 @@ impl Conversation<'_> {
             note(GOAL_JUDGE_USAGE.to_owned());
         } else {
             note(recorder.objective().map_or_else(
-                || "no active objective".to_owned(),
-                |objective| format!("active objective: {objective}"),
+                || "no goal is set; /goal <text> sets one".to_owned(),
+                |objective| format!("goal: {objective}"),
             ));
             if let Some((budget, tokens)) = recorder.objective_budget() {
                 note(format!(
-                    "objective tokens: {tokens}/{budget}; {} remaining",
+                    "tokens for it: {tokens} of {budget} used, {} left",
                     budget.saturating_sub(tokens)
                 ));
             }
@@ -765,7 +765,7 @@ pub(super) struct GoalRequest {
 }
 
 /// Printed for a `/goal --judge` that names no usable objective.
-const GOAL_JUDGE_USAGE: &str = "usage: /goal --judge [--budget <positive tokens>] <objective>";
+const GOAL_JUDGE_USAGE: &str = "usage: /goal --judge [--budget <tokens>] <text>";
 
 /// What the input loop does after handling one line.
 pub(super) enum Step {
@@ -941,7 +941,7 @@ pub(super) fn handle_command<W: std::io::Write>(
                 let usage = if arguments.split_whitespace().any(|word| word == "--judge") {
                     GOAL_JUDGE_USAGE
                 } else {
-                    "usage: /goal --budget <positive tokens> <objective>"
+                    "usage: /goal --budget <tokens> <text>"
                 };
                 let _ = writeln!(output, "{usage}");
                 return Ok(Handled::Continue);

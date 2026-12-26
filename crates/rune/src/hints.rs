@@ -14,7 +14,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Hint {
-    /// Tab queues a message while a turn runs.
+    /// Tab queues a message while a turn runs. The row of keys says so, so this is
+    /// only read from what an earlier version wrote.
     Queue,
     /// `@` mentions a file.
     Mention,

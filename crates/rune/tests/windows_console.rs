@@ -930,8 +930,8 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     let mut console = fixture.spawn(&["--permission-mode", "full-access"], 120, 30);
     expect_screen(&mut console, "session ");
     submit(&mut console, "delegate it");
-    expect_screen(&mut console, "1 agent");
-    expect_screen(&mut console, "ctrl-x agents");
+    expect_screen(&mut console, "1 subagent");
+    expect_screen(&mut console, "ctrl-x subagents");
     // Ctrl-X opens the list of the turn's children.
     console.write(b"\x18").expect("ctrl-x");
     let screen = expect_screen(&mut console, "child-1  running");
@@ -996,11 +996,11 @@ fn an_accessible_session_announces_a_child_in_lines() {
     console.write(b"delegate it\r").expect("prompt");
     expect_screen(
         &mut console,
-        "Notice: agent child-1 started: QUICK-CHILD read the parser",
+        "Notice: subagent 1 started: QUICK-CHILD read the parser",
     );
-    let screen = expect_screen(&mut console, "Notice: agent child-1 finished (");
+    let screen = expect_screen(&mut console, "Notice: subagent 1 finished (");
     expect_screen(&mut console, "PARENT_DONE");
-    assert!(!screen.contains("1 agent"), "{screen}");
+    assert!(!screen.contains("1 subagent"), "{screen}");
 }
 
 #[test]

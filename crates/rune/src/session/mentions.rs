@@ -526,7 +526,7 @@ mod tests {
         host.offer_hint(crate::hints::Hint::Transcript);
         let written = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
         // One hint per turn.
-        assert!(written.contains("hint: @ mentions a file"), "{written}");
+        assert!(written.contains("tip: @ mentions a file"), "{written}");
         assert!(!written.contains("ctrl-o opens"), "{written}");
     }
 

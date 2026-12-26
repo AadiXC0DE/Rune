@@ -21,6 +21,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - The menu that `/` opens shows eight commands, what people do most first (`/model`, `/undo`,
   `/diff`, `/resume`), each with a short explanation that fits an 80 column terminal and ends with
   `…` where a narrower one cuts it. What can follow a command is shown once its name is complete.
+- The row of each step says what was done in plain words: `ran`, `read`, `edited`, `created`,
+  `searched the web for ...`, `subagent 1` with what it said below. Tool names stay in `--json`,
+  in Ctrl-O and in permission rules. A command left running is `started` with a dot, not a tick.
+- Notes of Rune are set in by two columns, without brackets, and a call that was not allowed says
+  what was not done and why: `not changed: app.py. Plan mode only reads`.
+- `/context`, `/goal` and the names of subagents use everyday words, and only one word for each
+  thing.
+- Tips are given after the work, never between a message and its answer, and no longer for keys
+  that the row above the prompt names.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

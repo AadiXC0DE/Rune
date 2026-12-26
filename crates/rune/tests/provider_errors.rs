@@ -257,7 +257,7 @@ fn work_that_ends_without_a_word_is_said_to() {
     session.see("/ commands");
     session.submit("say hi");
     session
-        .see("[the model answered nothing; send the message again, or /model picks another model]");
+        .see("  the model answered nothing; send the message again, or /model picks another model");
     let full = ["--permission-mode", "full-access"];
     let output = place.run(&[&full[..], &["--accessible"]].concat(), "say hi\n");
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();

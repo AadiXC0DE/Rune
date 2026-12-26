@@ -79,6 +79,7 @@ mod completing;
 mod composer;
 mod context_meter;
 mod costs;
+mod did;
 mod doing;
 mod export;
 mod go_on;
@@ -408,7 +409,7 @@ impl SessionHost {
             }
             return lines;
         }
-        let mut lines = self.styled_tool_rows(&row, output.is_error);
+        let mut lines = self.styled_tool_rows(&row);
         if !output.is_error {
             lines.extend(self.change_preview(call, output));
         }

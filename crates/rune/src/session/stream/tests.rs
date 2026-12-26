@@ -80,7 +80,7 @@ fn a_metadata_write_failure_keeps_showing_durable_text_and_reports_repair() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(output.contains("is saved up to event"), "{output:?}");
-    assert!(output.starts_with("warning: "), "{output:?}");
+    assert!(output.starts_with("! "), "{output:?}");
     assert!(
         recorder
             .lock()
@@ -284,7 +284,7 @@ fn a_restarted_step_after_a_commit_says_so() {
     stream(&host, "FAILED-ATTEMPT\n\n");
     host.emit(Event::StepRestarted { step: 1 });
     let out = written(&sink);
-    let notice = "[the response restarted; the text above is from the failed attempt]";
+    let notice = "  the response restarted; the text above is from the failed attempt";
     assert!(out.contains(notice), "{out:?}");
     assert!(out.find("FAILED-ATTEMPT") < out.find(notice));
     stream(&host, "NEW-ATTEMPT");

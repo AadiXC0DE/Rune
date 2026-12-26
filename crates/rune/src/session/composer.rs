@@ -129,7 +129,7 @@ impl SessionHost {
             return;
         }
         let dim = self.theme().sgr(Slot::Dim, self.depth);
-        self.commit_lines(&[styled(&dim, &format!("hint: {text}"))]);
+        self.commit_lines(&[styled(&dim, &format!("  tip: {text}"))]);
     }
 
     /// Forgets the saved draft: it was sent, or the session is ending.
@@ -958,7 +958,6 @@ mod tests {
         *lock_value(&host.hints) = crate::hints::Hints::load(&root);
         let bytes = capture_output(&host);
         host.offer_hint(crate::hints::Hint::Transcript);
-        host.offer_hint(crate::hints::Hint::Queue);
         host.offer_hint(crate::hints::Hint::Mention);
         let written = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
         assert_eq!(written, "Hint: @ mentions a file\n");

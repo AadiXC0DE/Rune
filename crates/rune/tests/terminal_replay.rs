@@ -464,12 +464,12 @@ fn tool_row_grids() {
     let rows = stage_rows(&actual, "tools-finished");
     assert!(
         rows.iter()
-            .any(|row| row.starts_with("  ✓ read_file notes.txt")),
+            .any(|row| row.starts_with("  ✓ read     notes.txt")),
         "{actual}"
     );
     assert!(
         rows.iter()
-            .any(|row| row.starts_with("  ✗ read_file missing.txt")),
+            .any(|row| row.starts_with("  ✗ read     missing.txt")),
         "{actual}"
     );
     assert!(
@@ -485,7 +485,7 @@ fn shell_tail_grids() {
     let running = stage_rows(&actual, "shell-running");
     let call = running
         .iter()
-        .position(|row| row.contains("Running for i in"))
+        .position(|row| row.contains("running  for i in"))
         .unwrap_or_else(|| panic!("running row: {actual}"));
     let tail: Vec<&&str> = running[call + 1..]
         .iter()
@@ -510,7 +510,7 @@ fn edit_diff_grids() {
     let actual: String = event_replay("edit")
         .split_inclusive('\n')
         .map(|row| match row.strip_suffix(" · <t>|\n") {
-            Some(row) if row.contains("edit_file") => {
+            Some(row) if row.contains("✓ edited") => {
                 let (call, counts) = row.rsplit_once("  ").expect("counts at the end");
                 let call = call.trim_end();
                 format!("{call:<w$}{counts}|\n", w = 82 - counts.chars().count())
@@ -522,8 +522,8 @@ fn edit_diff_grids() {
     let rows = stage_rows(&actual, "edit-finished");
     let call = rows
         .iter()
-        .position(|row| row.contains("edit_file"))
-        .expect("edit_file row");
+        .position(|row| row.contains("✓ edited"))
+        .expect("the row of the edit");
     let below = rows.get(call..).expect("rows below the call");
     assert!(below.iter().any(|row| row.contains("+ BETA")), "{actual}");
     assert!(below.iter().any(|row| row.contains("- beta")), "{actual}");

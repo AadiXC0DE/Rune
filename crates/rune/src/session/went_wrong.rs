@@ -1,5 +1,6 @@
 //! What went wrong in a call, for the rows under it: the reason first, without the
-//! names the tools have for things, and never the path that the row above has.
+//! names the tools have for things, and never the path that the row above has. What
+//! a subagent said stands in the same place.
 
 use rune_term::transcript;
 use rune_tools::contract::ToolOutput;
@@ -25,6 +26,15 @@ pub(super) struct Told {
 }
 
 impl Told {
+    /// One line somebody said, cut where the row ends.
+    pub(super) fn said(line: &str) -> Self {
+        Self {
+            lines: vec![transcript::sanitize(line)],
+            first: 0,
+            more: Some(0),
+        }
+    }
+
     /// The one line that says most.
     pub(super) fn reason(&self) -> &str {
         self.lines.get(self.first).map_or("", |line| line.trim())

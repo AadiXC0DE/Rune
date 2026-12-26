@@ -354,9 +354,6 @@ pub(super) fn run_turn_steerable(
 /// Tool calls in one turn after which the transcript hint appears.
 pub(super) const TRANSCRIPT_HINT_CALLS: usize = 3;
 
-/// How long a turn runs before the queue hint appears.
-const QUEUE_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Runs `work` on its own thread while the keyboard stays live, with the
 /// same steering, cancellation and approval handling as a turn.
 pub(super) fn run_steerable<T: Send>(
@@ -447,9 +444,6 @@ pub(super) fn run_steerable<T: Send>(
             }
             host.flush_frame();
             host.tick();
-            if host.turn_elapsed() >= QUEUE_HINT_AFTER {
-                host.offer_hint(crate::hints::Hint::Queue);
-            }
             return;
         };
         host.note_line_break(reader.took_enter_for_paste());
@@ -1199,7 +1193,7 @@ mod tests {
         )
         .join("\n");
         assert!(lines.contains("half an answer"), "{lines}");
-        assert!(lines.contains("[interrupted]"), "{lines}");
+        assert!(lines.contains("  interrupted"), "{lines}");
         assert!(
             !lines.contains("failed"),
             "a cancel is not a failure: {lines}"

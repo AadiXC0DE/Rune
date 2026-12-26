@@ -54,7 +54,7 @@ fn a_home_folder_is_said_to_be_the_whole_project() {
     let place = Place::new(Vec::new());
     let home = place.root.path().to_path_buf();
     let mut session = place.start_in(&home, &[], 120, 30);
-    session.see("[this is your home folder: everything in it counts as the project;");
+    session.see("  this is your home folder: everything in it counts as the project;");
 }
 
 /// Asks about `command` at 100 columns and returns the screen with the question.
@@ -89,7 +89,7 @@ fn a_question_about_a_command_is_in_words_a_person_understands() {
     // The user knows what they just did.
     let row = r"- not run: echo 'C:\Users\me\new app'";
     assert!(screen.lines().any(|line| line.trim() == row), "{screen}");
-    for never in ["refused shell", "the user denied"] {
+    for never in ["refused ", "the user denied"] {
         assert!(!screen.contains(never), "{never} in:\n{screen}");
     }
 }
@@ -281,7 +281,7 @@ fn a_queued_word_is_a_message_like_any_other() {
     let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
     session.see("/ commands");
     session.submit("run it");
-    session.see("Running echo SLOW");
+    session.see("running  echo SLOW");
     // Not told to the turn that runs either.
     session.submit("/plan_model");
     session.see("rune config set plan_model <value>");

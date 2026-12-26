@@ -37,15 +37,16 @@ impl SessionHost {
     #[must_use]
     pub fn activity_line(outcome: &turn::TurnOutcome) -> Option<String> {
         match outcome.stop_reason {
-            StopReason::ObjectiveBudget => {
-                Some(String::from("exhausted the objective token budget"))
-            }
+            StopReason::ObjectiveBudget => Some(GOAL_SPENT.to_owned()),
             StopReason::StepLimit => Some(String::from("reached the step limit")),
             StopReason::Cancelled => Some(String::from("interrupted")),
             _ => None,
         }
     }
 }
+
+/// Said when a goal may use no more tokens.
+const GOAL_SPENT: &str = "the tokens set for this goal are used up; /goal --budget sets more";
 
 /// One part of the turn summary row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,7 +366,7 @@ pub(super) fn report_turn(
     }
     match outcome.stop_reason {
         StopReason::ObjectiveBudget => {
-            notices.push(Entry::notice("exhausted the objective token budget"));
+            notices.push(Entry::notice(GOAL_SPENT));
         }
         StopReason::StepLimit => notices.push(Entry::notice("reached the model step limit")),
         StopReason::Cancelled => notices.push(Entry::notice("interrupted")),

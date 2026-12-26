@@ -13,6 +13,7 @@ use rune_term::theme::{ColorDepth, Slot, Theme};
 
 use super::SessionHost;
 use super::compaction::request_estimate;
+use super::did::{self, Tense};
 
 /// The size of the conversation against the window it has to fit.
 pub(super) struct Meter {
@@ -195,8 +196,20 @@ const fn context_slot(letter: char) -> Slot {
 }
 
 /// Label of a context part in the listing.
-fn context_label(part: &str) -> String {
-    part.replace('_', " ")
+fn context_label(part: &str) -> &str {
+    match part {
+        "base_prompt" => "instructions of Rune",
+        "tool_schemas" => "tools",
+        "skill_catalog" => "skills",
+        "project_instructions" => "project instructions",
+        "repository_map" => "map of the project",
+        "user_messages" => "your messages",
+        "assistant_text" => "answers",
+        "reasoning" => "thinking",
+        "tool_results" => "what tools returned",
+        "checkpoint" => "summary of older turns",
+        _ => "other",
+    }
 }
 
 /// Splits `cells` bar cells between the parts by their share of `ceiling`.
@@ -293,7 +306,7 @@ fn render_context(
             rows.push(bar);
             let percent = total.saturating_mul(100).checked_div(ceiling).unwrap_or(0);
             rows.push(format!(
-                "{} of {} tokens ({percent}%){known} \u{b7} compaction at {} \u{b7} {} free",
+                "{} of {} tokens ({percent}%){known} \u{b7} summarized at {} \u{b7} {} free",
                 footer::format_tokens(total),
                 footer::format_tokens(ceiling),
                 footer::format_tokens(ceiling),
@@ -332,7 +345,7 @@ fn render_context(
             "\u{2588}".to_owned()
         };
         rows.push(format!(
-            "{}{mark}{reset} {:<20} {:>8} {:>5.1}%",
+            "{}{mark}{reset} {:<22} {:>8} {:>5.1}%",
             theme.sgr(context_slot(letter), depth),
             context_label(part),
             tokens,
@@ -344,8 +357,13 @@ fn render_context(
                 right.1.cmp(left.1).then(left.0.cmp(right.0))
             });
             for (tool, tokens) in tools.into_iter().take(5) {
+                // By what was done, as its row in the conversation has it.
+                let nothing = serde_json::Value::Null;
+                let said = did::words(tool, None, &nothing, "", "", Tense::Past);
+                let tool = format!("{} {}", said.verb, said.object);
                 rows.push(format!(
-                    "    {tool:<20} {tokens:>8} {:>5.1}%",
+                    "    {:<20} {tokens:>8} {:>5.1}%",
+                    tool.trim_end(),
                     percent_of(*tokens)
                 ));
             }
@@ -547,10 +565,10 @@ mod tests {
         );
         let tools = view
             .iter()
-            .position(|row| row.contains("tool results"))
+            .position(|row| row.contains("what tools returned"))
             .expect("row");
         assert!(
-            view[tools + 1].trim_start().starts_with("read_file"),
+            view[tools + 1].trim_start().starts_with("read  "),
             "{view:?}"
         );
         let unknown = render_context(

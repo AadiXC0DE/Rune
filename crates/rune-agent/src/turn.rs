@@ -1436,8 +1436,7 @@ pub fn is_harness_note(text: &str) -> bool {
 }
 
 /// Said when a turn goes on because nothing checked its change.
-pub const CHECK_ASKED: &str =
-    "no full check has passed since the change; Rune asked the model for one";
+pub const CHECK_ASKED: &str = "not tested yet; Rune asked for a test run";
 
 /// What a person was shown when the loop sent this note, for a session that is
 /// drawn again. `None` for a note that was sent without a word.

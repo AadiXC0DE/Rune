@@ -9,6 +9,7 @@ use rune_term::theme::{ColorDepth, Slot};
 use rune_term::transcript;
 use rune_tools::contract::ToolOutput;
 
+use super::did::{self, Did, Tense};
 use super::screen::RowKind;
 use super::text::{format_elapsed, plural, shorten, shorten_middle};
 use super::turn_report::retry_row;
@@ -61,7 +62,7 @@ impl SessionHost {
         if let Ok(mut running) = self.calls.running.lock() {
             running.push(Running {
                 call: call.clone(),
-                label: self.running_label(call, activity),
+                said: self.call_words(call, Some(activity), "", Tense::Present),
                 started: std::time::Instant::now(),
                 tail: call.name == "shell" || call.name.starts_with("mcp_"),
             });
@@ -108,12 +109,17 @@ impl SessionHost {
             .is_none_or(|activity| matches!(activity, Write | Edit | Execute | Delegate))
     }
 
-    /// Draws a finished call's row: the status glyph in the success or error
-    /// colour, the tool and target as text, and the details after them dimmed.
-    pub(super) fn styled_tool_rows(&self, row: &ToolRow, failed: bool) -> Vec<String> {
+    /// Draws a call's row: the status glyph in the colour of its state, what was
+    /// done to what as text, and the details after them dimmed.
+    pub(super) fn styled_tool_rows(&self, row: &ToolRow) -> Vec<String> {
         let theme = self.theme();
+        let status = match row.state {
+            RowState::Done => Slot::Success,
+            RowState::Failed => Slot::Error,
+            RowState::Running => Slot::Accent,
+        };
         let style = RowStyle {
-            status: theme.sgr(if failed { Slot::Error } else { Slot::Success }, self.depth),
+            status: theme.sgr(status, self.depth),
             error: theme.sgr(Slot::Error, self.depth),
             dim: theme.sgr(Slot::Dim, self.depth),
             ascii: self.ascii,
@@ -274,16 +280,35 @@ impl SessionHost {
         }
     }
 
-    /// Returns what a running call is doing, such as `Reading src/app.js`.
-    fn running_label(&self, call: &turn::PreparedCall, activity: rune_tools::Activity) -> String {
-        let width = usize::from(self.width()).saturating_sub(40).clamp(16, 72);
-        let target = shorten_middle(&self.call_target(call), width, self.ascii);
-        let subject = if target.is_empty() {
-            &call.name
-        } else {
-            &target
-        };
-        format!("{} {subject}", activity.running_label())
+    /// Says what a call does, or did once `result` is there.
+    fn call_words(
+        &self,
+        call: &turn::PreparedCall,
+        activity: Option<rune_tools::Activity>,
+        result: &str,
+        tense: Tense,
+    ) -> Did {
+        let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+        let target = self.call_target(call);
+        let mut said = did::words(&call.name, activity, &arguments, &target, result, tense);
+        // A tool of a server is named by the server, which the user chose.
+        let known = self.mcp.as_ref().and_then(|client| {
+            let tools = client.tools();
+            tools.iter().find(|tool| tool.name == call.name).cloned()
+        });
+        if let Some(tool) = known {
+            let verb = if tense == Tense::Past {
+                "used"
+            } else {
+                "using"
+            };
+            verb.clone_into(&mut said.verb);
+            said.object = format!("{}: {}", tool.server, tool.server_tool);
+        }
+        Did {
+            verb: transcript::sanitize(&said.verb),
+            object: transcript::sanitize(&said.object),
+        }
     }
 
     /// Returns the rows that show work in progress: each running call, or,
@@ -309,7 +334,15 @@ impl SessionHost {
         if let Ok(running) = self.calls.running.lock() {
             let mut tail = Some(tail);
             for call in running.iter() {
-                rows.push(row(&call.label, call.started));
+                let elapsed = call.started.elapsed();
+                rows.extend(self.styled_tool_rows(&ToolRow {
+                    glyph: spinner_frame(elapsed, self.ascii, self.calls.reduced_motion),
+                    state: RowState::Running,
+                    label: call.said.verb.clone(),
+                    target: call.said.object.clone(),
+                    elapsed: format_elapsed(elapsed),
+                    ..ToolRow::default()
+                }));
                 if call.tail
                     && let Some(tail) = tail.take()
                 {
@@ -386,12 +419,12 @@ impl SessionHost {
             let output = ToolOutput::failure("interrupted");
             let elapsed = running.started.elapsed();
             let mut row = self.finished_row(&running.call, &output, elapsed);
-            row.failure = went_wrong::Told::default();
+            row.under = went_wrong::Told::default();
             "interrupted".clone_into(&mut row.result);
             rows.extend(if self.accessible {
                 transcript::accessible_lines(&[transcript::Entry::tool(row.plain(true))])
             } else {
-                self.styled_tool_rows(&row, true)
+                self.styled_tool_rows(&row)
             });
             if running.tail {
                 rows.extend(tail.take().unwrap_or_default());
@@ -434,14 +467,16 @@ impl SessionHost {
         output: &ToolOutput,
         elapsed: std::time::Duration,
     ) -> ToolRow {
-        let mut row = tool_row(
-            &call.name,
-            &self.call_target(call),
-            output,
-            elapsed,
-            self.glyphs(),
-        );
-        row.link = self.target_link(call);
+        let activity = self.registry.activity(&call.name);
+        let said = self.call_words(call, activity, &output.text, Tense::Past);
+        let target = self.call_target(call);
+        let mut row = finished(&call.name, &target, said, output, elapsed, self.glyphs());
+        // What stands there is the file itself, and not a pattern or a sentence.
+        row.link = self.target_link(call).filter(|_| row.target == target);
+        // All it printed follows the row.
+        if call.id == TYPED {
+            row.under = went_wrong::Told::default();
+        }
         let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
         let target = turn::permission_target_for(&self.registry, &call.name, &arguments);
         if self.was_allowed(&call.name, target.as_deref().unwrap_or(&call.name)) {
@@ -514,6 +549,9 @@ impl SessionHost {
     }
 }
 
+/// The id of a call that is a command the user typed after `!`.
+pub(super) const TYPED: &str = "user-shell";
+
 /// What a subagent was asked to do, which is what a reader knows its call by.
 pub(crate) fn handed_over<'a>(name: &str, arguments: &'a serde_json::Value) -> Option<&'a str> {
     let task = arguments.get("task")?.as_str()?.trim();
@@ -523,10 +561,10 @@ pub(crate) fn handed_over<'a>(name: &str, arguments: &'a serde_json::Value) -> O
 /// The rows of held exploration calls: three or more as one, fewer as a row each.
 pub(super) fn held_lines(host: &SessionHost, held: &[HeldRow]) -> Vec<String> {
     if held.len() >= GROUP_MIN {
-        return host.styled_tool_rows(&group_row(held, host.glyphs()), false);
+        return host.styled_tool_rows(&group_row(held, host.glyphs()));
     }
     held.iter()
-        .flat_map(|held| host.styled_tool_rows(&held.row, false))
+        .flat_map(|held| host.styled_tool_rows(&held.row))
         .collect()
 }
 
@@ -534,7 +572,8 @@ pub(super) fn held_lines(host: &SessionHost, held: &[HeldRow]) -> Vec<String> {
 #[derive(Clone, Debug)]
 pub(super) struct Running {
     pub(super) call: turn::PreparedCall,
-    pub(super) label: String,
+    /// What it does, in words.
+    pub(super) said: Did,
     pub(super) started: std::time::Instant,
     /// Whether the call's newest output lines are drawn under it.
     pub(super) tail: bool,
@@ -582,12 +621,23 @@ fn with_change_hunks<R>(
     Some(render(&[Hunk { lines }], cut))
 }
 
-/// A finished call's row, before it is drawn.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// What became of a call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum RowState {
+    #[default]
+    Done,
+    Failed,
+    /// It runs, or what it started goes on.
+    Running,
+}
+
+/// A call's row, before it is drawn.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(super) struct ToolRow {
-    /// The status mark.
+    /// The status mark; empty where the words say enough.
     glyph: &'static str,
-    /// The tool, or what a group of calls did.
+    state: RowState,
+    /// What was done, or what a group of calls did.
     label: String,
     /// What the call acted on, whole: it is cut to the room its row leaves.
     target: String,
@@ -597,8 +647,8 @@ pub(super) struct ToolRow {
     result: String,
     /// How long it ran; empty when too short to matter.
     elapsed: String,
-    /// What went wrong, for a call that failed.
-    failure: went_wrong::Told,
+    /// What stands under it: what went wrong, or what a subagent said.
+    under: went_wrong::Told,
     /// The `file://` URI the target links to, when it is a file.
     link: Option<String>,
 }
@@ -607,12 +657,16 @@ impl ToolRow {
     /// Returns the row as one line, as accessible output reads it, with the
     /// details after ` - ` and joined by `, ` when `ascii` is set.
     pub(super) fn plain(&self, ascii: bool) -> String {
-        let mut row = format!("{} {}", self.glyph, self.label);
+        let mut row = if self.glyph.is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} {}", self.glyph, self.label)
+        };
         if !self.target.is_empty() {
             row.push(' ');
             row.push_str(&shorten_middle(&self.target, 72, ascii));
         }
-        let failure = shorten(self.failure.reason(), 160, ascii);
+        let failure = shorten(self.under.reason(), 160, ascii);
         let details: Vec<&str> = [&self.ended, &failure, &self.result, &self.elapsed]
             .into_iter()
             .map(String::as_str)
@@ -648,6 +702,9 @@ const TOOL_ROW_MAX_WIDTH: usize = 100;
 /// result has a row of its own.
 const TARGET_LEAST: usize = 16;
 
+/// Columns of what was done, so that what it was done to begins at one column.
+const VERB: usize = 8;
+
 /// Draws a tool row: `  {glyph} {label} {target}`, then its result and time.
 ///
 /// The result and time end one column short of the row's width, and what the
@@ -658,7 +715,12 @@ fn render_tool_row(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String>
     let separator = if style.ascii { " - " } else { " \u{b7} " };
     let limit = width.min(TOOL_ROW_MAX_WIDTH).saturating_sub(1);
     let columns = rune_term::width::str_width;
-    let start = columns(&row.label).saturating_add(4);
+    let pad = if row.target.is_empty() {
+        0
+    } else {
+        VERB.saturating_sub(columns(&row.label))
+    };
+    let start = columns(&row.label).saturating_add(pad).saturating_add(4);
     let facts = [row.result.as_str(), row.elapsed.as_str()]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -693,7 +755,10 @@ fn render_tool_row(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String>
         limit.saturating_sub(start).saturating_sub(1)
     };
     let target = shorten_middle(&row.target, room, style.ascii);
-    let mut line = format!("  {}{}{reset} {}", style.status, row.glyph, row.label);
+    let mut line = format!(
+        "  {}{}{reset} {}{:pad$}",
+        style.status, row.glyph, row.label, ""
+    );
     let mut line_width = start;
     if !target.is_empty() {
         line.push(' ');
@@ -721,7 +786,7 @@ fn render_tool_row(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String>
     }
     let under = width.saturating_sub(4).max(1);
     rows.extend(
-        row.failure
+        row.under
             .rows(under, style.ascii)
             .into_iter()
             .map(|text| format!("{}    {text}{reset}", style.dim)),
@@ -735,9 +800,10 @@ fn render_tool_row(row: &ToolRow, width: usize, style: &RowStyle) -> Vec<String>
 /// The body is what the model asked for and already has, so only its outcome
 /// reaches the conversation; printing it again would bury the answer under the
 /// material it was drawn from.
-fn tool_row(
+fn finished(
     name: &str,
     target: &str,
+    said: Did,
     output: &ToolOutput,
     elapsed: std::time::Duration,
     glyphs: RowGlyphs,
@@ -751,10 +817,23 @@ fn tool_row(
         && is_search(target);
     let failed = output.is_error && !nothing_found;
     let command = failed && name == "shell";
+    let state = if failed {
+        RowState::Failed
+    } else if goes_on(name, &output.text) {
+        RowState::Running
+    } else {
+        RowState::Done
+    };
+    let started = state == RowState::Running && name == "shell";
     ToolRow {
-        glyph: row_glyph(!failed, glyphs),
-        label: transcript::sanitize(name),
-        target: transcript::sanitize(target),
+        glyph: row_glyph(state, glyphs),
+        state,
+        label: if started {
+            "started".to_owned()
+        } else {
+            said.verb
+        },
+        target: said.object,
         ended: if command {
             transcript::sanitize(&command_end(&output.text, ascii))
         } else {
@@ -770,14 +849,34 @@ fn tool_row(
             transcript::sanitize(&result_summary(name, output, ascii))
         },
         elapsed: shown_elapsed(elapsed),
-        failure: if failed {
-            went_wrong::told(name, target, output)
-        } else {
-            went_wrong::Told::default()
+        under: match did::child(&output.text) {
+            _ if failed => went_wrong::told(name, target, output),
+            Some((_, said)) if name == "subagent" && !target.is_empty() => {
+                if state == RowState::Running {
+                    went_wrong::Told::default()
+                } else {
+                    went_wrong::Told::said(said)
+                }
+            }
+            _ => went_wrong::Told::default(),
         },
         link: None,
     }
 }
+
+/// Whether what a call started goes on: a command left running, or a subagent.
+fn goes_on(name: &str, text: &str) -> bool {
+    match name {
+        "shell" => command_end(text, true) == IN_THE_BACKGROUND,
+        "subagent" => {
+            did::child(text).is_some_and(|(_, said)| said.starts_with("started in the background."))
+        }
+        _ => false,
+    }
+}
+
+/// Said of what was started and goes on.
+const IN_THE_BACKGROUND: &str = "in the background, /tasks";
 
 /// How a command ended, from the line in brackets under what it printed: nothing
 /// for one that worked, `exit 3` for one that did not.
@@ -793,14 +892,17 @@ fn command_end(text: &str, ascii: bool) -> String {
     };
     // The rest of it is for the model, which has to name the command.
     if state.starts_with("still running after ") {
-        return "running in the background".to_owned();
+        return IN_THE_BACKGROUND.to_owned();
     }
     // One that was started earlier is named by its session, for the model.
     let state = match state.split_once(" ended: ") {
         Some((session, state)) if session.starts_with("session ") => state,
         _ => state,
     };
-    match state.strip_prefix("exited with status ") {
+    let code = state
+        .strip_prefix("exited with status ")
+        .or_else(|| state.strip_prefix("exit "));
+    match code {
         Some("0") => String::new(),
         Some(code) => format!("exit {code}"),
         None => shorten(state, 48, ascii),
@@ -825,6 +927,7 @@ fn failed_tests(text: &str) -> Option<String> {
 /// no session.
 pub(crate) fn call_line(
     name: &str,
+    arguments: &serde_json::Value,
     target: &str,
     output: &ToolOutput,
     elapsed: std::time::Duration,
@@ -834,17 +937,22 @@ pub(crate) fn call_line(
     if lines.next().is_some() {
         target.push_str(" ...");
     }
-    let row = tool_row(name, &target, output, elapsed, RowGlyphs::Words);
+    let said = did::words(name, None, arguments, &target, &output.text, Tense::Past);
+    let said = Did {
+        verb: transcript::sanitize(&said.verb),
+        object: transcript::sanitize(&said.object),
+    };
+    let row = finished(name, &target, said, output, elapsed, RowGlyphs::Words);
     format!("Tool: {}", row.plain(true))
 }
 
 /// The same for a call that was not allowed.
-pub(crate) fn refusal_line(name: &str, reason: &str) -> String {
-    /// The most columns of the reason.
-    const REASON: usize = 160;
-    let reason = transcript::sanitize(reason);
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("Notice: refused {name}: {}", shorten(&reason, REASON, true))
+pub(crate) fn refusal_line(name: &str, target: Option<&str>, reason: &str) -> String {
+    /// The most columns of it.
+    const SAID: usize = 240;
+    let said = super::asked::refused(name, target, reason);
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Notice: {}", shorten(&said, SAID, true))
 }
 
 /// What a command printed, line by line: its result without the command at the
@@ -879,15 +987,18 @@ fn is_search(line: &str) -> bool {
     }
 }
 
-/// Returns the status mark of a finished row.
-const fn row_glyph(succeeded: bool, glyphs: RowGlyphs) -> &'static str {
-    match (succeeded, glyphs) {
-        (true, RowGlyphs::Unicode) => "\u{2713}",
-        (false, RowGlyphs::Unicode) => "\u{2717}",
-        (true, RowGlyphs::Ascii) => "+",
-        (false, RowGlyphs::Ascii) => "x",
-        (true, RowGlyphs::Words) => "done",
-        (false, RowGlyphs::Words) => "failed",
+/// Returns the status mark of a row.
+const fn row_glyph(state: RowState, glyphs: RowGlyphs) -> &'static str {
+    match (state, glyphs) {
+        (RowState::Done, RowGlyphs::Unicode) => "\u{2713}",
+        (RowState::Failed, RowGlyphs::Unicode) => "\u{2717}",
+        (RowState::Running, RowGlyphs::Unicode) => "\u{25cf}",
+        (RowState::Done, RowGlyphs::Ascii) => "+",
+        (RowState::Failed, RowGlyphs::Ascii) => "x",
+        (RowState::Running, RowGlyphs::Ascii) => "*",
+        // The verb says that it was done.
+        (_, RowGlyphs::Words) if !matches!(state, RowState::Failed) => "",
+        (_, RowGlyphs::Words) => "failed:",
     }
 }
 
@@ -938,14 +1049,10 @@ fn group_row(held: &[HeldRow], glyphs: RowGlyphs) -> ToolRow {
         sum.saturating_add(row.elapsed)
     });
     ToolRow {
-        glyph: row_glyph(true, glyphs),
+        glyph: row_glyph(RowState::Done, glyphs),
         label: parts.join(", "),
-        target: String::new(),
-        ended: String::new(),
-        result: String::new(),
         elapsed: shown_elapsed(elapsed),
-        failure: went_wrong::Told::default(),
-        link: None,
+        ..ToolRow::default()
     }
 }
 
@@ -1135,7 +1242,16 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                 plural(count, if name == "grep_files" { "line" } else { "path" })
             }
         }
-        "apply_patch" => shorten(headline.trim_end_matches(':'), 64, ascii),
+        "apply_patch" => match did::patched(&output.text).as_slice() {
+            // Its file is named already, so what is left are its lines.
+            [(_, file)] => file
+                .rsplit_once('(')
+                .and_then(|(_, rest)| rest.strip_suffix(')'))
+                .unwrap_or_default()
+                .to_owned(),
+            [] => shorten(headline.trim_end_matches(':'), 64, ascii),
+            files => plural(files.len(), "file"),
+        },
         // The detail reads like `1 replacement, +3 -1, lines 4-6`; the line
         // counts are the part a reader scans for.
         "edit_file" | "write_file" => headline
@@ -1151,7 +1267,8 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                         .map(|at| {
                             parts[at..]
                                 .iter()
-                                .take(2)
+                                .skip(1)
+                                .take(1)
                                 .copied()
                                 .collect::<Vec<_>>()
                                 .join(", ")
@@ -1166,20 +1283,11 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                 },
             ),
         // The rest of that line is written for the model.
-        "subagent" if headline.contains(": started in the background.") => {
-            let child = headline.split(": started").next().unwrap_or_default();
-            let child = child.strip_prefix("child ").unwrap_or(child);
-            format!("{child} in the background")
-        }
-        // What a child changed comes before what it says.
-        "subagent" if output.changes.is_some() => {
-            let files = output.changes.as_ref().map_or(0, |done| done.files.len());
-            format!(
-                "{} changed, {}",
-                plural(files, "file"),
-                shorten(headline, 48, ascii)
-            )
-        }
+        "subagent" if goes_on(name, &output.text) => "in the background".to_owned(),
+        // What it says stands under the row.
+        "subagent" => output.changes.as_ref().map_or_else(String::new, |done| {
+            format!("{} changed", plural(done.files.len(), "file"))
+        }),
         _ => shorten(headline, 64, ascii),
     }
 }

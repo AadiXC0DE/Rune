@@ -84,7 +84,7 @@ pub(super) fn read(state: &SessionState) -> Vec<Past> {
                             Past::Said(Entry::user(format!("! {command}"))),
                             Past::Did {
                                 call: PreparedCall {
-                                    id: String::new(),
+                                    id: super::calls::TYPED.to_owned(),
                                     name: "shell".to_owned(),
                                     arguments: arguments.to_string(),
                                 },
@@ -224,16 +224,16 @@ fn note(text: &str) -> Option<Past> {
     if crate::continue_turn::is_note(text) {
         return Some(Past::Said(Entry::notice(super::saved::CONTINUING_TURN)));
     }
-    let (_, result) = text.strip_prefix("<child_result ")?.split_once(">\n")?;
+    let (who, result) = text.strip_prefix("<child_result ")?.split_once(">\n")?;
+    let who = who.split('"').nth(1).unwrap_or("child");
+    let result = result.strip_suffix("\n</child_result>").unwrap_or(result);
     Some(Past::Did {
         call: PreparedCall {
             id: String::new(),
             name: "subagent".to_owned(),
             arguments: "{}".to_owned(),
         },
-        output: Box::new(ToolOutput::success(
-            result.strip_suffix("\n</child_result>").unwrap_or(result),
-        )),
+        output: Box::new(ToolOutput::success(format!("child {who}: {result}"))),
         typed: false,
     })
 }
@@ -383,8 +383,7 @@ impl SessionHost {
                 let said = denial_of(reason, &call.name, target.as_deref(), self.named());
                 return said.map_or_else(Vec::new, |said| self.denial_rows(&said));
             }
-            let refused = Entry::notice(format!("refused {}: {reason}", call.name));
-            return self.entry_rows(&[refused]);
+            return self.refusal_rows(call, reason);
         }
         let lines = self.finished_lines(call, output, std::time::Duration::ZERO);
         self.spaced(RowKind::Tool, &lines)
@@ -487,8 +486,8 @@ mod tests {
             [
                 "\u{258c} go",
                 "- not run: ls. You said: use make",
-                "[refused shell: deny: matched `shell ls` at the user layer]",
-                "\u{2717} shell ls",
+                "- not run: ls. Your rule `shell ls` forbids it",
+                "\u{2717} ran ls",
                 "interrupted",
                 "error: the stream closed",
             ]
@@ -572,7 +571,7 @@ mod tests {
         ]);
         assert_eq!(
             shown,
-            ["\u{258c} go", "\u{2713} subagent Found it.", "Done."]
+            ["\u{258c} go", "\u{2713} subagent 1 Found it.", "Done."]
         );
     }
 
@@ -609,11 +608,11 @@ mod tests {
             rows(events),
             [
                 "\u{258c} go",
-                "\u{2713} write_file a.py new file, 2 lines",
+                "\u{2713} created a.py 2 lines",
                 "+ one",
                 "+ two",
-                "\u{2713} write_file a.py +2 -9",
-                "\u{2713} apply_patch b.py Updated 1 file",
+                "\u{2713} wrote a.py +2 -9",
+                "\u{2713} edited b.py Updated 1 file",
                 "- old",
                 "+ new",
             ]

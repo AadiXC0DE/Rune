@@ -137,7 +137,7 @@ impl SessionHost {
                 }
                 hints.push("tab queue");
                 if agents > 0 {
-                    hints.push("ctrl-x agents");
+                    hints.push("ctrl-x subagents");
                 }
                 if self.lanes_pending() {
                     hints.push("alt-up edit queued");
