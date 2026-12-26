@@ -24,9 +24,10 @@ impl SessionHost {
         }
     }
 
-    /// Reads the names of the files again in the background, after they changed.
-    pub(super) fn index_files(&self) {
-        self.files.refresh(&lock_value(&self.touched));
+    /// Reads the names of the files again in the background, after they
+    /// changed; returns whether a walk follows.
+    pub(super) fn index_files(&self) -> bool {
+        self.files.refresh(&lock_value(&self.touched))
     }
 
     /// Records the paths a finished file tool named.
@@ -253,14 +254,14 @@ impl Mentions {
             }),
         };
         let empty = matches.as_ref().is_some_and(Vec::is_empty);
-        if empty && !looked {
-            host.index_files();
-        }
+        // The walk asked for here may end before the next line runs, and what is
+        // shown is from before it: the menu looks once more either way.
+        let walks = empty && !looked && host.index_files();
         Some(Self {
             range,
             query: query.to_owned(),
             paths,
-            looking: empty && (building || (!looked && host.files.building())),
+            looking: walks || (empty && building),
             looked: looked || empty,
             matches,
             truncated: host.files.truncated(),
