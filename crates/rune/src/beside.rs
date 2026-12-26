@@ -13,7 +13,7 @@ use rune_core::SortedMap;
 use rune_core::error::Result;
 use rune_session::shadow::{ChangeKind, FileChange};
 use rune_term::diff::{self, Op};
-use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::checkpoint::spelled;
@@ -32,19 +32,16 @@ const COUNTED: usize = 1024 * 1024;
 const NOT_A_FILE: &str = "other";
 
 /// What a file held at one moment.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 struct Content {
     /// Tells one state of the file from another: a hash of what it held, and its size
     /// and time where that is too much to read. Empty for a file that was not there.
     state: String,
     /// How many bytes it had.
-    #[serde(default)]
     size: u64,
     /// The copy in the folder of the turn, where there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     copy: Option<String>,
     /// What is held in memory alone.
-    #[serde(skip)]
     bytes: Option<Vec<u8>>,
 }
 
@@ -106,23 +103,63 @@ fn size_and_time(meta: &std::fs::Metadata) -> String {
 }
 
 /// A file a turn changed, as it was before.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 struct Kept {
     /// From the project on with `/` between its parts, or absolute for one elsewhere.
     file: String,
     before: Content,
     /// The state the turn left it in, once the turn has ended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     left: Option<String>,
     /// What an undo took away, for a redo.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<Content>,
     /// Whether somebody else changed it after the turn had.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     mixed: bool,
     /// Why no checkpoint holds it.
-    #[serde(default)]
     why: String,
+}
+
+fn text_of(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_owned)
+}
+
+impl Content {
+    fn to_json(&self) -> Value {
+        json!({ "state": self.state, "size": self.size, "copy": self.copy })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            state: text_of(&value["state"])?,
+            size: value["size"].as_u64().unwrap_or_default(),
+            copy: text_of(&value["copy"]),
+            bytes: None,
+        })
+    }
+}
+
+/// By hand, since a derived reader takes ten times the room in the program.
+impl Kept {
+    fn to_json(&self) -> Value {
+        json!({
+            "file": self.file,
+            "before": self.before.to_json(),
+            "left": self.left,
+            "after": self.after.as_ref().map(Content::to_json),
+            "mixed": self.mixed,
+            "why": self.why,
+        })
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            file: text_of(&value["file"])?,
+            before: Content::from_json(&value["before"])?,
+            left: text_of(&value["left"]),
+            after: Content::from_json(&value["after"]),
+            mixed: value["mixed"] == true,
+            why: text_of(&value["why"]).unwrap_or_default(),
+        })
+    }
 }
 
 /// A file a restore had to leave as it is.
@@ -197,9 +234,9 @@ impl Beside {
                 .to_str()
                 .and_then(|name| name.parse().ok());
             let index = std::fs::read(entry.path().join("index.json")).ok();
-            let kept = index.and_then(|index| serde_json::from_slice::<Vec<Kept>>(&index).ok());
-            if let (Some(turn), Some(kept)) = (turn, kept) {
-                turns.insert(turn, kept);
+            let index = index.and_then(|index| serde_json::from_slice::<Value>(&index).ok());
+            if let (Some(turn), Some(Value::Array(kept))) = (turn, index) {
+                turns.insert(turn, kept.iter().filter_map(Kept::from_json).collect());
             }
         }
         Self {
@@ -271,10 +308,7 @@ impl Beside {
             kept.push(Kept {
                 file: file.clone(),
                 before,
-                left: None,
-                after: None,
-                mixed: false,
-                why: String::new(),
+                ..Kept::default()
             });
         }
         if kept.len() > known {
@@ -314,9 +348,7 @@ impl Beside {
                         ..Content::default()
                     },
                     left: Some(is),
-                    after: None,
-                    mixed: false,
-                    why: String::new(),
+                    ..Kept::default()
                 });
             }
         }
@@ -376,10 +408,17 @@ impl Beside {
 
     /// Each file with what it held before the first of the turns `among` these changed it:
     /// nothing for one that was not there, and an error for one of which nothing was kept.
+    /// One no undo could put back is there whatever became of its turn.
     pub fn before(&self, among: impl Fn(u64) -> bool) -> Vec<(String, Before)> {
         let mut files: SortedMap<&str, (u64, &Content)> = SortedMap::new();
-        for (turn, kept) in self.turns.iter().filter(|(turn, _)| among(**turn)) {
-            for kept in kept {
+        for (turn, kept) in &self.turns {
+            let stays = |kept: &&Kept| {
+                let state = &kept.before.state;
+                let is = || Content::to_compare(&place(&self.workspace, &kept.file), state);
+                self.read(*turn, &kept.before).is_err() && is().state != *state
+            };
+            let among = among(*turn);
+            for kept in kept.iter().filter(|kept| among || stays(kept)) {
                 files
                     .entry(&kept.file)
                     .or_insert_with(|| (*turn, &kept.before));
@@ -615,11 +654,10 @@ impl Beside {
     /// Writes down what is kept of a turn. A failure leaves it in memory, where this run
     /// still finds it.
     fn save(&self, turn: u64) {
-        if let Some(kept) = self.turns.get(&turn)
-            && let Ok(index) = serde_json::to_vec(kept)
-        {
+        if let Some(kept) = self.turns.get(&turn) {
+            let index: Value = kept.iter().map(Kept::to_json).collect();
             let path = self.folder_of(turn).join("index.json");
-            let _ = rune_core::paths::write_private_bytes(&path, &index);
+            let _ = rune_core::paths::write_private(&path, &index.to_string());
         }
     }
 }
