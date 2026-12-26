@@ -3013,7 +3013,7 @@ mod tests {
             real_git(&fixture.workspace.join("api"), &["commit", "-aqm", "two"]);
         });
         command(2, &|| {
-            std::fs::remove_file(fixture.workspace.join("data.sql")).expect("removed")
+            std::fs::remove_file(fixture.workspace.join("data.sql")).expect("removed");
         });
         let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
         let expected = [

@@ -861,3 +861,51 @@ fn without_a_repository_what_went_back_once_does_not_go_back_again() {
         "{stdout}"
     );
 }
+
+/// The session said that the workspace was restored, and these files kept what the model
+/// had written.
+#[test]
+fn undo_covers_a_file_git_ignores_and_names_one_it_cannot_put_back() {
+    let fixture = Fixture::new();
+    let ignored = "settings.local.json\n.env.local\n";
+    std::fs::write(fixture.file(".gitignore"), ignored).expect("file");
+    let names = ["a.txt", "settings.local.json", ".env.local"];
+    let holds = |text: &str| names.iter().all(|name| fixture.read(name) == text);
+    for name in names {
+        std::fs::write(fixture.file(name), "mine\n").expect("file");
+    }
+    let mut steps: Vec<Step> = names
+        .iter()
+        .map(|name| Step::Call("read_file", json!({ "path": name })))
+        .collect();
+    let change = json!({ "old_string": "mine", "new_string": "model" });
+    for name in names {
+        let mut change = change.clone();
+        change["path"] = json!(name);
+        steps.push(Step::Call("edit_file", change));
+    }
+    steps.push(Step::Done);
+    let model = takes(steps);
+    let stdout = fixture.session(&model.address(), &[], &["go", "/undo"]);
+    assert!(holds("mine\n"), "{stdout}");
+    assert!(
+        stdout.contains("restored the workspace to before turn 1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("restored settings.local.json +1 -1"),
+        "{stdout}"
+    );
+
+    // Of what may be a secret nothing is on disk for a later run.
+    let stdout = fixture.session(&model.address(), &["-c"], &["/redo", "/undo"]);
+    assert_eq!(fixture.read("settings.local.json"), "mine\n", "{stdout}");
+    assert!(
+        stdout.contains("restored 2 of 3 files to after turn 1"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("not restored: .env.local (git ignores it)"),
+        "{stdout}"
+    );
+}

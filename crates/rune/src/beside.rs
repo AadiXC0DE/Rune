@@ -445,12 +445,9 @@ impl Beside {
                 path: step.file.clone(),
                 why,
             };
-            let target = match self.read(step.from, &step.target) {
-                Ok(target) => target,
-                Err(Lost) => {
-                    moved.missed.push(missed(step.why));
-                    continue;
-                }
+            let Ok(target) = self.read(step.from, &step.target) else {
+                moved.missed.push(missed(step.why));
+                continue;
             };
             // A folder on the way that is a link by now leads somewhere else.
             if spelled(&path) != path || now.state == NOT_A_FILE {

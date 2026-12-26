@@ -986,11 +986,10 @@ fn size(bytes: usize) -> String {
     match bytes {
         ..1024 => format!("{bytes} bytes"),
         1024..1_048_576 => format!("{} KB", bytes / 1024),
-        _ => format!(
-            "{}.{} MB",
-            bytes / 1_048_576,
-            bytes % 1_048_576 * 10 / 1_048_576
-        ),
+        _ => {
+            let tenths = bytes / 104_857;
+            format!("{}.{} MB", tenths / 10, tenths % 10)
+        }
     }
 }
 

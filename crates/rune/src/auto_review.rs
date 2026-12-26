@@ -1285,6 +1285,15 @@ arguments: {"action":"run","command":"rm -rf build"}
         }
     }
 
+    /// Names all it is asked to hold.
+    struct HoldsNothing;
+
+    impl Keeper for HoldsNothing {
+        fn keep(&self, files: &[String], _command: &str) -> std::result::Result<(), String> {
+            Err(format!("`{}` is not held", files.join("` `")))
+        }
+    }
+
     /// A project like the ones agents work in. The commands below are only
     /// judged; none of them is run.
     fn project() -> (tempfile::TempDir, Utf8PathBuf) {
@@ -1550,12 +1559,6 @@ arguments: {"action":"run","command":"rm -rf build"}
             assert_eq!(settle(line, Ok(keeper)), Line::Person(reason.to_owned()));
         }
         // The file named is one of the command that is asked about, whatever comes first.
-        struct HoldsNothing;
-        impl Keeper for HoldsNothing {
-            fn keep(&self, files: &[String], _: &str) -> std::result::Result<(), String> {
-                Err(format!("`{}` is not held", files.join("` `")))
-            }
-        }
         assert_eq!(
             settle("echo x > a.txt; rm c.txt", Ok(&HoldsNothing)),
             Line::Person(
