@@ -131,7 +131,7 @@ impl Conversation<'_> {
         let mut next = Step::Continue;
         match handled {
             Handled::Exit => return Ok(Step::Exit),
-            Handled::PickModel => return Ok(Step::PickModel),
+            Handled::PickModel => return Ok(Step::PickModel(String::new())),
             Handled::Theme(None) => return Ok(Step::PickTheme),
             Handled::Tasks => return Ok(Step::Tasks),
             Handled::Theme(Some(name)) => {
@@ -265,14 +265,29 @@ impl Conversation<'_> {
             }
             Handled::SetModel(model) => {
                 let model = crate::other_provider::here(&config.settings, &model).to_owned();
-                // Named inline, so no listing describes it; a window no
-                // other source states leaves the one in force.
-                let resolved =
-                    crate::model_limits::resolve(&config.settings, &config.paths, &model, None);
-                host.set_model(&model, resolved.context_window, resolved.max_output);
-                lock_value(&host.model_vision).take();
-                host.chose_model();
-                note(format!("model set to {}", host.model_name()));
+                let keyed = keys.reader.is_active() && !host.accessible;
+                match model_picker::named(host, config, &model, keyed) {
+                    model_picker::Named::Look => return Ok(Step::PickModel(model)),
+                    model_picker::Named::Several(why) => note(why),
+                    model_picker::Named::Take(model, said) => {
+                        // Named inline, so no listing describes it; a window no
+                        // other source states leaves the one in force.
+                        let resolved = crate::model_limits::resolve(
+                            &config.settings,
+                            &config.paths,
+                            &model,
+                            None,
+                        );
+                        host.set_model(&model, resolved.context_window, resolved.max_output);
+                        lock_value(&host.model_vision).take();
+                        host.chose_model();
+                        let said = said.map_or_else(
+                            || "; the list of /model can keep it".to_owned(),
+                            |said| format!(". {said}"),
+                        );
+                        note(format!("model set to {model} for this session{said}"));
+                    }
+                }
             }
             Handled::Effort(requested) => note(set_effort(host, requested.as_deref())),
             Handled::Agent(requested) => note(set_agent(
@@ -764,7 +779,7 @@ pub(super) enum Step {
     /// Leave the session.
     Exit,
     /// Ask the user to choose a model before continuing.
-    PickModel,
+    PickModel(String),
     /// Ask the user to choose a theme.
     PickTheme,
     /// List the commands still running, with a picker where there are keys.

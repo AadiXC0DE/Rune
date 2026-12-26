@@ -511,9 +511,12 @@ all of them:
 
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
-  not known is called unknown. Type to narrow the list, by provider name too; an id
+  not known is called unknown. A gateway that lists its prices is believed where nothing is
+  published about a model. Type to narrow the list, by provider name too; an id
   that is not listed is used as typed, on the provider in use, after you press Enter
-  once more.
+  once more. The nearest listed name stands above it.
+- A model that calls no tools can talk, but not read or change files. It stands after the
+  others with `no tools` in place of a price, and Rune asks before it is used.
 - Left and right change the reasoning effort within what the highlighted model takes.
 - The list opens on what each provider listed before and is updated as they answer.
   One that is slow or does not answer is named under the list, and its earlier models
@@ -528,11 +531,16 @@ all of them:
   provider are used where the provider is
   known to serve them. After a move, one it did not list is set aside and named. So is
   one left over from an earlier provider when a session, an editor or `rune ask` starts.
-- The choice applies at once and is saved, per provider, for the next session.
+- Enter applies the choice at once and saves it, per provider, for new sessions. Tab
+  applies it to this session alone. An id that nobody lists is saved once it has answered.
 - The last row adds a provider.
 
-`/model ID` does the same without the list, and moves to another connected provider when
-only that one is known to serve the id. `/model provider::model` says which one. The
+`/model ID` does the same without the list, for this session, and moves to another connected
+provider when only that one is known to serve the id. `/model provider::model` says which
+one, and new sessions start there too. A part of a name, as in `/model opus`, is the one
+model of the provider in use that has it. Where several have it, or none, the list opens; a
+session without a terminal keeps its model when several are meant, and takes an id nobody
+lists as it is, with the nearest name beside it. The
 addresses, last models and last listings are kept in `connections.json` in the state
 directory, without keys.
 

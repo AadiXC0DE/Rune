@@ -25,7 +25,8 @@ use rune_term::picker::Picker;
 use rune_term::shell::{Input, InputSource};
 use rune_term::theme::Slot;
 
-use asking::{Address, Field, Keys, Wanted, ask, ask_address, ask_key, ask_name, decide};
+use asking::{Address, Field, Wanted, ask, ask_address, ask_key, ask_name};
+pub(super) use asking::{Keys, decide, key_rows};
 use linked::{Act, Linked};
 
 use super::completing::menu_window;
@@ -79,6 +80,10 @@ pub(super) struct Setup {
     key: Mutex<Option<(Option<&'static KnownProvider>, String)>>,
     /// What was chosen in the card for a provider that is connected, by its name.
     act: Mutex<Option<(String, Act)>>,
+    /// A model nobody lists that new sessions start on once it has answered.
+    unproven: Mutex<Option<String>>,
+    /// Whether the next card is opened to add a provider.
+    adding: std::sync::atomic::AtomicBool,
 }
 
 /// A message waiting for somewhere to go.
@@ -103,6 +108,8 @@ impl Setup {
             address: Mutex::new(String::new()),
             key: Mutex::new(None),
             act: Mutex::new(None),
+            unproven: Mutex::new(None),
+            adding: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -120,6 +127,16 @@ impl Setup {
         lock_value(&self.address).clear();
     }
 
+    /// Waits for an answer of this model before new sessions start on it.
+    pub(super) fn prove(&self, model: Option<String>) {
+        *lock_value(&self.unproven) = model;
+    }
+
+    /// The model that was waited for, when it is the one that answered.
+    pub(super) fn proven(&self, answered: &str) -> Option<String> {
+        lock_value(&self.unproven).take_if(|model| model == answered)
+    }
+
     /// Marks this provider in the next card.
     pub(super) fn mark(&self, name: &str, tried: bool) {
         *lock_value(&self.tried) = Some((name.to_owned(), tried));
@@ -130,8 +147,11 @@ impl Setup {
         *lock_value(&self.problem) = problem;
     }
 
-    /// Opens the card on a fresh look at this machine.
-    pub(super) fn open_again(&self) {
+    /// Opens the card on a fresh look at this machine. `adding` marks what is not
+    /// connected yet.
+    pub(super) fn open_again(&self, adding: bool) {
+        self.adding
+            .store(adding, std::sync::atomic::Ordering::Relaxed);
         *lock_value(&self.ready) = None;
         self.look();
     }
@@ -198,6 +218,12 @@ impl Setup {
             && *tried
         {
             card.again = card.problem.is_some().then(|| card.picker.cursor());
+        }
+        if self
+            .adding
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            card.picker.to(card.linked.len());
         }
         *lock_value(&self.card) = Some(card);
     }
@@ -510,11 +536,7 @@ impl Card {
                 "in place of the one there",
             );
         }
-        add(
-            Row::Do(Act::Remove),
-            "remove it",
-            "saved sessions stay",
-        );
+        add(Row::Do(Act::Remove), "remove it", "saved sessions stay");
         self.picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
         self.problem = None;
         self.again = None;
@@ -603,7 +625,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
             format!("enter connect {name} with it")
         };
         let dim = theme.sgr(Slot::Dim, host.depth);
-        let keys = asking::key_rows(&format!("{used}   esc forget it"), width);
+        let keys = key_rows(&format!("{used}   esc forget it"), width);
         return problem
             .into_iter()
             .chain(keys.iter().map(|row| styled(&dim, row)))
@@ -622,7 +644,11 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
             .len()
             .saturating_add(2)
             .saturating_add(usize::from(linked > 0))
-            .saturating_add(about.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)))
+            .saturating_add(
+                about
+                    .as_ref()
+                    .map_or(0, |rows| rows.len().saturating_sub(1)),
+            )
     } else {
         0
     };
@@ -1792,9 +1818,7 @@ mod tests {
         assert!(card.choose().is_none(), "more is not a provider");
         assert_eq!(card.rows.len(), providers::KNOWN_PROVIDERS.len() + 1);
         // The highlight is on the first row that was not there before.
-        assert!(
-            chosen(&mut card).is_some_and(|name| !providers::COMMON_PROVIDERS.contains(&name))
-        );
+        assert!(chosen(&mut card).is_some_and(|name| !providers::COMMON_PROVIDERS.contains(&name)));
     }
 
     #[test]

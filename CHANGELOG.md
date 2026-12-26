@@ -10,10 +10,19 @@ Notable changes, newest first. Each entry describes what a user can observe.
 
 ### Changed
 - Asking for the key of a provider that has one already says that the new key takes its place.
+- The list of `/model` says that Enter also changes new sessions, and Tab chooses for this session
+  alone. `/model ID` says that it is for this session.
+- A model that calls no tools stands last in the list with `no tools`, and Rune asks before it is
+  used. It failed only with the first message.
 - The answer to an edit says that all of it was done instead of counting matches, which models
   took for a reason to look at the file again.
 
 ### Fixed
+- `/model` with a wrong or shortened name no longer sets a model that does not exist. One match is
+  taken, otherwise the list opens with the nearest name. An id nobody lists becomes the model of
+  new sessions only after it has answered.
+- Models of a gateway that lists its prices, such as OpenRouter, no longer show `unknown price`
+  while nothing is published about them, and a spending limit counts them.
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it
   stood in the prompt with its Enter made a line break, elsewhere its Enter was dropped, and
   nothing was said. Where an Enter still becomes a line break, as at the end of a paste, a

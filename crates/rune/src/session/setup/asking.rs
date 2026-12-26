@@ -48,7 +48,7 @@ fn draw(
 }
 
 /// Lays out keys, `enter connect   esc back`, without parting a key from what it does.
-pub(super) fn key_rows(keys: &str, width: usize) -> Vec<String> {
+pub(in crate::session) fn key_rows(keys: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for key in keys.split("   ") {
         match rows.last_mut() {
@@ -194,7 +194,7 @@ pub(super) fn ask(
 }
 
 /// How a question without a field is answered.
-pub(super) enum Keys<'a> {
+pub(in crate::session) enum Keys<'a> {
     /// Enter does this and Escape that.
     Enter(&'a str, &'a str),
     /// `y`, or `n`, which does this.
@@ -203,7 +203,7 @@ pub(super) enum Keys<'a> {
 
 /// Says something under the prompt and waits for a yes. `warns` draws it as something
 /// that went wrong.
-pub(super) fn decide(
+pub(in crate::session) fn decide(
     host: &SessionHost,
     reader: &mut KeyReader,
     out: &LiveSink,

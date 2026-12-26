@@ -16,6 +16,7 @@ use rune_core::config::{Effort, Settings, provider_key};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
 use rune_net::catalog::ModelMetadata;
+use rune_net::models_dev::ProviderLimits;
 use rune_term::input::{KeyAction, Side};
 use rune_term::picker::Picker;
 use rune_term::theme::Slot;
@@ -26,7 +27,7 @@ use super::models::{MODEL_PICKER_TIMEOUT, known_vision, report_model_choice, set
 use super::pickers::picker_menu;
 use super::reconnect::{After, move_to};
 use super::screen::{LiveSink, LockedSink, flush_lines};
-use super::setup::fitted;
+use super::setup::{Keys, decide, fitted, key_rows};
 use super::text::styled;
 use super::viewer::view_transcript;
 use super::{SessionHost, Standing, lock_value};
@@ -71,6 +72,8 @@ struct Source {
     /// Whether `models` is only what this provider starts on, because it has
     /// never listed any.
     defaulted: bool,
+    /// What is published about its models.
+    limits: Option<ProviderLimits>,
 }
 
 impl Source {
@@ -84,6 +87,17 @@ impl Source {
         } else {
             traits.efforts
         }
+    }
+
+    /// Whether a model is known to call no tools: it said so, or it is published.
+    fn only_talks(&self, id: &str) -> bool {
+        let told = self.models.iter().find(|model| model.id == id);
+        told.is_some_and(|model| !model.capabilities.tools)
+            || self
+                .limits
+                .as_ref()
+                .and_then(|limits| limits.get(id)?.tools)
+                == Some(false)
     }
 
     /// Whether requests stay on this machine.
@@ -155,8 +169,10 @@ impl Models {
             .map(|settings| {
                 let name = provider_key(&settings.provider);
                 let mut models = connections.models(&name).to_vec();
-                provider_setup::enrich_from_cache(&settings, &config.paths, &mut models);
+                let limits =
+                    provider_setup::enrich_from_cache(&settings, &config.paths, &mut models);
                 Source {
+                    limits,
                     name,
                     settings,
                     models,
@@ -239,6 +255,17 @@ impl Models {
                 add(at, &model.id);
             }
         }
+        // What cannot work on files is there for whoever looks for it.
+        rune_core::sort::by_key(&mut rows, |row| match row {
+            Row::Model { source, id } => {
+                !self.is_current(*source, id)
+                    && self
+                        .sources
+                        .get(*source)
+                        .is_some_and(|source| source.only_talks(id))
+            }
+            _ => false,
+        });
         if self.elsewhere {
             // The sort keeps the order within both halves.
             rune_core::sort::by_key(&mut rows, |row| matches!(row, Row::Model { source: 0, .. }));
@@ -287,7 +314,12 @@ impl Models {
                 )
             },
         ));
+        let only_talks = self
+            .sources
+            .get(source)
+            .is_some_and(|source| source.only_talks(id));
         parts.push(match prices {
+            _ if only_talks => "no tools".to_owned(),
             Some(prices) => format!(
                 "${} in, ${} out",
                 dollars(prices.input),
@@ -381,13 +413,121 @@ impl Models {
     }
 }
 
+impl Models {
+    /// Whether a listed id has this text in it.
+    fn has_part(&self, text: &str) -> bool {
+        let text = text.trim().to_lowercase();
+        self.sources
+            .iter()
+            .flat_map(|source| &source.models)
+            .any(|model| model.id.to_lowercase().contains(&text))
+    }
+
+    /// The listed model whose id is nearest to one that is not listed.
+    fn nearest(&self, id: &str) -> Option<Row> {
+        self.sources
+            .iter()
+            .enumerate()
+            .flat_map(|(source, of)| of.models.iter().map(move |model| (source, &model.id)))
+            .filter_map(|(source, known)| {
+                Some((rune_core::config::typo_distance(id, known)?, source, known))
+            })
+            .min_by_key(|(distance, ..)| *distance)
+            .map(|(_, source, id)| Row::Model {
+                source,
+                id: id.clone(),
+            })
+    }
+}
+
+/// What a name typed behind `/model` leads to at the provider in use.
+pub(super) enum Named {
+    /// This model, with what to say of it.
+    Take(String, Option<String>),
+    /// The list, narrowed to the name: several match, or none.
+    Look,
+    /// Nothing changes, for this reason.
+    Several(String),
+}
+
+/// Finds the model a person means with a name: the listed one that is called so, or
+/// the only one with the name in it. `keyed` says that a list can be shown.
+pub(super) fn named(host: &SessionHost, config: &Standing, name: &str, keyed: bool) -> Named {
+    let models = Models::known(host, config);
+    let own = models.sources.first();
+    let provider = own.map_or("", |own| own.name.as_str());
+    let listed = own.map_or(&[][..], |own| own.models.as_slice());
+    let configured = config.settings.configured_models.get(provider);
+    // Without a list there is nothing to compare with. A gateway takes a variant of a
+    // model it lists, as in `vendor/name:free`.
+    let is_it = |model: &ModelMetadata| {
+        name.strip_prefix(model.id.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    };
+    if listed.is_empty()
+        || name == models.current
+        || configured.is_some_and(|model| model.id() == name)
+        || listed.iter().any(is_it)
+    {
+        let only_talks = own.is_some_and(|own| own.only_talks(name)) && name != models.current;
+        return match only_talks {
+            true if keyed => Named::Look,
+            true => Named::Take(name.to_owned(), Some(format!("it {ONLY_TALKS}"))),
+            false => Named::Take(name.to_owned(), None),
+        };
+    }
+    let part = name.to_lowercase();
+    let matches: Vec<(usize, &str)> = models
+        .sources
+        .iter()
+        .enumerate()
+        .flat_map(|(at, source)| {
+            source
+                .models
+                .iter()
+                .map(move |model| (at, model.id.as_str()))
+        })
+        .filter(|(_, id)| id.to_lowercase().contains(&part))
+        .collect();
+    match matches.as_slice() {
+        // One of another provider is somebody else to pay, so it is only shown.
+        [(0, only)] if !own.is_some_and(|own| own.only_talks(only)) => {
+            Named::Take((*only).to_owned(), None)
+        }
+        _ if keyed => Named::Look,
+        [] => {
+            let near = match models.nearest(name) {
+                Some(Row::Model { id, .. }) => format!("; the nearest name is {id}"),
+                _ => String::new(),
+            };
+            let note = format!("{provider} does not list it{near}");
+            Named::Take(name.to_owned(), Some(note))
+        }
+        several => {
+            let shown = several.iter().take(5).map(|(_, id)| *id);
+            let shown = shown.collect::<Vec<_>>().join(", ");
+            let more = several.len().saturating_sub(5);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            Named::Several(format!(
+                "the model stays {}: {name} is in {shown}{more}; /model <id> takes one of them",
+                models.current
+            ))
+        }
+    }
+}
+
 impl Source {
     /// Offers the model this provider starts on when it has listed nothing.
     fn offer_default(&mut self, paths: &Paths) {
         if self.models.is_empty() {
             self.models = provider_setup::catalog_without_listing(&self.settings).models;
             self.defaulted = !self.models.is_empty();
-            provider_setup::enrich_from_cache(&self.settings, paths, &mut self.models);
+            self.limits =
+                provider_setup::enrich_from_cache(&self.settings, paths, &mut self.models);
         }
     }
 }
@@ -408,6 +548,8 @@ struct Chosen {
     row: Row,
     /// The level the user moved to, when they did.
     effort: Option<Effort>,
+    /// Whether new sessions start on it too.
+    keep: bool,
     /// Why it was taken without anyone choosing it.
     unasked: Option<String>,
 }
@@ -458,7 +600,7 @@ pub(super) enum Picked {
 ///
 /// A choice is applied to this session and written to the configuration, so the
 /// next one starts on it. With `elsewhere` the other providers come first, and
-/// `wait` is the text of a row that waits instead.
+/// `wait` is the text of a row that waits instead. The list opens narrowed to `query`.
 pub(super) fn choose(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
@@ -466,6 +608,7 @@ pub(super) fn choose(
     config: &Standing,
     elsewhere: bool,
     wait: Option<String>,
+    query: &str,
 ) -> Result<Picked> {
     let mut models = Models::known(host, config);
     models.elsewhere = elsewhere;
@@ -492,18 +635,33 @@ pub(super) fn choose(
     }
     drop(send);
 
-    reader.set_side_keys(true);
-    let chosen =
-        reader.with_temporary_line(|query| pick(query, host, out, config, &mut models, &answers));
-    reader.set_side_keys(false);
-    let Some(chosen) = chosen? else {
-        return Ok(Picked::Nothing);
-    };
-    let (source, id) = match chosen.row {
-        Row::Wait => return Ok(Picked::Wait),
-        Row::Add => return Ok(Picked::Add),
-        Row::Empty => return Ok(Picked::Nothing),
-        Row::Model { source, id } => (source, id),
+    let (chosen, source, id) = loop {
+        reader.set_side_keys(true);
+        let chosen = reader.with_temporary_line(|line| {
+            line.replace(query);
+            pick(line, host, out, config, &mut models, &answers)
+        });
+        reader.set_side_keys(false);
+        let Some(chosen) = chosen? else {
+            return Ok(Picked::Nothing);
+        };
+        let (source, id) = match &chosen.row {
+            Row::Wait => return Ok(Picked::Wait),
+            Row::Add => return Ok(Picked::Add),
+            Row::Empty => return Ok(Picked::Nothing),
+            Row::Model { source, id } => (*source, id.clone()),
+        };
+        let only_talks = models
+            .sources
+            .get(source)
+            .is_some_and(|source| source.only_talks(&id));
+        if only_talks && !models.is_current(source, &id) {
+            let words = format!("{id} {ONLY_TALKS}. use it anyway?");
+            if !decide(host, reader, out, &words, true, &Keys::YesNo("no"))? {
+                continue;
+            }
+        }
+        break (chosen, source, id);
     };
     let entry = models.entry(source, &id).cloned();
     if source == 0 {
@@ -526,7 +684,8 @@ pub(super) fn choose(
             )?;
             return Ok(Picked::Here);
         }
-        use_here(host, out, config, &id, entry.as_ref())?;
+        let listed = entry.is_some();
+        use_here(host, out, config, &id, entry.as_ref(), chosen.keep, listed)?;
         if let Some(effort) = chosen.effort {
             let line = set_effort(host, Some(effort.as_str()));
             let mut sink = LockedSink {
@@ -546,9 +705,16 @@ pub(super) fn choose(
         &id,
         entry.as_ref(),
         chosen.effort,
-        true,
+        chosen.keep,
     )))
 }
+
+/// Said of a model that calls no tools.
+const ONLY_TALKS: &str = "cannot use tools: it can talk, but not read or change files";
+
+/// The shortest text that is offered as the id of a model while the list has something
+/// like it: anything shorter is a search.
+const WHOLE_ID: usize = 8;
 
 /// Runs the list until a row is taken or it is left.
 fn pick(
@@ -566,7 +732,9 @@ fn pick(
     };
     let mut rows = models.rows();
     let mut width = usize::from(host.width()).saturating_sub(1);
-    let mut picker = models.picker(&rows, "", width);
+    let mut picker = models.picker(&rows, query.line(), width);
+    // Whether the highlight is on what was typed, below what is like it.
+    let mut on_typed = false;
     // Until a key moves it, the highlight is on the first row, whatever
     // arrives; after that it stays on the model it was put on.
     let mut moved = false;
@@ -611,6 +779,7 @@ fn pick(
                     id: model.id.clone(),
                 },
                 effort: None,
+                keep: false,
                 unasked: Some(match &source.state {
                     State::Failed(why) => why.clone(),
                     _ => "offline".to_owned(),
@@ -638,9 +807,11 @@ fn pick(
             }
         }
 
-        let highlighted = picker.selected().and_then(|_| rows.get(picker.cursor()));
+        let found = picker.selected().and_then(|_| rows.get(picker.cursor()));
         // An id nobody lists is used as typed, on the provider in use.
-        let typed = if highlighted.is_none() {
+        let typed = if found.is_none()
+            || picker.query().len() >= WHOLE_ID && !models.has_part(picker.query())
+        {
             match rune_net::catalog::Catalog::default().choose(picker.query()) {
                 rune_net::catalog::ModelChoice::One(id) => Some(id),
                 _ => None,
@@ -648,16 +819,27 @@ fn pick(
         } else {
             None
         };
+        // Beside it stands the nearest id that is listed.
+        let near = typed
+            .as_deref()
+            .filter(|_| found.is_none())
+            .and_then(|id| models.nearest(id));
+        on_typed = typed.is_some() && (on_typed || found.is_none() && near.is_none());
+        picker.set_away(on_typed);
+        let highlighted = found.or(near.as_ref()).filter(|_| !on_typed).cloned();
         // Looking for answers is not a reason to draw the same list again.
         if changed || arrived {
             let menu = menu(
                 host,
                 models,
                 &mut picker,
-                highlighted,
-                typed
-                    .as_deref()
-                    .map(|id| (id, asked.as_deref() == Some(id))),
+                highlighted.as_ref(),
+                near.as_ref(),
+                typed.as_deref().map(|id| Typed {
+                    id,
+                    chosen: on_typed,
+                    asked: asked.as_deref() == Some(id),
+                }),
                 &level,
                 slow,
             );
@@ -680,19 +862,19 @@ fn pick(
         };
         match key {
             KeyAction::Suspend => suspend_session(host, out)?,
-            KeyAction::Submit | KeyAction::Complete if typed.is_some() && asked != typed => {
+            KeyAction::Submit | KeyAction::Complete if on_typed && asked != typed => {
                 asked = typed;
             }
             KeyAction::Submit | KeyAction::Complete => {
-                let row = highlighted
-                    .cloned()
-                    .or(typed.map(|id| Row::Model { source: 0, id }));
+                let keep = key == KeyAction::Submit;
+                let row = highlighted.or(typed.map(|id| Row::Model { source: 0, id }));
                 match row {
                     None | Some(Row::Empty) => {}
                     Some(row) => {
                         return Ok(Some(Chosen {
                             row,
                             effort: level.moved.then_some(level.wanted),
+                            keep,
                             unasked: None,
                         }));
                     }
@@ -701,18 +883,23 @@ fn pick(
             KeyAction::Escape if typed.is_some() && asked == typed => asked = None,
             KeyAction::Interrupt | KeyAction::Cancel | KeyAction::Escape => return Ok(None),
             KeyAction::Up => {
-                picker.up();
+                if on_typed {
+                    on_typed = false;
+                } else {
+                    picker.up();
+                }
                 moved = true;
             }
             KeyAction::Down => {
-                picker.down();
+                // Below the last one stands what was typed.
+                on_typed |= !picker.down() && typed.is_some();
                 moved = true;
             }
             KeyAction::Transcript => view_transcript(query, host)?,
             KeyAction::ExternalEditor | KeyAction::HistorySearch => {}
             _ => {
                 if let Some(side) = query.take_side() {
-                    if let Some(Row::Model { source, id }) = highlighted
+                    if let Some(Row::Model { source, id }) = &highlighted
                         && let Some(source) = models.sources.get(*source)
                     {
                         level.step(source.efforts(id), side);
@@ -720,20 +907,32 @@ fn pick(
                 } else if query.line() != picker.query() {
                     picker = models.picker(&rows, query.line(), width);
                     moved = false;
+                    on_typed = false;
                 }
             }
         }
     }
 }
 
+/// What was typed and is not listed, as a row of the list.
+struct Typed<'a> {
+    id: &'a str,
+    /// Whether the highlight is on it.
+    chosen: bool,
+    /// Whether Enter was pressed on it once.
+    asked: bool,
+}
+
 /// The rows drawn under the query: the list, and what is worth knowing before
 /// Enter is pressed.
+#[allow(clippy::too_many_arguments)]
 fn menu(
     host: &SessionHost,
     models: &Models,
     picker: &mut Picker,
     highlighted: Option<&Row>,
-    typed: Option<(&str, bool)>,
+    near: Option<&Row>,
+    typed: Option<Typed<'_>>,
     level: &Level,
     slow: bool,
 ) -> Vec<String> {
@@ -766,20 +965,39 @@ fn menu(
         .collect();
     notes.truncate(spare);
     let mut rows = picker_menu(picker, &theme, host.depth, room.saturating_sub(notes.len()));
-    if let Some((id, asked)) = typed
-        && let Some(row) = rows.get_mut(usize::from(room >= 4))
-    {
-        *row = if asked {
+    if room >= 4 {
+        rows.pop();
+    }
+    if let Some(Typed { id, chosen, asked }) = typed {
+        let mark = if chosen { ">" } else { " " };
+        let row = if asked && chosen {
             format!("> no model {id} is listed; enter uses it anyway, esc goes back")
         } else {
-            format!("> use {id} (not listed)")
+            format!("{mark} use {id} (not listed)")
         };
+        // Where nothing is like it, the list has a row that says so.
+        if picker.selected().is_none() {
+            rows.truncate(usize::from(room >= 4));
+        }
+        if let Some(Row::Model { id, .. }) = near {
+            let near = format!("{} {id}  the nearest name", if chosen { " " } else { ">" });
+            rows.push(if chosen {
+                near
+            } else {
+                styled(&theme.sgr(Slot::Accent, host.depth), &near)
+            });
+        }
+        rows.push(row);
     }
-    let keys = if room >= 4 { rows.pop() } else { None };
     rows.extend(notes.iter().map(|note| styled(&dim, note)));
-    rows.extend(keys);
+    if room >= 4 {
+        rows.extend(key_rows(KEYS, width).iter().map(|row| styled(&dim, row)));
+    }
     fitted(rows, width, host.ascii)
 }
+
+/// The keys of the list.
+const KEYS: &str = "type to narrow   enter use, also for new sessions   tab only here   esc close";
 
 /// The effort line under the list.
 fn effort_note(efforts: &[Effort], level: &Level) -> String {
@@ -835,15 +1053,42 @@ fn set_here(host: &SessionHost, config: &Standing, chosen: &str, entry: Option<&
     host.chose_model();
 }
 
-/// Applies a model of the provider in use and saves it as its default.
+/// Applies a model of the provider in use, and saves it as its default when that is to be
+/// kept. One that nobody `listed` is saved once it has answered.
 fn use_here(
     host: &SessionHost,
     out: &LiveSink,
     config: &Standing,
     chosen: &str,
     entry: Option<&ModelMetadata>,
+    keep: bool,
+    listed: bool,
 ) -> Result<()> {
     set_here(host, config, chosen, entry);
+    let mut sink = LockedSink {
+        stream: Arc::clone(out),
+    };
+    let lasts = match (keep, listed) {
+        (true, true) => ALSO_LATER,
+        (true, false) => " for this session; new ones start on it once it has answered",
+        (false, _) => HERE_ONLY,
+    };
+    if !keep || !listed {
+        host.setup.prove(keep.then(|| chosen.to_owned()));
+        return report_model_choice(host, &mut sink, chosen, lasts, None);
+    }
+    let saved = keep_model(config, chosen);
+    report_model_choice(host, &mut sink, chosen, lasts, saved.err().as_ref())
+}
+
+/// Said of a model that new sessions start on as well.
+const ALSO_LATER: &str = ", also for new sessions";
+
+/// Said of a model that they do not start on.
+const HERE_ONLY: &str = " for this session";
+
+/// Makes a model of the provider in use the one new sessions start on.
+pub(super) fn keep_model(config: &Standing, chosen: &str) -> Result<()> {
     // Written after the change takes effect, so a failed write cannot leave the
     // session on a model the file does not name.
     let selection = provider_setup::Selection {
@@ -851,14 +1096,10 @@ fn use_here(
         model: Some(chosen.to_owned()),
         ..provider_setup::Selection::default()
     };
-    let saved = provider_setup::save_selection(&config.paths, &selection);
     let mut used = config.settings.clone();
     chosen.clone_into(&mut used.model);
     crate::connections::remember(&config.paths, &used);
-    let mut sink = LockedSink {
-        stream: Arc::clone(out),
-    };
-    report_model_choice(host, &mut sink, chosen, saved.err().as_ref())
+    provider_setup::save_selection(&config.paths, &selection)
 }
 
 /// Moves the session to a model of another connected provider, where the next
@@ -877,11 +1118,11 @@ fn go_elsewhere(
     let started = lock_value(&host.transcript)
         .iter()
         .any(|entry| entry.speaker == transcript::Speaker::User);
-    let mut line = if started {
-        format!("model set to {id} on {name}; this conversation continues there")
-    } else {
-        format!("model set to {id} on {name}")
-    };
+    let lasts = if keep { ALSO_LATER } else { HERE_ONLY };
+    let mut line = format!("model set to {id} on {name}{lasts}");
+    if started {
+        line.push_str("; this conversation continues there");
+    }
     let mut to = match move_to(host, config, &selection, entry, effort, Vec::new()) {
         After::Move(to) => to,
         other => return other,
@@ -922,7 +1163,8 @@ pub(super) fn way_to(host: &SessionHost, config: &Standing, model: &str) -> Opti
         Err(why) => return Some(After::Stay(vec![why])),
     };
     if let Some(entry) = &mut entry {
-        provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
+        let _ =
+            provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
     }
     let selection = crate::connect_flow::selection(&target, Some(id));
     Some(move_to(
@@ -956,7 +1198,8 @@ pub(super) fn named_elsewhere(
         Err(why) => return Some(After::Stay(vec![why])),
     };
     if let Some(entry) = &mut entry {
-        provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
+        let _ =
+            provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
     }
     Some(go_elsewhere(
         host,
@@ -1012,6 +1255,7 @@ mod tests {
             models: models.iter().map(|id| ModelMetadata::new(*id)).collect(),
             state,
             defaulted: false,
+            limits: None,
         }
     }
 
