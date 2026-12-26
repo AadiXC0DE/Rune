@@ -21,6 +21,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A question of the model shows each answer with its meaning once, and afterwards the answer
   you chose.
 - `/plan <task>` sends the task at once.
+- That commands run without a sandbox on Windows is said once at the start, with the command
+  that turns one on, and no longer in the middle of the work. `no sandbox` in the status row
+  is no longer in the colour of a warning.
 
 ### Fixed
 - In `ask` mode the model's question to you no longer asks first whether it may be asked.

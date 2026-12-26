@@ -501,7 +501,7 @@ fn field_text(
         }),
         StatusField::Unsandboxed => state
             .unsandboxed
-            .then(|| styled(Slot::Warning, 0, "no sandbox")),
+            .then(|| styled(Slot::Dim, 0, "no sandbox")),
         StatusField::Context => Some(context_field(state, theme, depth)),
         StatusField::Queued => {
             (state.queued > 0).then(|| styled(Slot::Dim, 0, &format!("queued {}", state.queued)))

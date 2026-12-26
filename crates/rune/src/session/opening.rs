@@ -515,6 +515,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 )
             })
             .flatten();
+        // Somebody without a provider has enough to read; it comes later then.
+        let unsandboxed = ((keyed || config.accessible) && config.connected)
+            .then(|| crate::sandbox::windows_notice_at_start(&settings, &config.paths.state_root))
+            .flatten();
         let limit_note = host.new_limit_note().filter(|note| !notices.contains(note));
         let notices: Vec<Entry> = theme_warning
             .iter()
@@ -522,6 +526,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(limit_note.iter())
             .map(Entry::warning)
             .chain(place.iter().map(Entry::notice))
+            .chain(unsandboxed.iter().map(|text| Entry::notice(*text)))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
             .chain(unlisted.iter().map(Entry::notice))

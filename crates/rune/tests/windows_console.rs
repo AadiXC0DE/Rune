@@ -273,6 +273,25 @@ fn a_question_typed_before_connecting_is_answered_after_it() {
     assert_eq!(console.wait_exit(WAIT), Some(0));
 }
 
+/// Said at the start and not in between the work, and once for each user.
+#[test]
+fn that_commands_run_without_a_sandbox_is_said_once_at_the_start() {
+    let fixture = Fixture::new(Vec::new());
+    let mut first = fixture.spawn(&[], 80, 30);
+    let screen = expect_screen(&mut first, "/ commands");
+    let said = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains("`rune config set sandbox windows` turns one on"),
+        "{screen}"
+    );
+    submit(&mut first, "/quit");
+    assert_eq!(first.wait_exit(WAIT), Some(0));
+    let mut second = fixture.spawn(&[], 80, 30);
+    let screen = expect_screen(&mut second, "/ commands");
+    assert!(!screen.contains("without a sandbox"), "{screen}");
+    assert!(screen.contains("| no sandbox |"), "{screen}");
+}
+
 #[test]
 fn a_streamed_answer_appears() {
     let fixture = Fixture::new(vec![Turn::text("STREAMED_ANSWER_TEXT")]);

@@ -1151,7 +1151,8 @@ change when there is none.
 ### Windows sandbox
 
 On Windows commands run as you, under the permission mode alone, until you choose
-the sandbox in the user configuration:
+the sandbox, with `rune config set sandbox windows` or in the user configuration. Rune
+says so once, when a session starts, and `no sandbox` in the status row says it after that:
 
 ```toml
 sandbox = "windows"
