@@ -50,6 +50,13 @@ fn leaves(message: &Queued) -> bool {
 }
 
 impl SessionHost {
+    /// Says why the line stays in the prompt. The next frame of a running turn would take
+    /// a notice above the prompt away before anybody has read it.
+    fn keep_notice(&self, said: &str, reader: &rune_term::input::KeyReader) {
+        self.commit_lines(&self.entry_rows(&[Entry::notice(said)]));
+        self.draw_stream_with(reader.line(), reader.column());
+    }
+
     /// Whether the session is to end once the turn has, however that goes.
     pub(super) fn is_leaving(&self) -> bool {
         lock_value(&self.lanes.queued).iter().any(leaves)
@@ -507,17 +514,13 @@ pub(super) fn run_steerable<T: Send>(
                             return;
                         }
                         TurnCommandKind::Later => {
-                            host.draw_notice_with(
-                                &turn_command_later(&name),
-                                reader.line(),
-                                reader.column(),
-                            );
+                            host.keep_notice(&turn_command_later(&name), reader);
                             return;
                         }
                         TurnCommandKind::Steer => {}
                     }
                     if let Some(said) = turn_command_mistyped(&text, context) {
-                        host.draw_notice_with(&said, reader.line(), reader.column());
+                        host.keep_notice(&said, reader);
                         return;
                     }
                 }
