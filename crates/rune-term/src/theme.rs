@@ -2033,14 +2033,20 @@ mod tests {
                 for slot in roles {
                     let ratio = contrast(rgb_of(theme.get(slot)), *ground);
                     let slot = slot.name();
-                    assert!(ratio >= 4.5, "{name}: {slot} on {ground:x?} is {ratio:.2}:1");
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: {slot} on {ground:x?} is {ratio:.2}:1"
+                    );
                 }
             }
             // The secondary text also where only 256 colours can be shown.
             for ground in if on_light { &light[..] } else { &dark[..] } {
                 let [r, g, b] = palette_rgb(theme.style(Slot::Dim, ColorDepth::Ansi256).fg);
                 let ratio = contrast((r, g, b), *ground);
-                assert!(ratio >= 4.5, "{name}: dim at 256 on {ground:x?} is {ratio:.2}:1");
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: dim at 256 on {ground:x?} is {ratio:.2}:1"
+                );
             }
             let code = contrast(
                 rgb_of(theme.get(Slot::Variable)),

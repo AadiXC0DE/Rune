@@ -418,7 +418,11 @@ fn results_align_at_the_right_when_they_fit() {
     assert_eq!(
         at_40,
         [
-            format!("  \u{2713} read_file {}...{}", "x".repeat(11), "x".repeat(11)),
+            format!(
+                "  \u{2713} read_file {}...{}",
+                "x".repeat(11),
+                "x".repeat(11)
+            ),
             "    3 lines - 1.2s".to_owned()
         ]
     );

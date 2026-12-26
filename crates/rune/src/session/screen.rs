@@ -717,7 +717,9 @@ impl SessionHost {
         };
         // The renderer expects display rows and clips anything wider. Captured
         // command output still holds logical lines, so it is wrapped here.
-        let width = usize::from(self.width()).saturating_sub(indent.len()).max(1);
+        let width = usize::from(self.width())
+            .saturating_sub(indent.len())
+            .max(1);
         let mut rows: Vec<String> = lines
             .iter()
             .flat_map(|line| rune_term::width::wrap(line, width))
@@ -866,7 +868,11 @@ pub(super) fn flush_lines(
 }
 
 /// Leaves rows that are laid out already above the prompt.
-pub(super) fn flush_rows(host: &SessionHost, sink: &mut LockedSink, lines: &[String]) -> Result<()> {
+pub(super) fn flush_rows(
+    host: &SessionHost,
+    sink: &mut LockedSink,
+    lines: &[String],
+) -> Result<()> {
     let (prompt_row, caret) = host.idle_prompt();
     let painted = host.paint(lines, None, &prompt_row, &[], caret)?;
     if !painted.is_empty() {

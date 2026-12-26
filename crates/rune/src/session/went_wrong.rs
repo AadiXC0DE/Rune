@@ -191,10 +191,9 @@ fn without_target(target: &str, message: &str) -> String {
             !target.is_empty() && (path.ends_with(&target) || target.ends_with(&path))
         });
     match named {
-        Some((_, rest)) => rest.strip_prefix(": ").map_or_else(
-            || format!("it{rest}"),
-            |rest| rest.trim_start().to_owned(),
-        ),
+        Some((_, rest)) => rest
+            .strip_prefix(": ")
+            .map_or_else(|| format!("it{rest}"), |rest| rest.trim_start().to_owned()),
         None => message.to_owned(),
     }
 }

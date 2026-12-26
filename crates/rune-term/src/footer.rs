@@ -824,7 +824,10 @@ mod tests {
         assert!(!status.contains("250ms"), "{status}");
         state.ascii = true;
         let status = status_of(&state, 80);
-        assert!(status.starts_with("provider retry 2/3 - auto - "), "{status}");
+        assert!(
+            status.starts_with("provider retry 2/3 - auto - "),
+            "{status}"
+        );
         assert!(status.is_ascii(), "{status}");
     }
 
@@ -1147,10 +1150,7 @@ mod tests {
             status_of(&state, 102),
             whole.split(" - 1 running").next().expect("a part")
         );
-        assert_eq!(
-            status_of(&state, 43),
-            "auto - queued 2 - replay-model-01"
-        );
+        assert_eq!(status_of(&state, 43), "auto - queued 2 - replay-model-01");
         assert_eq!(status_of(&state, 32), "auto - queued 2");
         assert_eq!(status_of(&state, 14), "auto");
         assert_eq!(status_of(&state, 3), "aut");
@@ -1222,10 +1222,7 @@ mod tests {
         let dim = paint(&theme, Slot::Dim, depth, 0);
         assert_ne!(text, dim);
         let missing = row_of(Some((1, 2)));
-        assert!(
-            missing.contains(&format!("{text}mcp 1/2")),
-            "{missing:?}"
-        );
+        assert!(missing.contains(&format!("{text}mcp 1/2")), "{missing:?}");
         let all = row_of(Some((2, 2)));
         assert!(all.contains(&format!("{dim}mcp 2/2")), "{all:?}");
         for none in [None, Some((0, 0))] {

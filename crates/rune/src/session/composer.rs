@@ -270,8 +270,7 @@ pub(super) fn await_submission(
                     &matching_values(found, partial),
                     found.1.as_deref(),
                     selected,
-                    &host.theme(),
-                    host.depth(),
+                    &host.menu_look(),
                     host.menu_room(),
                 )
             });
@@ -306,8 +305,7 @@ pub(super) fn await_submission(
                 commands,
                 reader.line(),
                 selected,
-                &host.theme(),
-                host.depth(),
+                &host.menu_look(),
                 host.menu_room(),
             )
         };

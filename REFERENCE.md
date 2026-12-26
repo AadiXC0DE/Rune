@@ -1598,12 +1598,12 @@ history. Press Alt with lowercase `r`.
 
 ### Session commands
 
-Type `/` to see them, with those of your project and your own. `/help` prints the list
-with the keys.
+Type `/` to see them, what is used most first, with those of your project and your own. What
+can follow a name is shown once the name is complete. `/help` has the list with the keys.
 
 | Command | What it does |
 | --- | --- |
-| `/model [id]`, `/models` | choose a model, of any connected provider |
+| `/model [id]` | choose a model, of any connected provider |
 | `/connect [provider]` | connect a provider or replace its key |
 | `/effort [level]` | show or set the reasoning effort |
 | `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |

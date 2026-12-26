@@ -81,3 +81,33 @@ fn each_answer_of_a_command_stands_under_the_command() {
         session.ended();
     }
 }
+
+#[test]
+fn the_menu_of_commands_explains_each_one_within_the_screen() {
+    let place = Place::new(Vec::new());
+    for columns in [80, 50] {
+        let mut session = place.start(&[], columns, 30);
+        session.see("/ commands");
+        session.press("/");
+        let screen = session.see("1-8 of ");
+        let undo = row(&screen, "/undo");
+        assert_eq!(
+            undo.ends_with("take back the file changes of the last turn"),
+            columns == 80,
+            "{screen}"
+        );
+        assert!(columns == 80 || undo.ends_with('…'), "{screen}");
+        assert!(!screen.contains("[preview|confirm]"), "{screen}");
+        // What people do most comes first, and another name of it not at all.
+        assert!(
+            row(&screen, "choose a model").starts_with("> /model"),
+            "{screen}"
+        );
+        assert!(!screen.contains("/models"), "{screen}");
+        session.press("undo");
+        session.see("/undo [preview|confirm]");
+        session.press("\u{15}");
+        session.submit("/quit");
+        session.ended();
+    }
+}

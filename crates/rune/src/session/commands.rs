@@ -487,7 +487,12 @@ impl Conversation<'_> {
 /// Classifies a command name typed during a turn. `custom` says whether a
 /// discovered command has the name.
 pub(super) fn turn_command_kind(name: &str, custom: bool) -> TurnCommandKind {
-    let builtin = rune_term::commands::is_command(name);
+    let name = if custom {
+        name
+    } else {
+        rune_term::commands::canonical(name)
+    };
+    let builtin = rune_term::commands::find(name).is_some();
     if builtin && TURN_SAFE_COMMANDS.contains(&name) {
         TurnCommandKind::Run
     } else if builtin || custom {
@@ -810,15 +815,18 @@ pub(super) fn handle_command<W: std::io::Write>(
     info: &SessionInfo<'_>,
     output: &mut W,
 ) -> Result<Handled> {
+    // A command somebody wrote comes before another name of one of ours.
+    let name = if commands.commands.iter().any(|command| command.name == name) {
+        name
+    } else {
+        rune_term::commands::canonical(name)
+    };
     match name {
-        "quit" | "exit" => Ok(Handled::Exit),
+        "quit" => Ok(Handled::Exit),
         // A model named inline is taken as given rather than checked against a
         // catalog, because an endpoint may serve a model it does not advertise
         // and a typo is visible in the status line right after.
-        // `/models` is accepted as a spelling of `/model`, because reaching for
-        // the plural is what most people do first and refusing it teaches
-        // nothing.
-        "model" | "models" => {
+        "model" => {
             let requested = arguments.trim();
             if requested.is_empty() {
                 return Ok(Handled::PickModel);
@@ -882,7 +890,7 @@ pub(super) fn handle_command<W: std::io::Write>(
         "retry" => Ok(Handled::Retry),
         "init" => Ok(Handled::Init),
         "image" => Ok(Handled::Image(arguments.trim().to_owned())),
-        "connect" | "login" => Ok(Handled::Connect(
+        "connect" => Ok(Handled::Connect(
             (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
         )),
         "new" => Ok(Handled::NewSession),
@@ -1291,8 +1299,16 @@ mod tests {
         .expect("handled");
         let text = String::from_utf8_lossy(&output);
         for command in [
-            "/model", "/models", "/status", "/cost", "/compact", "/undo", "/copy", "/new",
-            "/rename", "/tree",
+            "/model",
+            "/settings",
+            "/status",
+            "/cost",
+            "/compact",
+            "/undo",
+            "/copy",
+            "/new",
+            "/rename",
+            "/tree",
         ] {
             assert!(text.contains(command), "{command} is missing from: {text}");
         }

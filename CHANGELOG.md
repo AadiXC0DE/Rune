@@ -18,6 +18,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `statusline` for another order.
 - The answer of a command stands under the command as you typed it, set in and with an empty line
   above. The answers of `/tasks`, `/permissions` and others ran into one another.
+- The menu that `/` opens shows eight commands, what people do most first (`/model`, `/undo`,
+  `/diff`, `/resume`), each with a short explanation that fits an 80 column terminal and ends with
+  `…` where a narrower one cuts it. What can follow a command is shown once its name is complete.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

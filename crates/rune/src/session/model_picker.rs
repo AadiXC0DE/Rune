@@ -765,7 +765,7 @@ fn menu(
         .flat_map(|note| rune_term::width::wrap(note, width))
         .collect();
     notes.truncate(spare);
-    let mut rows = picker_menu(picker, &theme, host.depth, room.saturating_sub(notes.len()));
+    let mut rows = picker_menu(picker, &host.menu_look(), room.saturating_sub(notes.len()));
     if let Some((id, asked)) = typed
         && let Some(row) = rows.get_mut(usize::from(room >= 4))
     {

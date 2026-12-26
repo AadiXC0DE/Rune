@@ -1203,7 +1203,8 @@ mod tests {
                 host.theme = Mutex::new(theme.clone());
                 host.depth = depth;
                 assert!(host.status_line(100).is_ascii());
-                let rows = completion_rows(&commands, "/", 0, &theme, depth, 8);
+                let look = host.menu_look();
+                let rows = completion_rows(&commands, "/", 0, &look, 8);
                 assert!(rows.iter().all(|row| row.is_ascii()));
                 let paths = crate::path_completion::Paths {
                     // The values are content, while the selection is a decoration.

@@ -5,11 +5,10 @@ use std::io::Write as _;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::footer::UiState;
 use rune_term::input::KeyAction;
-use rune_term::theme::{ColorDepth, Theme};
 use rune_term::transcript;
 
 use super::approval::COMMENT_HINT;
-use super::completing::menu_window;
+use super::completing::{MenuLook, menu_window};
 use super::composer::{draw_prompt, next_key, suspend_session};
 use super::screen::{LiveSink, LockedSink};
 use super::viewer::view_transcript;
@@ -235,7 +234,7 @@ pub(super) fn run_picker(
     reader.with_temporary_line(|reader| {
         loop {
             let room = host.menu_room();
-            let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
+            let mut below = picker_menu(&mut picker, &host.menu_look(), room);
             let typed = if picker.selected().is_none() {
                 match catalog.choose(picker.query()) {
                     rune_net::catalog::ModelChoice::One(id) => Some(id),
@@ -305,8 +304,7 @@ pub(super) fn run_picker(
 /// Fits the model menu to the remaining rows before rendering its choices.
 pub(super) fn picker_menu(
     picker: &mut rune_term::picker::Picker,
-    theme: &Theme,
-    depth: ColorDepth,
+    look: &MenuLook,
     max_rows: usize,
 ) -> Vec<String> {
     if max_rows == 0 {
@@ -320,7 +318,7 @@ pub(super) fn picker_menu(
         rune_term::picker::DEFAULT_WINDOW,
         room,
     ));
-    let mut rows = picker.rows(theme, depth);
+    let mut rows = picker.rows(&look.theme, look.depth);
     rows.truncate(room);
     if decorated {
         rows.insert(0, picker.title().to_owned());
@@ -342,7 +340,7 @@ pub(super) fn pick_index(
     let marker = rune_term::shell::prompt();
     loop {
         let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.theme(), host.depth, room);
+        let below = picker_menu(&mut picker, &host.menu_look(), room);
         draw_prompt(reader, host, out, &below, marker, None)?;
         let Some(key) = next_key(reader, host) else {
             continue;
