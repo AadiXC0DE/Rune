@@ -978,6 +978,12 @@ pub fn list_scoped(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
     list_matching(paths, scope, None, Wanted::Newest(LIST_LIMIT))
 }
 
+/// The same without a limit, for a search among all of them. With thousands of
+/// sessions it takes a while the first time.
+pub fn list_every(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
+    list_matching(paths, scope, None, Wanted::Newest(usize::MAX))
+}
+
 /// Every stored session, those nothing was said in too, for what removes them.
 pub fn list_all(paths: &Paths) -> Vec<Summary> {
     list_matching(paths, None, None, Wanted::Every)

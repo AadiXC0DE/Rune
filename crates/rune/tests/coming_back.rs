@@ -497,3 +497,18 @@ fn a_subfolder_names_the_project_it_is_in() {
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(!shown.contains("above has"), "{shown}");
 }
+
+#[test]
+fn words_after_resume_are_looked_for_in_the_list() {
+    let place = Place::new(vec![Turn::text("Hello.")]);
+    let output = place.run(&["ask", "the invoice problem"], "");
+    assert!(output.status.success(), "{output:?}");
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("/resume receipt");
+    let screen = session.see("no match for `receipt`");
+    assert!(screen.contains("sessions in this workspace"), "{screen}");
+    // The search can go on from there.
+    session.press("\u{15}invoice");
+    session.see("the invoice problem");
+}

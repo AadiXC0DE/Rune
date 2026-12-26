@@ -208,8 +208,13 @@ impl Conversation<'_> {
     ) -> Result<Option<std::result::Result<String, String>>> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
         let mut back = None;
+        let is_session = |text: &str| {
+            text.parse::<SessionId>()
+                .is_ok_and(|id| config.paths.session_dir(&id).exists())
+        };
         let chosen = match requested {
-            Some(id) => Some(id),
+            // Words are looked for in the list where one can be shown.
+            Some(id) if is_session(&id) || !keys.reader.is_active() => Some(id),
             None if !keys.reader.is_active() => {
                 let mut rows = session_log::list_scoped(&config.paths, Some(&config.workspace));
                 crate::overview::waiting_first(&mut rows);
@@ -218,7 +223,7 @@ impl Conversation<'_> {
                 note(format!("\n{RESUME_USAGE}"));
                 None
             }
-            None => {
+            query => {
                 let stream = Arc::clone(&sink.stream);
                 let mut draw = |rows: &[String], caret: (u16, u16)| -> Result<()> {
                     let painted = host.paint_in(
@@ -245,8 +250,8 @@ impl Conversation<'_> {
                     &mut draw,
                     &config.paths,
                     &config.workspace,
-                    &host.theme(),
-                    host.depth,
+                    query.as_deref().unwrap_or_default(),
+                    (&host.theme(), host.depth),
                 ) {
                     Ok(chosen) => chosen,
                     Err(err) => {

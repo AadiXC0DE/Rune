@@ -118,6 +118,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   It counted as running until a key was pressed. `/tasks` shows what it printed last.
 - A tool server that fails after the start or ends by itself is named at once, `/mcp` no longer
   calls it connected, and a branch changed in another window is in the status row.
+- `/resume` and `rune -r` find every session. They knew the newest 50 and said "no match" for the
+  rest. `/resume some words` opens the list with that search.
 
 ## 0.2.0
 

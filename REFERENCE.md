@@ -1368,7 +1368,8 @@ goes with the prompt.
 
 `rune -c` opens the latest session of this folder, `rune -c "..."`
 continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r`, or
-`rune --resume` without an id, lists the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune --resume` without an id, lists the sessions to choose from. The newest 50 are there
+at once and the older ones a moment later. A session you said nothing in is in none of these, nor in
 `rune sessions`; `rune sessions prune` still removes it. In a folder without a session
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`. Commands that still run then are stopped and named, and when
@@ -1604,7 +1605,7 @@ with the keys.
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although you changed one of them since |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
 | `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
-| `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
+| `/new`, `/fork`, `/resume [id\|words]`, `/rename <title>` | start, branch, open or name a session; words search the list |
 | `/tree`, `/history [here\|session-id\|clear]` | the turns of this session; recorded prompts |
 | `/compact [preview]`, `/context` | summarize older turns, which Escape stops as it stops a turn; show what fills the context window |
 | `/reload` | read instructions, skills and the repository map again |
