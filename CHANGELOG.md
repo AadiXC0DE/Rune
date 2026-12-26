@@ -127,6 +127,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the new folder from then on, and `/undo` says why turns of the old one cannot be undone.
 - A hook that fails says so in the conversation, once and then after 10, 100 and more failures. It
   was on the screen for a moment only, and its words spoke of permissions.
+- `/mcp reconnect` no longer freezes the terminal while the server starts. What you type is shown
+  and sent afterwards, and Escape stops waiting.
 
 ## 0.2.0
 

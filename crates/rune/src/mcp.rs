@@ -757,12 +757,13 @@ impl Panel {
             .ok_or_else(|| unknown_server(name))
     }
 
-    /// Stops and restarts one server's connection.
-    pub fn reconnect(&mut self, name: &str) -> Result<String> {
+    /// The client that connects one server again, for [`Client::reconnect`] on a thread
+    /// that may wait for it.
+    pub fn to_reconnect(&mut self, name: &str) -> Result<Arc<Client>> {
         let configured = self.find(name)?;
         let client = self
             .client
-            .as_ref()
+            .clone()
             .filter(|client| client.server(name).is_some())
             .ok_or_else(|| {
                 RuneError::new(
@@ -773,30 +774,31 @@ impl Panel {
                     ),
                 )
             })?;
-        let result = client.reconnect(name);
-        let state = match &result {
-            Err(error) if error.code() == ErrorCode::AuthenticationRequired => {
-                Some("needs login".to_owned())
-            }
-            _ => None,
-        };
-        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
-            server.state = state;
+        self.set_state(name, None);
+        Ok(client)
+    }
+
+    /// Notes how connecting one server again ended, and says so.
+    pub fn reconnected(&mut self, name: &str, result: Result<()>) -> Result<String> {
+        if let Err(error) = &result
+            && error.code() == ErrorCode::AuthenticationRequired
+        {
+            self.set_state(name, Some("needs login"));
         }
         result.map(|()| format!("reconnected MCP server {name}"))
     }
 
-    /// After a login, sends the stored token to the server and reconnects it.
-    pub fn logged_in(
-        &mut self,
-        name: &str,
-        config: &ServerConfig,
-        paths: &Paths,
-    ) -> Result<String> {
+    fn set_state(&mut self, name: &str, state: Option<&str>) {
+        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
+            server.state = state.map(str::to_owned);
+        }
+    }
+
+    /// After a login, sends the stored token to the server from its next connection on.
+    pub fn logged_in(&self, name: &str, config: &ServerConfig, paths: &Paths) {
         if let Some(client) = &self.client {
             attach_login(client, name, config, paths);
         }
-        self.reconnect(name)
     }
 
     /// Refuses every later call to one server's tools for this session.
@@ -805,9 +807,7 @@ impl Panel {
         if let Some(client) = &self.client {
             client.disable(name);
         }
-        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
-            server.state = Some("disabled".to_owned());
-        }
+        self.set_state(name, Some("disabled"));
         Ok(format!("MCP server {name} is disabled for this session"))
     }
 }

@@ -4,10 +4,13 @@ use std::sync::Mutex;
 
 use camino::Utf8Path;
 use rune_core::config::Settings;
+use rune_core::error::Result;
 use rune_core::paths::Paths;
 
+use super::line::Keys;
+use super::screen::LiveSink;
 use super::viewer::TranscriptScreen;
-use super::{SessionHost, lock_value};
+use super::{SessionHost, lock_value, setup};
 
 /// Shows the spend limit, or sets it from an amount in dollars, or turns it off.
 /// Shows or sets whether sandboxed shell commands may use the network.
@@ -19,7 +22,7 @@ pub(super) fn mcp_login(
     paths: &Paths,
     workspace: &Utf8Path,
     name: &str,
-) -> String {
+) -> std::result::Result<String, String> {
     /// Writes straight to the terminal, ending lines for raw mode.
     struct Terminal<'a>(&'a SessionHost);
     impl std::io::Write for Terminal<'_> {
@@ -59,17 +62,50 @@ pub(super) fn mcp_login(
     };
     match result {
         Ok(config) => {
-            let reconnected = lock_value(&host.mcp_panel).logged_in(name, &config, paths);
-            match reconnected {
-                Ok(message) => format!("logged in to {name}; {message}"),
-                Err(error) => format!("logged in to {name}; {}", error.message()),
-            }
+            lock_value(&host.mcp_panel).logged_in(name, &config, paths);
+            Ok(format!("logged in to {name}; "))
         }
-        Err(error) => error.message().to_owned(),
+        Err(error) => Err(error.message().to_owned()),
     }
 }
 
-/// Runs `/mcp`: the server list, or one action on a named server.
+/// Connects one server again beside a prompt that stays alive: it may take as long as a
+/// server is given to start.
+pub(super) fn reconnect(
+    host: &SessionHost,
+    name: &str,
+    out: &LiveSink,
+    keys: &mut Keys<'_>,
+) -> Result<String> {
+    let said = |result: Result<String>| result.unwrap_or_else(|err| err.message().to_owned());
+    let client = match lock_value(&host.mcp_panel).to_reconnect(name) {
+        Ok(client) => client,
+        Err(err) => return Ok(said(Err(err))),
+    };
+    let server = name.to_owned();
+    let work = move || client.reconnect(&server);
+    let result = if keys.reader.is_active() && keys.lines.is_none() {
+        let doing = [format!("reconnecting {name}...")];
+        setup::meanwhile(host, keys.reader, out, &doing, work)?
+    } else {
+        Some(work())
+    };
+    Ok(match result {
+        Some(result) => said(lock_value(&host.mcp_panel).reconnected(name, result)),
+        None => format!("still connecting {name}; /mcp says when it is there"),
+    })
+}
+
+/// The name in `reconnect <server>`.
+pub(super) fn to_reconnect(requested: Option<&str>) -> Option<&str> {
+    let mut words = requested?.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("reconnect"), Some(name), None) => Some(name),
+        _ => None,
+    }
+}
+
+/// Runs `/mcp` where nothing is waited for: the server list, or turning one off.
 pub(super) fn mcp_command(panel: &Mutex<crate::mcp::Panel>, requested: Option<&str>) -> String {
     let mut panel = lock_value(panel);
     let Some(requested) = requested else {
@@ -80,12 +116,12 @@ pub(super) fn mcp_command(panel: &Mutex<crate::mcp::Panel>, requested: Option<&s
     let (Some(action), Some(name), None) = (words.next(), words.next(), words.next()) else {
         return usage;
     };
-    let result = match action {
-        "reconnect" => panel.reconnect(name),
-        "disable" => panel.disable(name),
-        _ => return usage,
-    };
-    result.unwrap_or_else(|error| error.message().to_owned())
+    if action != "disable" {
+        return usage;
+    }
+    panel
+        .disable(name)
+        .unwrap_or_else(|error| error.message().to_owned())
 }
 
 #[cfg(test)]
@@ -152,13 +188,19 @@ for line in sys.stdin:
              off  disabled  0 tools  (user)\n\
              remote  needs login  0 tools  (project)"
         );
+        let again = |name: &str| {
+            let client = lock_value(&panel).to_reconnect(name)?;
+            let result = client.reconnect(name);
+            lock_value(&panel).reconnected(name, result)
+        };
         let empty = Mutex::new(crate::mcp::Panel::new(None, Vec::new()));
         assert_eq!(mcp_command(&empty, None), "no MCP servers are configured");
         assert_eq!(
-            mcp_command(&panel, Some("reconnect local")),
+            again("local").expect("connected"),
             "reconnected MCP server local"
         );
-        assert!(mcp_command(&panel, Some("reconnect nothing")).contains("nothing"));
+        let unknown = again("nothing").expect_err("unknown");
+        assert!(unknown.message().contains("nothing"), "{unknown}");
         assert_eq!(
             mcp_command(&panel, Some("disable local")),
             "MCP server local is disabled for this session"

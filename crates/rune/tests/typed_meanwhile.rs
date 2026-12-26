@@ -321,3 +321,47 @@ fn a_hook_that_fails_is_kept_in_the_conversation_once() {
         screen.contains(line) && !screen.contains("/ commands")
     });
 }
+
+/// A tool server that is there at once the first time and takes its time after that.
+const SLOW_AGAIN: &str = r#"
+import json, os, sys, time
+seen = os.path.join(os.path.dirname(os.path.abspath(__file__)), "started")
+if os.path.exists(seen):
+    time.sleep(8)
+open(seen, "w").close()
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    if asked["method"] == "initialize":
+        result = {"protocolVersion": asked["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    else:
+        result = {"tools": [{"name": "add", "description": "Add", "inputSchema": {"type": "object", "properties": {}}}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn the_prompt_is_alive_while_a_server_is_connected_again() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    with_servers(&place, SLOW_AGAIN, &["notes"]);
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.until("the server to be there", |screen| {
+        screen.contains("mcp 1/1")
+    });
+    session.submit("/mcp reconnect notes");
+    session.see("reconnecting notes...");
+    session.press("fix it");
+    let screen = session.see("> fix it");
+    assert!(!screen.contains("reconnected MCP server"), "{screen}");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\r");
+    let screen = session.see("ANSWERED");
+    assert!(screen.contains("reconnected MCP server notes"), "{screen}");
+    // Somebody who does not want to wait has the prompt back at once.
+    session.submit("/mcp reconnect notes");
+    session.see("esc stops waiting");
+    session.press("\u{1b}");
+    session.see("still connecting notes; /mcp says when it is there");
+}

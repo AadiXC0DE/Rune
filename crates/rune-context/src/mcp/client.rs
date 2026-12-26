@@ -628,6 +628,9 @@ impl Client {
     }
 
     /// Stops one server's session and connects it again, keeping its tool names.
+    ///
+    /// The other servers go on meanwhile, and a call to this one waits for it, as it
+    /// does while one starts.
     pub fn reconnect(&self, server: &str) -> Result<()> {
         self.wait_started(Some(server), None, &|| false);
         let mut state = self.lock()?;
@@ -648,8 +651,11 @@ impl Client {
                 )
             })?;
         let config = state.servers.get(index).map(|entry| entry.config.clone());
-        let fresh = config.map(|config| state.entry(config));
-        let (Some(entry), Some(mut fresh)) = (state.servers.get_mut(index), fresh) else {
+        let fresh = config.map(|config| (state.entry(config.clone()), state.entry(config)));
+        let stop = Arc::clone(&state.stop);
+        let (Some(entry), Some((mut place, mut connecting))) =
+            (state.servers.get_mut(index), fresh)
+        else {
             return Err(RuneError::new(
                 ErrorCode::NotFound,
                 format!("no MCP server named `{server}`"),
@@ -661,15 +667,34 @@ impl Client {
                 format!("MCP server {server} is running a call; reconnect it when that has ended"),
             ));
         }
+        place.starting = true;
+        place.tools = Arc::clone(&entry.tools);
         entry.close();
         // A job of the session that ends here is not taken for one of the next.
-        fresh.sessions = entry.sessions;
-        *entry = fresh;
-        let result = Self::open_entry(&self.limits, &self.variables, entry);
+        connecting.sessions = entry.sessions;
+        connecting.stop = Some(stop);
+        *entry = place;
+        self.record_counts(&state);
+        drop(state);
+        let result = Self::open_entry(&self.limits, &self.variables, &mut connecting);
         if let Err(error) = &result {
-            entry.offer_cached(&self.limits, error);
+            connecting.offer_cached(&self.limits, error);
+        }
+        connecting.stop = None;
+        let mut state = self.lock()?;
+        if state.shutdown {
+            connecting.close();
+        }
+        if let Some(place) = state
+            .servers
+            .iter_mut()
+            .find(|place| place.starting && place.config.name == server)
+        {
+            *place = connecting;
         }
         self.record_counts(&state);
+        drop(state);
+        self.started.notify_all();
         result
     }
 
