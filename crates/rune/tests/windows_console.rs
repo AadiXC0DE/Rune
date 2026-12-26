@@ -725,7 +725,7 @@ fn ctrl_c_stops_a_run_that_says_so_and_can_be_continued() {
         let hint = if json {
             "\"stop_reason\""
         } else {
-            "--continue-turn"
+            "goes on from there"
         };
         let screen = expect_screen(&mut console, hint);
         assert!(screen.contains("the run was stopped by Ctrl-C"), "{screen}");
@@ -751,13 +751,39 @@ fn exit_typed_during_a_turn_leaves_and_a_mistyped_command_stays_in_the_prompt() 
         std::thread::sleep(Duration::from_millis(20));
     }
     submit(&mut console, "/udno");
-    let screen = expect_screen(&mut console, "did you mean /undo?");
-    assert!(screen.contains("> /udno"), "{screen}");
+    console
+        .wait_until("the answer, and the command to correct", WAIT, |screen| {
+            screen.contains("did you mean /undo?") && screen.contains("> /udno")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
     console.write(&[0x7f; 5]).expect("backspaces");
     submit(&mut console, "/exit");
     expect_screen(&mut console, "the session ends when this turn finishes");
     assert_eq!(console.wait_exit(WAIT), Some(0));
     assert_eq!(fixture.provider.request_count(), 1);
+}
+
+/// The notice said that the session ends with the turn, and it did only when the turn went
+/// well. A refusal even opened the list of models.
+#[test]
+fn quit_typed_during_a_turn_leaves_when_the_turn_fails() {
+    for (asked, status) in [("/quit", 400), ("/exit", 401)] {
+        let mut held = Turn::http_error(status, r#"{"error":{"message":"no such thing"}}"#);
+        held.delay_ms = 6_000;
+        let fixture = Fixture::new(vec![held]);
+        let mut console = fixture.spawn(&["--allow-unsandboxed"], 110, 30);
+        expect_screen(&mut console, "/ commands");
+        submit(&mut console, "go");
+        let started = Instant::now();
+        while fixture.provider.request_count() == 0 {
+            assert!(started.elapsed() < WAIT, "nothing was asked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        submit(&mut console, asked);
+        expect_screen(&mut console, "the session ends when this turn finishes");
+        let left = console.wait_exit(WAIT);
+        assert_eq!(left, Some(0), "{asked}: {}", console.screen());
+    }
 }
 
 #[test]
