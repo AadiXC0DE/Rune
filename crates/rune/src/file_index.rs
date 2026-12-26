@@ -15,6 +15,9 @@ pub const INDEX_CAP: usize = 50_000;
 pub const REFRESH_AFTER: Duration = Duration::from_secs(30);
 /// A walk that took no longer than this is made each time the menu opens.
 const QUICK: Duration = Duration::from_millis(200);
+/// So many paths are always few enough to be walked again. A busy machine makes the walk of
+/// a small folder slow as well, and a file made there was missing for [`REFRESH_AFTER`].
+const FEW: usize = 2_000;
 
 /// Workspace-relative paths with `/` separators; directories end in `/`.
 #[derive(Debug)]
@@ -29,6 +32,11 @@ pub struct FileIndex {
 }
 
 impl FileIndex {
+    /// Whether opening the menu walks the files again.
+    fn is_stale(&self) -> bool {
+        self.paths.len() <= FEW || self.took <= QUICK || self.built.elapsed() >= REFRESH_AFTER
+    }
+
     fn build(root: &Utf8Path, named: &SortedSet<String>) -> Self {
         let built = Instant::now();
         let started = std::time::SystemTime::now();
@@ -121,11 +129,7 @@ impl SharedIndex {
     /// Rebuilds in the background when the index is older than [`REFRESH_AFTER`], or
     /// at any age where that is quick: another program may have made files.
     pub fn refresh_if_stale(&self, named: &SortedSet<String>) {
-        let stale = self
-            .state()
-            .index
-            .as_ref()
-            .is_some_and(|index| index.took <= QUICK || index.built.elapsed() >= REFRESH_AFTER);
+        let stale = self.state().index.as_ref().is_some_and(FileIndex::is_stale);
         if stale {
             self.refresh(named);
         }
@@ -305,6 +309,21 @@ fn name_start(path: &[char]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_folder_is_walked_again_however_long_it_took() {
+        let index = |paths: usize, took: Duration| FileIndex {
+            paths: Arc::new(vec![String::new(); paths]),
+            built: Instant::now(),
+            took,
+            started: std::time::SystemTime::now(),
+            truncated: false,
+        };
+        let slow = Duration::from_secs(1);
+        assert!(index(3, slow).is_stale());
+        assert!(index(FEW + 1, Duration::ZERO).is_stale());
+        assert!(!index(FEW + 1, slow).is_stale());
+    }
 
     fn owned(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|&path| path.to_owned()).collect()
