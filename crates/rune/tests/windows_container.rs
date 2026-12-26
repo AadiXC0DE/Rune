@@ -539,7 +539,10 @@ fn a_report_says_what_is_not_protected() {
             .expect("report");
         let text = String::from_utf8_lossy(&output.stdout);
         for line in rune_exec::sandbox::NOT_PROTECTED {
-            assert!(text.contains(line), "{arguments:?} leaves out: {line}");
+            assert!(
+                text.contains(line),
+                "{arguments:?} leaves out: {line}\n{text}"
+            );
         }
     }
     let output = fixture.rune().arg("status").output().expect("status");
