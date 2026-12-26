@@ -399,8 +399,8 @@ fn a_card_stands_above_the_status_row_and_is_gone_when_answered() {
         assert!(row("said before") < row("said meanwhile"));
         assert!(row("said meanwhile") < row("Run this?"));
         assert!(row("line 2") < row("y   yes"));
-        assert!(row("n   no") < row("test | "), "{screen}");
-        assert!(row("test | ") < row("> a draft"), "{screen}");
+        assert!(row("n   no") < row("auto · "), "{screen}");
+        assert!(row("auto · ") < row("> a draft"), "{screen}");
         assert_eq!(screen.matches("/ commands").count(), 0, "{screen}");
     }
     host.draw_stream();

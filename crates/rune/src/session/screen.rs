@@ -15,6 +15,7 @@ use rune_term::transcript::{self, Entry};
 
 use super::composer::prompt_marker;
 use super::saved::render_entries;
+use super::text::{shorten, styled};
 use super::{SessionHost, lock_value};
 
 /// What is on the terminal, and what is still to be put there.
@@ -74,6 +75,8 @@ pub(super) struct Screen {
     pub(super) card: Mutex<Vec<String>>,
     /// What the last rows committed to scrollback were.
     pub(super) last_kind: Mutex<RowKind>,
+    /// Whether what is reported next answers a command that was typed.
+    answering: Mutex<Answering>,
     /// Whether the stream changed since the last frame was written.
     frame_dirty: std::sync::atomic::AtomicBool,
     /// When the last stream frame was written.
@@ -111,6 +114,7 @@ impl Screen {
             withheld: Mutex::default(),
             card: Mutex::default(),
             last_kind: Mutex::new(RowKind::Start),
+            answering: Mutex::default(),
             frame_dirty: std::sync::atomic::AtomicBool::new(false),
             last_frame: Mutex::new(None),
             live_out: Arc::default(),
@@ -162,6 +166,18 @@ impl std::io::Write for LockedSink {
 /// producing it.
 pub(super) type LiveSink = Arc<Mutex<dyn std::io::Write + Send>>;
 
+/// The command whose answer is being reported.
+#[derive(Default)]
+enum Answering {
+    /// None: what is reported stands for itself.
+    #[default]
+    Nothing,
+    /// This one, as it was typed, and nothing was said yet.
+    Typed(String),
+    /// One that stands above what was said already.
+    Named,
+}
+
 /// What a block of committed rows is, for the spacing between blocks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum RowKind {
@@ -172,6 +188,8 @@ pub(super) enum RowKind {
     Assistant,
     Tool,
     Notice,
+    /// A command and what it answered.
+    Answer,
     /// The dim line that closes a finished turn.
     Summary,
 }
@@ -190,12 +208,13 @@ impl RowKind {
 
     /// Whether one blank row separates rows of this kind from `next` below.
     fn gap_before(self, next: Self) -> bool {
-        use RowKind::{Assistant, Notice, Reasoning, Start, Summary, Tool, User};
+        use RowKind::{Answer, Assistant, Notice, Reasoning, Start, Summary, Tool, User};
         match (self, next) {
-            (_, Summary | Start) => false,
-            (_, User) => true,
+            (_, Start) => false,
+            (_, User | Answer) => true,
+            (_, Summary) => false,
             (Start, _) => false,
-            (User | Summary, _) => true,
+            (User | Summary | Answer, _) => true,
             (Reasoning, next) => next == Tool,
             (Assistant, next) => matches!(next, Tool | Notice),
             (Tool, next) => matches!(next, Reasoning | Assistant),
@@ -681,6 +700,56 @@ impl SessionHost {
         out
     }
 
+    /// What is reported from here on answers this command, until something else is
+    /// typed. `None` when what was typed is no command.
+    pub(super) fn answers(&self, typed: Option<String>) {
+        *lock_value(&self.screen.answering) = typed.map_or(Answering::Nothing, Answering::Typed);
+    }
+
+    /// The rows of finished lines. The answer of a command is set in under the
+    /// command as it was typed, so that two answers do not run into each other.
+    pub(super) fn told_rows(&self, lines: &[String]) -> Vec<String> {
+        let mut answering = lock_value(&self.screen.answering);
+        let indent = if matches!(*answering, Answering::Nothing) {
+            ""
+        } else {
+            "  "
+        };
+        // The renderer expects display rows and clips anything wider. Captured
+        // command output still holds logical lines, so it is wrapped here.
+        let width = usize::from(self.width()).saturating_sub(indent.len()).max(1);
+        let mut rows: Vec<String> = lines
+            .iter()
+            .flat_map(|line| rune_term::width::wrap(line, width))
+            .map(|row| {
+                if row.is_empty() {
+                    row
+                } else {
+                    format!("{indent}{row}")
+                }
+            })
+            .collect();
+        match std::mem::take(&mut *answering) {
+            Answering::Nothing => self.spaced(RowKind::Notice, &rows),
+            Answering::Typed(typed) => {
+                *answering = Answering::Named;
+                let typed = shorten(&typed, usize::from(self.width()), self.ascii);
+                let dim = self.theme().sgr(Slot::Dim, self.depth);
+                rows.insert(0, styled(&dim, &typed));
+                self.spaced(RowKind::Answer, &rows)
+            }
+            Answering::Named => {
+                *answering = Answering::Named;
+                // More of the same answer, unless something else came between.
+                if *lock_value(&self.screen.last_kind) == RowKind::Answer {
+                    rows
+                } else {
+                    self.spaced(RowKind::Answer, &rows)
+                }
+            }
+        }
+    }
+
     /// Returns the rows that keep a submitted message in scrollback, under the
     /// user's rail.
     pub(super) fn echo_rows(&self, text: &str) -> Vec<String> {
@@ -789,18 +858,15 @@ pub(super) fn flush_lines(
         rendered = transcript::accessible_lines(&[Entry::notice(lines.join("\n"))]);
         &rendered
     } else {
-        // Inline expects display rows and clips anything wider. Captured
-        // command output still holds logical lines, so wrap at the terminal's
-        // current width before committing it to scrollback.
         host.refresh_size();
-        let width = usize::from(host.width()).max(1);
-        let wrapped = lines
-            .iter()
-            .flat_map(|line| rune_term::width::wrap(line, width))
-            .collect::<Vec<_>>();
-        rendered = host.spaced(RowKind::Notice, &wrapped);
+        rendered = host.told_rows(lines);
         &rendered
     };
+    flush_rows(host, sink, lines)
+}
+
+/// Leaves rows that are laid out already above the prompt.
+pub(super) fn flush_rows(host: &SessionHost, sink: &mut LockedSink, lines: &[String]) -> Result<()> {
     let (prompt_row, caret) = host.idle_prompt();
     let painted = host.paint(lines, None, &prompt_row, &[], caret)?;
     if !painted.is_empty() {

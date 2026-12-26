@@ -7,6 +7,7 @@ use rune_agent::history::History;
 use rune_core::error::Result;
 use rune_core::secrets::key_in;
 use rune_term::shell::{Input, InputSource};
+use rune_term::transcript;
 
 use super::commands::{Step, report};
 use super::screen::LockedSink;
@@ -55,6 +56,12 @@ pub(super) struct Keys<'a> {
     pub(super) lines: Option<&'a mut dyn InputSource>,
 }
 
+/// A command as it was typed, in one line.
+pub(super) fn typed_command(name: &str, arguments: &str) -> String {
+    let first = arguments.trim().lines().next().unwrap_or_default();
+    transcript::sanitize(format!("/{name} {first}").trim_end())
+}
+
 impl Conversation<'_> {
     /// Does what a line asks for, and says what the loop is left to do.
     ///
@@ -77,6 +84,15 @@ impl Conversation<'_> {
             }
             input => input,
         };
+        self.host.answers(match &input {
+            // A pipe has its lines before it, and a key is never shown.
+            Input::Command { name, arguments }
+                if keys.reader.is_active() && key_in(arguments).is_none() =>
+            {
+                Some(typed_command(name, arguments))
+            }
+            _ => None,
+        });
         match input {
             Input::Command { name, arguments } => self.command(&name, &arguments, sink, keys),
             Input::Prompt(text) => match rune_term::commands::setting(&text) {

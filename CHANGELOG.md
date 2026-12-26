@@ -16,6 +16,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - The status row begins with what limits the session, the mode and what waits, then says where it
   is and what it used, with `·` between: `auto · claude-sonnet-5-6 · main · ctx 12% · $0.06`. Set
   `statusline` for another order.
+- The answer of a command stands under the command as you typed it, set in and with an empty line
+  above. The answers of `/tasks`, `/permissions` and others ran into one another.
 
 ### Fixed
 - A message typed while Rune starts, opens a session or waits for a hook is sent. On Windows it

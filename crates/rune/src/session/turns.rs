@@ -536,7 +536,14 @@ pub(super) fn run_steerable<T: Send>(
                                         .map(str::to_owned),
                                 );
                             }
-                            host.commit_lines(&lines);
+                            host.answers(Some(super::line::typed_command(&name, &arguments)));
+                            let rows = if host.accessible {
+                                lines
+                            } else {
+                                host.told_rows(&lines)
+                            };
+                            host.answers(None);
+                            host.commit_lines(&rows);
                             host.draw_stream_with("", 0);
                             return;
                         }
@@ -1020,7 +1027,7 @@ mod tests {
                 "{screen}"
             );
             assert_eq!(screen.matches("/ commands").count(), 1, "{screen}");
-            assert_eq!(screen.matches("test | ").count(), 1, "{screen}");
+            assert_eq!(screen.matches("auto · test").count(), 1, "{screen}");
             assert_eq!(screen.matches("draft after panic").count(), 1, "{screen}");
             assert!(screen.contains("partial before panic"), "{screen}");
             assert!(screen.contains("next turn answer"), "{screen}");

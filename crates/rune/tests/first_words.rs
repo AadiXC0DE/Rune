@@ -43,7 +43,7 @@ fn the_opening_says_what_runs_where_before_the_session_id() {
     }
     #[cfg(windows)]
     {
-        assert!(status.contains("| no sandbox |"), "{status}");
+        assert!(status.contains("· no sandbox"), "{status}");
         session.submit("/status");
         session.see("sandbox        none: commands run as you");
     }

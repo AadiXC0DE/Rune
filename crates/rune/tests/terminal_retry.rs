@@ -30,7 +30,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
         let screen = grid.text();
         let hints = screen.matches("/ commands").count() + screen.matches("enter steer").count();
         assert_eq!(hints, 1, "{screen}");
-        assert_eq!(screen.matches("| auto |").count(), 1, "{screen}");
+        assert_eq!(screen.matches("auto · retry-fixture").count(), 1, "{screen}");
         if status == "completed" {
             assert!(!screen.contains("provider retry"), "{screen}");
             assert!(screen.contains("RETRY-RECOVERED"), "{screen}");

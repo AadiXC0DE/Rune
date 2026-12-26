@@ -15,7 +15,7 @@ use rune_term::transcript::{self, Display, Entry};
 
 use super::line::{Conversation, Keys};
 use super::past::{self, Past};
-use super::screen::{LockedSink, flush_lines};
+use super::screen::{LockedSink, flush_rows};
 use super::text::{error_note, styled};
 use super::turn_report::Recovery;
 use super::undo::load_preimages;
@@ -318,7 +318,7 @@ impl Conversation<'_> {
                             // Each line names its speaker already.
                             host.commit_lines(&rows);
                         } else {
-                            flush_lines(host, sink, &rows)?;
+                            flush_rows(host, sink, &rows)?;
                         }
                     }
                     if let Some(notice) = results {

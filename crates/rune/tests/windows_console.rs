@@ -291,7 +291,7 @@ fn that_commands_run_without_a_sandbox_is_said_once_at_the_start() {
     let mut second = fixture.spawn(&[], 80, 30);
     let screen = expect_screen(&mut second, "/ commands");
     assert!(!screen.contains("without a sandbox"), "{screen}");
-    assert!(screen.contains("| no sandbox |"), "{screen}");
+    assert!(screen.contains("· no sandbox"), "{screen}");
 }
 
 #[test]

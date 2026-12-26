@@ -480,7 +480,7 @@ mod tests {
             host.emit(Event::StepRestarted { step: 1 });
             let screen = replay(&mut grid);
             assert!(
-                screen.contains(&format!("provider retry {attempt}/3 |")),
+                screen.contains(&format!("provider retry {attempt}/3 ·")),
                 "{screen}"
             );
             assert!(!screen.contains("ms"), "{screen}");
@@ -586,7 +586,7 @@ mod tests {
         assert!(!host.status_line(120).contains("sandbox"));
         assert!(!render_status(&host.info("p", "e")).contains("sandbox"));
         host.unsandboxed = true;
-        assert!(host.status_line(120).contains("| no sandbox |"));
+        assert!(host.status_line(120).contains("· no sandbox"));
         let rendered = render_status(&host.info("p", "e"));
         assert!(
             rendered.contains("\nsandbox        none: commands run as you, "),
@@ -697,7 +697,7 @@ mod tests {
         let host = test_host();
         let listed = set_statusline(&host, None);
         assert_eq!(listed.lines().count(), StatusField::ALL.len(), "{listed}");
-        assert!(listed.starts_with("model on\nmode on\n"), "{listed}");
+        assert!(listed.starts_with("mode on\nqueued on\n"), "{listed}");
         assert!(host.status_line(200).contains("auto"));
         assert_eq!(set_statusline(&host, Some("mode")), "mode off");
         assert!(set_statusline(&host, None).contains("mode off"));
@@ -711,8 +711,8 @@ mod tests {
         assert!(host.status_line(200).contains("auto"));
         assert_eq!(
             set_statusline(&host, Some("retry")),
-            "unknown status field `retry`; fields: model, mode, unsandboxed, context, queued, \
-             agents, effort, net, branch, mcp, cost, tasks, workspace, session"
+            "unknown status field `retry`; fields: mode, queued, agents, model, effort, branch, \
+             context, cost, unsandboxed, net, mcp, tasks, workspace, session"
         );
     }
 }
