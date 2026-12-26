@@ -648,7 +648,8 @@
           <p>Every pull request is checked against these limits. Go over one and the build fails.</p>
           <details class="how">
             <summary>How it is measured</summary>
-            <p>The size is from the build of 25 December 2026. So are the other values, measured on Linux. The binary is the static Linux build, made the way a release is made. Startup work is the fastest of 31 runs, minus the time an empty program takes. The prompt and the tool descriptions are what Rune sends with every request before your own files.</p>
+            <p>The size is from the build of 25 December 2026. So are the other values, measured on Linux.</p>
+            <p>Every pull request builds the static Linux binary as a release does and checks it against an 8 MiB size ceiling. It also checks startup work ceilings of 2 ms for <code>--version</code> and <code>--help</code>. Startup work is the baseline-subtracted minimum-of-31, clamped to zero. The baseline is system <code>true</code> on Unix and an empty Rust executable on Windows. If no baseline is available, the budget fails because startup work ceilings cannot be enforced. The report also has the raw process latency minimum, median and p95. Last, it puts the system prompt together and checks it against a 6 KiB per-turn ceiling.</p>
           </details>
         </div>
         <dl class="measured">

@@ -315,8 +315,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
     watchdog.start()
     printed = b""
     for line, shown in [
-        (b"question\n", b"type y to run once"),
-        (b"yes\n", b"Answer: enter an option number"),
+        (b"question\n", b"Answer: enter an option number"),
         (b"2\n", b"Assistant: TOOL_REPLY"),
     ]:
         piped.stdin.write(line)
