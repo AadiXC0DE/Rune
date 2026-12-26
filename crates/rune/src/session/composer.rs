@@ -249,6 +249,9 @@ pub(super) fn await_submission(
     let mut plan: Option<PlanCard> = None;
     // When it was last looked at what goes on beside the prompt.
     let mut looked: Option<std::time::Instant> = None;
+    // Whether the last wait brought no key. A terminal nobody types at is written to
+    // only when something changed, since some programs mark one that is.
+    let mut idle = false;
 
     loop {
         let typed = value_query(reader.line())
@@ -327,7 +330,8 @@ pub(super) fn await_submission(
         host.drafts
             .on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
-        draw_prompt(reader, host, out, below, &prompt_marker(host), notice)?;
+        let marker = prompt_marker(host);
+        draw_prompt_as(reader, host, out, below, &marker, notice, idle)?;
 
         let draft = reader.line().to_owned();
         let caret = reader.cursor_byte();
@@ -358,6 +362,7 @@ pub(super) fn await_submission(
         }
         reader.set_context(rune_term::keys::Context::Editor);
         let key = reader.read_key_within(Some(wait));
+        idle = key.is_none();
         reader.set_context(rune_term::keys::Context::Menu);
         reader.set_menu_open(false);
         let Some(key) = key else {
@@ -810,6 +815,19 @@ pub(super) fn draw_prompt(
     marker: &str,
     notice: Option<&str>,
 ) -> Result<()> {
+    draw_prompt_as(reader, host, out, menu, marker, notice, false)
+}
+
+/// The same, and with `if_changed` only when that changes the screen.
+pub(super) fn draw_prompt_as(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    menu: &[String],
+    marker: &str,
+    notice: Option<&str>,
+    if_changed: bool,
+) -> Result<()> {
     // A size that settled is applied before the draft is wrapped for it.
     host.refresh_size();
     sync_layout(reader, host, marker);
@@ -837,7 +855,7 @@ pub(super) fn draw_prompt(
             UiState::Menu
         }
     });
-    let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, false)?;
+    let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
         sink.flush()?;
