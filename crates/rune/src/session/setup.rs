@@ -1086,6 +1086,17 @@ pub(super) fn meanwhile<T: Send + 'static>(
     doing: &[String],
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>> {
+    meanwhile_saying(host, reader, out, &|| doing.to_vec(), work)
+}
+
+/// The same for work that has something to say on the way.
+pub(super) fn meanwhile_saying<T: Send + 'static>(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    doing: &dyn Fn() -> Vec<String>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>> {
     let slot = Arc::new(Mutex::new(None));
     let put = Arc::clone(&slot);
     let work = move || {
@@ -1107,15 +1118,19 @@ pub(super) fn wait_beside(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     out: &LiveSink,
-    doing: &[String],
+    doing: &dyn Fn() -> Vec<String>,
     thread: &std::thread::JoinHandle<()>,
 ) -> Result<bool> {
     let mut changed = true;
+    let mut shown = Vec::new();
     while !thread.is_finished() {
+        let doing = doing();
+        changed |= doing != shown;
+        shown = doing;
         if changed {
             let width = usize::from(host.width()).saturating_sub(1).max(1);
             // Wrapped, not cut: one of the lines can be an address to copy.
-            let menu: Vec<String> = doing
+            let menu: Vec<String> = shown
                 .iter()
                 .map(String::as_str)
                 .chain(["esc stops waiting"])

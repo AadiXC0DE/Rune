@@ -65,12 +65,11 @@ pub(super) fn words(
             Some("interact") => ("waited for", "waiting for"),
             Some("stop") => {
                 // What came of it begins with the command.
-                object = result
-                    .lines()
-                    .next()
+                let command = result.lines().next();
+                command
                     .and_then(|line| line.strip_prefix("$ "))
                     .unwrap_or("a running command")
-                    .to_owned();
+                    .clone_into(&mut object);
                 ("stopped", "stopping")
             }
             _ => ("ran", "running"),

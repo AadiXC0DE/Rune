@@ -825,3 +825,26 @@ fn a_turn_that_fails_leaves_what_is_being_typed_alone() {
     session.press("\u{1b}[A");
     session.see("> waits here");
 }
+
+/// The terminal stood still for as long as the browser was given, five minutes.
+#[test]
+fn the_prompt_is_alive_while_somebody_logs_in_to_a_server() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    // It takes the connection and never says a word.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = silent.local_addr().expect("address");
+    std::fs::write(
+        place.root.path().join("config/rune/config.toml"),
+        format!("auto_upgrade = false\n[mcp_servers.notes]\nurl = \"http://{address}/mcp\"\n"),
+    )
+    .expect("config");
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.submit("/mcp login notes");
+    session.see("logging in to notes...");
+    session.submit("fix it");
+    session.see("queued 1: fix it");
+    session.press("\u{1b}");
+    session.see("stopped waiting; /mcp login notes asks for the login again");
+    session.see("ANSWERED");
+}

@@ -1,72 +1,69 @@
 //! `/mcp`: the servers of a session, and signing in to one.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use camino::Utf8Path;
 use rune_core::config::{Hook, Settings};
 use rune_core::error::Result;
-use rune_core::paths::Paths;
 
 use super::line::Keys;
-use super::screen::LiveSink;
-use super::viewer::TranscriptScreen;
+use super::screen::{LiveSink, LockedSink};
 use super::{SessionHost, Standing, lock_value, setup};
 
-/// Shows the spend limit, or sets it from an amount in dollars, or turns it off.
-/// Shows or sets whether sandboxed shell commands may use the network.
-/// Runs `/mcp login <server>` with the terminal handed over the way the
-/// external editor gets it, then reconnects the server with its new token.
+/// Runs `/mcp login <server>` beside a prompt that stays alive: the user is in the
+/// browser meanwhile, or never comes back from it. The server is connected again with
+/// its new token afterwards.
 pub(super) fn mcp_login(
     host: &SessionHost,
-    settings: &Settings,
-    paths: &Paths,
-    workspace: &Utf8Path,
+    config: &Standing,
     name: &str,
-) -> std::result::Result<String, String> {
-    /// Writes straight to the terminal, ending lines for raw mode.
-    struct Terminal<'a>(&'a SessionHost);
-    impl std::io::Write for Terminal<'_> {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            let text = String::from_utf8_lossy(bytes).replace('\n', "\r\n");
-            self.0.show(text.as_bytes());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let result = {
-        let _screen = {
-            let _frame = host
-                .screen
-                .frame
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            host.screen
-                .transcript_open
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let screen = TranscriptScreen(host);
-            host.show(b"\x1b[?1049h\x1b[0m\x1b[2J\x1b[H");
-            rune_term::modes::mark(|modes| modes.alternate_screen = true);
-            screen
-        };
+    out: &LiveSink,
+    keys: &mut Keys<'_>,
+) -> Result<std::result::Result<String, String>> {
+    // What it says on the way is where to go.
+    let beside = keys.reader.is_active() && keys.lines.is_none();
+    let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let mut writes = LockedSink {
+        stream: if beside {
+            kept.clone()
+        } else {
+            Arc::clone(out)
+        },
+    };
+    let (settings, paths) = (config.settings.clone(), config.paths.clone());
+    let (workspace, server) = (config.workspace.clone(), name.to_owned());
+    let mut work = move || {
         crate::mcp::login_server(
-            settings,
-            paths,
-            workspace,
-            name,
+            &settings,
+            &paths,
+            &workspace,
+            &server,
             false,
             true,
-            &mut Terminal(host),
+            &mut writes,
         )
     };
-    match result {
-        Ok(config) => {
-            lock_value(&host.mcp_panel).logged_in(name, &config, paths);
+    let doing = || {
+        let text = String::from_utf8_lossy(&lock_value(&kept)).into_owned();
+        let first = format!("logging in to {name}...");
+        std::iter::once(first)
+            .chain(text.lines().map(rune_term::transcript::sanitize))
+            .collect()
+    };
+    let result = if beside {
+        setup::meanwhile_saying(host, keys.reader, out, &doing, work)?
+    } else {
+        Some(work())
+    };
+    Ok(match result {
+        Some(Ok(server)) => {
+            lock_value(&host.mcp_panel).logged_in(name, &server, &config.paths);
             Ok(format!("logged in to {name}; "))
         }
-        Err(error) => Err(error.message().to_owned()),
-    }
+        Some(Err(error)) => Err(error.message().to_owned()),
+        None => Err(format!(
+            "stopped waiting; /mcp login {name} asks for the login again"
+        )),
+    })
 }
 
 /// The settings as the files have them now. A session goes on with those of its start.

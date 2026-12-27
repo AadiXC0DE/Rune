@@ -289,8 +289,7 @@ impl Conversation<'_> {
             Handled::Network(requested) => note(set_network(host, requested.as_deref())),
             Handled::Mcp(Some(requested)) if requested.starts_with("login ") => {
                 let name = requested.trim_start_matches("login ").trim();
-                let (settings, paths) = (&config.settings, &config.paths);
-                match mcp_login(host, settings, paths, &config.workspace, name) {
+                match mcp_login(host, config, name, &sink.stream, keys)? {
                     Ok(said) => {
                         note(said);
                         note(servers::reconnect(host, config, name, &sink.stream, keys)?);
