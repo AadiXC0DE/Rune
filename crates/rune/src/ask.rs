@@ -353,7 +353,9 @@ fn still_running_note(running: &[rune_tools::BackgroundTask]) -> String {
         .collect();
     format!(
         concat!(
-            "<harness_check>Still running: {}. The run ends with your answer, and this is              stopped then, finished or not. If its result is needed, wait for it with the shell              tool; if not, stop it. Then say how it ended.",
+            "<harness_check>Still running: {}. The run ends with your answer, and this is ",
+            "stopped then, finished or not. If its result is needed, wait for it with the shell ",
+            "tool; if not, stop it. Then say how it ended.",
             rune_agent::after_an_answer!()
         ),
         running.join(", ")
