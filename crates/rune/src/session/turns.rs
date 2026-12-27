@@ -441,6 +441,7 @@ pub(super) fn run_steerable<T: Send>(
     // Cleared before the turn rather than after, so a cancel that arrived as
     // the previous turn ended cannot stop this one before it starts.
     host.cancellation.reset();
+    host.drop_notice();
     host.fresh_turn_context();
     // The host's copy of the typed line is what every streamed frame draws, so
     // it starts from the reader's line rather than whatever the last turn left.
@@ -665,7 +666,7 @@ pub(super) fn run_steerable<T: Send>(
                         steered.push(text.clone());
                         lanes.push(Lane::Steer);
                         submitted.push(text);
-                        String::from("steering queued for the next boundary")
+                        String::from("it hears this with its next step")
                     }
                     Err(err) => err.message().to_owned(),
                 };
@@ -1053,6 +1054,7 @@ pub(super) fn close_turn(
     unsent: &[String],
     ended_early: bool,
 ) -> Result<()> {
+    host.drop_notice();
     host.refresh_branch();
     // Read again in the background, so `@` finds what the turn made.
     host.files.refresh_if_changed(&lock_value(&host.touched));

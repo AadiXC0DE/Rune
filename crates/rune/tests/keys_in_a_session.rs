@@ -319,6 +319,10 @@ fn a_key_pasted_while_a_turn_runs_waits_for_a_decision_and_is_no_correction() {
     let key = key_like("gsk_");
     terminal.press(&format!("export GROQ_API_KEY=\"{key}\""));
     terminal.see("that is an API key, so it was not sent or kept");
+    // The spinner draws ten frames a second, and each took the notice away again.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let screen = terminal.screen();
+    assert!(screen.contains("that is an API key"), "{screen}");
     service.held.store(false, Ordering::Release);
     terminal.see("HOUSE-ANSWER");
     terminal.see(", in place of the one there");

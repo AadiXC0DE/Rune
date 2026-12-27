@@ -309,7 +309,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r073-") as directory:
         assert b"  interrupted" not in transcript
         start = len(transcript)
         keys(b"steer\r")
-        wait_for("steering queued for the next boundary", start)
+        wait_for("it hears this with its next step", start)
         keys(b"\x03")
         wait_for("  interrupted", start)
         releases["slow-c"].set()

@@ -82,6 +82,8 @@ pub(super) struct Screen {
     frame_dirty: std::sync::atomic::AtomicBool,
     /// When the last stream frame was written.
     pub(super) last_frame: Mutex<Option<std::time::Instant>>,
+    /// The last notice of the turn, and when it was given.
+    standing: Mutex<Option<(String, std::time::Instant)>>,
     /// Where the live region is written, so a delta can be shown as it lands.
     ///
     /// Absent until a session attaches one, which keeps every other caller of
@@ -118,6 +120,7 @@ impl Screen {
             answering: Mutex::default(),
             frame_dirty: std::sync::atomic::AtomicBool::new(false),
             last_frame: Mutex::new(None),
+            standing: Mutex::default(),
             live_out: Arc::default(),
         }
     }
@@ -535,8 +538,9 @@ impl SessionHost {
     /// without the current line would put an empty prompt over the correction
     /// the user is halfway through typing.
     ///
-    /// `notice` is drawn as the activity line, above the input. A `paced`
-    /// frame writes nothing when nothing on screen would change.
+    /// `notice` is drawn as the activity line, above the input, and stays there for
+    /// [`NOTICE_STAYS`]: the next frame of a turn is a tenth of a second away. A
+    /// `paced` frame writes nothing when nothing on screen would change.
     fn draw_frame(&self, notice: Option<&str>, line: &str, column: usize, paced: bool) {
         if self.accessible {
             if let Some(notice) = notice {
@@ -565,6 +569,7 @@ impl SessionHost {
         if let Ok(mut last) = self.screen.last_frame.lock() {
             *last = Some(std::time::Instant::now());
         }
+        let notice = self.standing_notice(notice);
         let mut rows = self.streaming_rows();
         rows.extend(self.live_rows());
         // One lock across painting and writing, so a frame from one thread
@@ -585,11 +590,37 @@ impl SessionHost {
         let marker = &prompt_marker(self);
         let width = usize::from(self.width());
         let (prompt_rows, caret) = draft_rows(marker, line, column, width);
-        let Ok(painted) = self.paint_with_menu(&[], notice, &prompt_rows, &rows, &[], caret, paced)
-        else {
+        let Ok(painted) = self.paint_with_menu(
+            &[],
+            notice.as_deref(),
+            &prompt_rows,
+            &rows,
+            &[],
+            caret,
+            paced,
+        ) else {
             return;
         };
         self.show(&painted);
+    }
+
+    /// The notice to draw: this one, or the last one while it still stands.
+    fn standing_notice(&self, notice: Option<&str>) -> Option<String> {
+        let mut standing = lock_value(&self.screen.standing);
+        if let Some(notice) = notice {
+            *standing = Some((notice.to_owned(), std::time::Instant::now()));
+        } else if standing
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= NOTICE_STAYS)
+        {
+            *standing = None;
+        }
+        standing.as_ref().map(|(notice, _)| notice.clone())
+    }
+
+    /// Lets go of the last notice, which was about the turn that is over.
+    pub(super) fn drop_notice(&self) {
+        *lock_value(&self.screen.standing) = None;
     }
 
     /// Draws the arriving text with the line being typed.
@@ -934,6 +965,9 @@ fn window_title(session: &str, state: &str, ascii: bool) -> String {
 
 /// Shortest time between two stream frames, about sixty a second.
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// How long a notice stays above the prompt of a turn, so that it can be read.
+const NOTICE_STAYS: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How long a new terminal size must hold before the live region is laid out
 /// for it.
