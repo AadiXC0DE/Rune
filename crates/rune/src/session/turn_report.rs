@@ -127,11 +127,7 @@ pub(super) fn summary_segments(
         if paths.is_empty() {
             continue;
         }
-        for path in paths {
-            if !changed.contains(&path) {
-                changed.push(path);
-            }
-        }
+        changed.extend(paths);
         // What a command prints says nothing about the lines it changed.
         if call.output.changes.is_some() {
             continue;
@@ -140,6 +136,7 @@ pub(super) fn summary_segments(
         added = added.saturating_add(plus);
         removed = removed.saturating_add(minus);
     }
+    let changed = rune_agent::verify::distinct(changed.into_iter());
     if !changed.is_empty() {
         let counts = if added == 0 && removed == 0 {
             String::new()

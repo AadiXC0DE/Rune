@@ -734,10 +734,32 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
     }
 }
 
-/// The paths without repeats, in their first order.
-fn distinct(paths: impl Iterator<Item = String>) -> Vec<String> {
+/// The paths without repeats, in their first order. A file counts once, whatever a call
+/// calls it.
+pub fn distinct(paths: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    paths.filter(|path| seen.insert(path.clone())).collect()
+    paths.filter(|path| seen.insert(one_name(path))).collect()
+}
+
+/// A path as every other spelling of it comes out too. Windows and most Macs do not tell
+/// names apart by their case.
+fn one_name(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| !matches!(*last, ".." | "")) => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let name = parts.join("/");
+    if crate::views::ONE_CASE {
+        name.to_lowercase()
+    } else {
+        name
+    }
 }
 
 /// Returns true when a shell call ran something other than a plain read.

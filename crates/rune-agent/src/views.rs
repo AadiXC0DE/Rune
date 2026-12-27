@@ -99,6 +99,14 @@ fn fingerprint(line: &[u8]) -> u64 {
     hasher.finish() & !SEEN
 }
 
+/// Whether names that differ in their case alone are those of one file.
+pub(crate) const ONE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether two paths are those of one file, as far as their letters tell.
+fn is_same(one: &Utf8Path, other: &Utf8Path) -> bool {
+    one == other || ONE_CASE && one.as_str().to_lowercase() == other.as_str().to_lowercase()
+}
+
 /// How a file differs from what the model knows of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Difference {
@@ -171,7 +179,7 @@ impl Views {
     }
 
     fn known(&self, path: &Utf8Path) -> Option<&Known> {
-        self.files.iter().find(|known| known.path == path)
+        self.files.iter().find(|known| is_same(&known.path, path))
     }
 
     fn view(&self, path: &Utf8Path) -> Option<&View> {
@@ -180,7 +188,8 @@ impl Views {
 
     /// What is remembered of the file, from now on.
     fn remember(&mut self, path: &Utf8Path) -> &mut Known {
-        let at = self.files.iter().position(|known| known.path == path);
+        let at = self.files.iter();
+        let at = at.into_iter().position(|known| is_same(&known.path, path));
         let at = at.unwrap_or_else(|| {
             if self.files.len() >= MAX_FILES {
                 self.files.remove(0);
@@ -286,7 +295,8 @@ impl Views {
 
     /// Notes lines the model was shown, by their numbers, or that it knows the file.
     pub(crate) fn show(&mut self, path: &Utf8Path, numbers: Option<&[usize]>) {
-        let known = self.files.iter_mut().find(|known| known.path == path);
+        let mut known = self.files.iter_mut();
+        let known = known.find(|known| is_same(&known.path, path));
         let Some(view) = known.and_then(|known| known.view.as_mut()) else {
             return;
         };
