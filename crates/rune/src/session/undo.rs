@@ -320,7 +320,7 @@ impl SessionHost {
         };
         let doing = "saving the project for undo, which takes a moment the first time".to_owned();
         if reader.is_active() && !self.accessible {
-            return super::setup::wait_beside(self, reader, out, &[doing], &thread);
+            return super::setup::wait_beside(self, reader, out, &|| vec![doing.clone()], &thread);
         }
         self.checkpoint_notice(doing);
         let _ = thread.join();
