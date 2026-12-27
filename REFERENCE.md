@@ -3697,7 +3697,9 @@ is given the new text, and the session says which hook rewrote it. A rewritten t
 when a turn is about to end by itself and can continue it at most three times
 in a row; a tool call resets the count. `turn_end` text and `post_tool` output
 are cut at 16 KiB and have credentials removed. Notification hooks run in the
-background in an interactive session, so a slow one never delays the terminal.
+background in an interactive session, so a slow one never delays the terminal. While a
+`session_start` or `user_prompt` hook is waited for you can go on typing. Escape stops waiting:
+the message then goes out without the first, and comes back into the prompt without the second.
 [`examples/hooks/notify.py`](examples/hooks/notify.py) is a ready
 `notification` hook: a desktop notification on Windows, macOS and Linux when a
 turn waits for approval or ends, or a phone push through an ntfy topic or a

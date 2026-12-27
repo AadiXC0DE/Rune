@@ -899,6 +899,24 @@ impl Queued {
         Self { text, images }
     }
 
+    /// A message that was taken out of the prompt, with the images its labels stand for.
+    pub(super) fn with_files(text: String, files: &[std::path::PathBuf]) -> Self {
+        let labels = text.match_indices("[image #").filter_map(|(at, _)| {
+            let label = text.get(at..)?.split_inclusive(']').next()?;
+            let number = label.strip_prefix("[image #")?.strip_suffix(']')?;
+            number.parse::<u32>().ok().map(|_| label.to_owned())
+        });
+        let images = files
+            .iter()
+            .zip(labels)
+            .map(|(path, label)| {
+                let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
+                (path.clone(), bytes, label)
+            })
+            .collect();
+        Self { text, images }
+    }
+
     pub(super) fn files(&self) -> Vec<std::path::PathBuf> {
         self.images
             .iter()
@@ -933,6 +951,31 @@ pub(super) fn lane_text(reader: &rune_term::input::KeyReader) -> String {
     reader.expanded_line().trim().to_owned()
 }
 
+/// Puts messages that were not sent back into the draft, before what is being typed,
+/// with every one that waits behind them when nothing is to start by itself. Leaving
+/// happens all the same. Returns how many there were.
+pub(super) fn give_back(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    mut unsent: Vec<Queued>,
+    with_the_rest: bool,
+) -> usize {
+    if with_the_rest {
+        let leaving = host.is_leaving();
+        let mut queued = lock_value(&host.lanes.queued);
+        unsent.extend(queued.drain(..).filter(|message| !leaves(message)));
+        if leaving {
+            queued.push_back("/quit".to_owned().into());
+        }
+    }
+    let count = unsent.len();
+    if count > 0 {
+        unsent.push(Queued::of(reader, reader.expanded_line()));
+        put_in_draft(reader, &unsent);
+    }
+    count
+}
+
 /// Draws the frame that closes a turn: its settled lines, then the input row.
 ///
 /// The input row shows whatever the reader holds, because a user who typed
@@ -954,19 +997,10 @@ pub(super) fn close_turn(
     // Read again in the background, so `@` finds what the turn made.
     host.files.refresh_if_changed(&lock_value(&host.touched));
     let mut notice = activity.map(str::to_owned);
-    let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
+    let returned = unsent.iter().cloned().map(Queued::from).collect();
     let leaving = host.is_leaving();
-    if ended_early {
-        let mut queued = lock_value(&host.lanes.queued);
-        returned.extend(queued.drain(..).filter(|message| !leaves(message)));
-        if leaving {
-            queued.push_back("/quit".to_owned().into());
-        }
-    }
-    if !returned.is_empty() {
-        let count = returned.len();
-        returned.push(Queued::of(reader, reader.expanded_line()));
-        put_in_draft(reader, &returned);
+    let count = give_back(host, reader, returned, ended_early);
+    if count > 0 {
         notice = Some(if ended_early {
             format!("{count} unsent message(s) returned to the draft")
         } else {
@@ -1398,6 +1432,12 @@ mod tests {
         );
         let files: Vec<_> = reader.images().into_iter().map(|image| image.0).collect();
         assert_eq!(files, ["one.png", "two.png"].map(std::path::PathBuf::from));
+        // Also one that had left the prompt already.
+        let message = Queued::with_files(reader.expanded_line(), &files);
+        reader.clear();
+        give_back(&host, &mut reader, vec![message], true);
+        let again: Vec<_> = reader.images().into_iter().map(|image| image.0).collect();
+        assert_eq!(again, files, "{}", reader.line());
     }
 
     #[test]

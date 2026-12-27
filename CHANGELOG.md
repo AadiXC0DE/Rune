@@ -80,6 +80,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   sent, whatever you type after it. It stayed in the prompt in one piece with the rest.
 - What you typed, queued or sent as a correction while the model works is there again after the
   window was closed or Rune was ended. Only what stood in the prompt between two turns was kept.
+- A `user_prompt` hook no longer freezes the terminal. A line says what is waited for, what you
+  type is shown and sent afterwards, line by line, and Escape stops the hook and gives the message
+  back unsent.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.
 - A proxy that does not answer is named, with the variable it comes from. Rune said that the

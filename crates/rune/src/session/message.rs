@@ -4,7 +4,6 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use rune_agent::steering::Cancellation;
 use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::theme::Slot;
@@ -24,9 +23,15 @@ use super::turn_report::{
     Recovery, report_failed_turn, report_turn, retain_partial_answer, summary_segments,
     summary_separator,
 };
-use super::turns::{TRANSCRIPT_HINT_CALLS, close_turn, run_turn_accessible, run_turn_steerable};
-use super::{SessionHost, go_on, lock_value};
+use super::turns::{
+    Queued, TRANSCRIPT_HINT_CALLS, close_turn, give_back, run_turn_accessible, run_turn_steerable,
+};
+use super::{SessionHost, go_on, hooks, lock_value};
 use crate::session_log;
+
+/// Said when the user did not wait for what the hooks say to a message.
+const STOPPED_HOOK: &str =
+    "the user_prompt hook was stopped, so nothing was sent; enter sends what is in the prompt";
 
 /// A turn that has ended, whatever came of it.
 struct Ran {
@@ -67,7 +72,9 @@ impl Conversation<'_> {
             return Ok(Step::MoveFirst { to, text });
         }
         if let Err(err) = lock_value(recorder).takes_more() {
-            keys.reader.replace(&text);
+            let images = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
+            let message = Queued::with_files(text, &images);
+            give_back(host, keys.reader, vec![message], true);
             return report(host, sink, &error_note(&err));
         }
         // Enter on an empty draft after a resume continues the turn
@@ -89,7 +96,8 @@ impl Conversation<'_> {
             match crate::attachments::Attachments::read_from(&image_files, first) {
                 Ok(attached) => Some(attached),
                 Err(err) => {
-                    keys.reader.replace(&text);
+                    let message = Queued::with_files(text, &image_files);
+                    give_back(host, keys.reader, vec![message], true);
                     return report(host, sink, &error_note(&err));
                 }
             }
@@ -101,7 +109,9 @@ impl Conversation<'_> {
         let _turn_model = pending.map(|model| TurnModel::apply(host, &model));
         if let Some(stop) = continuing {
             self.go_on(stop, sink)?;
-        } else if let Some(step) = self.compose(text, attached.as_ref(), sink)? {
+        } else if let Some(step) =
+            self.compose(text, attached.as_ref(), &image_files, sink, keys)?
+        {
             return Ok(step);
         }
         // The turn runs on its own thread so this one keeps reading
@@ -242,7 +252,9 @@ impl Conversation<'_> {
         &mut self,
         text: String,
         attached: Option<&crate::attachments::Attachments>,
+        image_files: &[std::path::PathBuf],
         sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
     ) -> Result<Option<Step>> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
         // The submitted line is committed to the flow before the turn
@@ -278,28 +290,32 @@ impl Conversation<'_> {
             let _ = history.record(entry);
         }
         let mut typed = text.clone();
-        // A fresh token: the last turn's may still be cancelled.
         let (text, hook_context) =
-            match host.with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text)) {
-                crate::hooks::PromptOutcome::Send(context) => (text, context),
-                crate::hooks::PromptOutcome::Rewritten {
+            match hooks::ask_about_prompt(host, keys.reader, &sink.stream, &text)? {
+                Some(crate::hooks::PromptOutcome::Send(context)) => (text, context),
+                Some(crate::hooks::PromptOutcome::Rewritten {
                     prompt,
                     by,
                     context,
-                } => {
+                }) => {
                     // The model is sent the hook's text, so the user is
                     // told it differs from what they typed.
                     host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
                     typed = turn::words_left(&typed, &text, &prompt);
                     (prompt, context)
                 }
-                crate::hooks::PromptOutcome::Blocked { hook, reason } => {
-                    return report(
-                        host,
-                        sink,
-                        &format!("prompt blocked by hook {hook}: {reason}"),
-                    )
-                    .map(Some);
+                Some(crate::hooks::PromptOutcome::Blocked { hook, reason }) => {
+                    let mut said = format!("prompt blocked by hook {hook}: {reason}");
+                    if keys.reader.is_active() {
+                        said.push_str("\nup brings it back");
+                    }
+                    return report(host, sink, &said).map(Some);
+                }
+                // What waits behind it is not sent without it either.
+                None => {
+                    let message = Queued::with_files(command.unwrap_or(text), image_files);
+                    give_back(host, keys.reader, vec![message], true);
+                    return report(host, sink, STOPPED_HOOK).map(Some);
                 }
             };
         if *self.is_first_prompt {

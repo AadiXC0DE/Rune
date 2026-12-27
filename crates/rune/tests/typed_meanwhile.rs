@@ -192,26 +192,53 @@ fn leaving_does_not_wait_for_a_start_hook() {
     assert!(!done.exists());
 }
 
+/// The terminal stood still while it ran, and of two lines typed then none was sent.
 #[test]
-fn a_message_typed_while_a_prompt_hook_runs_is_sent() {
-    let place = Place::new(vec![Turn::text("FIRST"), Turn::text("SECOND")]);
+fn the_prompt_is_alive_while_a_prompt_hook_runs_and_each_line_is_sent() {
+    let place = Place::new(vec![Turn::text("ONE"), Turn::text("TWO")]);
     let done = place.root.path().join("done");
-    with_hook(&place, "user_prompt", &slow(2, &done));
+    with_hook(&place, "user_prompt", &slow(6, &done));
     let mut session = place.start(&[], 100, 30);
     session.see("/ commands");
-    session.submit("one");
-    type_on(&mut session, "and this\r");
+    session.submit("first");
+    session.see("waits for the user_prompt hook");
+    session.submit("second");
+    session.see("queued 1: second");
+    session.submit("/quit");
+    session.see("queued 2: /quit");
     assert!(!done.exists(), "typed too late to say anything");
-    session.until("both to be sent", |screen| {
-        screen.contains("SECOND") || screen.contains("returned") || screen.contains("press Enter")
-    });
-    let sent = place.provider.requests();
+    assert_eq!(session.ended(), Some(0));
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("first"), "{asked:?}");
     assert!(
-        sent.last()
-            .is_some_and(|last| last.body.contains("and this")),
-        "{}",
-        session.screen()
+        asked[1].contains("second") && !asked[1].contains("quit"),
+        "{asked:?}"
     );
+}
+
+/// The hook may be there to hold the message back, so without it nothing is sent.
+#[test]
+fn a_prompt_hook_that_is_stopped_gives_the_messages_back() {
+    let place = Place::new(vec![Turn::text("ONE")]);
+    let done = place.root.path().join("done");
+    with_hook(&place, "user_prompt", &slow(25, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("first");
+    session.see("waits for the user_prompt hook");
+    session.submit("second");
+    session.see("queued 1: second");
+    session.press("half");
+    session.see("> half");
+    session.press("\u{1b}");
+    session.see("the user_prompt hook was stopped, so nothing was sent");
+    session.until("all of it in the prompt", |screen| {
+        let rows: Vec<&str> = screen.trim_end().lines().map(str::trim).collect();
+        rows.ends_with(&["> first", "", "second", "", "half"])
+    });
+    assert_eq!(place.provider.request_count(), 0);
+    assert!(!done.exists());
 }
 
 /// A command the default shell of the tests understands on every system.
