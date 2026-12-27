@@ -880,6 +880,32 @@ fn a_file_read_after_it_was_saved_elsewhere_is_still_asked_about() {
     assert_eq!(host.changed_since(), ["M app.py"]);
 }
 
+/// It went on from what it had written.
+#[test]
+fn the_model_is_told_of_an_undo_without_checkpoints() {
+    let (_dir, root, host) = plain_host();
+    std::fs::write(
+        root.join("app.py"),
+        "one
+",
+    )
+    .expect("file");
+    for path in ["app.py", "new.py"] {
+        let write = serde_json::json!({ "path": path, "content": "two
+" });
+        assert!(called(&host, "write_file", &write));
+    }
+    let mut sink = LockedSink {
+        stream: Arc::new(Mutex::new(SharedBuffer(Arc::default()))),
+    };
+    report_undo(&host, &mut sink, RestoreAsk::Undo).expect("undone");
+    let told = format!("{:?}", host.take_updates());
+    assert!(
+        told.contains("restored app.py; removed new.py. Read them"),
+        "{told}"
+    );
+}
+
 /// A command of the turn took the folder away too.
 #[test]
 fn a_file_comes_back_with_the_folder_it_was_in() {

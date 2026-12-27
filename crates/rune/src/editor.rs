@@ -411,7 +411,7 @@ impl EditorSession {
     /// Waits once in a turn for the snapshot it started with, before a change.
     fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host, change: Change) {
         let first = self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn();
-        checkpoints.before_change(first, &self.workspace, change, |text| {
+        checkpoints.before_change(first, &self.workspace, change, &|text| {
             host.emit(Event::Notice { text });
         });
     }

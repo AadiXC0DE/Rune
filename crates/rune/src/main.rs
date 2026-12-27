@@ -2012,9 +2012,8 @@ fn run_session_migrate(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
     let state = session_log::inspect(paths, &id)?;
 
     let current = rune_session::event::SCHEMA_VERSION;
-    let mut seen: Vec<u32> = state.events.iter().map(|frame| frame.schema).collect();
-    seen.sort_unstable();
-    seen.dedup();
+    let seen = state.events.iter().map(|frame| frame.schema);
+    let seen: rune_core::SortedSet<u32> = seen.collect();
 
     let behind: Vec<u32> = seen.iter().copied().filter(|v| *v < current).collect();
     let ahead: Vec<u32> = seen.iter().copied().filter(|v| *v > current).collect();
@@ -2213,6 +2212,12 @@ fn run_session(
             eprintln!("warning: omitted incomplete session tail at byte {offset}");
         }
         if output.json {
+            // Read back from its line, which spares a second way to write each event.
+            let matches = matches.iter().map(|frame| {
+                let line = frame.encode()?;
+                Ok(serde_json::from_str::<serde_json::Value>(&line)?)
+            });
+            let matches = matches.collect::<Result<Vec<_>>>()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({

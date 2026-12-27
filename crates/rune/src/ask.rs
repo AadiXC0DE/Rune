@@ -1564,7 +1564,7 @@ impl AskHost<'_> {
             let first = !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst);
-            checkpoints.before_change(first, self.context.workspace(), change, |line| {
+            checkpoints.before_change(first, self.context.workspace(), change, &|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }

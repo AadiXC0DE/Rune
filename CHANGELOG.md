@@ -171,6 +171,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `/undo` with a word it does not know shows how it is used. It went back at once.
 - When git fails at the end of a turn, `/undo` asks about what changed. It could say that no turn
   had changed files.
+- Without a git repository the model is told of an `/undo`. It went on from what it had written.
 
 ## 0.2.1
 

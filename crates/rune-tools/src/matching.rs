@@ -765,32 +765,21 @@ pub fn closest_lines(source: &str, needle: &str) -> Option<Closest> {
     for (index, line) in file.iter().enumerate() {
         by_key.entry(line_key(line)).or_default().push(index);
     }
-    // start -> (votes, file lines that voted for it)
-    let mut tally: std::collections::BTreeMap<usize, (usize, Vec<(usize, usize)>)> =
-        std::collections::BTreeMap::new();
+    // Each line of the file that is one of those wanted, with where they would all start.
+    let mut votes: Vec<(usize, (usize, usize))> = Vec::new();
     for &(offset, line) in &wanted {
-        let Some(lines) = by_key.get(&line_key(line)) else {
-            continue;
-        };
-        let mut voted = std::collections::BTreeSet::new();
-        for &index in lines {
-            let Some(start) = index.checked_sub(offset) else {
-                continue;
-            };
-            if voted.insert(start) {
-                let entry = tally.entry(start).or_default();
-                entry.0 = entry.0.saturating_add(1);
-                entry.1.push((offset, index));
-            }
-        }
+        let lines = by_key.get(&line_key(line)).into_iter().flatten();
+        votes.extend(lines.filter_map(|&index| {
+            let start = index.checked_sub(offset)?;
+            Some((start, (offset, index)))
+        }));
     }
-    let (&start, (votes, voters)) =
-        tally
-            .iter()
-            .max_by(|(left_start, left), (right_start, right)| {
-                left.0.cmp(&right.0).then(right_start.cmp(left_start))
-            })?;
-    if votes.saturating_mul(2) < wanted.len() {
+    rune_core::sort::by_key(&mut votes, |(start, _)| *start);
+    // The start with the most votes, the first of several.
+    let runs = votes.chunk_by(|left, right| left.0 == right.0);
+    let voters = runs.reduce(|most, run| if run.len() > most.len() { run } else { most })?;
+    let start = voters.first()?.0;
+    if voters.len().saturating_mul(2) < wanted.len() {
         return None;
     }
     // The whole window the winning start implies, so the lines that differ
@@ -833,6 +822,7 @@ pub fn closest_lines(source: &str, needle: &str) -> Option<Closest> {
         .collect();
     let pairs: Vec<(&str, &str)> = voters
         .iter()
+        .map(|(_, voter)| voter)
         .filter(|&&(_, index)| index.saturating_add(1) >= first && index < last)
         .map(|&(offset, index)| (file[index], needle_lines[offset]))
         .filter(|(file_line, needle_line)| file_line != needle_line)

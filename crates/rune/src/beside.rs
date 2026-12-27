@@ -6,13 +6,12 @@
 //! memory where it may be a secret. At the end of the turn what the checkpoints hold is
 //! let go again, and the rest is put back by the same undo.
 
-use std::collections::HashSet;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::time::UNIX_EPOCH;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rune_core::error::Result;
-use rune_core::paths::{display_path, is_absent, mode_of, plain_reason, put_in_place};
+use rune_core::paths::{display_path, is_absent, mode_bits, plain_reason, put_in_place};
 use rune_core::{SortedMap, SortedSet};
 use rune_session::shadow::{ChangeKind, FileChange};
 use rune_term::diff::{self, Op};
@@ -83,7 +82,7 @@ impl Content {
             Err(_) => return bare(UNKNOWN.to_owned(), 0),
         };
         let state = |state| Self {
-            mode: Some(mode_of(&meta)),
+            mode: Some(mode_bits(&meta)),
             ..bare(state, meta.len())
         };
         if meta.is_symlink() {
@@ -422,7 +421,7 @@ impl Beside {
         let folder = self.folder_of(turn);
         let kept = self.turns.entry(turn).or_default();
         let before = kept.len();
-        let mut known: HashSet<String> = kept.iter().map(|kept| kept.file.clone()).collect();
+        let mut known: SortedSet<String> = kept.iter().map(|kept| kept.file.clone()).collect();
         let held = kept.iter().filter(|kept| kept.before.is_held());
         let mut bytes: u64 = held.map(|kept| kept.before.size).sum();
         for file in files {
@@ -559,7 +558,7 @@ impl Beside {
         }
         let large = std::mem::take(&mut self.large);
         if std::mem::take(&mut self.looked) {
-            let known: HashSet<&str> = large.iter().map(|(file, _)| file.as_str()).collect();
+            let known: SortedSet<&str> = large.iter().map(|(file, _)| file.as_str()).collect();
             let new = left_out
                 .iter()
                 .filter(|file| !known.contains(file.as_str()));
@@ -786,7 +785,7 @@ impl Beside {
         self.put(ready, way, &mut moved);
         if !dry_run && way == Way::Back {
             // Also what was found to be back already.
-            let missed: HashSet<&str> = moved.missed.iter().map(|missed| &*missed.path).collect();
+            let missed: SortedSet<&str> = moved.missed.iter().map(|missed| &*missed.path).collect();
             for turn in turns {
                 let mut changed = false;
                 for kept in self.turns.get_mut(&turn.turn).into_iter().flatten() {
@@ -1202,7 +1201,7 @@ fn write_down(
 
 /// Removes the copies in the folder of a turn that no record names any more.
 fn sweep(folder: &Utf8Path, kept: &[Kept]) {
-    let named: HashSet<&str> = kept
+    let named: SortedSet<&str> = kept
         .iter()
         .flat_map(|kept| [Some(&kept.before), kept.after.as_ref()])
         .filter_map(|content| content?.copy.as_deref()?.split(':').next())

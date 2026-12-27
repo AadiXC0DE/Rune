@@ -788,7 +788,7 @@ pub fn share_directory(from: &Utf8Path, to: &Utf8Path) -> Result<()> {
         .lines()
         .filter_map(|line| serde_json::from_str::<IndexLine>(line).ok())
         .filter_map(|line| Handle::parse(&line.handle).ok());
-    for handle in handles.collect::<BTreeSet<_>>() {
+    for handle in handles.collect::<rune_core::SortedSet<_>>() {
         let (kept, shared) = (content_path(from, &handle), content_path(to, &handle));
         // A link is not followed to a file that was never the session's.
         if std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file())

@@ -350,7 +350,7 @@ impl SessionHost {
             ));
         };
         let outcome = checkpoints.restore(
-            |timeline| {
+            &mut |timeline| {
                 let start = timeline
                     .before_turn(turn)
                     .ok_or_else(|| no_checkpoint(turn))?;
@@ -559,7 +559,7 @@ impl SessionHost {
             .waited
             .swap(turn, std::sync::atomic::Ordering::SeqCst);
         let workspace = self.context.workspace();
-        checkpoints.before_change(waited != turn, workspace, change, |line| {
+        checkpoints.before_change(waited != turn, workspace, change, &|line| {
             self.checkpoint_notice(line);
         });
         self.show_checkpoint_notices();
@@ -660,7 +660,13 @@ pub(super) fn report_undo(
         return flush_lines(host, sink, &lines);
     }
     match host.undo() {
-        Ok(lines) => flush_lines(host, sink, &lines)?,
+        Ok(lines) => {
+            queue(
+                &host.prefix.updates,
+                PendingUpdate::files(told_undone(&lines)),
+            );
+            flush_lines(host, sink, &lines)?;
+        }
         Err(err) => {
             let mut lines = vec![err.to_string()];
             if let Some(hint) = err.hint() {
@@ -670,6 +676,23 @@ pub(super) fn report_undo(
         }
     }
     Ok(())
+}
+
+/// What the model is told of an undo without checkpoints: it would otherwise go on from
+/// files that are not there.
+fn told_undone(lines: &[String]) -> String {
+    /// Most files named.
+    const NAMED: usize = 20;
+    let more = lines.len().saturating_sub(NAMED);
+    let more = if more == 0 {
+        String::new()
+    } else {
+        format!("; and {more} more")
+    };
+    let named = lines.get(..NAMED).unwrap_or(lines).join("; ");
+    format!(
+        "The user took back what this session had changed in files: {named}{more}. Read them          before you rely on what they hold."
+    )
 }
 
 /// A hash of what was read of a file, `None` for one that is not there. It is kept on

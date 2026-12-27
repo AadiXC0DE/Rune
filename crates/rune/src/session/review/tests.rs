@@ -505,7 +505,7 @@ fn a_change_in_a_large_file_is_in_the_review() {
         checkpoints.turn_started(turn);
         assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
         let change = crate::checkpoint::Change::of(vec!["other.py".to_owned()]);
-        checkpoints.before_change(false, &workspace, change, |_| {});
+        checkpoints.before_change(false, &workspace, change, &|_| {});
         write("other.py", text);
         checkpoints.turn_finished(turn, None);
         assert!(checkpoints.wait_idle(Duration::from_secs(60)));

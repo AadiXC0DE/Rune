@@ -725,7 +725,7 @@ pub fn is_absent(error: &std::io::Error) -> bool {
 ///
 /// They are written beside it and moved into its place, so that a full disk or a crash
 /// leaves what it held or all of the new, never a part. It keeps the permissions it has;
-/// one that is gone gets those of `mode`, as [`mode_of`] tells them, or what a new file
+/// one that is gone gets those of `mode`, as [`mode_bits`] tells them, or what a new file
 /// gets. With `at_once` it is on the disk when this returns, which can take as long as a
 /// hundred files without.
 pub fn put_in_place(
@@ -797,7 +797,7 @@ pub fn move_into_place(from: &Utf8Path, to: &Utf8Path) -> std::io::Result<()> {
 /// Who may read and change a file, by the bits Unix has for that. Elsewhere they tell
 /// only whether it may be changed.
 #[must_use]
-pub fn mode_of(meta: &std::fs::Metadata) -> u32 {
+pub fn mode_bits(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
     #[cfg(not(unix))]
@@ -1138,7 +1138,7 @@ mod tests {
         assert_eq!(now(), closed);
         let left = || std::fs::read_dir(path.parent().expect("folder")).expect("list");
         assert_eq!(left().count(), 1);
-        let mode = mode_of(&std::fs::metadata(&path).expect("there"));
+        let mode = mode_bits(&std::fs::metadata(&path).expect("there"));
         assert_eq!(mode & 0o222, 0);
         std::fs::remove_file(&path).expect("removed");
         put_in_place(&path, b"three", Some(mode), true).expect("made again");

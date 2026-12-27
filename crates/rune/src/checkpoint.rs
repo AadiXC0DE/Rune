@@ -1080,7 +1080,7 @@ pub fn undo_or_redo(
     }
     let mut update = None;
     let outcome = checkpoints.restore(
-        |timeline| {
+        &mut |timeline| {
             let found = if redo {
                 timeline.redo_target()
             } else {
@@ -1596,7 +1596,7 @@ impl Shared {
     }
 
     /// Waits at most so long until something `is` so, and says whether it is.
-    fn wait_for(&self, wait: Duration, is: impl Fn(&State) -> bool) -> bool {
+    fn wait_for(&self, wait: Duration, is: &dyn Fn(&State) -> bool) -> bool {
         let state = self.lock();
         let waited = self
             .ready
@@ -1900,7 +1900,7 @@ impl Checkpoints {
     /// recorded in a session opened next.
     pub fn settle(&self) {
         self.shared
-            .wait_for(RESTORE_WAIT, |state| state.done >= state.asked);
+            .wait_for(RESTORE_WAIT, &|state| state.done >= state.asked);
     }
 
     /// Waits a moment for the snapshots of turns or, for a step `back` or forward, for all.
@@ -1914,12 +1914,12 @@ impl Checkpoints {
             let steps = timeline.undo_target().is_some() || timeline.redo_target().is_some();
             state.done >= state.asked && (!back || !steps || state.done >= state.sent)
         };
-        if self.shared.wait_for(QUIET, written) {
+        if self.shared.wait_for(QUIET, &written) {
             return None;
         }
         let shared = Arc::clone(&self.shared);
         let wait = move || {
-            shared.wait_for(Duration::MAX, written);
+            shared.wait_for(Duration::MAX, &written);
         };
         crate::on_thread("rune-waiting", Box::new(wait)).ok()
     }
@@ -1983,7 +1983,7 @@ impl Checkpoints {
             self.shared.lock().timeline = timeline;
         }
         let outcome = self.restore(
-            |timeline| {
+            &mut |timeline| {
                 let shadow = Shadow::noted(&self.store, &self.session());
                 let half = shadow.as_ref().and_then(halfway);
                 cut_off = half.is_some_and(|(of, _)| of == way);
@@ -2052,7 +2052,8 @@ impl Checkpoints {
     /// Blocks until every queued snapshot is written, at most `wait`.
     /// Returns false on timeout.
     pub fn wait_idle(&self, wait: Duration) -> bool {
-        self.shared.wait_for(wait, |state| state.done >= state.sent)
+        self.shared
+            .wait_for(wait, &|state| state.done >= state.sent)
     }
 
     /// Waits for queued snapshots, then restores for the request `choose` picks.
@@ -2060,7 +2061,7 @@ impl Checkpoints {
     /// `choose` sees the timeline and returns None when there is nothing to do.
     pub fn restore(
         &self,
-        choose: impl FnOnce(&Timeline) -> Result<Option<RestoreRequest>>,
+        choose: &mut dyn FnMut(&Timeline) -> Result<Option<RestoreRequest>>,
         force: bool,
         dry_run: bool,
     ) -> Result<Option<(RestoreRequest, RestoreReport)>> {
@@ -2071,7 +2072,7 @@ impl Checkpoints {
                 "a checkpoint is still being written; try again in a moment",
             )
         };
-        if !self.shared.wait_for(RESTORE_WAIT, of_turns) {
+        if !self.shared.wait_for(RESTORE_WAIT, &of_turns) {
             return Err(busy());
         }
         let mut timeline = self.timeline();
@@ -2264,10 +2265,10 @@ impl Checkpoints {
         first: bool,
         workspace: &Utf8Path,
         mut change: Change,
-        say: impl Fn(String),
+        say: &dyn Fn(String),
     ) {
         if first {
-            self.wait_saying(QUIET_WAIT, CHANGE_WAIT, &say);
+            self.wait_saying(QUIET_WAIT, CHANGE_WAIT, say);
         }
         self.shared.lock().names.append(&mut change.names);
         let mut missed = Vec::new();
@@ -2337,11 +2338,11 @@ impl Checkpoints {
 
     /// The files the first snapshot of the turn holds as they were before it, or none
     /// where it does not tell.
-    fn stored(&self) -> std::collections::HashSet<String> {
+    fn stored(&self) -> SortedSet<String> {
         {
             let state = self.shared.lock();
             if state.started < state.requested || state.late.contains(&state.requested) {
-                return std::collections::HashSet::new();
+                return SortedSet::new();
             }
         }
         let mut stored = rune_session::shadow::stored_names(&self.store);
@@ -2355,7 +2356,7 @@ impl Checkpoints {
         &self,
         workspace: &Utf8Path,
         files: Option<Vec<String>>,
-        say: impl Fn(String),
+        say: &dyn Fn(String),
     ) {
         /// Most bytes kept of the files of a turn.
         const MOST: usize = 64 * 1024 * 1024;
@@ -2387,7 +2388,7 @@ impl Checkpoints {
         }
     }
 
-    fn wait_saying(&self, quiet: Duration, most: Duration, say: impl Fn(String)) {
+    fn wait_saying(&self, quiet: Duration, most: Duration, say: &dyn Fn(String)) {
         if self.start_taken(quiet) {
             return;
         }
@@ -2403,7 +2404,7 @@ impl Checkpoints {
     /// Whether the start snapshot of the current turn is written within `wait`.
     fn start_taken(&self, wait: Duration) -> bool {
         self.shared
-            .wait_for(wait, |state| state.started >= state.requested)
+            .wait_for(wait, &|state| state.started >= state.requested)
     }
 
     /// Blocks until the start snapshot of the current turn is written, at most `wait`.
@@ -3417,7 +3418,7 @@ mod tests {
         let started = Instant::now();
         assert!(!checkpoints.wait_for_start(Duration::from_millis(50)));
         // Something that can change any file does not wait any longer.
-        checkpoints.keep_originals(&fixture.workspace, None, |_| {});
+        checkpoints.keep_originals(&fixture.workspace, None, &|_| {});
         assert!(started.elapsed() < Duration::from_millis(450));
         drop(checkpoints);
         let events = recorded(&fixture, &id);
@@ -3450,7 +3451,7 @@ mod tests {
         let (checkpoints, _) = worker(&fixture, Duration::from_millis(500));
         let keep = |names: &[&str]| {
             let names = names.iter().map(|name| (*name).to_owned()).collect();
-            checkpoints.keep_originals(&fixture.workspace, Some(names), |line| panic!("{line}"));
+            checkpoints.keep_originals(&fixture.workspace, Some(names), &|line| panic!("{line}"));
         };
         checkpoints.turn_started(1);
         keep(&["a.txt", "new.txt"]);
@@ -3494,7 +3495,7 @@ mod tests {
             return;
         };
         let change = Change::of(vec!["a.txt".to_owned(), "new.txt".to_owned()]);
-        checkpoints.before_change(false, &fixture.workspace, change, |line| panic!("{line}"));
+        checkpoints.before_change(false, &fixture.workspace, change, &|line| panic!("{line}"));
         drop(closed);
         std::fs::write(
             fixture.workspace.join("new.txt"),
@@ -3522,7 +3523,7 @@ mod tests {
         let (checkpoints, _) = worker(&fixture, Duration::from_millis(500));
         let said = std::cell::RefCell::new(Vec::new());
         let wait = |most| {
-            checkpoints.wait_saying(Duration::from_millis(50), most, |line| {
+            checkpoints.wait_saying(Duration::from_millis(50), most, &|line| {
                 said.borrow_mut().push(line);
             });
         };
@@ -3530,7 +3531,7 @@ mod tests {
         wait(Duration::from_millis(100));
         assert_eq!(said.borrow().len(), 2, "{said:?}");
         let any = |files| {
-            checkpoints.keep_originals(&fixture.workspace, files, |line| {
+            checkpoints.keep_originals(&fixture.workspace, files, &|line| {
                 said.borrow_mut().push(line);
             });
         };
@@ -3563,7 +3564,7 @@ mod tests {
         assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
         let files: Vec<String> = files.iter().map(|file| (*file).to_owned()).collect();
         let change = Change::of(files.clone());
-        checkpoints.before_change(false, workspace, change, |line| panic!("{line}"));
+        checkpoints.before_change(false, workspace, change, &|line| panic!("{line}"));
         for file in &files {
             std::fs::write(workspace.join(file), "after\n").expect("write");
         }
@@ -3904,7 +3905,7 @@ mod tests {
             checkpoints.turn_started(turn);
             assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
             let change = Change::unknown(None);
-            checkpoints.before_change(false, &fixture.workspace, change, |line| panic!("{line}"));
+            checkpoints.before_change(false, &fixture.workspace, change, &|line| panic!("{line}"));
             work();
             checkpoints.turn_finished(turn, None);
         };

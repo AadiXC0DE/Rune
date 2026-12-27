@@ -1235,7 +1235,8 @@ mod native {
             let mut done = watcher.take();
             assert_eq!(done.len(), 1);
             let changes = done.remove(0).1;
-            assert!(changes.ran.is_some_and(|(began, ended)| began <= ended));
+            // Not known while another test has something in the background.
+            assert!(changes.ran.is_none_or(|(began, ended)| began <= ended));
             Changes {
                 ran: None,
                 ..changes

@@ -8,10 +8,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
 use rune_core::private_files::{Below, PrivateFiles};
+use rune_core::{SortedMap, SortedSet};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
@@ -523,7 +523,9 @@ impl Shadow {
                     ChangeKind::Repository
                 }
                 Some(b'D') => ChangeKind::Deleted,
-                _ if modes.ends_with(b"120000") && !links.get_or_init(|| self.makes_links()) => {
+                _ if modes.ends_with(b"120000")
+                    && !links.get_or_init(|| makes_links(&self.git_dir)) =>
+                {
                     ChangeKind::Link
                 }
                 Some(b'A') => ChangeKind::Added,
@@ -544,19 +546,6 @@ impl Shadow {
             });
         }
         Ok(changes)
-    }
-
-    /// Whether links can be made here, which Windows lets only some users do.
-    fn makes_links(&self) -> bool {
-        #[cfg(windows)]
-        {
-            let tried = self.git_dir.join("rune-link");
-            let made = std::os::windows::fs::symlink_file("rune", &tried);
-            let _ = std::fs::remove_file(&tried);
-            made.is_ok()
-        }
-        #[cfg(not(windows))]
-        true
     }
 
     /// What making the working tree match `target` does to each file that differs
@@ -1413,7 +1402,7 @@ pub fn remove_session(paths: &Paths, workspace: &Utf8Path, session: &str) -> Res
 /// The files the last snapshot in a store holds, by their paths from the workspace on.
 /// Whoever writes one replaces the list at once, so it can be read at any time.
 #[must_use]
-pub fn stored_names(git_dir: &Utf8Path) -> HashSet<String> {
+pub fn stored_names(git_dir: &Utf8Path) -> SortedSet<String> {
     let index = std::fs::read(git_dir.join(INDEX_FILE)).ok();
     let entries = index.and_then(|bytes| rune_core::git_index::parse(&bytes, 20));
     let files = entries.into_iter().flatten();
@@ -1429,6 +1418,19 @@ pub fn store_size(paths: &Paths, workspace: &Utf8Path) -> Option<u64> {
         .join(WORKSPACE_FILE)
         .is_file()
         .then(|| shadow.size())
+}
+
+/// Whether links can be made in this folder, which Windows lets only some users do.
+fn makes_links(folder: &Utf8Path) -> bool {
+    let tried = folder.join("rune-link");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file("rune", &tried);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink("rune", &tried);
+    #[cfg(not(any(windows, unix)))]
+    let made = std::fs::write(&tried, "");
+    let _ = std::fs::remove_file(&tried);
+    made.is_ok()
 }
 
 fn restore_note(git_dir: &Utf8Path, session: &str) -> Utf8PathBuf {
