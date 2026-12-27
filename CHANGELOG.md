@@ -177,6 +177,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   the errors of `rune connect`, which can be in a log. No list takes it for the name of a model,
   and an address with a key in it is refused in a shell too. `rune connect KEY` says that the key
   is in the history of your shell.
+- Enter pressed once too often, or held, while a server is added no longer moves the session to
+  it. The last question waits for a moment without an Enter, and the numbered one wants a `y`.
 
 ## 0.2.1
 

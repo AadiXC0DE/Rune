@@ -830,6 +830,17 @@ fn enter_goes_on_with_the_provider_that_was_added() {
     terminal.see("> local");
     enter(&mut terminal);
     terminal.see("enter use lab-coder from local now");
+    // Those who press Enter once more while they wait, or hold it, have not answered.
+    for wait in [300, 400, 500, 30, 30, 30, 500] {
+        std::thread::sleep(Duration::from_millis(wait));
+        terminal.press("\r");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let screen = terminal.screen();
+    assert!(
+        screen.contains("this session stays on ") && !screen.contains("connected local"),
+        "{screen}"
+    );
     agree(&mut terminal);
     terminal.see("connected local; this session uses lab-coder");
     assert!(
@@ -1022,7 +1033,7 @@ fn a_message_typed_at_the_question_of_an_added_server_is_kept() {
     let output = support::answered(child, &typed.replace("@@", "\n"));
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        said.contains("Use lab-coder from chat_completions now? [Y/n]"),
+        said.contains("Use lab-coder from chat_completions now? [y/N]"),
         "{said}"
     );
     assert!(said.contains("this session stays on"), "{said}");

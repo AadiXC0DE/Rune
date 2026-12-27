@@ -1833,13 +1833,14 @@ pub(super) fn connect_by_number(
     if connected.added {
         let model = connected.model.as_deref().unwrap_or(NO_MODEL);
         let stays = format!("this session stays on {}", host.model_name());
-        let question = format!("Use {model} from {} now? [Y/n] ", connected.provider);
+        let question = format!("Use {model} from {} now? [y/N] ", connected.provider);
         let answer =
             connect_flow::Answers::line(&mut connect_flow::SessionLines(source), &question);
         let answer = answer.ok().flatten();
         match answer.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            Some("" | "y" | "yes") => {}
-            None | Some("n" | "no") => return After::Stay(vec![stays]),
+            Some("y" | "yes") => {}
+            // An Enter too many from the question before is no yes.
+            None | Some("" | "n" | "no") => return After::Stay(vec![stays]),
             // A message or a command, which is not lost for having been typed here.
             Some(_) => {
                 source.put_back(answer.unwrap_or_default());
