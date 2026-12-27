@@ -25,7 +25,7 @@ use super::commands::{
     TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
     turn_command_mistyped, turn_quit_queued,
 };
-use super::composer::{edit_draft, prompt_marker, put_in_draft};
+use super::composer::{edit_draft, names_lines, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
 use super::text::output_lines;
@@ -35,6 +35,9 @@ use super::{SessionHost, lock_value, setup};
 /// Messages typed while a turn runs, not yet part of it.
 #[derive(Default)]
 pub(super) struct Lanes {
+    /// Since when something runs that is no turn and takes no corrections, and what it
+    /// is, where no row of its own says so.
+    pub(super) other: Mutex<Option<(&'static str, std::time::Instant)>>,
     /// Messages to run as turns after the running one, oldest first.
     pub(super) queued: Mutex<std::collections::VecDeque<Queued>>,
     /// Steering submitted and not yet taken in by the turn, oldest first.
@@ -378,14 +381,29 @@ pub(super) fn run_turn_steerable(
     gesture: &mut rune_term::shell::EscapeGesture,
     commands: &TurnCommands<'_>,
 ) -> Steered<turn::TurnOutcome> {
-    run_steerable(history, host, reader, gesture, Some(commands), |taken| {
-        host.run_turn(taken)
-            .and_then(turn::TurnOutcome::into_strict)
-    })
+    run_steerable(
+        history,
+        host,
+        reader,
+        gesture,
+        &Runs::Turn(commands),
+        |taken| {
+            host.run_turn(taken)
+                .and_then(turn::TurnOutcome::into_strict)
+        },
+    )
 }
 
 /// Tool calls in one turn after which the transcript hint appears.
 pub(super) const TRANSCRIPT_HINT_CALLS: usize = 3;
+
+/// What runs while the keyboard stays live.
+pub(super) enum Runs<'a> {
+    /// A turn of the model, with what its commands need.
+    Turn(&'a TurnCommands<'a>),
+    /// Something of the user's own, with what the row says of it.
+    Other(&'static str),
+}
 
 /// Runs `work` on its own thread while the keyboard stays live, with the
 /// same steering, cancellation and approval handling as a turn.
@@ -394,9 +412,13 @@ pub(super) fn run_steerable<T: Send>(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     gesture: &mut rune_term::shell::EscapeGesture,
-    commands: Option<&TurnCommands<'_>>,
+    runs: &Runs<'_>,
     work: impl FnOnce(&mut History) -> Result<T> + Send,
 ) -> Steered<T> {
+    let commands = match runs {
+        Runs::Turn(commands) => Some(*commands),
+        Runs::Other(_) => None,
+    };
     host.clear_finished_agents();
     if !reader.is_active() {
         // Without a terminal there are no keys to read, so the work runs here
@@ -412,6 +434,10 @@ pub(super) fn run_steerable<T: Send>(
     // it starts from the reader's line rather than whatever the last turn left.
     if let Ok(mut typed) = host.typed.lock() {
         *typed = (reader.line().to_owned(), reader.column());
+    }
+    if let Runs::Other(what) = runs {
+        *lock_value(&host.lanes.other) = Some((what, std::time::Instant::now()));
+        host.draw_stream_with(reader.line(), reader.column());
     }
     let mut submitted: Vec<String> = Vec::new();
     let mut lanes: Vec<Lane> = Vec::new();
@@ -607,10 +633,15 @@ pub(super) fn run_steerable<T: Send>(
                     return;
                 }
                 // A correction is words alone, so this waits for its own turn.
-                if !message.images.is_empty() {
+                let more = if message.images.is_empty() {
+                    names_lines(host, &message.text).then_some(LINES_WAIT)
+                } else {
+                    Some(IMAGE_WAITS)
+                };
+                if let Some(why) = more {
                     lock_value(&host.lanes.queued).push_back(message);
                     lanes.push(Lane::Queue);
-                    host.draw_notice_with(IMAGE_WAITS, "", 0);
+                    host.draw_notice_with(why, "", 0);
                     return;
                 }
                 // Held over both, so a turn that takes the message in at once
@@ -735,6 +766,7 @@ pub(super) fn run_steerable<T: Send>(
         }
     });
     host.arm_escape_hint(false);
+    lock_value(&host.lanes.other).take();
     if let Ok(mut slot) = host.approvals.requests.lock() {
         *slot = None;
     }
@@ -928,6 +960,9 @@ const MESSAGE_WAITS: &str = "queued: sent when this has ended";
 
 /// Said when a message with an image is sent while a turn runs.
 const IMAGE_WAITS: &str = "a message with an image is sent when this turn has finished";
+
+/// Said when a message that names lines of a file is sent while a turn runs.
+const LINES_WAIT: &str = "a message with lines of a file is sent when this turn has finished";
 
 /// Which lane a message typed during a turn went to, newest last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

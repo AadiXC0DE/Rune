@@ -369,6 +369,10 @@ impl SessionHost {
                 crate::when::now(),
             );
             rows.push(format!("{dim}  {frame} {text}{reset}"));
+        } else if let Some((what, since)) = *lock_value(&self.lanes.other) {
+            if rows.is_empty() && !what.is_empty() {
+                rows.push(row(what, since));
+            }
         } else if rows.is_empty() {
             rows.extend(self.thinking_rows(&row, width, &dim));
         }
@@ -446,7 +450,8 @@ impl SessionHost {
         let live = self
             .turn_started
             .lock()
-            .is_ok_and(|started| started.is_some());
+            .is_ok_and(|started| started.is_some())
+            || lock_value(&self.lanes.other).is_some();
         if !live {
             return;
         }
@@ -826,6 +831,7 @@ fn finished(
         RowState::Done
     };
     let started = state == RowState::Running && name == "shell";
+    let stopped = said.verb == "stopped";
     ToolRow {
         glyph: row_glyph(state, glyphs),
         state,
@@ -844,7 +850,8 @@ fn finished(
             "no match".to_owned()
         } else if command {
             failed_tests(&output.text).unwrap_or_default()
-        } else if failed {
+        } else if failed || stopped {
+            // How a command ended that was stopped says nothing more.
             String::new()
         } else {
             transcript::sanitize(&result_summary(name, output, ascii))
@@ -1283,6 +1290,8 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                         .unwrap_or_else(|| detail.to_owned())
                 },
             ),
+        // Both names stand in the row already.
+        "rename_file" => String::new(),
         // The rest of that line is written for the model.
         "subagent" if goes_on(name, &output.text) => "in the background".to_owned(),
         // What it says stands under the row.

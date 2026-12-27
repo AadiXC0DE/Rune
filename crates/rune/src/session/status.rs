@@ -61,10 +61,12 @@ impl SessionHost {
     /// Returns the footer rows, with `ui` naming an open menu or picker; absent,
     /// the hints follow whether a turn is running.
     pub(super) fn status_line_in(&self, width: usize, ui: Option<UiState>) -> String {
-        let running = self
-            .turn_started
-            .lock()
-            .is_ok_and(|started| started.is_some());
+        let other = lock_value(&self.lanes.other).is_some();
+        let running = other
+            || self
+                .turn_started
+                .lock()
+                .is_ok_and(|started| started.is_some());
         let (_, effort) = self.effective_effort();
         // Read once: a guard taken inside the literal below would last the
         // whole statement.
@@ -135,7 +137,9 @@ impl SessionHost {
             },
             running_hints: {
                 let mut hints = Vec::new();
-                hints.push("tab send later");
+                if !other {
+                    hints.push("tab send later");
+                }
                 if agents > 0 {
                     hints.push("ctrl-x subagents");
                 }
@@ -147,6 +151,7 @@ impl SessionHost {
             stop_hint: (retry_waiting
                 && provider_retry.is_some_and(|retry| retry.kind == footer::LIMIT))
             .then_some("esc stops waiting"),
+            enter_hint: other.then_some("enter send after this"),
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
                 self.gesture_hint()
             } else if matches!(ui, Some(UiState::Approval | UiState::Card | UiState::Menu)) {

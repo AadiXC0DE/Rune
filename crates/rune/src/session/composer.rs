@@ -686,15 +686,23 @@ pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std
     };
     *lock_value(&host.drafts.sending) = Some(text.clone());
     for mention in mentions(text) {
-        let (path, range) = split_line_range(&mention);
-        host.touch(path);
+        host.touch(split_line_range(&mention).0);
         host.hint_used(crate::hints::Hint::Mention);
-        if let Some(range) = range
-            && let Some(block) = line_range_block(host.context.workspace(), path, range)
-        {
-            lock_value(&host.user_shell).push(block);
-        }
+        lock_value(&host.user_shell).extend(named_lines(host, &mention));
     }
+}
+
+/// The lines of a file a mention like `@app.py#1-2` names, for the model.
+fn named_lines(host: &SessionHost, mention: &str) -> Option<String> {
+    let (path, range) = split_line_range(mention);
+    line_range_block(host.context.workspace(), path, range?)
+}
+
+/// Whether a message brings lines of a file along.
+pub(super) fn names_lines(host: &SessionHost, text: &str) -> bool {
+    mentions(text)
+        .iter()
+        .any(|mention| named_lines(host, mention).is_some())
 }
 
 /// Said where Enter came with a paste, or so soon after it that it became a line of it.

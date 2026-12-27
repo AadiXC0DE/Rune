@@ -295,12 +295,20 @@ fn what_waits_for_a_stopped_command_comes_back_into_the_prompt() {
     session.see("/ commands");
     session.submit(&format!("!{}", sleep(30, "NEVER")));
     session.see("running  sleep 30");
+    // The keys named are those that do something now.
+    let screen = session.see("esc stop   enter send after this");
+    assert!(!screen.contains("shift-tab"), "{screen}");
     session.submit("next");
     session.see("queued 1: next");
     session.press("\u{1b}");
-    session.until("the message in the prompt", |screen| {
+    let screen = session.until("the message in the prompt", |screen| {
         screen.lines().any(|row| row.trim_end() == "> next") && !screen.contains("queued 1")
     });
+    let row = screen.lines().find(|row| row.contains("ran      sleep 30"));
+    assert!(
+        row.is_some_and(|row| row.contains("interrupted")),
+        "{screen}"
+    );
     assert_eq!(place.provider.request_count(), 0);
 }
 
@@ -726,4 +734,61 @@ fn a_message_queued_in_an_earlier_turn_can_be_edited_too() {
     });
     session.see("TWO");
     assert_eq!(place.provider.request_count(), 4);
+}
+
+/// It went to the model as these words, without the lines.
+#[test]
+fn a_message_with_lines_of_a_file_brings_them_when_it_is_typed_during_a_turn() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(4, "SLOW") }).to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::text("ONE"),
+        Turn::text("TWO"),
+    ]);
+    std::fs::write(place.project().join("app.py"), "FIRST-LINE\nsecond\n").expect("file");
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("running  sleep 4");
+    session.press("what is @app.py#1-1 for?");
+    session.see("> what is @app.py#1-1 for?");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\r");
+    session.see("queued 1: what is @app.py#1-1 for?");
+    session.see("TWO");
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(!asked[1].contains("app.py"), "{asked:?}");
+    assert!(asked[2].contains("FIRST-LINE"), "{asked:?}");
+}
+
+/// The row that said so went away with the first key, and the terminal looked idle.
+#[test]
+fn shortening_the_conversation_says_so_while_it_lasts() {
+    let mut slow = Turn::text("nothing of use");
+    slow.delay_ms = 6_000;
+    let mut turns: Vec<Turn> = (1..=3)
+        .map(|number| Turn::text(&format!("{}END-{number}", "word ".repeat(200))))
+        .collect();
+    turns.extend([slow.clone(), slow]);
+    let place = Place::new(turns);
+    std::fs::write(
+        place.root.path().join("config/rune/config.toml"),
+        "auto_upgrade = false\n[limits]\ncompaction_keep_tokens = 0\n",
+    )
+    .expect("config");
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    for number in 1..=3 {
+        session.submit(&format!("message {number}"));
+        session.until("the answer", |screen| {
+            screen.contains(&format!("END-{number}")) && screen.contains("/ commands")
+        });
+    }
+    session.submit("/compact");
+    session.see("shortening the conversation");
+    session.press("next");
+    let screen = session.see("> next");
+    assert!(screen.contains("shortening the conversation"), "{screen}");
+    session.see("the conversation was not shortened: the model wrote no summary");
 }

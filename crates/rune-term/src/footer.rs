@@ -247,6 +247,8 @@ pub struct FooterState {
     pub running_hints: Vec<&'static str>,
     /// What stopping means now, in place of the first hint of a running turn.
     pub stop_hint: Option<&'static str>,
+    /// What Enter does now, in place of the second hint of a running turn.
+    pub enter_hint: Option<&'static str>,
     /// A key gesture waiting for its second press, shown in place of the
     /// state's hints.
     pub gesture_hint: Option<&'static str>,
@@ -432,10 +434,12 @@ fn too_small_row(state: &FooterState, layout: &Layout, theme: &Theme, depth: Col
 /// Returns the hint row.
 fn hint_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usize) -> String {
     let mut text = state.gesture_hint.unwrap_or(hints(state.ui)).to_owned();
-    if let (UiState::Running, None, Some(stop)) = (state.ui, state.gesture_hint, state.stop_hint)
-        && let Some((_, rest)) = text.split_once(HINT_GAP)
+    if let (UiState::Running, None) = (state.ui, state.gesture_hint)
+        && let Some((stop, enter)) = text.split_once(HINT_GAP)
     {
-        text = format!("{stop}{HINT_GAP}{rest}");
+        let stop = state.stop_hint.unwrap_or(stop);
+        let enter = state.enter_hint.unwrap_or(enter);
+        text = format!("{stop}{HINT_GAP}{enter}");
     }
     let extra: &[&str] = match state.ui {
         _ if state.gesture_hint.is_some() => &[],

@@ -265,15 +265,15 @@ fn summarize_and_apply(
             host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
-                "compaction produced an incomplete summary: the summarizer reached the token limit; nothing was changed",
+                "the conversation was not shortened: the model's summary reached its token limit; nothing was changed",
             ));
         } else {
             host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
-                "compaction produced nothing usable: the summarizer did not return a checkpoint",
+                "the conversation was not shortened: the model wrote no summary that can be used",
             )
-            .with_hint("the previous context was kept"));
+            .with_hint("the conversation is as it was"));
         }
     };
     if let Some(archive) = archive {
@@ -2817,7 +2817,7 @@ mod tests {
         let err = result.expect_err("nothing usable");
         assert_eq!(
             err.message(),
-            "compaction produced nothing usable: the summarizer did not return a checkpoint"
+            "the conversation was not shortened: the model wrote no summary that can be used"
         );
         assert_eq!(fetch.bodies().len(), 2);
         assert_eq!(history.turns(), before.turns());

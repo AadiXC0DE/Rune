@@ -64,7 +64,13 @@ pub(super) fn words(
             Some("interact") if text("chars").is_some() => ("typed into", "typing into"),
             Some("interact") => ("waited for", "waiting for"),
             Some("stop") => {
-                "a running command".clone_into(&mut object);
+                // What came of it begins with the command.
+                object = result
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("$ "))
+                    .unwrap_or("a running command")
+                    .to_owned();
                 ("stopped", "stopping")
             }
             _ => ("ran", "running"),
@@ -218,6 +224,16 @@ mod tests {
                 "stop",
                 "",
                 "stopped a running command",
+            ),
+            (
+                "shell",
+                json!({"action": "stop"}),
+                "stop",
+                "$ npm run dev
+up
+[session 1 ended: exit 1]
+",
+                "stopped npm run dev",
             ),
             ("read_file", json!({}), "a.rs", "", "read a.rs"),
             (

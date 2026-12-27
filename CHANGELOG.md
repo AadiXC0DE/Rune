@@ -85,6 +85,12 @@ Notable changes, newest first. Each entry describes what a user can observe.
   back unsent.
 - `alt-up edit queued` takes back a message that was queued in an earlier turn. It was shown and
   did nothing.
+- While a `!` command or `/compact` runs, the row above the prompt names the keys that do something
+  then, and `/compact` says that it is at work until it has ended. It looked idle after the first
+  key.
+- A `!` command you stop is marked `interrupted` and keeps what it printed. One stopped in `/tasks` is
+  named in its row.
+- `@file#1-20` in a message typed while the model works brings the lines along. They were left out.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.
 - A proxy that does not answer is named, with the variable it comes from. Rune said that the
