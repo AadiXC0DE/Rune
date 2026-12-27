@@ -90,6 +90,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   key.
 - A `!` command you stop is marked `interrupted` and keeps what it printed. One stopped in `/tasks` is
   named in its row.
+- The reason shown under a command that failed is what failed. A test that passed stood there when
+  its name had `error` or `not found` in it, and `10 errors` was passed over.
 - `@file#1-20` in a message typed while the model works brings the lines along. They were left out.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.
