@@ -188,7 +188,8 @@ pub(super) fn remove(
         };
     }
     words.push_str(" saved sessions stay.");
-    if !decide(host, reader, out, &words, true, &Keys::YesNo("no, keep it"))? {
+    let keys = Keys::Sure("remove it", "keep it");
+    if !decide(host, reader, out, &words, true, &keys)? {
         return Ok(After::Card(None));
     }
 

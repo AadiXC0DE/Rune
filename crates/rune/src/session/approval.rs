@@ -21,6 +21,7 @@ use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 use rune_tools::contract::ToolOutput;
 
+use super::answer::{NEXT_LETTER, QUIET, QUIET_AFTER_TYPING, Reply, WRITING, Yes, wait_for_yes};
 use super::asked::{Act, Why, marked, not_done};
 use super::calls::edit_hunks;
 use super::card::{Card, Look, Shown, line_room};
@@ -491,55 +492,6 @@ pub(super) fn collect_approval(
     host.set_doing(Doing::Working);
     answer
 }
-
-/// How long nobody may have typed before an approval or a question takes an
-/// answer, so keys typed for something else cannot answer it.
-pub(super) const QUIET: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// The same while the user is writing, who also stops within a sentence.
-pub(super) const QUIET_AFTER_TYPING: std::time::Duration = std::time::Duration::from_millis(800);
-
-/// How soon before a question a key still means that the user is writing.
-pub(super) const WRITING: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// How long an Enter is no answer after a question has opened, and after an Enter that
-/// came too soon. One pressed by habit answers nothing, and one that is held down never
-/// does.
-pub(super) struct Quiet {
-    until: std::time::Instant,
-    time: std::time::Duration,
-}
-
-impl Quiet {
-    /// Begins with a question that opens now.
-    pub(super) fn begins(time: std::time::Duration) -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            until: now.checked_add(time).unwrap_or(now),
-            time,
-        }
-    }
-
-    /// Whether an Enter that came now is an answer. One that is not begins the time again.
-    pub(super) fn is_over(&mut self) -> bool {
-        let over = std::time::Instant::now() >= self.until;
-        if !over {
-            *self = Self::begins(self.time);
-        }
-        over
-    }
-}
-
-#[cfg(test)]
-impl Quiet {
-    /// Lets this much time pass.
-    pub(super) fn passes(&mut self, time: std::time::Duration) {
-        self.until = self.until.checked_sub(time).unwrap_or(self.until);
-    }
-}
-
-/// How soon after a letter that would answer another one makes both of them text.
-const NEXT_LETTER: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// The hint row while what is typed goes to the draft.
 const TYPING_HINT: &str =
@@ -1079,7 +1031,6 @@ fn confirm_rule(
     shown: &mut Shown<'_>,
     rule: &str,
 ) -> bool {
-    use rune_term::input::ChoiceKey;
     let answers = [("y", "save it, and allow this"), ("n", "back")];
     let card = Card {
         title: "Save this rule to your user configuration?".to_owned(),
@@ -1089,27 +1040,20 @@ fn confirm_rule(
             .to_vec(),
         ..Card::default()
     };
-    // A yes or no question, so the approval keys do not apply.
-    reader.set_context(rune_term::keys::Context::Menu);
-    let mut paced = false;
-    let saved = loop {
-        let line = (reader.line(), reader.column());
-        if host.cancellation.is_cancelled() || shown.draw(&card, line, paced).is_err() {
-            break false;
-        }
-        paced = true;
-        match reader.poll_choice_key(rune_term::shell::POLL_INTERVAL) {
-            Some(ChoiceKey::Char('y')) => break true,
-            Some(ChoiceKey::Char('n') | ChoiceKey::Action(KeyAction::Escape)) => break false,
-            Some(ChoiceKey::Action(KeyAction::Cancel | KeyAction::Interrupt)) => {
-                host.interrupt();
-                break false;
-            }
-            _ => {}
-        }
+    let mut draw = |reader: &rune_term::input::KeyReader, _: bool, idle: bool| {
+        host.cancellation.check()?;
+        shown.draw(&card, (reader.line(), reader.column()), idle)
     };
+    let mut suspend = || {
+        rune_term::modes::suspend();
+        Ok(())
+    };
+    let reply = wait_for_yes(host, reader, Yes::Letter, &mut draw, &mut suspend);
     reader.set_context(rune_term::keys::Context::Approval);
-    saved
+    if matches!(reply, Ok(Reply::Stopped)) {
+        host.interrupt();
+    }
+    matches!(reply, Ok(Reply::Yes))
 }
 
 /// Shows the request on a card, then waits for a one-key answer.

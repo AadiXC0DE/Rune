@@ -67,6 +67,7 @@ use turns::Lanes;
 use undo::{Undo, report_undo};
 use warming::Warming;
 
+mod answer;
 mod approval;
 mod aside;
 mod asked;

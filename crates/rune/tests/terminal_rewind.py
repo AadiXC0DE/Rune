@@ -232,6 +232,7 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         assert "delete x.txt" in preview, preview
         assert made.exists(), "a preview changes nothing"
         begin = len(transcript)
+        time.sleep(1.0)  # The question takes no key that was typed for something else.
         os.write(master, b"y")
         wait_for("forked into session", begin)
         wait_for("restored the workspace to before turn 2", 0)
@@ -272,6 +273,7 @@ with tempfile.TemporaryDirectory(prefix="rune-rewind-") as directory:
         assert "these files changed outside this session" in preview, preview
         assert "delete x.txt" in preview and "outside.txt" not in preview, preview
         begin = len(transcript)
+        time.sleep(1.0)  # The question takes no key that was typed for something else.
         os.write(master, b"y")
         wait_for("restored the workspace to before turn 3", begin)
         settle()

@@ -707,6 +707,7 @@ mod console {
         let mut console = open(&home);
         console.submit("read it");
         console.see("when the limit of first resets?");
+        std::thread::sleep(Duration::from_millis(1_000));
         console.press("y");
         console.see("esc stops waiting");
         console.press("\u{1b}");

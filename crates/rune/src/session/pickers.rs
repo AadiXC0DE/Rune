@@ -5,8 +5,8 @@ use std::io::Write as _;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::footer::UiState;
 use rune_term::input::KeyAction;
-use rune_term::transcript;
 
+use super::answer::{Reply, Yes, wait_for_yes};
 use super::approval::COMMENT_HINT;
 use super::completing::{MenuLook, menu_window};
 use super::composer::{draw_prompt, next_key, suspend_session};
@@ -149,72 +149,38 @@ pub(super) fn draw_field(
     Ok(())
 }
 
-/// Asks a yes or no question under the input row.
+/// Asks a yes or no question under the input row, by the rules of [`super::answer`].
 ///
-/// `y` answers yes; `n`, Escape, Control-C and Control-D answer no; other
-/// keys are ignored. The draft is set aside while the question is open.
+/// `y` answers yes; `n`, Escape, Control-C and Control-D answer no; whatever else is
+/// typed goes to the draft.
 pub(super) fn confirm_choice(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     question: &str,
 ) -> Result<bool> {
-    if !reader.is_active() {
-        return Ok(false);
-    }
     let hint = [host.menu_look().dim("y yes   n no")];
-    reader.with_temporary_line(|answer| {
-        loop {
-            {
-                let mut sink = out.lock().map_err(|_| {
-                    RuneError::new(ErrorCode::Internal, "the output lock was poisoned")
-                })?;
-                let (rows, caret) = transcript::render_draft_at(
-                    &super::composer::open_marker(host),
-                    "",
-                    0,
-                    usize::from(host.width()),
-                );
-                let painted =
-                    host.paint_with_menu(&[], Some(question), &rows, &[], &hint, caret, false)?;
-                if !painted.is_empty() {
-                    sink.write_all(&painted)?;
-                    sink.flush()?;
-                }
-            }
-            match answer.read_key() {
-                KeyAction::Suspend => suspend_session(host, out)?,
-                KeyAction::Ignored
-                | KeyAction::CycleReasoning
-                | KeyAction::ModeCycle
-                | KeyAction::TogglePlan
-                | KeyAction::EffortCycle
-                | KeyAction::ModelCycle
-                | KeyAction::Help
-                | KeyAction::PasteImage
-                | KeyAction::ExpandChip
-                | KeyAction::PullQueued
-                | KeyAction::Agents
-                | KeyAction::Queue => {
-                    let typed = answer.line().to_owned();
-                    answer.clear();
-                    match typed.as_str() {
-                        "y" | "Y" => return Ok(true),
-                        "n" | "N" => return Ok(false),
-                        _ => {}
-                    }
-                }
-                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => return Ok(false),
-                KeyAction::Submit
-                | KeyAction::Up
-                | KeyAction::Down
-                | KeyAction::Complete
-                | KeyAction::Transcript
-                | KeyAction::ExternalEditor
-                | KeyAction::HistorySearch => {}
-            }
+    let mut draw = |reader: &rune_term::input::KeyReader, _: bool, idle: bool| {
+        host.refresh_size();
+        let mut sink = out
+            .lock()
+            .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
+        let (rows, caret) = draft_rows(
+            &super::composer::open_marker(host),
+            reader.line(),
+            reader.column(),
+            usize::from(host.width()),
+        );
+        let painted = host.paint_with_menu(&[], Some(question), &rows, &[], &hint, caret, idle)?;
+        if !painted.is_empty() {
+            sink.write_all(&painted)?;
+            sink.flush()?;
         }
-    })
+        Ok(())
+    };
+    let mut suspend = || suspend_session(host, out);
+    let reply = wait_for_yes(host, reader, Yes::Letter, &mut draw, &mut suspend)?;
+    Ok(reply == Reply::Yes)
 }
 
 /// Runs an inline picker and returns the chosen entry.

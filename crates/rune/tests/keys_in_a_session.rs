@@ -673,12 +673,12 @@ fn an_address_in_the_house_is_used_after_a_yes() {
     terminal.see(">\n");
     terminal.submit("10.255.255.1:8000");
     terminal.see("this address is not encrypted");
-    terminal.press("n");
+    terminal.answer("n");
     terminal.see("enter continue   esc back");
     terminal.see("> http://10.255.255.1:8000/v1");
     enter(&mut terminal);
     terminal.see("y yes   n no, change the address");
-    terminal.press("y");
+    terminal.answer("y");
     terminal.see("enter alone if the server needs none");
     assert!(
         !std::fs::read_to_string(home.0.path().join("config.toml"))
@@ -810,7 +810,7 @@ fn enter_goes_on_with_the_provider_that_was_added() {
     terminal.see("> local");
     enter(&mut terminal);
     terminal.see("enter use lab-coder from local now");
-    enter(&mut terminal);
+    agree(&mut terminal);
     terminal.see("connected local; this session uses lab-coder");
     assert!(
         home.config().contains("provider = \"local\""),
@@ -1207,35 +1207,40 @@ fn what_is_connected_is_shown_used_and_taken_away() {
 
     let screen = choose(
         &mut terminal,
-        &[(1, "use it now"), (2, "y yes   n no, keep it")],
+        &[(1, "use it now"), (2, "y then enter remove it   n keep it")],
     );
     assert!(
         screen.contains("remove corp? CORP_KEY stays as it is. saved sessions stay."),
         "{screen}"
     );
-    terminal.press("n");
+    terminal.answer("n");
     terminal.see("key from CORP_KEY");
     terminal.press("\x1b");
     terminal.until("the prompt", |screen| !screen.contains("add a provider"));
     choose(
         &mut terminal,
-        &[(1, "use it now"), (2, "y yes   n no, keep it")],
+        &[(1, "use it now"), (2, "y then enter remove it   n keep it")],
     );
-    terminal.press("y");
+    terminal.answer("y");
+    enter(&mut terminal);
     terminal.see("removed corp");
     assert!(!home.config().contains("corp"), "{}", home.config());
 
     // The last one goes as well, and what is typed then waits for another.
     let screen = choose(
         &mut terminal,
-        &[(0, "choose another model"), (2, "y yes   n no, keep it")],
+        &[
+            (0, "choose another model"),
+            (2, "y then enter remove it   n keep it"),
+        ],
     );
     assert!(!screen.contains("CORP_KEY"), "{screen}");
     assert!(
         screen.contains("this session has no model then."),
         "{screen}"
     );
-    terminal.press("y");
+    terminal.answer("y");
+    enter(&mut terminal);
     terminal.see("removed lab");
     terminal.see("connect a model to start");
     assert!(!home.config().contains("lab"), "{}", home.config());
@@ -1282,13 +1287,17 @@ fn a_saved_key_is_replaced_and_deleted_from_the_list() {
 
     let screen = choose(
         &mut terminal,
-        &[(0, "give it another key"), (2, "y yes   n no, keep it")],
+        &[
+            (0, "give it another key"),
+            (2, "y then enter remove it   n keep it"),
+        ],
     );
     assert!(
         screen.contains("remove groq? its key is deleted from this computer."),
         "{screen}"
     );
-    terminal.press("y");
+    terminal.answer("y");
+    enter(&mut terminal);
     terminal.see("removed groq");
     assert_eq!(home.holding(part(&second)), Vec::<String>::new());
 }
@@ -1545,8 +1554,7 @@ fn an_enter_by_habit_after_a_pasted_key_sends_it_nowhere() {
     // Said in a word it is sent, and what is gone is named.
     terminal.press(&foreign);
     terminal.see("y then enter send it to local");
-    std::thread::sleep(Duration::from_millis(1_000));
-    terminal.press("y");
+    terminal.answer("y");
     agree(&mut terminal);
     terminal.see("the key saved for local before is deleted");
     assert!(service.keys().contains(&foreign), "{:?}", service.keys());
@@ -1568,4 +1576,56 @@ fn an_enter_by_habit_gives_a_key_to_no_first_row() {
     let screen = terminal.screen();
     assert!(screen.contains("choose whose it is"), "{screen}");
     assert!(!screen.contains("cannot reach"), "{screen}");
+}
+
+/// A question can open under the hands of somebody who writes.
+#[test]
+fn a_letter_in_a_word_is_no_yes() {
+    let service = Service::serving("", "house-model");
+    let home = Home::new("");
+    let url = service.url();
+    let exported = [("CORP_KEY", "corp-fixture-key")];
+    let args = ["connect", "corp", "--url", &url, "--key-env", "CORP_KEY"];
+    let connected = home.run(&args, &exported);
+    assert!(connected.status.success(), "{connected:?}");
+    let before = home.config();
+
+    let mut terminal = home.start(&exported);
+    terminal.see("/ commands");
+    terminal.submit("/connect");
+    terminal.see("> corp");
+    enter(&mut terminal);
+    terminal.see("> choose another model");
+    terminal.press("\x1b[B\x1b[B");
+    terminal.see("> remove it");
+    enter(&mut terminal);
+    let screen = terminal.see("remove corp?");
+    assert!(
+        screen.contains("y then enter remove it   n keep it"),
+        "{screen}"
+    );
+    // Letter by letter, as somebody types who did not see it open.
+    std::thread::sleep(Duration::from_millis(1_000));
+    for letter in ["t", "r", "y", " ", "m", "y"] {
+        terminal.press(letter);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    terminal.see("> try my");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(home.config(), before);
+    // Alone it only says that Enter is missing, and Enter alone means nothing.
+    std::thread::sleep(Duration::from_millis(1_000));
+    terminal.press("\r");
+    terminal.see("y then enter remove it");
+    terminal.press("y");
+    terminal.see(
+        "
+enter remove it   n keep it",
+    );
+    assert_eq!(home.config(), before);
+    terminal.press("n");
+    let screen = terminal.until("no question", |screen| !screen.contains("remove corp?"));
+    // What was typed is still there.
+    assert!(screen.contains("> try my"), "{screen}");
+    assert_eq!(home.config(), before);
 }

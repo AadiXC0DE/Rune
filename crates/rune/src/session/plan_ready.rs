@@ -15,7 +15,7 @@ use rune_term::shell::InputSource;
 use rune_term::transcript::{self, Entry};
 
 use super::SessionHost;
-use super::approval::{QUIET, QUIET_AFTER_TYPING, Quiet, WRITING};
+use super::answer::{QUIET, QUIET_AFTER_TYPING, Quiet, WRITING};
 use super::card::Card;
 use super::permissions::set_permissions;
 use super::turns::set_typed_aside;

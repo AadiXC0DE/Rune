@@ -106,6 +106,7 @@ with tempfile.TemporaryDirectory(prefix="rune-refusal-") as directory:
         os.write(master, b"\r")
         wait_for("send the same message to open-minded?")
         assert [request["model"] for request in requests] == ["careful"], requests
+        time.sleep(1.0)  # A question takes no key that was typed for something else.
         os.write(master, b"y")
         wait_for("Of course.")
         assert idle_wait(master, 30, seen)

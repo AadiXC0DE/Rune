@@ -297,6 +297,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
         if stranger is not None:
             terminal.expect(f"send the key in OPENAI_API_KEY to {url.split('/')[2]}?")
             assert alpha.listings == [], alpha.listings
+            time.sleep(1.0)  # A question takes no key that was typed for something else.
             terminal.send(stranger)
             if stranger == "y":
                 return

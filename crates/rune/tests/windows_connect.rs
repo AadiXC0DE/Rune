@@ -323,6 +323,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             ),
         );
         assert_eq!(service.keys(), Vec::<String>::new());
+        std::thread::sleep(Duration::from_millis(1_000));
         if yes {
             console.write(b"y").expect("yes");
         } else {

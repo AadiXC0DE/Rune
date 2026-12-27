@@ -180,8 +180,12 @@ with tempfile.TemporaryDirectory(prefix="rune-newline-") as directory:
             wait_for(b"y yes   n no", start)
             drain()
             assert not keymap.exists()
+            # Any other letter is text for the draft, and so is a letter right after it.
+            time.sleep(1.0)
             keys(b"x")
             assert not keymap.exists()
+            keys(b"")
+            time.sleep(1.2)
             keys(b"y")
             wait_for(b"restart the terminal or reload its settings", start, wrapped=True)
             drain()

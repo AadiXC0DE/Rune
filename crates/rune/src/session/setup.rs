@@ -30,7 +30,7 @@ use asking::{Address, Field, Wanted, ask, ask_address, ask_key, ask_name};
 pub(super) use asking::{Keys, decide, key_rows};
 use linked::{Act, Linked};
 
-use super::approval::{QUIET_AFTER_TYPING, Quiet};
+use super::answer::{QUIET, QUIET_AFTER_TYPING, Quiet};
 use super::completing::menu_window;
 use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
 use super::line::typed_line;
@@ -987,9 +987,13 @@ pub(super) fn card_key(
     // The name of a provider is no message: it is what the list asks for.
     if key == KeyAction::Submit
         && !host.setup.is_holding()
-        && lock_value(&host.setup.card)
-            .as_mut()
-            .is_some_and(|card| card.mark_named(reader.line().trim()))
+        && lock_value(&host.setup.card).as_mut().is_some_and(|card| {
+            let named = card.mark_named(reader.line().trim());
+            if named && card.quiet.is_some() {
+                card.quiet = Some(Quiet::begins(QUIET));
+            }
+            named
+        })
     {
         reader.clear();
         host.clear_draft();

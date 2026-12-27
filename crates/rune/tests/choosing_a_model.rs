@@ -248,11 +248,11 @@ fn a_model_without_tools_is_named_so_and_used_only_after_a_yes() {
     assert!(screen.contains("> talker"), "{screen}");
     enter(&mut terminal);
     terminal.see("talker cannot use tools: it can talk, but not read or change files.");
-    terminal.press("n");
+    terminal.answer("n");
     terminal.see("tab only here");
     enter(&mut terminal);
     terminal.see("use it anyway?");
-    terminal.press("y");
+    terminal.answer("y");
     terminal.see("model set to talker");
 
     // It stands after all others, although the gateway names it first.
@@ -409,7 +409,7 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
         ),
         "{screen}"
     );
-    terminal.press("y");
+    terminal.answer("y");
     terminal.see("connected ollama; this session uses llama3.2:3b-64k");
     let asked = server.asked();
     let made = asked.iter().find(|asked| asked.path == "/api/create");
@@ -441,6 +441,6 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
     });
     enter(&mut terminal);
     terminal.see("make a copy with 65.5k");
-    terminal.press("n");
+    terminal.answer("n");
     terminal.see("model set to llama3.2:3b, also for new sessions");
 }

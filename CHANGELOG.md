@@ -148,6 +148,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   were taken for the price of one token, so a short message was said to cost hundreds of dollars
   and a spending limit ended the run after its first request. A price that no model can have is
   not believed.
+- A question under the prompt takes a yes only when it is meant. While you connect, `y` inside a
+  word you were typing answered it: a copy of a model was made, or a provider was removed with its
+  key. Now a question waits for a moment without a key, a letter followed by another is text for
+  your draft, and removing a provider wants `y` and Enter. The same holds for saving a rule,
+  restoring files, sending a message again and every other question with yes and no.
 
 ## 0.2.1
 

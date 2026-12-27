@@ -311,10 +311,14 @@ without a terminal is asked nothing: it says what is missing and exits 1.
 
 `/connect` alone shows first what is connected: which one is in use, where it is and where
 its key comes from. Enter on one of them lets the session go on with it, gives it another
-key, or removes it after a question. Removing deletes its key and its address from this
-computer; saved sessions stay, and a key in a variable stays there. A session whose provider
-is removed goes on with the one used before it, or waits for another. The numbered questions
-list what is connected as well; `rune auth logout NAME` in a shell removes a key.
+key, or removes it after a question that wants `y` and Enter. Removing deletes its key and
+its address from this computer; saved sessions stay, and a key in a variable stays there. A
+session whose provider is removed goes on with the one used before it, or waits for another.
+The numbered questions list what is connected as well; `rune auth logout NAME` in a shell
+removes a key.
+
+A question with yes and no takes no answer in the first moment, nor while you type: what you
+write then goes into the draft, and a letter with another one right after it is a word.
 
 `/connect NAME` connects a provider from inside a session, or replaces its key. A session
 that has a provider stays on it when another one is added: Enter goes on with the new one,
