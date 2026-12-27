@@ -22,7 +22,7 @@ use rune_term::transcript::{self, Entry};
 use rune_tools::contract::ToolOutput;
 
 use super::answer::{NEXT_LETTER, QUIET, QUIET_AFTER_TYPING, Reply, WRITING, Yes, wait_for_yes};
-use super::asked::{Act, Why, covered, marked, not_done};
+use super::asked::{Act, RUN, Why, covered, marked, not_done};
 use super::calls::edit_hunks;
 use super::card::{Card, Guard, Look, Shown};
 use super::doing::Doing;
@@ -698,10 +698,10 @@ impl ApprovalMenu {
 impl ApprovalRequest {
     /// The card of the request without its answers.
     pub(super) fn card(&self, look: &Look) -> Card {
-        let title = if self.tool == "shell" && !self.why.does.is_empty() {
-            "Run this?"
-        } else {
-            &self.act.title
+        // What it does is said right after. Typing into a program is no running of it.
+        let title = match self.act.title.as_str() {
+            RUN if !self.why.does.is_empty() => "Run this?",
+            title => title,
         };
         let mut notes: Vec<String> = Vec::new();
         notes.extend(

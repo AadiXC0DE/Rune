@@ -168,6 +168,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   may change files. What an answer covers stands in its row, and it covers no more: a command in
   the folder it was shown for, the files of a patch, the new name of a file. "Always allow" for a
   subagent or a tool of a server works now; its rule matched nothing.
+- Text for a program that already runs is asked about as `Type this into a running command?` also
+  when it is dangerous. It said `Run this?`, though the program can be a shell on another machine.
 
 ## 0.2.1
 

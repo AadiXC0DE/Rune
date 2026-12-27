@@ -16,6 +16,9 @@ use super::text::RESET;
 use super::text::{show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
 
+/// The question about a command.
+pub(super) const RUN: &str = "Run this command?";
+
 /// What would be done.
 #[derive(Default)]
 pub(super) struct Act {
@@ -365,7 +368,7 @@ impl SessionHost {
             "shell" if text("action") == Some("interact") => {
                 act("Type this into a running command?", command())
             }
-            "shell" => act("Run this command?", command()),
+            "shell" => act(RUN, command()),
             rune_tools::shell::OUTSIDE_SANDBOX => act("Run this outside the sandbox?", command()),
             "network" => act(
                 "Let the commands of this session use the network?",

@@ -1431,6 +1431,47 @@ fn a_remembered_approval_covers_the_same_action_and_nothing_else() {
 }
 
 #[test]
+fn typing_into_a_program_is_not_called_running_it() {
+    let line = "rm -rf /srv/data";
+    let mut request = shell_request(line);
+    assert_eq!(
+        request.card(&Look::default()).title,
+        "Run this? It deletes files"
+    );
+    let call = serde_json::json!({"action": "interact", "chars": line});
+    request.act = test_host().act("shell", line, &call);
+    assert_eq!(
+        request.card(&Look::default()).title,
+        "Type this into a running command? It deletes files"
+    );
+}
+
+/// The rule that `p` saves holds for the next call, and for no other kind.
+#[test]
+fn a_saved_rule_for_subagents_tells_those_that_write_apart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Utf8PathBuf::from_path_buf(dir.path().join("config.toml")).expect("utf8");
+    let host = project_rule_host(&config);
+    *lock_value(&host.mode) = PermissionMode::Ask;
+    let read = serde_json::json!({"action": "run", "task": "look"});
+    let write = serde_json::json!({"action": "run", "task": "fix", "write": true});
+    let decides = |call| host.decide_with_arguments("subagent", None, call).0;
+    assert_eq!(
+        (decides(&read), decides(&write)),
+        (Outcome::Ask, Outcome::Ask)
+    );
+    host.save_project_rule("subagent", Some("subagent"))
+        .expect("saved");
+    assert_eq!(
+        (decides(&read), decides(&write)),
+        (Outcome::Allow, Outcome::Ask)
+    );
+    host.save_project_rule("subagent", Some("subagent:write"))
+        .expect("saved");
+    assert_eq!(decides(&write), Outcome::Allow);
+}
+
+#[test]
 fn what_the_user_did_themselves_is_told_from_a_refusal() {
     for (reason, own, row) in [
         ("r; the user denied this command", true, Some("not run: ls")),
