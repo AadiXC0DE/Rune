@@ -24,7 +24,7 @@ use rune_tools::contract::ToolOutput;
 use super::answer::{NEXT_LETTER, QUIET, QUIET_AFTER_TYPING, Reply, WRITING, Yes, wait_for_yes};
 use super::asked::{Act, RUN, Why, covered, marked, not_done};
 use super::calls::edit_hunks;
-use super::card::{Card, Guard, Look, Shown};
+use super::card::{Card, Guard, Look, PART, Shown};
 use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::screen::{LockedSink, RowKind};
@@ -595,8 +595,8 @@ impl ApprovalMenu {
             ),
             "shell" => ("allow this command for this session", ""),
             tool if FILE_TOOLS.contains(&tool) => (
-                "yes, and every such change to it in this session",
-                "every such change to it",
+                "yes, and further changes to it in this session",
+                "changes to it",
             ),
             _ if request.act.is_told => (
                 "yes, whatever it is told, for the rest of this session",
@@ -715,7 +715,7 @@ impl ApprovalRequest {
         // and where its script writes it otherwise.
         let whole = show_hidden(self.target.trim());
         if self.why.parts.iter().all(|part| *part != whole) {
-            notes.extend(unmarked.iter().map(|part| format!("This part: {part}")));
+            notes.extend(unmarked.iter().map(|part| format!("{PART}{part}")));
         }
         about.extend(
             self.cwd

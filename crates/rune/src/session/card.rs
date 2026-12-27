@@ -92,6 +92,9 @@ fn brief(part: &str, room: usize) -> String {
     format!("{} ({count} characters)", shorten_middle(part, most, true))
 }
 
+/// What leads a dangerous part where it is named.
+pub(super) const PART: &str = "This part: ";
+
 /// The widest a card is laid out for, as the rows of tools are.
 const WIDEST: usize = 100;
 
@@ -115,7 +118,7 @@ impl Card {
         let room = card_room(width);
         let row = |text: &str| look.row(text);
         let mut above = vec![String::new()];
-        above.extend(self.question_rows(look, room));
+        above.extend(self.question_rows(look, room, &self.notes));
         if !self.about.is_empty() {
             above.push(row(""));
         }
@@ -130,8 +133,8 @@ impl Card {
         (above, self.answers_below(look, room))
     }
 
-    /// The question and what there is to know before answering.
-    fn question_rows(&self, look: &Look, room: usize) -> Vec<String> {
+    /// The question and these notes.
+    fn question_rows(&self, look: &Look, room: usize, notes: &[String]) -> Vec<String> {
         let row = |text: &str| look.row(text);
         let beside = match str_width(&self.count) {
             0 => 0,
@@ -153,7 +156,7 @@ impl Card {
                 above.push(row(line));
             }
         }
-        for note in &self.notes {
+        for note in notes {
             above.extend(wrap(note, room).iter().map(|line| row(line.trim_end())));
         }
         above
@@ -170,16 +173,27 @@ impl Card {
         height: usize,
     ) -> (Vec<String>, bool) {
         let room = card_room(width);
-        let answers = self.answers_below(look, room);
         let Some(guards) = &self.guards else {
-            return (answers, true);
+            return (self.answers_below(look, room), true);
         };
-        let mut rows = self.question_rows(look, room);
+        let only = |answers: std::ops::Range<usize>| {
+            let answers = self.answers.get(answers).unwrap_or_default().to_vec();
+            let some = Self {
+                answers,
+                marked: self.marked,
+                ..Self::default()
+            };
+            some.answers_below(look, room)
+        };
+        // Without colours the parts are among the notes, whole.
+        let mut notes = self.notes.clone();
+        notes.retain(|note| !note.starts_with(PART));
+        let mut rows = self.question_rows(look, room, &notes);
         let parts: Vec<Vec<String>> = guards
             .parts
             .iter()
             .map(|part| {
-                let named = styled(&look.strong, &format!("This part: {}", brief(part, room)));
+                let named = styled(&look.strong, &format!("{PART}{}", brief(part, room)));
                 wrap(&named, room)
                     .iter()
                     .map(|line| look.row(line))
@@ -196,27 +210,24 @@ impl Card {
             let dim = |line: &String| look.row(&styled(&look.dim, line));
             wrap(&said, room).iter().map(dim).collect::<Vec<_>>()
         };
-        let left = height.saturating_sub(rows.len().saturating_add(answers.len()));
-        // As many parts as there is room for, and never none of them.
-        let shown = (0..=parts.len()).rev().find(|shown| {
-            let own: usize = parts.iter().take(*shown).map(Vec::len).sum();
-            let rest = size(parts.len().saturating_sub(*shown)).len();
-            (*shown > 0 || parts.is_empty()) && own.saturating_add(rest) <= left
-        });
-        if let Some(shown) = shown {
-            rows.extend(parts.iter().take(shown).flatten().cloned());
-            rows.extend(size(parts.len().saturating_sub(shown)));
-            rows.extend(answers);
-            return (rows, true);
+        // The last way to say no goes before what a yes is about does.
+        let last = usize::from(guards.refusals.len() > 1);
+        for left_out in 0..=last {
+            let answers = only(0..self.answers.len().saturating_sub(left_out));
+            let left = height.saturating_sub(rows.len().saturating_add(answers.len()));
+            // As many parts as there is room for, and never none of them.
+            let shown = (0..=parts.len()).rev().find(|shown| {
+                let own: usize = parts.iter().take(*shown).map(Vec::len).sum();
+                let rest = size(parts.len().saturating_sub(*shown)).len();
+                (*shown > 0 || parts.is_empty()) && own.saturating_add(rest) <= left
+            });
+            if let Some(shown) = shown {
+                rows.extend(parts.iter().take(shown).flatten().cloned());
+                rows.extend(size(parts.len().saturating_sub(shown)));
+                rows.extend(answers);
+                return (rows, true);
+            }
         }
-        let refuses = Self {
-            answers: self
-                .answers
-                .get(guards.refusals.clone())
-                .unwrap_or_default()
-                .to_vec(),
-            ..Self::default()
-        };
         let small = "This window is too small for a yes: make it larger to see what it does";
         let small = styled(&look.strong, small);
         let mut rows: Vec<String> = wrap(&small, room)
@@ -224,7 +235,7 @@ impl Card {
             .map(|line| look.row(line))
             .collect();
         let left = height.saturating_sub(rows.len()).max(1);
-        rows.extend(refuses.answers_below(look, room).into_iter().take(left));
+        rows.extend(only(guards.refusals.clone()).into_iter().take(left));
         (rows, false)
     }
 
@@ -378,7 +389,7 @@ impl<'a> Shown<'a> {
                 above = std::mem::take(&mut rows);
                 // Without the blank rows around it, the question and what is known of it.
                 let around = card
-                    .question_rows(&look, card_room(width))
+                    .question_rows(&look, card_room(width), &card.notes)
                     .len()
                     .saturating_add(3);
                 self.settled = Some(above.len().saturating_sub(around));

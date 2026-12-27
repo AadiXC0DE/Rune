@@ -111,7 +111,7 @@ fn card(screen: &str) -> String {
 fn a_card_higher_than_the_screen_keeps_the_danger_over_its_answers() {
     let echoes: Vec<String> = (0..60).map(|at| format!("echo line {at}")).collect();
     let command = format!("git push --force origin main\n{}", echoes.join("\n"));
-    for (cols, rows) in [(80, 24), (50, 24), (80, 12), (50, 14)] {
+    for (cols, rows) in [(80, 24), (50, 24), (80, 12), (50, 12)] {
         let place = Place::new(vec![runs("r1", &command), Turn::text("Left alone.")]);
         let mut session = asked(&place, cols, rows);
         let screen = session.see("do not run it");
