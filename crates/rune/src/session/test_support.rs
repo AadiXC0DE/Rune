@@ -434,3 +434,47 @@ pub(super) fn checkpointed_turn(host: &SessionHost, turn: u64, change: impl FnOn
     checkpoints.turn_finished(turn, None);
     assert!(checkpoints.wait_idle(std::time::Duration::from_secs(30)));
 }
+
+/// A file nobody can read for as long as this is held, as one that is open in a program
+/// that lets nobody else at it.
+pub(crate) struct Unreadable {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    path: Utf8PathBuf,
+}
+
+impl Unreadable {
+    /// `None` where that cannot be had: some users can read any file.
+    pub(crate) fn new(path: &Utf8Path) -> Option<Self> {
+        #[cfg(windows)]
+        let closed = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path);
+            Self {
+                _open: open.expect("the file alone"),
+            }
+        };
+        #[cfg(unix)]
+        let closed = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let nobody = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(path, nobody).expect("permissions");
+            Self {
+                path: path.to_owned(),
+            }
+        };
+        std::fs::read(path).is_err().then_some(closed)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+    }
+}

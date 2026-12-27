@@ -192,7 +192,8 @@ pub fn is_change(call: &CallResult) -> bool {
 }
 
 /// Whether a tool's arguments say which files it changes.
-pub(crate) fn names_paths(tool: &str) -> bool {
+#[must_use]
+pub fn names_paths(tool: &str) -> bool {
     matches!(
         tool,
         "write_file" | "edit_file" | "rename_file" | "apply_patch"

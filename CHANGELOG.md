@@ -131,6 +131,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   so now.
 - A command typed after `!` that fails is told once, not three times. Ctrl-X without a running
   subagent says so. An interrupted turn is called the same in the conversation and in Ctrl-O.
+- Without a git repository, `/undo confirm` no longer removes a file that another program had open
+  while the model tried to change it. Rune took it for a file that had not been there. A call that
+  failed leaves nothing to undo.
+- Without a git repository, a file you saved is asked about by `/undo` also after the model has read
+  it, and a file comes back when its folder is gone too.
+- A file is put back whole or not at all: when the disk is full or Rune is killed meanwhile it holds
+  what it held before, never a part of it.
 
 ## 0.2.1
 

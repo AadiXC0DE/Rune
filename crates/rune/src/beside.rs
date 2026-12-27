@@ -11,6 +11,7 @@ use std::time::UNIX_EPOCH;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use rune_core::SortedMap;
 use rune_core::error::Result;
+use rune_core::paths::{is_absent, plain_reason, put_in_place};
 use rune_session::shadow::{ChangeKind, FileChange};
 use rune_term::diff::{self, Op};
 use serde_json::{Value, json};
@@ -28,8 +29,12 @@ const MOST: u64 = 256 * 1024 * 1024;
 const MOST_FILES: usize = 500;
 /// Largest file whose changed lines are counted.
 const COUNTED: usize = 1024 * 1024;
-/// A file that is there and whose content is not looked at.
+/// What is there and is no file, such as a folder.
 const NOT_A_FILE: &str = "other";
+/// What nobody could look at, which is not to say that nothing was there.
+const UNKNOWN: &str = "unknown";
+/// Before where a link leads, which is all it holds.
+const LINK: &str = "link ";
 
 /// What a file held at one moment.
 #[derive(Clone, Debug, Default)]
@@ -48,14 +53,21 @@ struct Content {
 impl Content {
     /// The file as it is, read when it has at most `most` bytes.
     fn of(path: &Utf8Path, most: u64) -> Self {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return Self::default();
-        };
-        let state = |state: String| Self {
+        let bare = |state: String, size| Self {
             state,
-            size: meta.len(),
+            size,
             ..Self::default()
         };
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if is_absent(&error) => return Self::default(),
+            Err(_) => return bare(UNKNOWN.to_owned(), 0),
+        };
+        let state = |state| bare(state, meta.len());
+        if meta.is_symlink() {
+            let to = path.read_link_utf8();
+            return state(to.map_or_else(|_| UNKNOWN.to_owned(), |to| format!("{LINK}{to}")));
+        }
         if !meta.is_file() {
             return state(NOT_A_FILE.to_owned());
         }
@@ -489,7 +501,7 @@ impl Beside {
                 continue;
             };
             // A folder on the way that is a link by now leads somewhere else.
-            if spelled(&path) != path || now.state == NOT_A_FILE {
+            if spelled(&path) != path || now.state == NOT_A_FILE || now.state.starts_with(LINK) {
                 moved
                     .missed
                     .push(missed("something else is in its place".to_owned()));
@@ -507,7 +519,7 @@ impl Beside {
                     self.keep_after(step.newest, &step.file, now);
                 }
                 if let Err(error) = write(&path, target.as_deref()) {
-                    moved.missed.push(missed(error.to_string()));
+                    moved.missed.push(missed(plain_reason(&error)));
                     continue;
                 }
                 if way == Way::Forward {
@@ -725,17 +737,11 @@ fn place(workspace: &Utf8Path, file: &str) -> Utf8PathBuf {
 }
 
 /// Makes a file hold `target`, or removes it.
-fn write(path: &Utf8Path, target: Option<&[u8]>) -> Result<()> {
+fn write(path: &Utf8Path, target: Option<&[u8]>) -> std::io::Result<()> {
     match target {
-        Some(bytes) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, bytes)?;
-        }
-        None => std::fs::remove_file(path)?,
+        Some(bytes) => put_in_place(path, bytes, None),
+        None => std::fs::remove_file(path),
     }
-    Ok(())
 }
 
 /// What a file goes through, with its lines counted where both sides are text.

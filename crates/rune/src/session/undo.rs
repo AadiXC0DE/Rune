@@ -7,7 +7,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
-use rune_core::paths::Paths;
+use rune_core::paths::{Paths, content_of, is_absent, plain_reason, put_in_place};
 use rune_term::transcript::Entry;
 
 use super::prefix::{PendingUpdate, queue};
@@ -35,6 +35,9 @@ pub(super) struct Undo {
     /// One that holds something else now is asked about before it goes back, and so is
     /// one of an earlier run of which that is not known.
     pub(super) left: Mutex<Vec<(Utf8PathBuf, Option<u64>)>>,
+    /// The files that could not be read before a tool was to change them, with the
+    /// reason. What such a file held is not known, so undo names it and leaves it alone.
+    pub(super) unread: Mutex<Vec<(Utf8PathBuf, String)>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// Turn whose start snapshot a changing tool call already waited for.
@@ -85,11 +88,17 @@ impl SessionHost {
         if lock_value(&self.undo.before).contains_key(&path) {
             return;
         }
-        // A file that is absent or unreadable is recorded as absent, so undoing
-        // a creation removes the file and an unreadable file is not silently
-        // reported as restored.
-        let before = std::fs::read(self.at(&path)).ok();
-        self.remember_as(path, before);
+        // Only a file that is not there is recorded as absent, since undoing a creation
+        // removes it.
+        match content_of(&self.at(&path)) {
+            Ok(before) => self.remember_as(path, before),
+            Err(error) if self.undo.checkpoints.is_none() => {
+                let mut unread = lock_value(&self.undo.unread);
+                unread.retain(|(known, _)| *known != path);
+                unread.push((path, plain_reason(&error)));
+            }
+            Err(_) => {}
+        }
     }
 
     /// Keeps `before` as what the file held before the session changed it, unless
@@ -152,11 +161,41 @@ impl SessionHost {
 
     /// Notes what a tool left its files as, once the hooks after it have run.
     pub(super) fn note_left(&self, result: &rune_agent::turn::CallResult) {
-        if self.undo.checkpoints.is_some() || !result.executed || result.output.is_error {
+        let name = &result.call.name;
+        if self.undo.checkpoints.is_some()
+            || !result.executed
+            || !rune_agent::verify::names_paths(name)
+        {
             return;
         }
         let arguments = serde_json::from_str(&result.call.arguments).unwrap_or_default();
-        self.note_left_of(&rune_agent::verify::paths_in(&result.call.name, &arguments));
+        let files = rune_agent::verify::paths_in(name, &arguments);
+        if result.output.is_error {
+            self.forget_unchanged(&files);
+        } else {
+            self.note_left_of(&files);
+        }
+    }
+
+    /// Drops what was remembered of files for a call that failed, where they are as they
+    /// were: the session did not change them.
+    fn forget_unchanged(&self, files: &[String]) {
+        for path in files {
+            let path = self.keyed(Utf8Path::new(path));
+            lock_value(&self.undo.unread).retain(|(known, _)| *known != path);
+            let mut before = lock_value(&self.undo.before);
+            let same = before
+                .get(&path)
+                .is_some_and(|was| content_of(&self.at(&path)).is_ok_and(|now| now == *was));
+            if same && !lock_value(&self.undo.theirs).contains_key(&path) {
+                before.remove(&path);
+                lock_value(&self.undo.left).retain(|(known, _)| *known != path);
+                self.save_record(&PreimageRecord {
+                    spent: true,
+                    ..PreimageRecord::of(&path)
+                });
+            }
+        }
     }
 
     /// Notes what these files hold now, as what the session left them with.
@@ -175,7 +214,7 @@ impl SessionHost {
 
     /// Notes what a file holds now, as what a tool left it with, and returns it.
     fn leave(&self, path: Utf8PathBuf) -> Option<u64> {
-        let now = hash(std::fs::read(self.at(&path)).ok().as_deref());
+        let now = hash(content_of(&self.at(&path)).ok().flatten().as_deref());
         let mut left = lock_value(&self.undo.left);
         left.retain(|(known, _)| *known != path);
         left.push((path, now));
@@ -190,7 +229,10 @@ impl SessionHost {
         before
             .iter()
             .filter(|(path, before)| {
-                let now = std::fs::read(self.at(path)).ok();
+                // Of one that cannot be read now nobody knows what it holds.
+                let Ok(now) = content_of(&self.at(path)) else {
+                    return true;
+                };
                 let left = left.iter().find(|(known, _)| known == *path);
                 now != **before && left.is_none_or(|(_, left)| *left != hash(now.as_deref()))
             })
@@ -311,12 +353,19 @@ impl SessionHost {
 
     /// Returns whether anything is available to undo.
     fn can_undo(&self) -> bool {
-        !self
-            .undo
-            .before
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+        !lock_value(&self.undo.before).is_empty() || !lock_value(&self.undo.unread).is_empty()
+    }
+
+    /// One line for each file of which nothing is known from before.
+    fn unread_lines(&self, done: bool) -> Vec<String> {
+        let line = |(path, why): &(Utf8PathBuf, String)| {
+            let missed = crate::beside::Missed {
+                path: path.to_string(),
+                why: format!("it could not be read before a tool changed it: {why}"),
+            };
+            missed.line(done)
+        };
+        lock_value(&self.undo.unread).iter().map(line).collect()
     }
 
     /// Describes the current-to-original changes without consuming undo records.
@@ -326,7 +375,8 @@ impl SessionHost {
             .before
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if undo.is_empty() {
+        let unread = self.unread_lines(false);
+        if undo.is_empty() && unread.is_empty() {
             return vec!["nothing to undo: this session has not changed any file".to_owned()];
         }
         let mut lines = vec!["undo preview (files and mutation journal unchanged)".to_owned()];
@@ -350,6 +400,7 @@ impl SessionHost {
             ));
             lines.extend(undo_diff(path, current.as_deref(), original.as_deref()));
         }
+        lines.extend(unread);
         lines
     }
 
@@ -367,9 +418,20 @@ impl SessionHost {
         let mut done: Vec<Utf8PathBuf> = Vec::with_capacity(undo.len());
         let mut theirs = lock_value(&self.undo.theirs);
         for (path, before) in undo.iter() {
+            let failed = |verb: &str, error: &std::io::Error| {
+                format!(
+                    "`{path}` could not be {verb}, so it stays as it is: {}",
+                    plain_reason(error)
+                )
+            };
+            // Nobody can say what would be lost with it.
+            if let Err(error) = content_of(&self.at(path)) {
+                report.push(failed("read", &error));
+                continue;
+            }
             if let Some(Some(bytes)) = theirs.get(path) {
-                if let Err(err) = std::fs::write(self.at(path), bytes) {
-                    report.push(format!("`{path}` could not be restored: {err}"));
+                if let Err(error) = put_in_place(&self.at(path), bytes, None) {
+                    report.push(failed("restored", &error));
                     continue;
                 }
                 theirs.remove(path);
@@ -391,15 +453,13 @@ impl SessionHost {
             }
             let line = match before {
                 Some(bytes) => {
-                    std::fs::write(self.at(path), bytes).map(|()| format!("restored {path}"))
+                    put_in_place(&self.at(path), bytes, None).map(|()| format!("restored {path}"))
                 }
                 // A file that did not exist before is removed, which is what
                 // undoing its creation means.
                 None => match std::fs::remove_file(self.at(path)) {
                     Ok(()) => Ok(format!("removed {path}")),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(format!("{path} was already gone"))
-                    }
+                    Err(err) if is_absent(&err) => Ok(format!("{path} was already gone")),
                     Err(err) => Err(err),
                 },
             };
@@ -414,7 +474,7 @@ impl SessionHost {
                     } else {
                         "removed"
                     };
-                    report.push(format!("`{path}` could not be {verb}: {err}"));
+                    report.push(failed(verb, &err));
                 }
             }
         }
@@ -427,6 +487,7 @@ impl SessionHost {
                 });
             }
         }
+        report.extend(self.unread_lines(true));
         self.index_files();
         // Everything recorded was put back, so the saved pre-images are spent.
         if undo.is_empty()

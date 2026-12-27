@@ -1730,8 +1730,10 @@ impl Checkpoints {
         };
         if let Some(files) = files.filter(|_| held(&state) < MOST) {
             for file in files {
-                if !state.originals.iter().any(|(kept, _)| *kept == file) {
-                    let before = std::fs::read(workspace.join(&file)).ok();
+                // One that cannot be read is not taken for one that is not there.
+                if !state.originals.iter().any(|(kept, _)| *kept == file)
+                    && let Ok(before) = rune_core::paths::content_of(&workspace.join(&file))
+                {
                     state.originals.push((file, before));
                 }
             }
@@ -2758,6 +2760,39 @@ mod tests {
         let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Redo, false);
         assert_eq!(lines[0], "restored the workspace to after turn 1");
         assert_eq!(read("a.txt").as_deref(), Some("two\n"));
+    }
+
+    /// It was taken for a file that was not there, and going back removed it.
+    #[test]
+    fn a_file_nobody_could_read_before_the_first_snapshot_is_left_alone() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let theirs = fixture.workspace.join("a.txt");
+        let (checkpoints, _) = worker(&fixture, Duration::from_millis(500));
+        checkpoints.turn_started(1);
+        let Some(closed) = crate::session::test_support::Unreadable::new(&theirs) else {
+            return;
+        };
+        let change = Change::of(vec!["a.txt".to_owned(), "new.txt".to_owned()]);
+        checkpoints.before_change(false, &fixture.workspace, change, |line| panic!("{line}"));
+        drop(closed);
+        std::fs::write(
+            fixture.workspace.join("new.txt"),
+            "new
+",
+        )
+        .expect("file");
+        checkpoints.turn_finished(1, None);
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        let expected = ["restored the workspace to before turn 1", "deleted new.txt"];
+        assert_eq!(lines, expected);
+        assert_eq!(
+            std::fs::read_to_string(&theirs).expect("there"),
+            "a
+"
+        );
     }
 
     #[test]
