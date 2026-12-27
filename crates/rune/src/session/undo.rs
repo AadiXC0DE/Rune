@@ -432,7 +432,7 @@ impl SessionHost {
                 continue;
             }
             if let Some(Some(bytes)) = theirs.get(path) {
-                if let Err(error) = put_in_place(&self.at(path), bytes, None) {
+                if let Err(error) = put_in_place(&self.at(path), bytes, None, true) {
                     report.push(failed("restored", &error));
                     continue;
                 }
@@ -454,9 +454,8 @@ impl SessionHost {
                 continue;
             }
             let line = match before {
-                Some(bytes) => {
-                    put_in_place(&self.at(path), bytes, None).map(|()| format!("restored {path}"))
-                }
+                Some(bytes) => put_in_place(&self.at(path), bytes, None, true)
+                    .map(|()| format!("restored {path}")),
                 // A file that did not exist before is removed, which is what
                 // undoing its creation means.
                 None => match std::fs::remove_file(self.at(path)) {
@@ -604,7 +603,11 @@ pub(super) fn report_undo(
         if let Some(first) = lines.first_mut().filter(|_| restored) {
             *first = by_its_message(host, first);
         }
-        if restored && matches!(ask, RestoreAsk::Undo | RestoreAsk::UndoConfirm) {
+        // Where nothing went back there is nothing to bring.
+        let any = !lines
+            .first()
+            .is_some_and(|line| line.starts_with("restored 0 of "));
+        if restored && any && matches!(ask, RestoreAsk::Undo | RestoreAsk::UndoConfirm) {
             lines.push("/redo brings it back".to_owned());
         }
         flush_lines(host, sink, &lines)?;

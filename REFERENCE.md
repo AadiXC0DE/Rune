@@ -2570,14 +2570,24 @@ files as they were are kept in any case, and `/redo` brings them back.
 it takes one in the middle of a turn. When a
 turn changed the ignore rules, going back keeps what the older rules cover, and the
 list says `keep` for each such file. A restored file has the permissions it had, so one
-only you could read is not opened to others.
+only you could read is not opened to others. On Windows a file that may only be read keeps
+that mark, unless it was gone and a checkpoint had it.
 
 Some files are in no checkpoint: those git ignores, those in a repository inside the project
 such as a submodule, those over 2 MiB, private ones, and files outside the project.
-Before a file tool changes one, or a command that names it deletes or overwrites it, Rune keeps
-what it holds in the session's folder, up to 64 MiB for a turn and 256 MiB for a session, and
-the same `/undo` and `/redo` cover it. Of a private file and of a `.env` file nothing is
-written there: they are kept in memory, so only until you leave. A file that cannot be put
+Before a file tool changes one, or a command that names it, or a folder it is in, deletes,
+moves or overwrites it, Rune keeps
+what it holds in the session's folder, up to 5,000 files and 64 MiB for a turn and 256 MiB for
+a session, and
+the same `/undo` and `/redo` cover it. What such a command makes, as at the place it moves a
+folder to, goes with it. Of a private file and of a `.env` file nothing is
+written there: they are kept in memory, so only until you leave. Of a folder that is removed,
+a repository inside it is not kept, nor are `node_modules`, `__pycache__`, a cache such as
+cargo's `target` or a Python environment, which a tool can make again. A link comes back as a
+link, but on Windows it is only named.
+
+What undo will not bring back is said under the turn that did it: `undo does not cover
+data/repo/ (it is a repository of its own)`. A file that cannot be put
 back is listed as `not restored`, with the reason, the first line then counts the files
 (`restored 1 of 2 files to before turn 3`), and the model is told which ones. `--json` has them
 under `not_restored`. A nested repository itself is never put back to another commit, which is

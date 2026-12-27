@@ -725,11 +725,14 @@ pub fn is_absent(error: &std::io::Error) -> bool {
 ///
 /// They are written beside it and moved into its place, so that a full disk or a crash
 /// leaves what it held or all of the new, never a part. It keeps the permissions it has;
-/// one that is gone gets those given, or what a new file gets.
+/// one that is gone gets those of `mode`, as [`mode_of`] tells them, or what a new file
+/// gets. With `at_once` it is on the disk when this returns, which can take as long as a
+/// hundred files without.
 pub fn put_in_place(
     path: &Utf8Path,
     bytes: &[u8],
-    permissions: Option<std::fs::Permissions>,
+    mode: Option<u32>,
+    at_once: bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -751,25 +754,67 @@ pub fn put_in_place(
     let there = std::fs::symlink_metadata(path)
         .ok()
         .filter(std::fs::Metadata::is_file);
-    let permissions = there.map(|meta| meta.permissions()).or(permissions);
+    let there = there.map(|meta| meta.permissions());
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    if permissions.is_some() {
+    if there.is_some() || mode.is_some() {
         // Nobody else can read it before it has the permissions it is to have.
         set_open_mode(&mut options, FILE_MODE);
     }
     let written = options.open(&beside).and_then(|mut file| {
         file.write_all(bytes)?;
-        file.sync_all()?;
-        if let Some(permissions) = permissions {
+        if at_once {
+            file.sync_all()?;
+        }
+        let as_new = file.metadata()?.permissions();
+        if let Some(permissions) = there.or_else(|| Some(with_mode(as_new, mode?))) {
             file.set_permissions(permissions)?;
         }
         drop(file);
-        std::fs::rename(&beside, path)
+        move_into_place(&beside, path)
     });
     written.inspect_err(|_| {
         let _ = std::fs::remove_file(&beside);
     })
+}
+
+/// Moves a file into the place of another, also of one that may not be written, which
+/// Windows refuses.
+pub fn move_into_place(from: &Utf8Path, to: &Utf8Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(to)
+        && meta.permissions().readonly()
+    {
+        let closed = meta.permissions();
+        std::fs::set_permissions(to, with_mode(closed.clone(), 0o644))?;
+        return std::fs::rename(from, to).inspect_err(|_| {
+            let _ = std::fs::set_permissions(to, closed);
+        });
+    }
+    std::fs::rename(from, to)
+}
+
+/// Who may read and change a file, by the bits Unix has for that. Elsewhere they tell
+/// only whether it may be changed.
+#[must_use]
+pub fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+    #[cfg(not(unix))]
+    return if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    };
+}
+
+/// Permissions with these bits.
+fn with_mode(mut permissions: std::fs::Permissions, mode: u32) -> std::fs::Permissions {
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, mode);
+    #[cfg(not(unix))]
+    permissions.set_readonly(mode & 0o200 == 0);
+    permissions
 }
 
 /// Why a file could not be read, written or removed, in words for a person.
@@ -1080,11 +1125,11 @@ mod tests {
         let root = tempfile::tempdir().expect("folder");
         let root = Utf8Path::from_path(root.path()).expect("utf8");
         let path = root.join("deep/er/notes.txt");
-        put_in_place(&path, b"one", None).expect("written with its folders");
+        put_in_place(&path, b"one", None, true).expect("written with its folders");
         let mut closed = std::fs::metadata(&path).expect("there").permissions();
         closed.set_readonly(true);
         std::fs::set_permissions(&path, closed.clone()).expect("closed");
-        put_in_place(&path, b"two", None).expect("replaced");
+        put_in_place(&path, b"two", None, false).expect("replaced");
         assert_eq!(
             content_of(&path).expect("read").as_deref(),
             Some(&b"two"[..])
@@ -1093,11 +1138,16 @@ mod tests {
         assert_eq!(now(), closed);
         let left = || std::fs::read_dir(path.parent().expect("folder")).expect("list");
         assert_eq!(left().count(), 1);
+        let mode = mode_of(&std::fs::metadata(&path).expect("there"));
+        assert_eq!(mode & 0o222, 0);
+        std::fs::remove_file(&path).expect("removed");
+        put_in_place(&path, b"three", Some(mode), true).expect("made again");
+        assert_eq!(now(), closed);
 
         // Where it cannot be moved into its place, nothing is left beside it.
         let folder = root.join("folder/file");
         std::fs::create_dir_all(folder.join("in the way")).expect("folder");
-        put_in_place(&folder, b"x", None).expect_err("a folder is there");
+        put_in_place(&folder, b"x", None, true).expect_err("a folder is there");
         let left = std::fs::read_dir(root.join("folder")).expect("list");
         assert_eq!(left.count(), 1);
     }

@@ -627,6 +627,8 @@ impl Restored {
 
     /// One line for each file, those that stay last.
     pub fn lines(&self, redo: bool, done: bool) -> Vec<String> {
+        /// Most files listed that went back, and most that did not.
+        const LISTED: usize = 40;
         let line = |change: &FileChange| {
             if redo {
                 change.line()
@@ -635,11 +637,18 @@ impl Restored {
             }
         };
         let (left, back): (Vec<_>, Vec<_>) = self.changes.iter().partition(|change| stays(change));
+        let more = back.len().saturating_sub(LISTED);
+        let more = (more > 0).then(|| format!("and {more} more files"));
         let missed = self.missed.iter().map(|missed| missed.line(done));
+        let others = self.missed.len().saturating_sub(LISTED);
+        let others = (others > 0).then(|| format!("and {others} more that stay as they are"));
         back.into_iter()
-            .chain(left)
+            .take(LISTED)
             .map(line)
-            .chain(missed)
+            .chain(more)
+            .chain(left.into_iter().map(line))
+            .chain(missed.take(LISTED))
+            .chain(others)
             .collect()
     }
 
@@ -667,10 +676,25 @@ impl Restored {
     }
 }
 
+/// Says at the end of a turn what of it undo will not bring back.
+pub fn not_covered(missed: &[Missed]) -> Option<String> {
+    /// Most files named.
+    const NAMED: usize = 3;
+    let mut names: Vec<String> = missed
+        .iter()
+        .take(NAMED)
+        .map(|missed| format!("{} ({})", missed.path, missed.why))
+        .collect();
+    if missed.len() > NAMED {
+        names.push(format!("{} more", missed.len().saturating_sub(NAMED)));
+    }
+    (!names.is_empty()).then(|| format!("undo does not cover {}", names.join(", ")))
+}
+
 /// Whether a restore leaves a change of the turn as it is. One that git ignores there is
 /// left too, but the turn changed the rules and not the file, or it is among the missed.
 const fn stays(change: &FileChange) -> bool {
-    matches!(change.kind, ChangeKind::Repository)
+    matches!(change.kind, ChangeKind::Repository | ChangeKind::Link)
 }
 
 /// The refusal for a turn whose start snapshot was not ready in time.
@@ -733,6 +757,8 @@ pub fn restore_to(
     let mut back = shadow.step_back(&before, &timeline.steps(request))?;
     timeline.know_beside(beside);
     let turns = timeline.beside_steps(request);
+    // What a link led to is where it was. Its files are not put in the place of the link.
+    back.tree = shadow.leaving(&back.tree, &before, &beside.links(&turns))?;
     let way = if request.direction == RestoreDirection::Redo {
         Way::Forward
     } else {
@@ -1001,7 +1027,8 @@ enum Whose {
 
 impl Own {
     /// Whose work `file` is, one that is not at the end of the turn as it was when the
-    /// turn `began`. `elsewhere` has what another session changed since.
+    /// turn `began`. `elsewhere` has what another session changed since, and `named` says
+    /// that the words of a command have the file.
     ///
     /// A command can change any file, so what changed while one ran is taken for its
     /// work. What a file says it changed at another time was somebody else.
@@ -1011,6 +1038,7 @@ impl Own {
         file: &str,
         began: SystemTime,
         elsewhere: &SortedSet<String>,
+        named: bool,
     ) -> Whose {
         let name = file.to_lowercase();
         if self.mixed.contains(&name) {
@@ -1033,7 +1061,7 @@ impl Own {
         let Some(time) = last_change(&workspace.join(file)) else {
             return Whose::Turn;
         };
-        let found = self.changed.contains(&name);
+        let found = named || self.changed.contains(&name);
         // One that is moved can keep its time.
         if time < began {
             return if found { Whose::Turn } else { Whose::Both };
@@ -1134,21 +1162,36 @@ pub struct Change {
     pub files: Vec<String>,
     /// Whether it can change any other as well.
     pub any: bool,
+    /// How the call and the turn call these files, with the name each has. A link on the
+    /// way can be gone when the turn has ended.
+    names: Vec<(String, String)>,
+    /// The command line it runs and the directory it starts in, whose words say more.
+    line: Option<(String, Option<String>)>,
 }
 
 impl Change {
     /// A change of these files and no other.
     pub const fn of(files: Vec<String>) -> Self {
-        Self { files, any: false }
+        Self {
+            files,
+            any: false,
+            names: Vec::new(),
+            line: None,
+        }
     }
 
-    const fn unknown(files: Vec<String>) -> Self {
-        Self { files, any: true }
+    /// A change of any file, by this command line where it is one.
+    fn unknown(line: Option<(String, Option<String>)>) -> Self {
+        Self {
+            any: true,
+            line,
+            ..Self::of(Vec::new())
+        }
     }
 }
 
-/// The files a call can change. Any for a command, of which only those are named that it
-/// destroys for sure, for a tool of a server, and for a file tool with `hooks` after it.
+/// The files a call can change. Any for a command, for a tool of a server, and for a file
+/// tool with `hooks` after it.
 pub fn changes_of(
     context: &rune_tools::contract::ExecutionContext,
     hooks: &[rune_core::config::Hook],
@@ -1164,53 +1207,30 @@ pub fn changes_of(
             if !command.is_empty() && rune_policy::checks::reads_only(command) {
                 return Change::default();
             }
-            return Change::unknown(destroyed_by(context, command, text("cwd")));
+            let directory = text("cwd").map(str::to_owned);
+            return Change::unknown(Some((command.to_owned(), directory)));
         }
-        _ => return Change::unknown(Vec::new()),
+        _ => return Change::unknown(None),
     }
     let workspace = spelled(context.workspace());
-    let files = rune_agent::verify::paths_in(name, arguments)
-        .iter()
-        // One that cannot be resolved is refused.
-        .filter_map(|raw| named_file(context, &workspace, raw))
-        .collect();
-    Change {
-        files,
-        any: !hooks.is_empty(),
-    }
-}
-
-/// The files of the project whose content a command line destroys, as far as it says so.
-fn destroyed_by(
-    context: &rune_tools::contract::ExecutionContext,
-    line: &str,
-    directory: Option<&str>,
-) -> Vec<String> {
-    use crate::undoable::{Place, Standing, judge};
-    let Some(dialect) = rune_policy::effects::Dialect::of(&rune_exec::shell().0) else {
-        return Vec::new();
-    };
-    // What may run is decided elsewhere. Here it runs.
-    let rules = crate::permissions::builtin_rules_with(
-        &rune_core::config::PermissionMode::FullAccess,
-        false,
-    );
-    let place = Place {
-        workspace: context.workspace(),
-        directory,
-        rules: &rules,
-        dialect,
-        own: &[],
-        started: &|_| false,
-    };
-    let judged = judge(line, &place).unwrap_or_default();
+    let mut names = Vec::new();
     let mut files = Vec::new();
-    for command in judged {
-        if let Standing::Undoable(lost) = command.standing {
-            files.extend(lost);
+    for raw in rune_agent::verify::paths_in(name, arguments) {
+        // One that cannot be resolved is refused.
+        let Some(file) = named_file(context, &workspace, &raw) else {
+            continue;
+        };
+        if let Ok(resolved) = rune_tools::resolve(context, &raw) {
+            names.push((plain(resolved.path.as_str()), file.clone()));
         }
+        names.push((plain(&raw), file.clone()));
+        files.push(file);
     }
-    files
+    Change {
+        any: !hooks.is_empty(),
+        names,
+        ..Change::of(files)
+    }
 }
 
 /// A path as it is spelled on disk, which is how a snapshot has it. What is not there
@@ -1245,13 +1265,21 @@ fn in_project(
 /// What the calls of a turn tell of who changed files. With `hooks`, and while something
 /// runs in the background, any file may have been changed at any time.
 pub fn own_changes(
+    checkpoints: Option<&Checkpoints>,
     context: &rune_tools::contract::ExecutionContext,
     hooks: &[rune_core::config::Hook],
     outcome: &rune_agent::turn::TurnOutcome,
 ) -> Own {
     let workspace = spelled(context.workspace());
     let lower = |name: String| name.to_lowercase();
-    let named = |raw: &str| named_file(context, &workspace, raw).map(lower);
+    let known = checkpoints.map(|checkpoints| checkpoints.shared.lock().names.clone());
+    let known: SortedMap<String, String> = known.unwrap_or_default().into_iter().collect();
+    let named = |raw: &str| {
+        let known = known.get(&plain(raw)).cloned();
+        known
+            .or_else(|| named_file(context, &workspace, raw))
+            .map(lower)
+    };
     let changed = rune_agent::verify::changed(&outcome.calls);
     let mut unseen = changed.unseen || !hooks.is_empty() || rune_tools::shell::background().0 > 0;
     let mut files = SortedSet::new();
@@ -1274,6 +1302,15 @@ pub fn own_changes(
             .flat_map(|changes| changes.files.iter().cloned().map(lower))
             .collect(),
         unseen,
+    }
+}
+
+/// A path as the records of a turn have it, however a call writes it on Windows.
+fn plain(raw: &str) -> String {
+    if cfg!(windows) {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
     }
 }
 
@@ -1307,6 +1344,8 @@ struct State {
     /// What the files held that a file tool changed while the start snapshot of the
     /// turn was not ready, `None` for one that was not there.
     originals: Vec<(String, Option<Vec<u8>>)>,
+    /// How the calls of the turn call the files they name, with the name each has.
+    names: Vec<(String, String)>,
     latest: Option<CheckpointRecord>,
     /// Whether a snapshot was asked for, rather than only the preparation.
     asked: bool,
@@ -1483,6 +1522,8 @@ pub enum Was {
     Link(HeldFile),
     /// A file no snapshot holds, for its size.
     Large,
+    /// What nothing was kept of, for this reason.
+    NotKept(String),
     /// Another repository.
     Repository,
 }
@@ -1818,7 +1859,7 @@ impl Checkpoints {
                     Ok(None) => Was::Absent,
                     Ok(Some(bytes)) if bytes.len() > largest => Was::File(Err(bytes.len())),
                     Ok(Some(bytes)) => Was::File(Ok(bytes)),
-                    Err(crate::beside::Lost) => Was::Large,
+                    Err(was) => was,
                 },
                 runs: None,
                 repository: None,
@@ -1840,6 +1881,7 @@ impl Checkpoints {
             let mut state = self.shared.lock();
             state.requested = turn;
             state.began = Some(SystemTime::now());
+            state.names.clear();
             state.originals.clear();
         }
         self.shared.beside().begin(turn);
@@ -1861,19 +1903,53 @@ impl Checkpoints {
         &self,
         first: bool,
         workspace: &Utf8Path,
-        change: Change,
+        mut change: Change,
         say: impl Fn(String),
     ) {
         if first {
             self.wait_saying(QUIET_WAIT, CHANGE_WAIT, &say);
         }
-        if !change.files.is_empty() {
+        self.shared.lock().names.append(&mut change.names);
+        let mut missed = Vec::new();
+        if let Some((line, directory)) = &change.line
+            && let Some(dialect) = rune_policy::effects::Dialect::of(&rune_exec::shell().0)
+        {
+            let stored = std::cell::OnceCell::new();
+            let named = crate::gone::named_by(
+                line,
+                &crate::gone::Place {
+                    workspace: &spelled(workspace),
+                    directory: directory.as_deref(),
+                    dialect,
+                    held: &|file| stored.get_or_init(|| self.stored()).contains(file),
+                },
+            );
+            change.files.extend(named.files);
+            missed = named.missed;
+        }
+        if !change.files.is_empty() || !missed.is_empty() {
             tell_others(&self.store, &self.session(), &change.files);
-            self.shared.beside().remember(&change.files);
+            self.shared.beside().remember(&change.files, &missed);
         }
         let mut files = change.files;
         files.retain(|file| !Utf8Path::new(file).is_absolute());
         self.keep_originals(workspace, (!change.any).then_some(files), say);
+    }
+
+    /// The files the first snapshot of the turn holds as they were before it, or none
+    /// where it does not tell.
+    fn stored(&self) -> std::collections::HashSet<String> {
+        {
+            let state = self.shared.lock();
+            if state.started < state.requested || state.late.contains(&state.requested) {
+                return std::collections::HashSet::new();
+            }
+        }
+        let mut stored = rune_session::shadow::stored_names(&self.store);
+        for left_out in self.shared.beside().left_out() {
+            stored.remove(left_out);
+        }
+        stored
     }
 
     fn keep_originals(
@@ -2033,11 +2109,18 @@ impl Checkpoints {
 
     /// Queues the end snapshot of `turn`. `own` says who changed files, where its calls
     /// tell.
-    pub fn turn_finished(&self, turn: u64, own: Option<Own>) {
-        self.shared.beside().leave(turn);
+    ///
+    /// Returns the files it changed that undo will not bring back.
+    pub fn turn_finished(&self, turn: u64, own: Option<Own>) -> Vec<Missed> {
+        let mut missed = self.shared.beside().leave(turn);
+        if !missed.is_empty() {
+            let stored = self.stored();
+            missed.retain(|missed| !stored.contains(&missed.path));
+        }
         let began = self.shared.lock().began;
         let own = began.zip(own);
         self.send(turn, Boundary::End, own);
+        missed
     }
 
     /// The latest checkpoint written by this session.
@@ -2138,9 +2221,9 @@ fn unheld(
             }
         },
         |file| {
-            // Its words named the file, so the turn had a part in it.
+            // The turn had a part in each of these.
             own.is_some_and(|(began, own)| {
-                own.whose(shadow.workspace(), file, *began, elsewhere) != Whose::Turn
+                own.whose(shadow.workspace(), file, *began, elsewhere, true) != Whose::Turn
             })
         },
     )
@@ -2218,7 +2301,7 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
     if let Some((began, own)) = job.own.as_ref().filter(|_| sure) {
         let mut of_turn = !unheld.is_empty();
         for file in touched.into_iter().flatten() {
-            match own.whose(shadow.workspace(), &file.path, *began, &elsewhere) {
+            match own.whose(shadow.workspace(), &file.path, *began, &elsewhere, false) {
                 Whose::Turn => of_turn = true,
                 Whose::Others => outside.push(file.path),
                 Whose::Both => mixed.push(file.path),
@@ -3107,7 +3190,10 @@ mod tests {
             Some("Files were restored to their state before turn 1.")
         );
         let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Redo, false);
-        assert_eq!(lines[0], "restored the workspace to after turn 1");
+        assert_eq!(
+            lines[0], "restored the workspace to after turn 1",
+            "{lines:?}"
+        );
         for name in names {
             assert_eq!(read(name).as_deref(), Some("after\n"), "{lines:?}");
         }
@@ -3202,12 +3288,13 @@ mod tests {
 
         let checkpoints = reopened(&fixture, &id);
         let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, true);
-        assert_eq!(lines[2], "stays as it is: .env.local (git ignores it)");
+        let why = "it may hold a secret, so it was kept only until Rune was closed";
+        assert_eq!(lines[2], format!("stays as it is: .env.local ({why})"));
         let (lines, told) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
         let expected = [
-            "restored 1 of 2 files to before turn 1",
-            "restored a.txt +1 -1",
-            "not restored: .env.local (git ignores it)",
+            "restored 1 of 2 files to before turn 1".to_owned(),
+            "restored a.txt +1 -1".to_owned(),
+            format!("not restored: .env.local ({why})"),
         ];
         assert_eq!(lines, expected);
         let told = told.expect("the model is told");
@@ -3229,7 +3316,7 @@ mod tests {
         let command = |turn: u64, work: &dyn Fn()| {
             checkpoints.turn_started(turn);
             assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
-            let change = Change::unknown(Vec::new());
+            let change = Change::unknown(None);
             checkpoints.before_change(false, &fixture.workspace, change, |line| panic!("{line}"));
             work();
             checkpoints.turn_finished(turn, None);
@@ -3255,24 +3342,19 @@ mod tests {
     }
 
     #[test]
-    fn a_command_names_the_files_it_destroys() {
+    fn a_command_is_looked_at_and_a_file_tool_names_its_files() {
         let fixture = fixture();
         let context = rune_tools::contract::ExecutionContext::new(fixture.workspace.clone());
         let change =
             |name: &str, arguments: serde_json::Value| changes_of(&context, &[], name, &arguments);
         std::fs::write(fixture.workspace.join("data.csv"), "1,2\n").expect("file");
         let line = serde_json::json!({ "action": "run", "command": "rm data.csv" });
-        assert_eq!(
-            change("shell", line),
-            Change::unknown(vec!["data.csv".to_owned()])
-        );
+        let runs = Some(("rm data.csv".to_owned(), None));
+        assert_eq!(change("shell", line), Change::unknown(runs));
         let line = serde_json::json!({ "action": "run", "command": "git status" });
         assert_eq!(change("shell", line), Change::default());
         let edit = serde_json::json!({ "path": "a.txt" });
-        assert_eq!(
-            change("edit_file", edit),
-            Change::of(vec!["a.txt".to_owned()])
-        );
+        assert_eq!(change("edit_file", edit).files, ["a.txt"]);
     }
 
     #[test]

@@ -40,6 +40,7 @@ mod draft;
 mod editor;
 mod file_index;
 mod goes_on;
+mod gone;
 mod headless_command;
 mod help;
 mod helper_usage;
@@ -2428,7 +2429,7 @@ fn run_session_restore(
                 let action = match change.kind {
                     ChangeKind::Added => "delete",
                     ChangeKind::Modified | ChangeKind::Deleted => "restore",
-                    ChangeKind::Kept | ChangeKind::Repository => "keep",
+                    ChangeKind::Kept | ChangeKind::Repository | ChangeKind::Link => "keep",
                 };
                 let mut listed = serde_json::json!({
                     "path": change.path,
@@ -2438,6 +2439,7 @@ fn run_session_restore(
                         ChangeKind::Deleted => "deleted",
                         ChangeKind::Kept => "ignored",
                         ChangeKind::Repository => "repository",
+                        ChangeKind::Link => "link",
                     },
                     "added": change.added,
                     "removed": change.removed,

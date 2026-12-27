@@ -94,6 +94,7 @@ impl Held {
             Was::File(held) => Self::from_store(held, object),
             Was::Link(held) => Self::link(&String::from_utf8_lossy(&held.unwrap_or_default())),
             Was::Large => Self::other("too large for a snapshot"),
+            Was::NotKept(why) => Self::other(format!("not kept: {why}")),
             Was::Repository => Self::other("another repository"),
         }
     }
@@ -112,9 +113,10 @@ impl Held {
             return Self::other("not a regular file");
         }
         match usize::try_from(meta.len()) {
-            Ok(bytes) if bytes <= LARGEST => {
-                std::fs::read(path).map_or(Self::Absent, Self::from_bytes)
-            }
+            Ok(bytes) if bytes <= LARGEST => match rune_core::paths::content_of(path) {
+                Ok(content) => content.map_or(Self::Absent, Self::from_bytes),
+                Err(_) => Self::other("cannot be read now"),
+            },
             bytes => {
                 let read = (meta.len() <= COMPARED_BYTES).then(|| std::fs::read(path).ok());
                 let object = read.flatten().map(|held| blob_id(&held));

@@ -764,14 +764,19 @@ impl Extras for EditorSession {
     }
 
     fn turn_ran(&self, turn: &TurnScope<'_>, outcome: &TurnOutcome) {
-        let hooks = &self.settings.hooks;
-        let own = crate::checkpoint::own_changes(&turn.host.context(), hooks, outcome);
+        let (hooks, context) = (&self.settings.hooks, turn.host.context());
+        let checkpoints = self.checkpoints();
+        let own = checkpoints.as_deref();
+        let own = crate::checkpoint::own_changes(own, &context, hooks, outcome);
         *lock(&self.own) = Some(own);
     }
 
     fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>) {
         if let Some(checkpoints) = self.checkpoints() {
-            checkpoints.turn_finished(turn.number, lock(&self.own).take());
+            let missed = checkpoints.turn_finished(turn.number, lock(&self.own).take());
+            if let Some(text) = crate::checkpoint::not_covered(&missed) {
+                turn.host.emit(Event::Notice { text });
+            }
         }
         self.tell_late(turn.host);
         match outcome.err().map(RuneError::message) {

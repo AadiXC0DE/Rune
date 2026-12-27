@@ -142,6 +142,15 @@ Notable changes, newest first. Each entry describes what a user can observe.
   ran a command. One command was enough for it to take back everything that had changed meanwhile,
   your work and that of another session in the same folder included. What only you or that session
   touched now stays.
+- A folder that a command removes comes back with `/undo` when git ignores it, also with a link or a
+  repository inside it or with more than 2,000 files, up to 5,000. Nothing was kept of such a
+  folder, and `/undo` said that the workspace was restored. A repository inside is named and not
+  kept.
+- What undo will not bring back is said under the turn that removed it, with the reason.
+- On Windows a link that a command removed no longer comes back as a folder of copies. It is named.
+- `mv` and `cp` of files git ignores leave nothing behind after `/undo`, and `/undo` lists at most
+  40 files.
+- On Windows `/undo` puts back a file that may only be read, and it keeps that mark.
 
 ## 0.2.1
 

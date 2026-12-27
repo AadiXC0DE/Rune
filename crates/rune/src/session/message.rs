@@ -409,8 +409,9 @@ impl Conversation<'_> {
                 .failed_turn(&partial, &err)?;
             host.notify("turn_failed", &format!("turn failed: {}", err.message()));
         }
+        let mut missed = Vec::new();
         if let Some(checkpoints) = &host.undo.checkpoints {
-            checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
+            missed = checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
         }
         let history_start = host
             .transcript_history_len
@@ -468,6 +469,9 @@ impl Conversation<'_> {
         host.notify_turn_end(keys.reader.focus(), host.turn_elapsed(), how);
         let mut lines =
             report_failed_turn(&err, host, ran.diagnostic.as_deref(), &self.provider_name);
+        if let Some(said) = crate::checkpoint::not_covered(&missed) {
+            lines.extend(host.entry_rows(&[Entry::warning(said)]));
+        }
         if stopped_waiting {
             let others = host.other_providers();
             lines.extend(host.entry_rows(&[Entry::notice(go_on::limit_row(
@@ -518,9 +522,11 @@ impl Conversation<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .turn(outcome)?;
         host.notify("turn_finished", "turn finished");
+        let mut missed = Vec::new();
         if let Some(checkpoints) = &host.undo.checkpoints {
-            checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
+            missed = checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
         }
+        let not_covered = crate::checkpoint::not_covered(&missed);
         host.capture_history(self.history);
         host.record_context_usage(self.history, &outcome.last_request)?;
         let elapsed = host
@@ -569,8 +575,8 @@ impl Conversation<'_> {
                 .collect::<Vec<_>>()
                 .join(", ");
             lines.push(format!("Summary: {}", transcript::sanitize(&text)));
-            if let Some(proof) = &proof {
-                lines.push(format!("Summary: {}", transcript::sanitize(proof)));
+            for more in proof.iter().chain(&not_covered) {
+                lines.push(format!("Summary: {}", transcript::sanitize(more)));
             }
         }
         if !host.accessible
@@ -599,6 +605,9 @@ impl Conversation<'_> {
             let mut rows = vec![format!("{dim}  {summary}{reset}")];
             if let Some(proof) = &proof {
                 rows.extend(host.proof_rows(proof, outcome.verification));
+            }
+            if let Some(said) = &not_covered {
+                rows.extend(host.proof_rows(said, turn::Verification::Unverified));
             }
             lines.extend(host.spaced(RowKind::Summary, &rows));
         }

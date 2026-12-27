@@ -276,3 +276,103 @@ fn what_another_session_changed_meanwhile_is_not_taken_back() {
     assert_eq!(project.read("a.local").as_deref(), Some("v0\n"));
     assert_eq!(project.read("b.py").as_deref(), Some("B1\n"));
 }
+
+/// Says a folder of links to `to` at `from`, as far as this system lets anybody make one.
+fn link(to: &Path, from: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, from).expect("a link");
+    #[cfg(windows)]
+    {
+        let plain = |path: &Path| path.to_str().expect("text").replace('/', "\\");
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J", &plain(from), &plain(to)])
+            .output()
+            .expect("cmd runs");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+/// It said that the workspace was restored, and the folder was gone for good.
+#[test]
+fn a_folder_that_was_removed_comes_back_but_for_what_is_named() {
+    let project = Project::new(&[("app.py", "one\n"), ("real/x.txt", "x\n")]);
+    project.write("data/mine.txt", "notes\n");
+    project.write("data/deep/more.txt", "more\n");
+    project.write("data/repo/work.py", "work\n");
+    git(&project.path("data/repo"), &["init", "-q"]);
+    link(&project.path("real"), &project.path("data/ln"));
+    let output = project.turn(vec![
+        shell("1", "rm -rf data; echo q > app.py"),
+        Turn::text("Done."),
+    ]);
+    // Said as the turn ends, while there may be another copy.
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("undo does not cover data/"), "{said}");
+    assert!(
+        said.contains("data/repo/ (it is a repository of its own)"),
+        "{said}"
+    );
+    assert!(!project.path("data").exists());
+
+    let done = project.restore(&[]);
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"), "{done}");
+    assert_eq!(project.read("data/mine.txt").as_deref(), Some("notes\n"));
+    assert_eq!(
+        project.read("data/deep/more.txt").as_deref(),
+        Some("more\n")
+    );
+    let mut missed = paths(&done, "not_restored");
+    missed.sort();
+    // Windows lets only some users make a link, so there it is named.
+    if cfg!(windows) {
+        assert_eq!(missed, ["data/ln", "data/repo/"], "{done}");
+        assert!(std::fs::symlink_metadata(project.path("data/ln")).is_err());
+    } else {
+        assert_eq!(missed, ["data/repo/"], "{done}");
+        let link = std::fs::symlink_metadata(project.path("data/ln")).expect("the link");
+        assert!(link.is_symlink());
+    }
+    assert_eq!(project.read("real/x.txt").as_deref(), Some("x\n"));
+}
+
+/// Its files came back in a folder of that name, which no longer led anywhere.
+#[test]
+fn a_link_that_was_removed_does_not_come_back_as_a_folder_of_copies() {
+    let project = Project::new(&[("app.py", "one\n"), ("real/x.txt", "x\n")]);
+    link(&project.path("real"), &project.path("jn"));
+    git(&project.path(""), &["add", "-A"]);
+    project.turn(vec![
+        edit("1", "jn/x.txt", "x", "changed"),
+        shell("2", "rm -rf jn; echo q > app.py"),
+        Turn::text("Done."),
+    ]);
+    assert_eq!(project.read("real/x.txt").as_deref(), Some("changed\n"));
+    assert!(std::fs::symlink_metadata(project.path("jn")).is_err());
+    let done = project.restore(&[]);
+    assert_eq!(done["outside_changes"], Value::Null, "{done}");
+    // The file the link led to was changed by its name through the link.
+    assert_eq!(project.read("real/x.txt").as_deref(), Some("x\n"), "{done}");
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"));
+    match std::fs::symlink_metadata(project.path("jn")) {
+        Ok(link) => assert!(link.is_symlink(), "{done}"),
+        Err(_) => assert_eq!(paths(&done, "not_restored"), ["jn"], "{done}"),
+    }
+}
+
+/// What git ignores was left where a command had moved it, and nothing said so.
+#[test]
+fn a_folder_that_was_moved_leaves_nothing_behind() {
+    let project = Project::new(&[("d/t.txt", "t\n"), ("app.py", "one\n")]);
+    project.write("d/k.local", "k\n");
+    project.turn(vec![
+        shell("1", "mv d e; echo log > new.out; mkdir empty"),
+        Turn::text("Done."),
+    ]);
+    assert_eq!(project.read("e/k.local").as_deref(), Some("k\n"));
+    let done = project.restore(&[]);
+    assert_eq!(done["outside_changes"], Value::Null, "{done}");
+    assert_eq!(done["not_restored"], Value::Null, "{done}");
+    assert_eq!(project.read("d/k.local").as_deref(), Some("k\n"));
+    assert_eq!(project.read("d/t.txt").as_deref(), Some("t\n"));
+    assert!(!project.path("e").exists() && !project.path("new.out").exists());
+}

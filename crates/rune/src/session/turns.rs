@@ -101,12 +101,15 @@ impl SessionHost {
             self.subagent.as_deref(),
         );
         // Also of one that was stopped, which is an error for whoever waits for it.
+        let checkpoints = self.undo.checkpoints.as_ref();
         let own = ran
             .as_ref()
             .ok()
-            .filter(|_| self.undo.checkpoints.is_some());
-        *lock_value(&self.undo.own) =
-            own.map(|ran| crate::checkpoint::own_changes(&self.context, &self.hooks, ran));
+            .filter(|_| checkpoints.is_some())
+            .map(|ran| {
+                crate::checkpoint::own_changes(checkpoints, &self.context, &self.hooks, ran)
+            });
+        *lock_value(&self.undo.own) = own;
         ran
     }
 

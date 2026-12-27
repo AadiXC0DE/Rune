@@ -29,6 +29,8 @@ pub use touched::{Entry, HeldFile, Touched};
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
+/// File in a shadow with the list of what the last snapshot holds.
+const INDEX_FILE: &str = "rune-index";
 /// File in a shadow naming the workspace it belongs to.
 const WORKSPACE_FILE: &str = "rune-workspace";
 /// Untracked files larger than this are left out of a snapshot.
@@ -79,6 +81,8 @@ pub enum ChangeKind {
     /// Another repository in the project, which a restore leaves as it is. Only the
     /// commit it is at differs.
     Repository,
+    /// A link that this system does not let the user make, so a restore leaves it out.
+    Link,
 }
 
 impl FileChange {
@@ -102,7 +106,7 @@ impl FileChange {
     pub fn line(&self) -> String {
         let letter = match self.kind {
             ChangeKind::Added => 'A',
-            ChangeKind::Modified | ChangeKind::Repository => 'M',
+            ChangeKind::Modified | ChangeKind::Repository | ChangeKind::Link => 'M',
             ChangeKind::Deleted => 'D',
             ChangeKind::Kept => return self.undo_line(true),
         };
@@ -130,14 +134,19 @@ impl FileChange {
                 if done { "kept" } else { "keep" },
                 self.path
             ),
-            (ChangeKind::Repository, _, _) => format!(
-                "{}: {} (a repository of its own)",
+            (ChangeKind::Repository | ChangeKind::Link, _, _) => format!(
+                "{}: {} ({})",
                 if done {
                     "not restored"
                 } else {
                     "stays as it is"
                 },
-                self.path
+                self.path,
+                if self.kind == ChangeKind::Link {
+                    "a link, which Windows does not let Rune make"
+                } else {
+                    "a repository of its own"
+                }
             ),
             (ChangeKind::Added, _, _) => format!("delete{past} {}", self.path),
             (_, Some(added), Some(removed)) => {
@@ -235,7 +244,7 @@ impl Shadow {
     fn at(paths: &Paths, workspace: Utf8PathBuf) -> Self {
         let git_dir = for_git(shadow_dir(paths, &workspace));
         Self {
-            index: git_dir.join("rune-index"),
+            index: git_dir.join(INDEX_FILE),
             exclude: git_dir.join("info").join("rune-exclude"),
             sessions: paths.sessions_dir(),
             git_dir,
@@ -479,6 +488,7 @@ impl Shadow {
         let mut changes = Vec::new();
         // One a store from an earlier version holds is not restored either.
         let private = self.private_files();
+        let links = std::cell::OnceCell::new();
         while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
             // `:<mode> <mode> <object> <object> <letter>`
             let modes = meta.get(1..14).unwrap_or_default();
@@ -489,15 +499,19 @@ impl Shadow {
                 {
                     ChangeKind::Repository
                 }
-                Some(b'A') => ChangeKind::Added,
                 Some(b'D') => ChangeKind::Deleted,
+                _ if modes.ends_with(b"120000") && !links.get_or_init(|| self.makes_links()) => {
+                    ChangeKind::Link
+                }
+                Some(b'A') => ChangeKind::Added,
                 _ => ChangeKind::Modified,
             };
             let path = String::from_utf8_lossy(path).into_owned();
             if private.holds(&self.workspace.join(&path)) {
                 continue;
             }
-            let counts = counts.get(&path).filter(|_| kind != ChangeKind::Repository);
+            let whole = !matches!(kind, ChangeKind::Repository | ChangeKind::Link);
+            let counts = counts.get(&path).filter(|_| whole);
             let (added, removed) = counts.copied().unwrap_or((None, None));
             changes.push(FileChange {
                 path,
@@ -507,6 +521,19 @@ impl Shadow {
             });
         }
         Ok(changes)
+    }
+
+    /// Whether links can be made here, which Windows lets only some users do.
+    fn makes_links(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let tried = self.git_dir.join("rune-link");
+            let made = std::os::windows::fs::symlink_file("rune", &tried);
+            let _ = std::fs::remove_file(&tried);
+            made.is_ok()
+        }
+        #[cfg(not(windows))]
+        true
     }
 
     /// What making the working tree match `target` does to each file that differs
@@ -970,15 +997,33 @@ impl Shadow {
         if mode == "120000" {
             #[cfg(unix)]
             std::os::unix::fs::symlink(String::from_utf8_lossy(bytes).as_ref(), &temporary)?;
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let to = String::from_utf8_lossy(bytes).replace('/', "\\");
+                let folder = destination.parent().unwrap_or(&destination);
+                if folder.join(&to).is_dir() {
+                    std::os::windows::fs::symlink_dir(&to, &temporary)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&to, &temporary)?;
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             std::fs::write(&temporary, bytes)?;
         } else {
             #[cfg(unix)]
             modes::write(&temporary, &destination, recorded, mode == "100755", bytes)?;
             #[cfg(not(unix))]
-            std::fs::write(&temporary, bytes)?;
+            {
+                std::fs::write(&temporary, bytes)?;
+                // The one mark a file has here for who may change it.
+                if let Ok(meta) = std::fs::symlink_metadata(&destination)
+                    && meta.permissions().readonly()
+                {
+                    std::fs::set_permissions(&temporary, meta.permissions())?;
+                }
+            }
         }
-        std::fs::rename(&temporary, &destination).map_err(|error| {
+        paths::move_into_place(&temporary, &destination).map_err(|error| {
             let _ = std::fs::remove_file(&temporary);
             error.into()
         })
@@ -1331,6 +1376,17 @@ pub fn remove_session(paths: &Paths, workspace: &Utf8Path, session: &str) -> Res
     Ok(())
 }
 
+/// The files the last snapshot in a store holds, by their paths from the workspace on.
+/// Whoever writes one replaces the list at once, so it can be read at any time.
+#[must_use]
+pub fn stored_names(git_dir: &Utf8Path) -> HashSet<String> {
+    let index = std::fs::read(git_dir.join(INDEX_FILE)).ok();
+    let entries = index.and_then(|bytes| rune_core::git_index::parse(&bytes, 20));
+    let files = entries.into_iter().flatten();
+    let files = files.filter(|entry| entry.mode() != rune_core::git_index::SUBMODULE);
+    files.map(|entry| entry.path).collect()
+}
+
 /// Size in bytes of a workspace's checkpoint store, or None when it has none.
 pub fn store_size(paths: &Paths, workspace: &Utf8Path) -> Option<u64> {
     let shadow = Shadow::at(paths, rune_policy::trust::canonical_workspace(workspace));
@@ -1649,6 +1705,77 @@ mod tests {
         assert_eq!(shadow.restore(&now, &tree).expect("restored").len(), 1);
         let text = std::fs::read_to_string(folder.join("deep.txt")).expect("read");
         assert_eq!(text, "one\n");
+    }
+
+    /// Windows moves nothing over a file that may not be written, and one that was put
+    /// back lost the mark.
+    #[test]
+    fn a_file_that_may_not_be_changed_comes_back_as_such() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let path = fixture.workspace.join("a.txt");
+        let close = |closed: bool| {
+            let mut permissions = std::fs::metadata(&path).expect("there").permissions();
+            #[cfg(unix)]
+            std::os::unix::fs::PermissionsExt::set_mode(
+                &mut permissions,
+                if closed { 0o444 } else { 0o644 },
+            );
+            #[cfg(not(unix))]
+            permissions.set_readonly(closed);
+            std::fs::set_permissions(&path, permissions).expect("permissions");
+        };
+        close(true);
+        let (before, _) = shadow.stage().expect("staged");
+        close(false);
+        std::fs::write(&path, "changed\n").expect("file");
+        close(true);
+        let (now, _) = shadow.stage().expect("staged");
+        assert_eq!(shadow.restore(&now, &before).expect("restored").len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "a\n");
+        assert!(
+            std::fs::metadata(&path)
+                .expect("there")
+                .permissions()
+                .readonly()
+        );
+        close(false);
+    }
+
+    /// A text file with the target of the link was written in its place.
+    #[test]
+    fn a_link_is_made_again_or_named_and_never_becomes_a_file() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let (now, _) = shadow.stage().expect("staged");
+        let id = "0".repeat(40);
+        let listed = shadow.list(&now, &[]).expect("listed");
+        let object = stored(&listed)
+            .next()
+            .map_or(id.as_str(), |(_, stored)| stored.object);
+        // The content of a.txt stands for where it led.
+        let link = Entry {
+            mode: "120000".to_owned(),
+            object: object.to_owned(),
+        };
+        let files = [("ln", Some(&link))].into_iter().collect();
+        let with_link = shadow.with_files(&now, &files).expect("a tree");
+        let changes = shadow.restore(&now, &with_link).expect("restored");
+        assert_eq!(changes.len(), 1);
+        let made = std::fs::symlink_metadata(fixture.workspace.join("ln"));
+        if changes[0].kind == ChangeKind::Link {
+            assert!(cfg!(windows) && made.is_err());
+            let line = changes[0].reversed().undo_line(true);
+            assert!(line.starts_with("not restored: ln (a link"), "{line}");
+        } else {
+            assert!(made.expect("there").is_symlink());
+        }
     }
 
     #[test]

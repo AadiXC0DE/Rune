@@ -3480,8 +3480,16 @@ pub fn run(
             }
             if let Some(checkpoints) = host.checkpoints() {
                 let hooks = &host.settings.hooks;
-                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome);
-                checkpoints.turn_finished(turn_number, Some(own));
+                let own = crate::checkpoint::own_changes(
+                    Some(checkpoints),
+                    &host.context,
+                    hooks,
+                    &outcome,
+                );
+                let missed = checkpoints.turn_finished(turn_number, Some(own));
+                if let Some(said) = crate::checkpoint::not_covered(&missed) {
+                    let _ = writeln!(std::io::stderr(), "{said}");
+                }
             }
             log.id.to_string()
         }
