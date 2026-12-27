@@ -11,6 +11,7 @@ use super::approval::COMMENT_HINT;
 use super::completing::{MenuLook, menu_window};
 use super::composer::{draw_prompt, next_key, suspend_session};
 use super::screen::{LiveSink, LockedSink};
+use super::setup::{KEY_NOT_SENT, draft_rows, is_key};
 use super::viewer::view_transcript;
 use super::{SessionHost, lock_value};
 
@@ -75,24 +76,28 @@ pub(super) fn read_line_field(
 ) -> Option<String> {
     let previous = lock_value(&host.approvals.hint).replace(COMMENT_HINT);
     reader.set_context(rune_term::keys::Context::Editor);
+    let mut title = title.to_owned();
     let line = reader.with_temporary_line(|field| {
         loop {
             if host.cancellation.is_cancelled() {
                 return None;
             }
-            let (rows, caret) = transcript::render_draft_at(
+            let (rows, caret) = draft_rows(
                 &super::composer::open_marker(host),
                 field.line(),
                 field.column(),
                 usize::from(host.width()),
             );
-            if draw_field(host, title, &rows, caret).is_err() {
+            if draw_field(host, &title, &rows, caret).is_err() {
                 return None;
             }
             match field.poll_key(rune_term::shell::POLL_INTERVAL) {
                 Some(KeyAction::Submit) => {
                     let text = field.line().trim().to_owned();
-                    if !text.is_empty() {
+                    if is_key(&text) {
+                        field.forget();
+                        KEY_NOT_SENT.clone_into(&mut title);
+                    } else if !text.is_empty() {
                         return Some(text);
                     }
                 }

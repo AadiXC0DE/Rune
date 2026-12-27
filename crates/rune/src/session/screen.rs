@@ -15,6 +15,7 @@ use rune_term::transcript::{self, Entry};
 
 use super::composer::prompt_marker;
 use super::saved::render_entries;
+use super::setup::draft_rows;
 use super::text::{shorten, styled};
 use super::{SessionHost, lock_value};
 
@@ -577,7 +578,7 @@ impl SessionHost {
         // A frame that changes nothing costs only a caret move.
         let marker = &prompt_marker(self);
         let width = usize::from(self.width());
-        let (prompt_rows, caret) = transcript::render_draft_at(marker, line, column, width);
+        let (prompt_rows, caret) = draft_rows(marker, line, column, width);
         let Ok(painted) = self.paint_with_menu(&[], notice, &prompt_rows, &rows, &[], caret, paced)
         else {
             return;
@@ -805,7 +806,7 @@ impl SessionHost {
         }
         let marker = &prompt_marker(self);
         let width = usize::from(self.width());
-        let (prompt_rows, caret) = transcript::render_draft_at(marker, &line, column, width);
+        let (prompt_rows, caret) = draft_rows(marker, &line, column, width);
         if let Ok(painted) = self.paint(lines, None, &prompt_rows, &rows, caret) {
             self.show(&painted);
         }

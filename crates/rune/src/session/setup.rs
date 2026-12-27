@@ -24,6 +24,7 @@ use rune_term::input::KeyAction;
 use rune_term::picker::Picker;
 use rune_term::shell::{Input, InputSource};
 use rune_term::theme::Slot;
+use rune_term::transcript;
 
 use asking::{Address, Field, Wanted, ask, ask_address, ask_key, ask_name};
 pub(super) use asking::{Keys, decide, key_rows};
@@ -710,53 +711,112 @@ fn is_in_use(host: &SessionHost, entry: &KnownProvider) -> bool {
 }
 
 /// A key found where a message is typed.
-struct Pasted {
+struct Pasted<'a> {
     /// What it is, when it has the shape of one.
     kind: Option<&'static str>,
-    key: String,
+    key: &'a str,
     /// The provider it was typed behind, in `/connect openai <key>`.
-    named: Option<&'static KnownProvider>,
+    named: Option<&'a str>,
 }
 
-/// The provider named before the rest of a `/connect` line, and that rest. Any other
-/// line is all rest.
-fn behind_connect(line: &str) -> (Option<&'static KnownProvider>, &str) {
+/// A line in the parts a key is looked for in.
+struct Typed<'a> {
+    /// The provider named behind `/connect`, before more words.
+    provider: Option<&'a str>,
+    /// Whether it is a line of `/connect`.
+    connects: bool,
+    /// What stands behind the command, the `#` or the `!` it begins with, or all of it.
+    rest: &'a str,
+}
+
+fn parts(line: &str) -> Typed<'_> {
     let line = line.trim();
-    let rest = line
-        .strip_prefix("/connect ")
-        .or_else(|| line.strip_prefix("/login "));
-    let Some(rest) = rest else {
-        return (None, line);
+    let whole = |rest| Typed {
+        provider: None,
+        connects: false,
+        rest,
+    };
+    let Some(command) = line.strip_prefix('/') else {
+        return whole(line.trim_start_matches(['#', '!']).trim_start());
+    };
+    let Some((name, rest)) = command.split_once(' ') else {
+        return whole(line);
     };
     let rest = rest.trim_start();
-    match rest.split_once(' ') {
-        Some((name, key)) => match connect_flow::resolve_choice(name) {
-            Some(entry) => (Some(entry), key.trim_start()),
-            None => (None, rest),
-        },
-        None => (None, rest),
+    if !matches!(name, "connect" | "login") {
+        return whole(rest);
+    }
+    let named = rest
+        .split_once(' ')
+        .map(|(provider, key)| (provider, key.trim_start()))
+        .filter(|(_, key)| !key.starts_with("--"));
+    Typed {
+        provider: named.map(|(provider, _)| provider),
+        connects: true,
+        rest: named.map_or(rest, |(_, key)| key),
     }
 }
 
+/// Whether a line is a key and nothing else, beside what it was copied with.
+pub(super) fn is_key(line: &str) -> bool {
+    key_in(line).is_some()
+}
+
+/// The most of a key that is drawn before it can be told from a word.
+const KEY_BEGINS: usize = 12;
+
+/// How long a secret is, in place of it.
+fn hidden(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => "(hidden, 1 character)".to_owned(),
+        count => format!("(hidden, {count} characters)"),
+    }
+}
+
+/// Lays out a line that is being typed. A key is counted and not drawn, wherever it is
+/// typed: it would stay in the scrollback.
+pub(super) fn draft_rows(
+    marker: &str,
+    line: &str,
+    column: usize,
+    width: usize,
+) -> (Vec<String>, (u16, u16)) {
+    let typed = parts(line);
+    let long = typed.rest.len() > KEY_BEGINS;
+    let one_word = !typed.rest.contains(char::is_whitespace);
+    // Behind the name of a provider nothing else is expected.
+    if is_key(typed.rest)
+        || long && (begins_like_token(typed.rest) || typed.provider.is_some() && one_word)
+    {
+        let before = line.trim().strip_suffix(typed.rest).unwrap_or_default();
+        let shown = format!("{before}{}", hidden(typed.rest.chars().count()));
+        return transcript::render_draft_at(marker, &shown, shown.chars().count(), width);
+    }
+    transcript::render_draft_at(marker, line, column, width)
+}
+
 /// Finds out whether what is typed is a key and no message. One without a shape is
-/// taken for one only when it is `sent`, and only while there is no connection: it
-/// may be a word still being typed, or the name of a commit.
-fn pasted_key(line: &str, sent: bool, connected: bool) -> Option<Pasted> {
-    let (named, rest) = behind_connect(line);
-    let made = |kind, key: &str| Pasted {
+/// taken for one only when it is `sent`, and only behind the name of a provider or while
+/// there is no connection: it may be a word still being typed, or the name of a commit.
+fn pasted_key<'a>(line: &'a str, sent: bool, connected: bool) -> Option<Pasted<'a>> {
+    let Typed {
+        provider,
+        connects,
+        rest,
+    } = parts(line);
+    let made = |kind, key: &'a str| Pasted {
         kind,
-        key: key.to_owned(),
-        named,
+        key,
+        named: provider,
     };
     if let Some((kind, key)) = key_in(rest) {
         return Some(made(Some(kind), key));
     }
-    if rest != line.trim()
-        && let Some(key) = key_among(rest)
-    {
+    if connects && let Some(key) = key_among(rest) {
         return Some(made(token_kind(key), key));
     }
-    (sent && !connected && may_be_key(rest)).then(|| made(None, rest))
+    (sent && (provider.is_some() || !connected) && may_be_key(rest)).then(|| made(None, rest))
 }
 
 /// Takes a key out of the prompt, where a message was expected, and offers it to the
@@ -767,7 +827,8 @@ pub(super) fn take_pasted_key(
     reader: &mut rune_term::input::KeyReader,
     sent: bool,
 ) -> Option<String> {
-    let found = pasted_key(&reader.expanded_line(), sent, host.setup.is_connected())?;
+    let line = reader.expanded_line();
+    let found = pasted_key(&line, sent, host.setup.is_connected())?;
     reader.forget();
     host.clear_draft();
     Some(offer_key(host, found))
@@ -778,7 +839,7 @@ pub(super) const KEY_NOT_SENT: &str = "that is an API key, so it was not sent or
 
 /// Opens the card for a key that was given as a message: on the provider that gets
 /// it when that is clear, and on the list when it is not.
-fn offer_key(host: &SessionHost, found: Pasted) -> String {
+fn offer_key(host: &SessionHost, found: Pasted<'_>) -> String {
     let Pasted { kind, key, named } = found;
     let what = match kind {
         Some(kind) if !providers::is_provider_key(kind) => {
@@ -792,9 +853,10 @@ fn offer_key(host: &SessionHost, found: Pasted) -> String {
     };
     let connected = host.setup.is_connected();
     let receiver = named
-        .or_else(|| receiver(host, kind).filter(|_| connected))
+        .and_then(|name| known_entry(host, name))
+        .or_else(|| receiver(host, kind).filter(|_| connected && named.is_none()))
         .or_else(|| kind.and_then(providers::issuer));
-    *lock_value(&host.setup.key) = Some((receiver, key));
+    *lock_value(&host.setup.key) = Some((receiver, key.to_owned()));
     match receiver {
         Some(entry) if connected => host.setup.ask_about(entry, what.to_owned()),
         Some(entry) => host.open_card(Some(format!(
@@ -953,7 +1015,7 @@ pub(super) fn whole_key(reader: &mut rune_term::input::KeyReader, key: KeyAction
     let mut line = reader.expanded_line();
     let mut changed = std::time::Instant::now();
     // Typing is reported as `Ignored`; any other key acts on what is there.
-    while last == KeyAction::Ignored && begins_like_token(behind_connect(&line).1) {
+    while last == KeyAction::Ignored && begins_like_token(parts(&line).rest) {
         let left = SETTLED.saturating_sub(changed.elapsed());
         if left.is_zero() {
             break;

@@ -11,11 +11,11 @@ use std::io::Write as _;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::engine::flag;
 use rune_term::theme::Slot;
-use rune_term::transcript;
 use rune_term::width::{str_width, wrap};
 
 use super::composer::prompt_marker;
 use super::screen::{LockedSink, RowKind};
+use super::setup::draft_rows;
 use super::text::styled;
 use super::{SessionHost, lock_value};
 
@@ -226,8 +226,7 @@ impl<'a> Shown<'a> {
         host.refresh_size();
         let width = usize::from(host.width());
         let (mut rows, answers) = card.rows(&host.look(), width);
-        let (prompt, caret) =
-            transcript::render_draft_at(&prompt_marker(host), line, column, width);
+        let (prompt, caret) = draft_rows(&prompt_marker(host), line, column, width);
         *lock_value(&host.typed) = (line.to_owned(), column);
         let arriving = host.streaming_rows();
         let height = host

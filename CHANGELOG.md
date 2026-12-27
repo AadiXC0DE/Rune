@@ -131,6 +131,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   so now.
 - A command typed after `!` that fails is told once, not three times. Ctrl-X without a running
   subagent says so. An interrupted turn is called the same in the conversation and in Ctrl-O.
+- A key typed behind "no, and say what to do instead" is not sent, not saved and not drawn, and
+  one among other words is hidden there as it is in a message. The same holds for what you tell a
+  running subagent and for a key alone behind a command or a `#`.
 
 ## 0.2.1
 

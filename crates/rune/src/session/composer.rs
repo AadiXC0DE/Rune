@@ -27,6 +27,7 @@ use super::permissions::cycle_mode;
 use super::plan_ready::{PlanCard, PlanKey};
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
+use super::setup::draft_rows;
 use super::text::{shorten, styled};
 use super::turn_report::{Recovery, retry_on_enter};
 use super::turns::Queued;
@@ -201,7 +202,7 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (prompt, caret) = transcript::render_draft_at(
+        let (prompt, caret) = draft_rows(
             &prompt_marker(host),
             reader.line(),
             reader.column(),
@@ -832,7 +833,7 @@ pub(super) fn draw_prompt_as(
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (mut rows, caret) = transcript::render_draft_at(
+    let (mut rows, caret) = draft_rows(
         marker,
         reader.line(),
         reader.column(),

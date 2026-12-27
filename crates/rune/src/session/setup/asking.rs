@@ -7,13 +7,12 @@ use rune_core::secrets::{key_among, may_be_key};
 use rune_term::footer::UiState;
 use rune_term::input::{KeyAction, KeyReader};
 use rune_term::theme::Slot;
-use rune_term::transcript;
 
 use super::super::composer::{next_key, suspend_session};
 use super::super::screen::LiveSink;
 use super::super::text::styled;
 use super::super::{SessionHost, Standing, lock_value};
-use super::fitted;
+use super::{draft_rows, fitted, hidden};
 use crate::connect_flow::{self, Key};
 use crate::provider_setup;
 
@@ -32,7 +31,7 @@ fn draw(
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (rows, caret) = transcript::render_draft_at(
+    let (rows, caret) = draft_rows(
         &crate::session::composer::open_marker(host),
         shown,
         column,
@@ -161,11 +160,7 @@ pub(super) fn ask(
             let text = answer.expanded_line().trim().to_owned();
             let menu = rows(host, problem.as_deref(), &field.title, &field.notes, &keys);
             if field.hidden {
-                let shown = match text.chars().count() {
-                    0 => String::new(),
-                    1 => "(hidden, 1 character)".to_owned(),
-                    count => format!("(hidden, {count} characters)"),
-                };
+                let shown = hidden(text.chars().count());
                 draw(host, out, &shown, shown.len(), &menu)?;
             } else {
                 draw(host, out, answer.line(), answer.column(), &menu)?;

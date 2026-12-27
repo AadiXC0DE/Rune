@@ -30,6 +30,7 @@ use super::plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock};
 use super::prefix::Prefix;
 use super::saved::{attach_results, interrupted_prompt, replayed, unfinished_stop};
 use super::screen::{LiveSink, Screen, supports_progress, terminal_height, terminal_width};
+use super::setup::draft_rows;
 use super::status::git_branch;
 use super::stream::{ReasoningMode, Stream};
 use super::text::{shorten, shorten_middle, styled};
@@ -588,7 +589,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let (prompt_row, caret) = if reader.line().is_empty() {
             host.idle_prompt()
         } else {
-            transcript::render_draft_at(
+            draft_rows(
                 &prompt_marker(&host),
                 reader.line(),
                 reader.column(),

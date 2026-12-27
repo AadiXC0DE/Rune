@@ -27,6 +27,7 @@ use super::card::{Card, Look, Shown, line_room};
 use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::screen::{LockedSink, RowKind};
+use super::setup::{KEY_NOT_SENT, is_key};
 use super::text::{shorten_middle, show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
 use crate::agent_board::called;
@@ -104,6 +105,17 @@ pub(super) struct ApprovalAnswer {
     pub(super) message: Option<String>,
     /// Whether the user asked for a saved rule.
     always: bool,
+}
+
+impl ApprovalAnswer {
+    /// A no with what the user said to it, which goes to the model, into the session
+    /// and on the screen, so a key in it is hidden as it is in a message.
+    fn no_and(said: &str) -> Self {
+        Self {
+            message: Some(rune_core::secrets::mask_typed(said).into_owned()),
+            ..ApprovalOutcome::Deny.into()
+        }
+    }
 }
 
 impl From<ApprovalOutcome> for ApprovalAnswer {
@@ -837,7 +849,10 @@ fn approval_comment(
             match field.poll_key(rune_term::shell::POLL_INTERVAL) {
                 Some(KeyAction::Submit) => {
                     let text = field.line().trim().to_owned();
-                    if !text.is_empty() {
+                    if is_key(&text) {
+                        field.forget();
+                        said_of_a_key(&mut card);
+                    } else if !text.is_empty() {
                         return Comment::Sent(text);
                     }
                 }
@@ -850,6 +865,13 @@ fn approval_comment(
     });
     reader.set_context(rune_term::keys::Context::Approval);
     comment
+}
+
+/// Says on a card that a key was typed where words were expected.
+fn said_of_a_key(card: &mut Card) {
+    if card.notes.last().is_none_or(|note| note != KEY_NOT_SENT) {
+        card.notes.push(KEY_NOT_SENT.to_owned());
+    }
 }
 
 /// What the model is told an approval denial was about.
@@ -1138,13 +1160,7 @@ fn collect_approval_inner(
             }
             ApprovalStep::Suspend => rune_term::modes::suspend(),
             ApprovalStep::Comment => match approval_comment(host, reader, &mut shown, card) {
-                Comment::Sent(message) => {
-                    return ApprovalAnswer {
-                        outcome: ApprovalOutcome::Deny,
-                        message: Some(message),
-                        always: false,
-                    };
-                }
+                Comment::Sent(message) => return ApprovalAnswer::no_and(&message),
                 Comment::Back => {}
                 Comment::Interrupt => {
                     host.interrupt();
