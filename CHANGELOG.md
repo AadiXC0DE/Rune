@@ -92,6 +92,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   named in its row.
 - The reason shown under a command that failed is what failed. A test that passed stood there when
   its name had `error` or `not found` in it, and `10 errors` was passed over.
+- Nothing of a list that is open stays above the prompt when the window gets narrower or lower, in
+  terminals with the newer Windows console.
 - `@file#1-20` in a message typed while the model works brings the lines along. They were left out.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.

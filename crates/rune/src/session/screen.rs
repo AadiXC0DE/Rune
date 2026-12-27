@@ -299,6 +299,12 @@ impl SessionHost {
             // last row, which is what makes it scroll, and the rows above it
             // keep showing what reached scrollback last.
             inline.set_max_rows(rows.saturating_sub(2));
+            #[cfg(windows)]
+            if self.screen.pinned_size.is_none()
+                && let Some(row) = rune_term::shell::cursor_row()
+            {
+                inline.find_again(row, rows);
+            }
         }
         false
     }

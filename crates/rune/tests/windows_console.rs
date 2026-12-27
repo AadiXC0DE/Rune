@@ -1229,6 +1229,36 @@ fn an_answer_among_typed_keys_is_told_from_them() {
     assert!(!sent.contains(DARK_ACCENT), "{sent:?}");
 }
 
+/// The console of newer terminals wraps the rows of an open list and leaves the cursor
+/// among them, and those above it stayed on the screen for good.
+#[test]
+fn a_narrower_window_leaves_nothing_of_an_open_list_behind() {
+    let fixture = Fixture::new(Vec::new());
+    let Some(mut console) = in_a_passing_console(&fixture) else {
+        return;
+    };
+    expect_screen(&mut console, "/ commands");
+    // Something has to stand above, so that not all of it fits once it is wrapped.
+    submit(&mut console, "/status");
+    expect_screen(&mut console, "context");
+    console.write(b"/").expect("type");
+    expect_screen(&mut console, "choose   enter take");
+    for (cols, cut) in [(50, true), (100, false)] {
+        console.resize(cols, 24).expect("resize");
+        console
+            .wait_until("the list at this width", WAIT, |screen| {
+                screen.contains("choose   enter take") && screen.contains('\u{2026}') == cut
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+    console.write(b"\x1b\x15").expect("close");
+    console
+        .wait_until("nothing of the list", WAIT, |screen| {
+            screen.contains("/ commands") && !screen.contains("/undo")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
+}
+
 #[test]
 fn a_dark_terminal_that_answers_gets_the_dark_colours() {
     let fixture = Fixture::new(Vec::new());
