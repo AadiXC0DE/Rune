@@ -412,7 +412,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
             capture("compact-answer", b"\r", "COMPACT-REPLY\r\n")
             assert prompts == ["narrow height"], prompts
         elif scenario == "menu-resize":
-            capture("model-open", b"/model\r", "type to search")
+            capture("model-open", b"/model\r", "tab only here")
             capture("model-shrunk", expected="> replay-model-01 (current)", size=(32, 8))
             capture("model-down", b"\x1b[B", "> replay-model-02")
             capture("model-closed", b"\x1b")

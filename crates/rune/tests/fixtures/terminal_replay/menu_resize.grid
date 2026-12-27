@@ -16,7 +16,7 @@ model-open: 80x24, caret 2,3
 14|  replay-model-10            unknown context  local|
 15|  1-10 of 16|
 16|effort auto; left/right changes it|
-17|↑↓ choose   enter switch   type to search   esc back|
+17|↑↓ choose   enter use, also for new sessions   tab only here   esc back|
 18||
 19||
 20||

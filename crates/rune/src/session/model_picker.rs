@@ -986,8 +986,11 @@ fn menu(
     // A low terminal shows the first of them, below a title and four rows of the list.
     let left = room.saturating_sub(notes.len());
     let own = usize::from(typed.is_some());
-    let keys = format!("{} {KEYS}", footer::arrows(host.ascii));
-    let mut keys = key_rows(&keys, width);
+    // Where one row is not enough, how to choose goes: the row that is cut last says what
+    // Enter does.
+    let all = format!("{} choose   {KEYS}", footer::arrows(host.ascii));
+    let one = rune_term::width::str_width(&all) <= width;
+    let mut keys = key_rows(if one { &all } else { KEYS }, width);
     keys.truncate(left.saturating_sub(own.saturating_add(5)).max(1));
     let more = keys.len().saturating_sub(1).saturating_add(own);
     let mut rows = picker_menu(
@@ -1029,7 +1032,7 @@ fn menu(
 }
 
 /// The keys of the list.
-const KEYS: &str = "choose   enter use, also for new sessions   tab only here   esc back";
+const KEYS: &str = "enter use, also for new sessions   tab only here   esc back";
 
 /// The effort line under the list.
 fn effort_note(efforts: &[Effort], level: &Level) -> String {
