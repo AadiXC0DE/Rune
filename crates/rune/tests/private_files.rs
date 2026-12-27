@@ -19,7 +19,9 @@ const NEEDLE: &str = "needle";
 
 /// A project with a home directory in it, and one file at each private location.
 struct Fixture {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    /// The directory, by the name everything is given it by.
+    root: PathBuf,
     /// The home directory.
     home: PathBuf,
     /// The private files, relative to the project.
@@ -29,7 +31,12 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("directory");
-        let work = dir.path().join("work");
+        let root = dir.path().to_owned();
+        Self::at(dir, root)
+    }
+
+    fn at(dir: tempfile::TempDir, root: PathBuf) -> Self {
+        let work = root.join("work");
         let private: Vec<String> = HOME_DIRECTORIES
             .iter()
             .chain(&["vault"])
@@ -43,17 +50,18 @@ impl Fixture {
             std::fs::write(path, format!("{NEEDLE} {name}\n")).expect("file");
         }
         for folder in ["state", "config"] {
-            std::fs::create_dir(dir.path().join(folder)).expect("folder");
-            private_mode(&dir.path().join(folder), 0o700);
+            std::fs::create_dir(root.join(folder)).expect("folder");
+            private_mode(&root.join(folder), 0o700);
         }
         std::fs::write(
-            dir.path().join("config.toml"),
+            root.join("config.toml"),
             "private_files = [\"~/vault\", \"deploy/secrets/\"]\n",
         )
         .expect("config");
-        private_mode(&dir.path().join("config.toml"), 0o600);
+        private_mode(&root.join("config.toml"), 0o600);
         let home = Self {
-            dir,
+            _dir: dir,
+            root,
             home: work.join("home"),
             private,
         };
@@ -62,7 +70,7 @@ impl Fixture {
     }
 
     fn work(&self) -> PathBuf {
-        self.dir.path().join("work")
+        self.root.join("work")
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -83,7 +91,7 @@ impl Fixture {
     }
 
     fn rune(&self, provider: &str, args: &[&str]) -> Output {
-        let root = self.dir.path();
+        let root = &self.root;
         Command::new(env!("CARGO_BIN_EXE_rune"))
             .isolated_env()
             .with_external_programs()
@@ -198,7 +206,7 @@ fn a_search_and_a_diff_pass_private_files_over_and_a_checkpoint_leaves_them_out(
         result(&requests, "c3")
     );
 
-    let stores = home.dir.path().join("state/checkpoints");
+    let stores = home.root.join("state/checkpoints");
     let store = std::fs::read_dir(&stores)
         .expect("a checkpoint store")
         .next()
@@ -215,8 +223,60 @@ fn a_search_and_a_diff_pass_private_files_over_and_a_checkpoint_leaves_them_out(
 
 #[test]
 fn reading_any_private_file_is_asked_about_and_the_reviewer_is_told() {
-    let home = Fixture::new();
-    let keys = home.dir.path().join("state/credentials.json");
+    every_private_file_is_asked_about(&Fixture::new());
+}
+
+/// The project is known by its real path, and the home directory was not: a key of it
+/// was read without a question.
+#[cfg(unix)]
+#[test]
+fn a_home_behind_a_link_keeps_its_private_files() {
+    let dir = tempfile::tempdir().expect("directory");
+    std::fs::create_dir(dir.path().join("real")).expect("folder");
+    let link = dir.path().canonicalize().expect("real").join("link");
+    std::os::unix::fs::symlink("real", &link).expect("link");
+    let home = Fixture::at(dir, link);
+    every_private_file_is_asked_about(&home);
+
+    // A private folder that is itself a link into a folder of settings.
+    let ssh = home.home.join(".ssh");
+    std::fs::rename(&ssh, home.work().join("settings")).expect("move");
+    std::os::unix::fs::symlink("../settings", &ssh).expect("link");
+    // And a rule that names the home directory as its user does.
+    let config = home.root.join("config.toml");
+    let denied = home.home.join("diary");
+    std::fs::create_dir(&denied).expect("folder");
+    std::fs::write(denied.join("day.txt"), format!("{NEEDLE} dear\n")).expect("file");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let text = format!(
+        "{text}\n[[permission.rules]]\ntool = \"read_file\"\nmatch = \"{}/*\"\ndecision = \"deny\"\n",
+        denied.display()
+    );
+    std::fs::write(&config, text).expect("config");
+    let key = [("read_file", json!({ "path": "settings/inside" }))];
+    let told = home.ask(&key, true);
+    assert!(result(&told, "c0").contains("was not run"), "{told:?}");
+    let requests = home.ask(
+        &[
+            ("read_file", json!({ "path": "home/diary/day.txt" })),
+            ("grep_files", json!({ "pattern": NEEDLE })),
+        ],
+        false,
+    );
+    for (id, secret) in [
+        ("c0", "needle dear"),
+        ("c1", "needle dear"),
+        ("c1", "home/.ssh/inside"),
+    ] {
+        let shown = result(&requests, id);
+        assert!(!shown.contains(secret), "{id}: {shown}");
+    }
+    let found = result(&requests, "c1");
+    assert!(found.contains("plain.txt"), "{found}");
+}
+
+fn every_private_file_is_asked_about(home: &Fixture) {
+    let keys = home.root.join("state/credentials.json");
     let mut targets: Vec<String> = home.private.clone();
     targets.push(keys.display().to_string());
     // Each once by a file tool and once by a command.
@@ -271,7 +331,7 @@ fn reading_any_private_file_is_asked_about_and_the_reviewer_is_told() {
 fn a_command_that_may_read_a_private_file_unnamed_is_reviewed() {
     let mut home = Fixture::new();
     // Beside the project, where a home folder with other projects in it is.
-    let beside = home.dir.path().join("home");
+    let beside = home.root.join("home");
     std::fs::rename(&home.home, &beside).expect("moved");
     home.home = beside;
     home.git(&["add", "deploy", "plain.txt"]);
@@ -352,7 +412,7 @@ fn a_home_folder_is_not_copied_into_a_checkpoint() {
         "{}",
         result(&requests, "c0")
     );
-    assert!(!home.dir.path().join("state/checkpoints").exists());
+    assert!(!home.root.join("state/checkpoints").exists());
 }
 
 #[test]

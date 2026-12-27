@@ -74,6 +74,14 @@ Notable changes, newest first. Each entry describes what a user can observe.
   10)`.
 
 ### Fixed
+- A home folder behind a link, as on systems where `/home` is one, keeps its private files. In a
+  project that holds the home folder a key in it was read without a question. A private folder that
+  is itself a link, such as `~/.ssh` into a folder of settings, is known by its real place too, and
+  a rule that names the home folder as you write it holds.
+- On macOS `rune ask` stops when nobody reads its output any more, as after `| head`. It went on
+  and paid for every further request.
+- What is said while the model works, such as `that is an API key, so it was not sent or kept`,
+  stays for four seconds. The next frame took it away after a tenth of a second.
 - `rune sessions prune --older-than 0` names every session, also one from just before the clock of
   the machine was set back.
 - What an earlier session left unsent is no longer put in the prompt, where it was sent as one

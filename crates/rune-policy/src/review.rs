@@ -236,7 +236,12 @@ impl ReviewRequest {
                 .values()
                 .any(|value| value.as_str().is_some() && value.as_str() == target)
         });
-        let private = rune_core::private_files::PrivateFiles::current().mentions();
+        let files = rune_core::private_files::PrivateFiles::current();
+        let private = files.mentions();
+        // A link can lead to a private file by another name.
+        let leads_there = target
+            .filter(|_| crate::rules::is_file_path_tool(&tool))
+            .is_some_and(|path| files.holds(directory.as_str().into(), path.into()));
         // Read as text and not as JSON, which doubles each backslash of a path.
         let words: Vec<&str> = target
             .into_iter()
@@ -248,9 +253,10 @@ impl ReviewRequest {
             )
             .collect();
         Self {
-            names_private_file: words
-                .iter()
-                .any(|text| private.iter().any(|pattern| glob_match(pattern, text))),
+            names_private_file: leads_there
+                || words
+                    .iter()
+                    .any(|text| private.iter().any(|pattern| glob_match(pattern, text))),
             action: serde_json::json!([tool, target, directory, arguments]).to_string(),
             tool,
             target: target.filter(|_| !named).map(str::to_owned),

@@ -556,6 +556,8 @@ fn private_file_rules(rules: &mut RuleSet, private: &PrivateFiles) {
     // A location in the project is written relative to it, as `shown` has it.
     for location in private.locations(Utf8Path::new("")) {
         let absolute = location.path.as_str().replace('\\', "/");
+        let real = location.real();
+        let real = real.map(|real| real.as_str().replace('\\', "/"));
         for tool in FILE_CONTENT_TOOLS {
             let mut ask = |path: &str| {
                 rules.push(Rule::ask(tool, path, Layer::Default));
@@ -566,6 +568,9 @@ fn private_file_rules(rules: &mut RuleSet, private: &PrivateFiles) {
             ask(&location.shown);
             if absolute != location.shown {
                 ask(&absolute);
+            }
+            if let Some(real) = &real {
+                ask(real);
             }
         }
     }

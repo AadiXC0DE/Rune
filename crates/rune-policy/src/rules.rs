@@ -349,7 +349,7 @@ fn match_glob(pattern: &str, target: &str) -> bool {
 
 /// Tools whose targets name a filesystem path. `glob_files` names a search
 /// pattern, so its target is kept as written.
-fn is_file_path_tool(tool: &str) -> bool {
+pub(crate) fn is_file_path_tool(tool: &str) -> bool {
     matches!(
         tool,
         "vision"
@@ -373,6 +373,9 @@ struct FileTargets {
     real: Option<Utf8PathBuf>,
     /// The real path inside the real workspace, when it is inside.
     real_relative: Option<Utf8PathBuf>,
+    /// The path in the home directory as its user writes that, when a link leads
+    /// there: a rule about `/home/ada/x` also holds for `/var/home/ada/x`.
+    in_home: Option<Utf8PathBuf>,
 }
 
 impl FileTargets {
@@ -400,16 +403,18 @@ impl FileTargets {
                 path.to_owned()
             }
         });
-        let real = real_path(&absolute).filter(|real| *real != absolute);
+        let real = rune_core::paths::real_path(&absolute).filter(|real| *real != absolute);
         let real_relative = real.as_ref().and_then(|real| {
-            let workspace = real_path(&workspace).unwrap_or(workspace);
+            let workspace = rune_core::paths::real_path(&workspace).unwrap_or(workspace);
             real.strip_prefix(&workspace).ok().map(Utf8Path::to_owned)
         });
+        let in_home = rune_core::paths::by_written_home(real.as_ref().unwrap_or(&absolute));
         Some(Self {
             absolute,
             relative,
             real,
             real_relative,
+            in_home,
         })
     }
 
@@ -419,35 +424,11 @@ impl FileTargets {
             self.relative.as_ref(),
             self.real.as_ref(),
             self.real_relative.as_ref(),
+            self.in_home.as_ref(),
         ]
         .into_iter()
         .flatten()
         .any(|path| !path.as_str().is_empty() && rule.matches_path(path.as_str()))
-    }
-}
-
-/// The path with every link in its existing part followed: the deepest
-/// ancestor that exists is resolved, and the rest is joined back on. `None`
-/// when nothing along it can be resolved.
-fn real_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
-    let mut existing = path;
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            let real = Utf8PathBuf::from_path_buf(real).ok()?;
-            // Windows names a resolved path in its verbatim form, which a
-            // rule written as `C:/...` would never match.
-            let mut real = match real.as_str().strip_prefix(r"\\?\") {
-                Some(plain) if !plain.starts_with("UNC") => Utf8PathBuf::from(plain),
-                _ => real,
-            };
-            for part in rest.iter().rev() {
-                real.push(part);
-            }
-            return Some(real);
-        }
-        rest.push(existing.file_name()?);
-        existing = existing.parent()?;
     }
 }
 
@@ -636,11 +617,15 @@ impl RuleSet {
     #[must_use]
     pub fn deny_reading(&self, path: &Utf8Path, workspace: &Utf8Path) -> bool {
         let relative = path.strip_prefix(workspace).ok();
+        let in_home = rune_core::paths::by_written_home(path);
         let named = self.rules.iter().any(|rule| {
             rule.outcome == Outcome::Deny
                 && rule.covers_tool("read_file")
                 && relative.is_none_or(|relative| {
-                    rule.matches_path(relative.as_str()) || rule.matches_path(path.as_str())
+                    [Some(relative), Some(path), in_home.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|path| rule.matches_path(path.as_str()))
                 })
         });
         named

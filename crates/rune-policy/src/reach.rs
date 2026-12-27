@@ -61,6 +61,8 @@ const OPEN_IN_HOME: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct Reach {
     home: Utf8PathBuf,
+    /// The home directory as its user writes it, when a link leads there.
+    written: Option<Utf8PathBuf>,
     open: Vec<Utf8PathBuf>,
 }
 
@@ -70,6 +72,7 @@ impl Reach {
     pub fn new(home: &Utf8Path, open: impl IntoIterator<Item = Utf8PathBuf>) -> Self {
         Self {
             home: tidy(home),
+            written: rune_core::paths::by_written_home(home).map(|home| tidy(&home)),
             open: OPEN_IN_HOME
                 .iter()
                 .map(|folder| home.join(folder))
@@ -175,7 +178,14 @@ impl Reach {
             }
             known.push_str(part);
         }
-        let path = tidy(&workspace.join(from_bash(&known)));
+        let mut path = tidy(&workspace.join(from_bash(&known)));
+        if let Some(written) = &self.written {
+            if let Ok(rest) = path.strip_prefix(written) {
+                path = self.home.join(rest);
+            } else if written.starts_with(&path) && !path.as_str().is_empty() {
+                return true;
+            }
+        }
         if path.starts_with(workspace) || self.open.iter().any(|open| path.starts_with(open)) {
             return false;
         }
@@ -292,6 +302,37 @@ mod tests {
         ] {
             // As the rules hand on a line of PowerShell or `cmd.exe`.
             assert!(enters(&line.replace('\\', "/")), "{line}");
+        }
+    }
+
+    /// Where `/home` is a link, the project is known by the real path and people write
+    /// the other one.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_behind_a_link_is_known_by_both_names() {
+        let home = Utf8Path::new("/var/home/ada");
+        let reach = Reach {
+            written: Some("/home/ada".into()),
+            ..Reach::new(home, [])
+        };
+        let workspace = home.join("app");
+        let enters = |line: &str| {
+            let commands = split(line);
+            let mut commands = commands.iter();
+            commands.any(|command| reach.may_enter_home(command, &workspace))
+        };
+        for line in [
+            "cat /home/ada/.netrc",
+            "cat /var/home/ada/.netrc",
+            "cat ~/.netrc",
+            "cat ../.netrc",
+            "grep -r x /home",
+            "grep -r x /var/home",
+        ] {
+            assert!(enters(line), "{line}");
+        }
+        for line in ["cat /home/ada/app/a.rs", "cat a.rs", "cat /etc/hosts"] {
+            assert!(!enters(line), "{line}");
         }
     }
 

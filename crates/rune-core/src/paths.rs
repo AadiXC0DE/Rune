@@ -13,6 +13,7 @@
 //! than read, because these files can contain credentials and transcripts.
 
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -86,14 +87,14 @@ pub struct Paths {
 impl Paths {
     /// Resolves paths from the process environment.
     ///
-    /// A root that no variable places is built from [`home_directory`], and is
+    /// A root that no variable places is built from the home directory, and is
     /// left relative when there is none. A relative root resolves against the
     /// working directory, which is usually a repository, so a process that reads
     /// or writes through these paths confirms them with
     /// [`Paths::require_absolute`] first.
     #[must_use]
     pub fn from_process() -> Self {
-        let home = home_directory();
+        let home = written_home();
         let variable = |name: &str| std::env::var(name).ok();
         let (xdg_config, xdg_state, xdg_data, rune_home, appdata, local_appdata) = (
             variable("XDG_CONFIG_HOME"),
@@ -464,9 +465,69 @@ fn is_device_name(name: &str) -> bool {
 /// shell, which sets `USERPROFILE`, or `HOMEDRIVE` and `HOMEPATH`, instead.
 /// A value that is not absolute is passed over, because a path built on it
 /// would resolve against the working directory.
+///
+/// Links on the way to it are followed, as they are for a project, so that the two
+/// can be compared: `/home` is a link on some systems.
 #[must_use]
 pub fn home_directory() -> Option<Utf8PathBuf> {
+    Some(homes()?.1)
+}
+
+/// The home directory as the environment has it, and as the system does. A search asks
+/// for every file, so the links are followed once.
+fn homes() -> Option<(Utf8PathBuf, Utf8PathBuf)> {
+    static KNOWN: Mutex<Option<(Utf8PathBuf, Utf8PathBuf)>> = Mutex::new(None);
+    let written = written_home()?;
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = known.as_ref().filter(|known| known.0 == written) {
+        return Some(known.clone());
+    }
+    let real = real_path(&written).filter(|real| !is_same_text(real, &written));
+    let found = (written.clone(), real.unwrap_or(written));
+    *known = Some(found.clone());
+    Some(found)
+}
+
+/// The home directory as the environment has it.
+fn written_home() -> Option<Utf8PathBuf> {
     home_from(|name| std::env::var(name).ok())
+}
+
+/// Whether two paths are written alike, apart from what Windows does not tell apart.
+fn is_same_text(one: &Utf8Path, other: &Utf8Path) -> bool {
+    let plain = |path: &Utf8Path| path.as_str().replace('\\', "/").to_lowercase();
+    one == other || (cfg!(windows) && plain(one) == plain(other))
+}
+
+/// `path`, which lies in the home directory, by the name the environment has for
+/// that. `None` where the two are the same.
+#[must_use]
+pub fn by_written_home(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let (written, real) = homes()?;
+    if written == real {
+        return None;
+    }
+    let rest = path.strip_prefix(&real).ok()?;
+    Some(written.join(rest))
+}
+
+/// The path with every link in its existing part followed: the deepest
+/// ancestor that exists is resolved, and the rest is joined back on. `None`
+/// when nothing along it can be resolved.
+#[must_use]
+pub fn real_path(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = existing.canonicalize_utf8() {
+            // Windows names a resolved path in its verbatim form, which nobody writes.
+            let mut real = plain_spelling(real.as_str()).map_or(real, Utf8PathBuf::from);
+            real.extend(rest.iter().rev());
+            return Some(real);
+        }
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
 }
 
 /// Resolves the home directory from an arbitrary lookup.
@@ -1433,6 +1494,22 @@ mod tests {
             home_from(|name| (name == "HOME").then(|| "relative".to_owned())),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_is_followed_through_the_links_of_the_part_that_exists() {
+        let dir = tempfile::tempdir().expect("directory");
+        let base = Utf8Path::from_path(dir.path()).expect("text");
+        let base = base.canonicalize_utf8().expect("real");
+        std::fs::create_dir_all(base.join("var/home")).expect("folder");
+        std::os::unix::fs::symlink("var/home", base.join("home")).expect("link");
+        assert_eq!(
+            real_path(&base.join("home/ada/new/file.txt")),
+            Some(base.join("var/home/ada/new/file.txt"))
+        );
+        assert_eq!(real_path(&base), Some(base.clone()));
+        assert_eq!(real_path(Utf8Path::new("")), None);
     }
 
     #[test]

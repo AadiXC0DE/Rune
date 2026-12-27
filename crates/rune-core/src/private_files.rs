@@ -166,6 +166,18 @@ pub struct PrivateFiles {
     exposed: Vec<String>,
 }
 
+impl Location {
+    /// Where the location really is, when a link leads there: `~/.ssh` may lie in a
+    /// folder of settings that is kept in a repository.
+    #[must_use]
+    pub fn real(&self) -> Option<Utf8PathBuf> {
+        let absolute = Some(&self.path).filter(|path| path.is_absolute())?;
+        // One that is not there holds nothing, and most are not.
+        std::fs::symlink_metadata(absolute).ok()?;
+        crate::paths::real_path(absolute).filter(|real| key(real) != key(absolute))
+    }
+}
+
 impl PrivateFiles {
     /// The list for this process: the built-in locations, where Rune keeps
     /// keys, and what the user configured.
@@ -290,6 +302,28 @@ impl PrivateFiles {
             }
         }
         below
+    }
+
+    /// Whether `path`, from `workspace` on, leads to a private location or into one,
+    /// by whatever links.
+    #[must_use]
+    pub fn holds(&self, workspace: &Utf8Path, path: &Utf8Path) -> bool {
+        let written = workspace.join(path);
+        let real = crate::paths::real_path(&written);
+        let paths = [Some(key(&written)), real.as_deref().map(key)];
+        self.locations(workspace).iter().any(|location| {
+            let places = [
+                Some(key(&location.path)),
+                location.real().as_deref().map(key),
+            ];
+            let mut places = places.iter().flatten();
+            places.any(|place| {
+                paths
+                    .iter()
+                    .flatten()
+                    .any(|path| rest_of(path, place).is_some())
+            })
+        })
     }
 
     /// Whether the user named something private inside projects.

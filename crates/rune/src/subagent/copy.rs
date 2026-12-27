@@ -332,10 +332,13 @@ impl Place {
         if !path.is_absolute() {
             return None;
         }
-        let path = plain(path);
-        [&self.workspace, &self.project]
-            .into_iter()
-            .find_map(|root| under(root, &path))
+        let inside = |path: &Utf8Path| {
+            let path = plain(path);
+            let roots = [&self.workspace, &self.project];
+            roots.into_iter().find_map(|root| under(root, &path))
+        };
+        // The project may be named by a link that leads to it.
+        inside(path).or_else(|| inside(&rune_core::paths::real_path(path)?))
     }
 
     fn relative_arguments(&self, arguments: &Value) -> Value {

@@ -140,10 +140,19 @@ pub fn load_by_location(skills: &[Skill], location: &str, limits: &Limits) -> Re
         ));
     }
     let requested = Utf8Path::new(advertised);
-    let matched: Vec<&Skill> = skills
+    let mut matched: Vec<&Skill> = skills
         .iter()
         .filter(|skill| advertises(skill, requested))
         .collect();
+    // The same file by another name, as through a link to the home directory.
+    if matched.is_empty()
+        && requested.is_absolute()
+        && let Some(real) = rune_core::paths::real_path(requested)
+    {
+        let is_it =
+            |skill: &&Skill| rune_core::paths::real_path(&skill.location).as_ref() == Some(&real);
+        matched = skills.iter().filter(is_it).collect();
+    }
     match matched.as_slice() {
         [] => Err(RuneError::new(
             ErrorCode::NotFound,
@@ -308,6 +317,23 @@ mod tests {
         assert!(rendered.starts_with("<skill_content name=\"alpha\">\n"));
         assert!(rendered.ends_with("</skill_content>\n"));
         assert!(rendered.contains("Second rule."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_is_found_by_a_path_that_leads_to_it_through_a_link() {
+        let (_dir, root) = tree();
+        std::fs::create_dir(root.join("real")).expect("folder");
+        std::os::unix::fs::symlink("real", root.join("link")).expect("link");
+        let skills = [
+            skill(&root.join("real"), "alpha", "First rule."),
+            skill(&root.join("real"), "beta", "Second rule."),
+        ];
+        let location = format!("skill:{}", root.join("link/alpha/SKILL.md"));
+        let loaded = load_by_location(&skills, &location, &limits()).expect("load");
+        assert_eq!(loaded.skill.name, "alpha");
+        let other = format!("skill:{}", root.join("link/gamma/SKILL.md"));
+        assert!(load_by_location(&skills, &other, &limits()).is_err());
     }
 
     #[test]
