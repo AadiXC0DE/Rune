@@ -81,14 +81,14 @@ fn rows(
         .map(wrap)
         .unwrap_or_default()
         .iter()
-        .take(6)
+        .take(12)
         .map(|line| styled(&warning, line))
         .collect();
     rows.extend(wrap(title));
     let helps = notes.iter().flat_map(|note| wrap(note));
     rows.extend(
         helps
-            .chain(key_rows(keys, width))
+            .chain(key_rows(keys, width).iter().flat_map(|row| wrap(row)))
             .map(|line| styled(&dim, &line)),
     );
     fitted(rows, width, host.ascii)

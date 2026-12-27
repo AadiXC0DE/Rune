@@ -1549,9 +1549,11 @@ fn an_enter_by_habit_after_a_pasted_key_sends_it_nowhere() {
     let place = service.url();
     let place = place.trim_start_matches("http://").trim_end_matches("/v1");
     assert!(
-        screen.contains(&format!(
-            "y then enter send it to local ({place}) and delete the key saved for it"
-        )),
+        screen.contains(&format!("y then enter send it to local ({place})")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("local has a saved key, which is deleted for this one"),
         "{screen}"
     );
     // Neither the Enter pressed by habit nor one that is held, nor a patient one.

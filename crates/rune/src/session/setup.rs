@@ -649,7 +649,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         .problem
         .iter()
         .flat_map(|problem| rune_term::width::wrap(problem, width))
-        .take(5)
+        .take(8)
         .map(|line| styled(&warning, &line))
         .collect();
     if let Some(offer) = &card.offer {
@@ -658,17 +658,21 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
             name = format!("{name} ({place})");
         }
         let used = if offer.replaces {
-            format!("y then enter send it to {name} and delete the key saved for it")
+            format!("y then enter send it to {name}")
         } else if host.setup.is_connected() && is_in_use(host, offer.entry) {
             format!("enter use it for {name}, in place of the one there")
         } else {
             format!("enter connect {name} with it")
         };
         let dim = theme.sgr(Slot::Dim, host.depth);
+        // The name of a host can be longer than the row, and is not cut.
         let keys = key_rows(&format!("{used}   esc forget it"), width);
+        let keys = keys
+            .iter()
+            .flat_map(|row| rune_term::width::wrap(row, width));
         return problem
             .into_iter()
-            .chain(keys.iter().map(|row| styled(&dim, row)))
+            .chain(keys.map(|row| styled(&dim, &row)))
             .collect();
     }
     // A choice stays visible even where the words around it do not fit.
@@ -894,7 +898,12 @@ fn offer_key(host: &SessionHost, found: Pasted<'_>) -> String {
     match receiver {
         Some(entry) if connected => {
             let offer = offer_to(host, entry, kind);
-            host.setup.ask_about(offer, what.to_owned());
+            let mut words = what.to_owned();
+            if offer.replaces {
+                let name = connect_flow::spoken(entry.name);
+                words = format!("{words}. {name} has a saved key, which is deleted for this one");
+            }
+            host.setup.ask_about(offer, words);
         }
         Some(entry) => host.open_card(Some(format!(
             "{what}; enter connects {} with it",
