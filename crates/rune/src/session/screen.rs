@@ -349,9 +349,9 @@ impl SessionHost {
         caret: (u16, u16),
         paced: bool,
     ) -> Result<Vec<u8>> {
-        self.paint_in(
-            None, settled, activity, prompt, arriving, menu, caret, paced,
-        )
+        // What stands under the input names the keys that work now.
+        let ui = (!menu.is_empty()).then_some(UiState::Card);
+        self.paint_in(ui, settled, activity, prompt, arriving, menu, caret, paced)
     }
 
     /// Draws the live region with the footer hints of `ui`, when a menu, picker

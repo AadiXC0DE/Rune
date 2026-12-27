@@ -847,3 +847,18 @@ fn the_prompt_is_alive_while_somebody_logs_in_to_a_server() {
     session.see("stopped waiting; /mcp login notes asks for the login again");
     session.see("ANSWERED");
 }
+
+/// `/ commands` and `shift-tab mode` stood there, and neither did anything.
+#[test]
+fn a_question_with_yes_and_no_names_only_its_own_keys() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.submit("# always use tabs");
+    session.see("y yes   n no");
+    let screen = session.until("only its keys", |screen| !screen.contains("/ commands"));
+    assert!(!screen.contains("shift-tab mode"), "{screen}");
+    session.press("n");
+    session.see("AGENTS.md unchanged");
+    session.see("/ commands");
+}

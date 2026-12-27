@@ -90,6 +90,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - While a `!` command or `/compact` runs, the row above the prompt names the keys that do something
   then, and `/compact` says that it is at work until it has ended. It looked idle after the first
   key.
+- While a question waits for yes or no, the row above the prompt no longer names keys that do
+  nothing then.
 - A `!` command you stop is marked `interrupted` and keeps what it printed. One stopped in `/tasks` is
   named in its row.
 - The reason shown under a command that failed is what failed. A test that passed stood there when
