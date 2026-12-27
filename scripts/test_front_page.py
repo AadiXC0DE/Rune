@@ -73,5 +73,18 @@ class LineTests(unittest.TestCase):
         self.assertEqual(len(front_page.line_problems([], right, "1.1.0", "1.1.0")), 2)
 
 
+class HelpTests(unittest.TestCase):
+    def test_both_ways_help_was_ever_written_are_read(self):
+        """The pages are held to the latest release too, which may be the older way."""
+        listed = {"undo": " [preview|confirm]", "goal": " [--judge] [objective]", "quit": ""}
+        edge = ("\x1b[2K\x1b[J/undo [preview|confirm]   restore files\n/goal [--judge] [objective]\n"
+                "                        set the objective\n/quit                   leave\n")
+        set_in = ("First steps\n  /undo                  take files back\n\n  /undo [preview|confirm]  restore files\n"
+                  "  /goal [--judge] [objective]\n                         set the objective\n  /quit    leave\n")
+        self.assertEqual(front_page.listed_in_help(edge), listed)
+        self.assertEqual(front_page.listed_in_help(set_in), listed)
+        self.assertEqual(front_page.listed_in_help("a path such as /tmp/x\n"), {})
+
+
 if __name__ == "__main__":
     unittest.main()

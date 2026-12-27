@@ -89,9 +89,6 @@ jobs:
           python3 .github/scripts/test-release-workflow.py
           python3 .github/scripts/render-formula.py --self-test
 
-      - name: Test the scripts that write the pages and record the example
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
-
       - name: Check PTY replay prerequisites
         run: python3 -c "import fcntl, pty, termios"
 
@@ -106,6 +103,11 @@ jobs:
           else
             cargo test --workspace --no-fail-fast
           fi
+
+      # Behind the tests, which build the program these run: before them it is the
+      # one the cache kept, from an earlier version.
+      - name: Test the scripts that write the pages and record the example
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
       # Long for what a push can break in it, so it is part of the full run.
       - name: Measure bytes, a restore and a short soak without a model
