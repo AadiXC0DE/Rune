@@ -1707,7 +1707,9 @@ fn poll_event(timeout: Duration) -> std::io::Result<Polled> {
         let before = waiting();
         let left = timeout.saturating_sub(started.elapsed());
         let wait = if handed_over { left } else { Duration::ZERO };
-        if crate::events::poll(wait)? {
+        // Bytes that come after the count would be taken without having been counted,
+        // so the library is only asked where it has something to say.
+        if (before > 0 || handed_over || crate::events::may_hold()) && crate::events::poll(wait)? {
             return Ok(Polled::Event {
                 two_bytes: before == 2 && waiting() == 0,
             });

@@ -23,7 +23,7 @@ unicode-segmentation = { workspace = true }
 toml = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["stdio", "event", "system"] }
+rustix = { workspace = true, features = ["stdio", "event", "system", "termios"] }
 signal-hook = { workspace = true }
 
 [dev-dependencies]

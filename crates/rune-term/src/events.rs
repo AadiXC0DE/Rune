@@ -11,16 +11,42 @@ use std::time::Duration;
 
 use crossterm::event::Event;
 
+/// Whether the key library may hold an event it has read and not handed on.
+#[cfg(not(windows))]
+static HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// Waits up to `timeout` for an event that is no answer.
 #[cfg(not(windows))]
 pub fn poll(timeout: Duration) -> io::Result<bool> {
-    crossterm::event::poll(timeout)
+    let found = crossterm::event::poll(timeout)?;
+    HOLDS.store(found, std::sync::atomic::Ordering::Relaxed);
+    Ok(found)
 }
 
 /// Reads the next event that is no answer.
 #[cfg(not(windows))]
 pub fn read() -> io::Result<Event> {
+    HOLDS.store(true, std::sync::atomic::Ordering::Relaxed);
     crossterm::event::read()
+}
+
+/// Whether [`poll`] may find something though the terminal has no bytes: an event read
+/// before, or a new size of the window, of which the library hears a moment later.
+#[cfg(unix)]
+pub fn may_hold() -> bool {
+    static SIZE: std::sync::Mutex<Option<((u16, u16), std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    let size = rustix::termios::tcgetwinsize(rustix::stdio::stdin())
+        .map_or((0, 0), |size| (size.ws_col, size.ws_row));
+    let mut known = SIZE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let since = match *known {
+        Some((last, since)) if last == size => since,
+        _ => std::time::Instant::now(),
+    };
+    *known = Some((size, since));
+    since.elapsed() < Duration::from_secs(1) || HOLDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The background, when the terminal named it after the start stopped waiting.
