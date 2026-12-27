@@ -186,6 +186,14 @@ impl SessionHost {
         self.with_waiting(|autosave, waiting| autosave.flush(waiting, draft));
     }
 
+    /// The same before a `key` that may open something the prompt waits behind.
+    pub(super) fn keep_typed_at(&self, key: KeyAction, reader: &rune_term::input::KeyReader) {
+        use KeyAction::{Ignored, Queue, Submit};
+        if !matches!(key, Ignored | Queue | Submit) {
+            self.keep_typed_now(&reader.expanded_line());
+        }
+    }
+
     /// Leaves what was not sent to the next session, and says so.
     pub(super) fn leave_unsent(&self, draft: &str) -> Option<&'static str> {
         self.with_waiting(|autosave, waiting| {
@@ -437,6 +445,7 @@ pub(super) fn await_submission(
             }
             continue;
         };
+        host.keep_typed_at(key, reader);
         if key == KeyAction::TogglePlan {
             host.toggle_plan();
             continue;
@@ -546,8 +555,6 @@ pub(super) fn await_submission(
             continue;
         }
         if key == KeyAction::Suspend {
-            // A stopped session is often killed; its draft is kept first.
-            host.keep_typed_now(&reader.expanded_line());
             suspend_session(host, out)?;
             continue;
         }

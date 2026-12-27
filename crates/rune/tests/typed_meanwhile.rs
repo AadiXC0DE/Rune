@@ -608,3 +608,61 @@ fn a_file_another_program_made_is_in_the_list_when_it_opens_again() {
     let screen = session.see("note-new.md");
     assert!(screen.contains("note-old.md"), "{screen}");
 }
+
+/// Nothing of it was there after a window was closed while the model worked.
+#[test]
+fn what_is_typed_and_queued_during_a_turn_is_there_after_the_window_was_closed() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(60, "SLOW") }).to_string();
+    let place = Place::new(vec![Turn::call("s1", "shell", &call), Turn::text("LATER")]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("running  sleep 60");
+    session.press("queued one");
+    session.see("> queued one");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\t");
+    session.see("queued 1: queued one");
+    session.submit("a correction");
+    session.see("steering: a correction");
+    session.press("half a thought");
+    session.see("> half a thought");
+    saved(&place, "half a thought");
+    drop(session);
+
+    let mut session = place.start(&[], 100, 40);
+    let screen = session.see("3 messages were not sent last time; up brings them back");
+    assert!(
+        prompts(&screen, "> say what to change, or ask about this project"),
+        "{screen}"
+    );
+    for text in ["> half a thought", "> queued one", "> a correction"] {
+        session.press("\u{1b}[A");
+        session.see(text);
+    }
+}
+
+/// The same with a card open over it, whatever was typed last.
+#[test]
+fn what_was_typed_before_a_question_is_there_after_the_window_was_closed() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(1, "NEVER") }).to_string();
+    let place = Place::new(vec![
+        Turn::call(
+            "s1",
+            "shell",
+            &serde_json::json!({ "action": "run", "command": "echo one" }).to_string(),
+        ),
+        Turn::call("s2", "shell", &call),
+    ]);
+    let mut session = place.start(&["--permission-mode", "ask"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("Run this command?");
+    // It becomes part of the message, not an answer.
+    type_on(&mut session, "and also");
+    session.see("> and also");
+    saved(&place, "and also");
+    drop(session);
+    let mut session = place.start(&[], 100, 40);
+    session.see("not sent last time: \"and also\"; up brings it back");
+}

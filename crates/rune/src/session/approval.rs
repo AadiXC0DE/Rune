@@ -546,6 +546,7 @@ pub(super) fn wait_for_quiet(
     if was_empty && reader.line().chars().count() == 1 {
         reader.replace("");
     }
+    host.keep_typed_now(&reader.expanded_line());
     Ok(quiet)
 }
 

@@ -446,7 +446,9 @@ pub(super) fn run_steerable<T: Send>(
         if !gesture.is_armed() {
             host.arm_escape_hint(false);
         }
+        host.keep_typed(&reader.expanded_line());
         if let Some(request) = stashed.take().or_else(|| pending.try_recv().ok()) {
+            host.keep_typed_now(&reader.expanded_line());
             gesture.disarm();
             host.arm_escape_hint(false);
             let answer = collect_approval(&request, host, reader);
@@ -459,6 +461,7 @@ pub(super) fn run_steerable<T: Send>(
             return;
         }
         if let Ok(request) = pending_questions.try_recv() {
+            host.keep_typed_now(&reader.expanded_line());
             gesture.disarm();
             host.arm_escape_hint(false);
             let _asking = host.asking(&questions_line(&request.questions));
@@ -481,6 +484,7 @@ pub(super) fn run_steerable<T: Send>(
             return;
         };
         host.note_line_break(reader.took_enter_for_paste());
+        host.keep_typed_at(key, reader);
         // A key is no correction either. What to do with it is asked after the turn.
         let sent = matches!(key, KeyAction::Submit | KeyAction::Queue);
         if let Some(words) = setup::take_pasted_key(host, reader, sent) {
