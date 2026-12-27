@@ -10,6 +10,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Only this on macOS: arguments of cargo test, such as --workspace"
+        type: string
+        default: ''
 
 # A newer push makes the run of an older one pointless.
 concurrency:
@@ -28,6 +33,7 @@ jobs:
   # Runs on every push. Node bindings, format, lint and tests.
   fast:
     name: fast
+    if: ${{ !inputs.macos }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -155,6 +161,7 @@ jobs:
   # any they have to say that they describe the next version.
   pages:
     name: pages and the latest release
+    if: ${{ !inputs.macos }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -165,7 +172,7 @@ jobs:
 
   wasm:
     name: WASM build and smoke test
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.macos
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -213,6 +220,7 @@ jobs:
   # request checks, so this one runs on every push. It takes about a minute.
   budget:
     name: budget
+    if: ${{ !inputs.macos }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -258,7 +266,7 @@ jobs:
   # Compare binaries and archives from two independent clean release builds.
   reproducible:
     name: reproducible
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.macos
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -278,7 +286,7 @@ jobs:
   # the reproducible build.
   linux-static:
     name: linux static ${{ matrix.target }}
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.macos
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -315,15 +323,14 @@ jobs:
   cross-platform:
     name: test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # Windows gates every push; macOS runs here only on demand and does not gate.
-    continue-on-error: ${{ matrix.os != 'windows-latest' }}
-    timeout-minutes: 25
+    # The whole suite takes longer, on macOS most of all.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 25 }}
     strategy:
       fail-fast: false
       matrix:
-        # Linux is covered by `fast`. macOS is the development machine, so it
-        # runs here only on demand.
-        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["macos-latest", "windows-latest"]') || fromJSON('["windows-latest"]') }}
+        # Linux is covered by `fast`. macOS takes the longest and runs on demand:
+        # start it before a release, since nothing else tests that system.
+        os: ${{ inputs.macos && fromJSON('["macos-latest"]') || github.event_name == 'workflow_dispatch' && fromJSON('["macos-latest", "windows-latest"]') || fromJSON('["windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -376,8 +383,12 @@ jobs:
           # which side stalled and how far the other side had got.
           RUST_TEST_NOCAPTURE: '1'
           SHORT: ${{ github.event_name != 'workflow_dispatch' }}
+          ONLY: ${{ inputs.macos }}
         run: |
-          if [ "$SHORT" = true ]; then
+          if [ -n "$ONLY" ]; then
+            # shellcheck disable=SC2086
+            cargo test --no-fail-fast $ONLY
+          elif [ "$SHORT" = true ]; then
             bash .github/scripts/test-short.sh
           else
             cargo test --workspace --no-fail-fast
