@@ -90,7 +90,8 @@ pub fn is_unclear(line: &str) -> bool {
         let program = step.program.is_some() || step.ordinary;
         let bare = step.bare.as_deref();
         let checks = |bare: &str| runs_check(bare) || runs_check_script(bare);
-        let harmless = |bare: &str| reads_only(bare) || checks(bare);
+        let waits = |bare: &str| bare.split_whitespace().next() == Some("sleep");
+        let harmless = |bare: &str| reads_only(bare) || checks(bare) || waits(bare);
         step.redirected.is_some() && (program || bare.is_some_and(harmless))
     };
     !reads_only(line) && !steps.is_some_and(|steps| steps.iter().all(known))
@@ -413,6 +414,25 @@ mod tests {
             missed("moved/", "it is a repository of its own"),
         ];
         assert_eq!(named(&work, lines), expected.join(" "));
+    }
+
+    #[test]
+    fn a_script_may_do_what_its_line_does_not_say() {
+        if Dialect::of(&rune_exec::shell().0) != Some(Dialect::Posix) {
+            return;
+        }
+        for (line, expected) in [
+            ("ls -la | grep x", false),
+            ("cargo test && rm -f a.txt; echo x > b.txt", false),
+            ("sleep 5; git add -A", false),
+            ("cd web && mkdir out", false),
+            ("python gen.py", true),
+            ("git clean -fdx", true),
+            ("rm $FILES", true),
+            ("echo x > $FILE", true),
+        ] {
+            assert_eq!(is_unclear(line), expected, "{line}");
+        }
     }
 
     #[test]
