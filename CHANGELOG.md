@@ -83,6 +83,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A `user_prompt` hook no longer freezes the terminal. A line says what is waited for, what you
   type is shown and sent afterwards, line by line, and Escape stops the hook and gives the message
   back unsent.
+- `alt-up edit queued` takes back a message that was queued in an earlier turn. It was shown and
+  did nothing.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.
 - A proxy that does not answer is named, with the variable it comes from. Rune said that the

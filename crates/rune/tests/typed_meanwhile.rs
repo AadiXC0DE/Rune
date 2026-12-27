@@ -693,3 +693,37 @@ fn what_was_typed_before_a_question_is_there_after_the_window_was_closed() {
     let mut session = place.start(&[], 100, 40);
     session.see("not sent last time: \"and also\"; up brings it back");
 }
+
+/// The key stood in the row above the prompt and did nothing from the second turn on.
+#[test]
+fn a_message_queued_in_an_earlier_turn_can_be_edited_too() {
+    let run = |id: &str| {
+        let arguments = serde_json::json!({ "action": "run", "command": sleep(5, id) });
+        Turn::call(id, "shell", &arguments.to_string())
+    };
+    let place = Place::new(vec![
+        run("s1"),
+        Turn::text("ONE"),
+        run("s2"),
+        Turn::text("TWO"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("start");
+    session.see("running  sleep 5; echo s1");
+    for (number, text) in ["second turn", "third turn"].iter().enumerate() {
+        session.press(text);
+        session.see(&format!("> {text}"));
+        std::thread::sleep(Duration::from_millis(300));
+        session.press("\t");
+        session.see(&format!("queued {}: {text}", number + 1));
+    }
+    session.see("running  sleep 5; echo s2");
+    session.see("alt-up edit queued");
+    session.press("\u{1b}[1;3A");
+    session.until("the message in the prompt", |screen| {
+        prompts(screen, "> third turn") && !screen.contains("queued 1")
+    });
+    session.see("TWO");
+    assert_eq!(place.provider.request_count(), 4);
+}

@@ -73,8 +73,7 @@ impl SessionHost {
         let Some(message) = lock_value(&self.lanes.queued).pop_back() else {
             return false;
         };
-        let typed = Queued::of(reader, reader.expanded_line());
-        put_in_draft(reader, &[typed, message]);
+        pull(reader, message);
         true
     }
 
@@ -686,26 +685,19 @@ pub(super) fn run_steerable<T: Send>(
             // steering message the turn already took in is skipped.
             KeyAction::PullQueued => {
                 gesture.disarm();
-                let mut recovered: Option<Queued> = None;
-                while recovered.is_none() {
-                    let Some(lane) = lanes.pop() else {
-                        break;
-                    };
-                    recovered = match lane {
-                        Lane::Queue => lock_value(&host.lanes.queued).pop_back(),
-                        Lane::Steer => host.steering.take_newest().map(|text| {
-                            lock_value(&host.lanes.steered).pop();
-                            submitted.pop();
-                            text.into()
-                        }),
-                    };
+                // Without one of this turn it is one that waited for an earlier turn.
+                while lanes.pop() == Some(Lane::Steer) {
+                    if let Some(text) = host.steering.take_newest() {
+                        lock_value(&host.lanes.steered).pop();
+                        submitted.pop();
+                        pull(reader, text.into());
+                        host.draw_stream_with(reader.line(), reader.column());
+                        return;
+                    }
                 }
-                let Some(message) = recovered else {
-                    return;
-                };
-                let typed = Queued::of(reader, reader.expanded_line());
-                put_in_draft(reader, &[typed, message]);
-                host.draw_stream_with(reader.line(), reader.column());
+                if host.pull_queued(reader) {
+                    host.draw_stream_with(reader.line(), reader.column());
+                }
             }
             KeyAction::TogglePlan => {
                 host.toggle_plan();
@@ -949,6 +941,12 @@ enum Lane {
 /// Returns the text a draft sends to either lane, paste chips expanded.
 pub(super) fn lane_text(reader: &rune_term::input::KeyReader) -> String {
     reader.expanded_line().trim().to_owned()
+}
+
+/// Puts one message back into the prompt, after what is being typed.
+fn pull(reader: &mut rune_term::input::KeyReader, message: Queued) {
+    let typed = Queued::of(reader, reader.expanded_line());
+    put_in_draft(reader, &[typed, message]);
 }
 
 /// Puts messages that were not sent back into the draft, before what is being typed,
