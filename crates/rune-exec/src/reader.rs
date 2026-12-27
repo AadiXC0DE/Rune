@@ -11,13 +11,19 @@ pub fn has_left() -> bool {
 #[cfg(unix)]
 fn gone() -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    // macOS says nothing of a pipe it was asked nothing about, and calls it a hang-up.
+    let (about, left) = if cfg!(target_os = "macos") {
+        (PollFlags::OUT, PollFlags::ERR | PollFlags::HUP)
+    } else {
+        (PollFlags::empty(), PollFlags::ERR)
+    };
     let stdout = std::io::stdout();
-    let mut asked = [PollFd::new(&stdout, PollFlags::empty())];
+    let mut asked = [PollFd::new(&stdout, about)];
     let now = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    poll(&mut asked, Some(&now)).is_ok() && asked[0].revents().contains(PollFlags::ERR)
+    poll(&mut asked, Some(&now)).is_ok() && asked[0].revents().intersects(left)
 }
 
 /// Windows says so of a write of nothing.
