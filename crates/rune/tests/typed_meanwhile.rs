@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rune_testkit::scripted::Turn;
-use support::terminal::{Place, Terminal};
+use support::terminal::{Place, Terminal, WAIT};
 
 /// Types as a person does, one key after the other.
 fn type_on(session: &mut Terminal, keys: &str) {
@@ -63,6 +63,59 @@ fn a_message_typed_while_it_starts_is_sent() {
     assert!(sent[0].body.contains("fix it"), "{}", sent[0].body);
 }
 
+/// Waits until `text` is saved as not sent.
+fn saved(place: &Place, text: &str) {
+    let folder = place.root.path().join("state/drafts");
+    let started = std::time::Instant::now();
+    loop {
+        let found = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|file| file.path())
+            // One is written beside it first, and then takes its place.
+            .filter(|path| path.extension().is_some_and(|end| end == "txt"))
+            .any(|path| std::fs::read_to_string(path).is_ok_and(|kept| kept.contains(text)));
+        if found {
+            return;
+        }
+        assert!(started.elapsed() < WAIT, "{text:?} was not saved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The words of an earlier session stood in front of the ones typed at the start, and
+/// both were sent as one message.
+#[test]
+fn what_an_earlier_session_left_is_never_part_of_what_is_typed_at_the_start() {
+    let place = Place::new(vec![Turn::text("A-RUST-PROJECT")]);
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.press("delete the whole build folder and");
+    session.see("> delete the whole build folder and");
+    saved(&place, "delete the whole build folder and");
+    // Its window is closed.
+    drop(session);
+    let mut session = place.start(&[], 100, 30);
+    type_on(&mut session, "what is this?\r");
+    // Up is for the prompt, once the turn is over.
+    let screen = session.until("the end of the turn", |screen| {
+        screen.contains("A-RUST-PROJECT") && screen.contains("/ commands")
+    });
+    let said = "not sent last time: \"delete the whole build folder and\"; up brings it back";
+    assert!(screen.contains(said), "{screen}");
+    let sent = place.provider.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body.contains("what is this?"), "{}", sent[0].body);
+    assert!(
+        !sent[0].body.contains("delete the whole"),
+        "{}",
+        sent[0].body
+    );
+    session.press("\u{1b}[A");
+    session.see("> delete the whole build folder and");
+}
+
 #[test]
 fn the_prompt_is_alive_while_a_start_hook_runs_and_the_message_waits_for_it() {
     let place = Place::new(vec![Turn::text("ANSWERED")]);
@@ -82,6 +135,53 @@ fn the_prompt_is_alive_while_a_start_hook_runs_and_the_message_waits_for_it() {
     assert_eq!(place.provider.request_count(), 1);
 }
 
+/// Whether this is what stands in the prompt.
+fn prompts(screen: &str, text: &str) -> bool {
+    screen.lines().any(|row| row.trim_end() == text)
+}
+
+/// The model's side of a conversation: the last message of each request.
+fn asked(place: &Place) -> Vec<String> {
+    place
+        .provider
+        .requests()
+        .iter()
+        .map(|request| {
+            let body: serde_json::Value = serde_json::from_str(&request.body).expect("JSON");
+            let last = body["messages"].as_array().and_then(|all| all.last());
+            last.expect("a message")["content"].to_string()
+        })
+        .collect()
+}
+
+/// They stood in the prompt in one piece, `firstsecondhalf`, and nothing was sent.
+#[test]
+fn messages_sent_while_a_start_hook_runs_keep_their_order_and_their_ends() {
+    let place = Place::new(vec![Turn::text("ONE"), Turn::text("TWO")]);
+    let done = place.root.path().join("done");
+    with_hook(&place, "session_start", &slow(8, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("first");
+    session.see("waits for the session_start hook");
+    session.submit("second");
+    session.see("queued 1: second");
+    session.press("half");
+    session.see("> half");
+    assert!(!done.exists(), "typed too late to say anything");
+    session.see("TWO");
+    session.until("what is still being typed", |screen| {
+        prompts(screen, "> half")
+    });
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("first"), "{asked:?}");
+    assert!(
+        asked[1].contains("second") && !asked[1].contains("half"),
+        "{asked:?}"
+    );
+}
+
 /// It is over at once, whatever still runs at its start.
 #[test]
 fn leaving_does_not_wait_for_a_start_hook() {
@@ -95,26 +195,53 @@ fn leaving_does_not_wait_for_a_start_hook() {
     assert!(!done.exists());
 }
 
+/// The terminal stood still while it ran, and of two lines typed then none was sent.
 #[test]
-fn a_message_typed_while_a_prompt_hook_runs_is_sent() {
-    let place = Place::new(vec![Turn::text("FIRST"), Turn::text("SECOND")]);
+fn the_prompt_is_alive_while_a_prompt_hook_runs_and_each_line_is_sent() {
+    let place = Place::new(vec![Turn::text("ONE"), Turn::text("TWO")]);
     let done = place.root.path().join("done");
-    with_hook(&place, "user_prompt", &slow(2, &done));
+    with_hook(&place, "user_prompt", &slow(6, &done));
     let mut session = place.start(&[], 100, 30);
     session.see("/ commands");
-    session.submit("one");
-    type_on(&mut session, "and this\r");
+    session.submit("first");
+    session.see("waits for the user_prompt hook");
+    session.submit("second");
+    session.see("queued 1: second");
+    session.submit("/quit");
+    session.see("queued 2: /quit");
     assert!(!done.exists(), "typed too late to say anything");
-    session.until("both to be sent", |screen| {
-        screen.contains("SECOND") || screen.contains("returned") || screen.contains("press Enter")
-    });
-    let sent = place.provider.requests();
+    assert_eq!(session.ended(), Some(0));
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("first"), "{asked:?}");
     assert!(
-        sent.last()
-            .is_some_and(|last| last.body.contains("and this")),
-        "{}",
-        session.screen()
+        asked[1].contains("second") && !asked[1].contains("quit"),
+        "{asked:?}"
     );
+}
+
+/// The hook may be there to hold the message back, so without it nothing is sent.
+#[test]
+fn a_prompt_hook_that_is_stopped_gives_the_messages_back() {
+    let place = Place::new(vec![Turn::text("ONE")]);
+    let done = place.root.path().join("done");
+    with_hook(&place, "user_prompt", &slow(25, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("first");
+    session.see("waits for the user_prompt hook");
+    session.submit("second");
+    session.see("queued 1: second");
+    session.press("half");
+    session.see("> half");
+    session.press("\u{1b}");
+    session.see("the user_prompt hook was stopped, so nothing was sent");
+    session.until("all of it in the prompt", |screen| {
+        let rows: Vec<&str> = screen.trim_end().lines().map(str::trim).collect();
+        rows.ends_with(&["> first", "", "second", "", "half"])
+    });
+    assert_eq!(place.provider.request_count(), 0);
+    assert!(!done.exists());
 }
 
 /// A command the default shell of the tests understands on every system.
@@ -171,12 +298,20 @@ fn what_waits_for_a_stopped_command_comes_back_into_the_prompt() {
     session.see("/ commands");
     session.submit(&format!("!{}", sleep(30, "NEVER")));
     session.see("running  sleep 30");
+    // The keys named are those that do something now.
+    let screen = session.see("esc stop   enter send after this");
+    assert!(!screen.contains("shift-tab"), "{screen}");
     session.submit("next");
     session.see("queued 1: next");
     session.press("\u{1b}");
-    session.until("the message in the prompt", |screen| {
+    let screen = session.until("the message in the prompt", |screen| {
         screen.lines().any(|row| row.trim_end() == "> next") && !screen.contains("queued 1")
     });
+    let row = screen.lines().find(|row| row.contains("ran      sleep 30"));
+    assert!(
+        row.is_some_and(|row| row.contains("interrupted")),
+        "{screen}"
+    );
     assert_eq!(place.provider.request_count(), 0);
 }
 
@@ -368,6 +503,34 @@ fn the_prompt_is_alive_while_a_server_is_connected_again() {
     session.see("still connecting notes; /mcp says when it is there");
 }
 
+#[test]
+fn a_message_sent_while_a_server_is_connected_again_is_sent_without_what_follows() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    with_servers(&place, SLOW_AGAIN, &["notes"]);
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.until("the server to be there", |screen| {
+        screen.contains("mcp 1/1")
+    });
+    session.submit("/mcp reconnect notes");
+    session.see("reconnecting notes...");
+    session.submit("fix it");
+    session.see("queued 1: fix it");
+    session.press("and then");
+    let screen = session.see("> and then");
+    assert!(!screen.contains("reconnected MCP server"), "{screen}");
+    session.see("ANSWERED");
+    session.until("what is still being typed", |screen| {
+        prompts(screen, "> and then")
+    });
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("fix it") && !asked[0].contains("and then"),
+        "{asked:?}"
+    );
+}
+
 /// Adds this to the configuration file while a session is open.
 fn add_to_config(place: &Place, text: &str) {
     let path = place.root.path().join("config/rune/config.toml");
@@ -482,4 +645,225 @@ fn a_file_another_program_made_is_in_the_list_when_it_opens_again() {
     session.press("@note");
     let screen = session.see("note-new.md");
     assert!(screen.contains("note-old.md"), "{screen}");
+}
+
+/// Nothing of it was there after a window was closed while the model worked.
+#[test]
+fn what_is_typed_and_queued_during_a_turn_is_there_after_the_window_was_closed() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(60, "SLOW") }).to_string();
+    let place = Place::new(vec![Turn::call("s1", "shell", &call), Turn::text("LATER")]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("running  sleep 60");
+    session.press("queued one");
+    session.see("> queued one");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\t");
+    session.see("queued 1: queued one");
+    session.submit("a correction");
+    session.see("steering: a correction");
+    session.press("half a thought");
+    session.see("> half a thought");
+    saved(&place, "half a thought");
+    drop(session);
+
+    let mut session = place.start(&[], 100, 40);
+    session.see("3 messages were not sent last time; up brings them back");
+    session.until("an empty prompt", |screen| {
+        prompts(screen, "> say what to change, or ask about this project")
+    });
+    for text in ["> half a thought", "> queued one", "> a correction"] {
+        session.press("\u{1b}[A");
+        session.see(text);
+    }
+}
+
+/// The same with a card open over it, whatever was typed last.
+#[test]
+fn what_was_typed_before_a_question_is_there_after_the_window_was_closed() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(1, "NEVER") }).to_string();
+    let place = Place::new(vec![
+        Turn::call(
+            "s1",
+            "shell",
+            &serde_json::json!({ "action": "run", "command": "echo one" }).to_string(),
+        ),
+        Turn::call("s2", "shell", &call),
+    ]);
+    let mut session = place.start(&["--permission-mode", "ask"], 100, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("Run this command?");
+    // It becomes part of the message, not an answer.
+    type_on(&mut session, "and also");
+    session.see("> and also");
+    saved(&place, "and also");
+    drop(session);
+    let mut session = place.start(&[], 100, 40);
+    session.see("not sent last time: \"and also\"; up brings it back");
+}
+
+/// The key stood in the row above the prompt and did nothing from the second turn on.
+#[test]
+fn a_message_queued_in_an_earlier_turn_can_be_edited_too() {
+    let run = |id: &str| {
+        let arguments = serde_json::json!({ "action": "run", "command": sleep(5, id) });
+        Turn::call(id, "shell", &arguments.to_string())
+    };
+    let place = Place::new(vec![
+        run("s1"),
+        Turn::text("ONE"),
+        run("s2"),
+        Turn::text("TWO"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("start");
+    session.see("running  sleep 5; echo s1");
+    for (number, text) in ["second turn", "third turn"].iter().enumerate() {
+        session.press(text);
+        session.see(&format!("> {text}"));
+        std::thread::sleep(Duration::from_millis(300));
+        session.press("\t");
+        session.see(&format!("queued {}: {text}", number + 1));
+    }
+    session.see("running  sleep 5; echo s2");
+    session.see("alt-up edit queued");
+    session.press("\u{1b}[1;3A");
+    session.until("the message in the prompt", |screen| {
+        prompts(screen, "> third turn") && !screen.contains("queued 1")
+    });
+    session.see("TWO");
+    assert_eq!(place.provider.request_count(), 4);
+}
+
+/// It went to the model as these words, without the lines.
+#[test]
+fn a_message_with_lines_of_a_file_brings_them_when_it_is_typed_during_a_turn() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(4, "SLOW") }).to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::text("ONE"),
+        Turn::text("TWO"),
+    ]);
+    std::fs::write(place.project().join("app.py"), "FIRST-LINE\nsecond\n").expect("file");
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("running  sleep 4");
+    session.press("what is @app.py#1-1 for?");
+    session.see("> what is @app.py#1-1 for?");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\r");
+    session.see("queued 1: what is @app.py#1-1 for?");
+    session.see("TWO");
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(!asked[1].contains("app.py"), "{asked:?}");
+    assert!(asked[2].contains("FIRST-LINE"), "{asked:?}");
+}
+
+/// The row that said so went away with the first key, and the terminal looked idle.
+#[test]
+fn shortening_the_conversation_says_so_while_it_lasts() {
+    let mut slow = Turn::text("nothing of use");
+    slow.delay_ms = 6_000;
+    let mut turns: Vec<Turn> = (1..=3)
+        .map(|number| Turn::text(&format!("{}END-{number}", "word ".repeat(200))))
+        .collect();
+    turns.extend([slow.clone(), slow]);
+    let place = Place::new(turns);
+    std::fs::write(
+        place.root.path().join("config/rune/config.toml"),
+        "auto_upgrade = false\n[limits]\ncompaction_keep_tokens = 0\n",
+    )
+    .expect("config");
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    for number in 1..=3 {
+        session.submit(&format!("message {number}"));
+        session.until("the answer", |screen| {
+            screen.contains(&format!("END-{number}")) && screen.contains("/ commands")
+        });
+    }
+    session.submit("/compact");
+    session.see("shortening the conversation");
+    session.press("next");
+    let screen = session.see("> next");
+    assert!(screen.contains("shortening the conversation"), "{screen}");
+    session.see("the conversation was not shortened: the model wrote no summary");
+}
+
+/// The message that waited and the words being typed became one, and Enter sent both.
+#[test]
+fn a_turn_that_fails_leaves_what_is_being_typed_alone() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(4, "SLOW") }).to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::http_error(400, r#"{"error":{"message":"no such thing"}}"#),
+        Turn::text("ANSWERED"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("running  sleep 4");
+    session.press("waits here");
+    session.see("> waits here");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\t");
+    session.see("queued 1: waits here");
+    session.press("half");
+    session.see("1 unsent message(s) kept: up brings back the last one");
+    session.until("the words alone", |screen| prompts(screen, "> half"));
+    session.press("\r");
+    session.until("the end of the turn", |screen| {
+        screen.contains("ANSWERED") && screen.contains("/ commands")
+    });
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked[2].contains("half") && !asked[2].contains("waits here"),
+        "{asked:?}"
+    );
+    session.press("\u{1b}[A");
+    session.see("> waits here");
+}
+
+/// The terminal stood still for as long as the browser was given, five minutes.
+#[test]
+fn the_prompt_is_alive_while_somebody_logs_in_to_a_server() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    // It takes the connection and never says a word.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = silent.local_addr().expect("address");
+    std::fs::write(
+        place.root.path().join("config/rune/config.toml"),
+        format!("auto_upgrade = false\n[mcp_servers.notes]\nurl = \"http://{address}/mcp\"\n"),
+    )
+    .expect("config");
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.submit("/mcp login notes");
+    session.see("logging in to notes...");
+    session.submit("fix it");
+    session.see("queued 1: fix it");
+    session.press("\u{1b}");
+    session.see("stopped waiting; /mcp login notes asks for the login again");
+    session.see("ANSWERED");
+}
+
+/// `/ commands` and `shift-tab mode` stood there, and neither did anything.
+#[test]
+fn a_question_with_yes_and_no_names_only_its_own_keys() {
+    let place = Place::new(Vec::new());
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.submit("# always use tabs");
+    session.see("y yes   n no");
+    let screen = session.until("only its keys", |screen| !screen.contains("/ commands"));
+    assert!(!screen.contains("shift-tab mode"), "{screen}");
+    session.press("n");
+    session.see("AGENTS.md unchanged");
+    session.see("/ commands");
 }

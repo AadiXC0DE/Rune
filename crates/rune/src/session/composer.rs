@@ -31,7 +31,7 @@ use super::screen::{LiveSink, RowKind, sync_layout};
 use super::setup::draft_rows;
 use super::text::{shorten, styled};
 use super::turn_report::{Recovery, retry_on_enter};
-use super::turns::Queued;
+use super::turns::{Queued, leaves};
 use super::viewer::{TranscriptScreen, view_transcript};
 use super::{SessionHost, lock_value, setup};
 
@@ -40,15 +40,20 @@ use super::{SessionHost, lock_value, setup};
 pub(super) struct Drafts {
     /// Drafts cleared by Escape or Control-C, newest last, for Up to recall.
     cleared: Mutex<std::collections::VecDeque<String>>,
+    /// How many messages an earlier session left unsent, which are among them.
+    left: std::sync::atomic::AtomicUsize,
+    /// The message handed over last, while it is not in the session's log yet.
+    pub(super) sending: Mutex<Option<String>>,
     /// When a first Escape over a typed draft armed the interrupt.
     escape_armed: Mutex<Option<std::time::Instant>>,
-    /// When an Enter pressed during a turn became a line break of the draft.
-    line_broken: Mutex<Option<std::time::Instant>>,
+    /// Whether the last key pressed during a turn was an Enter that became a line break
+    /// of the draft.
+    line_broken: std::sync::atomic::AtomicBool,
     /// Whether the idle caret touches a paste chip, which Ctrl-O expands.
     pub(super) on_chip: std::sync::atomic::AtomicBool,
     /// What the next submitted prompt is echoed as, when not its own text.
     pub(super) echo_as: Mutex<Option<String>>,
-    /// Saves the idle draft while it is typed, when keys are read.
+    /// Saves what is typed and not sent, when keys are read.
     pub(super) autosave: Mutex<Option<crate::draft::Autosave>>,
     /// The image files of the prompt just submitted.
     pub(super) pending_images: Mutex<Vec<std::path::PathBuf>>,
@@ -65,13 +70,54 @@ impl SessionHost {
         }
         let mut cleared = lock_value(&self.drafts.cleared);
         cleared.push_back(text.to_owned());
-        while cleared.len() > CLEARED_DRAFTS {
+        let left = self.drafts.left.load(std::sync::atomic::Ordering::Relaxed);
+        while cleared.len() > left.saturating_add(CLEARED_DRAFTS) {
             cleared.pop_front();
         }
     }
 
+    /// Puts what an earlier session left unsent where Up finds it, and says so. It is
+    /// never put in the prompt: somebody may be typing there already, who would send
+    /// both as one message.
+    pub(super) fn take_up_left(&self, left: Vec<String>) -> Option<String> {
+        /// Columns of the message that are shown.
+        const SHOWN: usize = 50;
+        // The card of a session without a provider has that key.
+        let how = if self.setup.is_connected() {
+            "up"
+        } else {
+            "esc, then up"
+        };
+        let said = match left.as_slice() {
+            [] => return None,
+            [one] => {
+                let line = one.split_whitespace().collect::<Vec<_>>().join(" ");
+                let line = shorten(&transcript::sanitize(&line), SHOWN, self.ascii);
+                format!("not sent last time: \"{line}\"; {how} brings it back")
+            }
+            more => format!(
+                "{} messages were not sent last time; {how} brings them back, the last one first",
+                more.len()
+            ),
+        };
+        self.keep_for_up(left);
+        Some(said)
+    }
+
+    /// Puts messages that were not sent, oldest first, where Up finds them. However many
+    /// they are, all stay, and they outlast a session that is ended.
+    pub(super) fn keep_for_up(&self, messages: Vec<String>) {
+        self.drafts
+            .left
+            .fetch_add(messages.len(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(autosave) = lock_value(&self.drafts.autosave).as_mut() {
+            autosave.keep(&messages);
+        }
+        lock_value(&self.drafts.cleared).extend(messages);
+    }
+
     /// The prompts Up walks: the recorded ones, then the cleared drafts.
-    fn recall_list(&self, prompts: &[String]) -> Vec<String> {
+    pub(super) fn recall_list(&self, prompts: &[String]) -> Vec<String> {
         let mut list = prompts.to_vec();
         for text in lock_value(&self.drafts.cleared).iter() {
             if list.last() != Some(text) {
@@ -86,24 +132,25 @@ impl SessionHost {
         *lock_value(&self.drafts.escape_armed) = armed.then(std::time::Instant::now);
     }
 
-    /// Says for a moment during a turn that an Enter did not send, when it did not.
+    /// Says until the next key of a turn that an Enter did not send, when it did not.
     pub(super) fn note_line_break(&self, kept: bool) {
-        *lock_value(&self.drafts.line_broken) = kept.then(std::time::Instant::now);
+        self.drafts
+            .line_broken
+            .store(kept, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The hint row's text while a first Escape waits for its second, or after an
     /// Enter that did not send.
     pub(super) fn gesture_hint(&self) -> Option<&'static str> {
-        let within = |since: &Mutex<Option<std::time::Instant>>, long| {
-            lock_value(since).is_some_and(|at: std::time::Instant| at.elapsed() <= long)
-        };
-        if within(
-            &self.drafts.escape_armed,
-            rune_term::shell::ESCAPE_CANCEL_WINDOW,
-        ) {
+        let armed = lock_value(&self.drafts.escape_armed)
+            .is_some_and(|at| at.elapsed() <= rune_term::shell::ESCAPE_CANCEL_WINDOW);
+        if armed {
             Some("esc again stops")
         } else {
-            within(&self.drafts.line_broken, LINE_BREAK_NOTICE).then_some(ENTER_WAS_PASTE)
+            self.drafts
+                .line_broken
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then_some(ENTER_WAS_PASTE)
         }
     }
 
@@ -140,11 +187,56 @@ impl SessionHost {
         self.commit_lines(&rows);
     }
 
-    /// Forgets the saved draft: it was sent, or the session is ending.
-    pub(super) fn clear_draft(&self) {
-        if let Some(autosave) = lock_value(&self.drafts.autosave).as_mut() {
-            autosave.clear();
+    /// Keeps on disk what was typed and is not sent: `draft`, and what waits for its
+    /// turn. Returns how long until it is written, where that is not at once.
+    pub(super) fn keep_typed(&self, draft: &str) -> Option<std::time::Duration> {
+        self.with_waiting(|autosave, waiting| autosave.observe(waiting, draft))
+            .flatten()
+    }
+
+    /// The same without waiting for its time.
+    pub(super) fn keep_typed_now(&self, draft: &str) {
+        self.with_waiting(|autosave, waiting| autosave.flush(waiting, draft));
+    }
+
+    /// The same before a `key` that may open something the prompt waits behind.
+    pub(super) fn keep_typed_at(&self, key: KeyAction, reader: &rune_term::input::KeyReader) {
+        use KeyAction::{Ignored, Queue, Submit};
+        if !matches!(key, Ignored | Queue | Submit) {
+            self.keep_typed_now(&reader.expanded_line());
         }
+    }
+
+    /// Leaves what was not sent to the next session, and says so.
+    pub(super) fn leave_unsent(&self, draft: &str) -> Option<&'static str> {
+        self.with_waiting(|autosave, waiting| {
+            autosave.close(waiting, draft);
+            !(waiting.is_empty() && draft.trim().is_empty())
+        })?
+        .then_some("what was not sent is kept: up brings it back next time")
+    }
+
+    fn with_waiting<T>(
+        &self,
+        body: impl FnOnce(&mut crate::draft::Autosave, &[&str]) -> T,
+    ) -> Option<T> {
+        let mut autosave = lock_value(&self.drafts.autosave);
+        let autosave = autosave.as_mut()?;
+        let sending = lock_value(&self.drafts.sending).clone();
+        let steered = lock_value(&self.lanes.steered).clone();
+        let queued = lock_value(&self.lanes.queued);
+        let waiting: Vec<&str> = sending
+            .iter()
+            .chain(&steered)
+            .map(String::as_str)
+            .chain(
+                queued
+                    .iter()
+                    .filter(|one| !leaves(one))
+                    .map(|one| one.text.as_str()),
+            )
+            .collect();
+        Some(body(autosave, &waiting))
     }
 
     /// Records that a hinted feature was used, so its hint stops.
@@ -323,7 +415,10 @@ pub(super) fn await_submission(
             Vec::new()
         };
         let below = if rows.is_empty() { &card } else { &rows };
-        let notice = flash.as_ref().map(|(line, _)| line.as_str());
+        let notice = flash
+            .as_ref()
+            .map(|(line, _)| line.as_str())
+            .or_else(|| line_break_notice(reader));
         host.drafts
             .on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
@@ -351,10 +446,7 @@ pub(super) fn await_submission(
         }
         // A draft change not yet saved is saved once its interval has passed,
         // even when no further key arrives.
-        if let Some(due) = lock_value(&host.drafts.autosave)
-            .as_mut()
-            .and_then(|autosave| autosave.due_in(&reader.expanded_line()))
-        {
+        if let Some(due) = host.keep_typed(&reader.expanded_line()) {
             wait = wait.min(due);
         }
         reader.set_context(rune_term::keys::Context::Editor);
@@ -369,13 +461,15 @@ pub(super) fn await_submission(
             {
                 flash = None;
             }
-            if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
-                autosave.observe(&reader.expanded_line());
-            }
             continue;
         };
+        host.keep_typed_at(key, reader);
         if key == KeyAction::TogglePlan {
             host.toggle_plan();
+            continue;
+        }
+        if key == KeyAction::PullQueued {
+            host.pull_queued(reader);
             continue;
         }
         if key == KeyAction::Help {
@@ -416,11 +510,6 @@ pub(super) fn await_submission(
                 .checked_add(std::time::Duration::from_secs(2))
                 .map(|until| (line, until));
             continue;
-        }
-        if reader.took_enter_for_paste() {
-            flash = std::time::Instant::now()
-                .checked_add(LINE_BREAK_NOTICE)
-                .map(|until| (ENTER_WAS_PASTE.to_owned(), until));
         }
         match setup::card_key(host, reader, key, !rows.is_empty()) {
             setup::CardKey::Unused => {}
@@ -479,10 +568,6 @@ pub(super) fn await_submission(
             continue;
         }
         if key == KeyAction::Suspend {
-            // A stopped session is often killed; its draft is kept first.
-            if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
-                autosave.flush(&reader.expanded_line());
-            }
             suspend_session(host, out)?;
             continue;
         }
@@ -545,9 +630,7 @@ pub(super) fn await_submission(
             lock_value(&host.last_failed).take();
             continue;
         }
-        if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
-            autosave.observe(&reader.expanded_line());
-        }
+        let typed = reader.expanded_line();
         let had_draft = !reader.line().is_empty();
         let images = draft_images(reader);
         let step = idle_key(
@@ -584,12 +667,15 @@ pub(super) fn await_submission(
                 host.drafts
                     .on_chip
                     .store(false, std::sync::atomic::Ordering::Relaxed);
-                host.clear_draft();
                 return Ok(None);
             }
             Idle::Submit(input) => {
                 lock_value(&host.screen.card).clear();
+                if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
+                    autosave.sent(&typed);
+                }
                 take_submission(host, &input, images);
+                host.keep_typed_now("");
                 return Ok(Some(input));
             }
         }
@@ -605,37 +691,47 @@ pub(super) fn draft_images(reader: &rune_term::input::KeyReader) -> Vec<std::pat
         .collect()
 }
 
-/// Records what an input taken out of the draft brings along: its images, the
-/// files it mentions, and that it no longer has to be kept.
+/// Records what an input taken out of the draft brings along: its images and the
+/// files it mentions. A message is kept until it is in the session's log.
 pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std::path::PathBuf>) {
     host.drafts
         .on_chip
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    host.clear_draft();
     *lock_value(&host.drafts.pending_images) = images;
     let Input::Prompt(text) = input else {
         return;
     };
+    *lock_value(&host.drafts.sending) = Some(text.clone());
     for mention in mentions(text) {
-        let (path, range) = split_line_range(&mention);
-        host.touch(path);
+        host.touch(split_line_range(&mention).0);
         host.hint_used(crate::hints::Hint::Mention);
-        if let Some(range) = range
-            && let Some(block) = line_range_block(host.context.workspace(), path, range)
-        {
-            lock_value(&host.user_shell).push(block);
-        }
+        lock_value(&host.user_shell).extend(named_lines(host, &mention));
     }
+}
+
+/// The lines of a file a mention like `@app.py#1-2` names, for the model.
+fn named_lines(host: &SessionHost, mention: &str) -> Option<String> {
+    let (path, range) = split_line_range(mention);
+    line_range_block(host.context.workspace(), path, range?)
+}
+
+/// Whether a message brings lines of a file along.
+pub(super) fn names_lines(host: &SessionHost, text: &str) -> bool {
+    mentions(text)
+        .iter()
+        .any(|mention| named_lines(host, mention).is_some())
 }
 
 /// Said where Enter came with a paste, or so soon after it that it became a line of it.
 const ENTER_WAS_PASTE: &str = "that enter became a line break; enter again sends";
 
+/// The same until the next key, which may be long after: nobody has to look at once.
+pub(super) fn line_break_notice(reader: &rune_term::input::KeyReader) -> Option<&'static str> {
+    reader.took_enter_for_paste().then_some(ENTER_WAS_PASTE)
+}
+
 /// How often it is looked at what goes on beside a prompt nobody types at.
 const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// How long that is said.
-const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// What a key pressed at the idle prompt leads to.
 pub(super) enum Idle {
@@ -1239,6 +1335,7 @@ mod tests {
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
         reader.paste("one\ntwo\nthree\nfour");
+        host.cancellation.cancel();
         close_turn(
             &host,
             &mut locked,

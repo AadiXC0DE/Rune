@@ -35,7 +35,9 @@ use linked::{Act, Linked};
 
 use super::answer::{QUIET, QUIET_AFTER_TYPING, Quiet};
 use super::completing::menu_window;
-use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
+use super::composer::{
+    draft_images, draw_prompt, line_break_notice, prompt_marker, suspend_session, take_submission,
+};
 use super::line::typed_line;
 use super::local_models::with_room;
 use super::pickers::{confirm_choice, run_picker};
@@ -162,6 +164,11 @@ impl Setup {
             .store(adding, std::sync::atomic::Ordering::Relaxed);
         *lock_value(&self.ready) = None;
         self.look();
+    }
+
+    /// Whether the card is open.
+    pub(super) fn is_asking(&self) -> bool {
+        lock_value(&self.card).is_some()
     }
 
     /// Starts looking for keys and local servers, once.
@@ -634,7 +641,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     }
     let room = host.menu_room();
     let width = usize::from(host.width()).saturating_sub(1).max(1);
-    let holding = host.setup.is_holding();
+    let holding = host.is_holding();
     let theme = host.theme();
     let mut card = lock_value(&host.setup.card);
     let Some(card) = card.as_mut() else {
@@ -868,7 +875,7 @@ pub(super) fn take_pasted_key(
     let line = reader.expanded_line();
     let found = pasted_key(&line, sent, host.setup.is_connected())?;
     reader.forget();
-    host.clear_draft();
+    host.keep_typed_now("");
     Some(offer_key(host, found))
 }
 
@@ -1009,7 +1016,7 @@ pub(super) fn card_key(
         })
     {
         reader.clear();
-        host.clear_draft();
+        host.keep_typed_now("");
         return CardKey::Used;
     }
     let chosen = {
@@ -1167,6 +1174,8 @@ pub(super) fn hold_input(
     // A line typed before this one arrived is recalled with Up.
     if !reader.line().is_empty() && reader.line() != text {
         host.save_cleared(&reader.expanded_line());
+        // What it waits for is asked for next, with the arrows.
+        host.commit_notice("what you were typing is kept: esc, then up brings it back");
     }
     reader.replace(&text);
     if !host.setup.hold(reader.line(), literal) {
@@ -1199,6 +1208,7 @@ pub(super) fn send_held(
         Input::parse(&text)
     };
     take_submission(host, &input, images);
+    host.keep_typed_now("");
     Some(input)
 }
 
@@ -1217,6 +1227,17 @@ pub(super) fn meanwhile<T: Send + 'static>(
     reader: &mut rune_term::input::KeyReader,
     out: &LiveSink,
     doing: &[String],
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<Option<T>> {
+    meanwhile_saying(host, reader, out, &|| doing.to_vec(), work)
+}
+
+/// The same for work that has something to say on the way.
+pub(super) fn meanwhile_saying<T: Send + 'static>(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    doing: &dyn Fn() -> Vec<String>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Option<T>> {
     let slot = Arc::new(Mutex::new(None));
@@ -1240,37 +1261,48 @@ pub(super) fn wait_beside(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     out: &LiveSink,
-    doing: &[String],
+    doing: &dyn Fn() -> Vec<String>,
     thread: &std::thread::JoinHandle<()>,
 ) -> Result<bool> {
     let mut changed = true;
+    let mut shown = Vec::new();
     while !thread.is_finished() {
+        let doing = doing();
+        changed |= doing != shown;
+        shown = doing;
         if changed {
             let width = usize::from(host.width()).saturating_sub(1).max(1);
             // Wrapped, not cut: one of the lines can be an address to copy.
-            let menu: Vec<String> = doing
+            let menu: Vec<String> = shown
                 .iter()
                 .map(String::as_str)
                 .chain(["esc stops waiting"])
                 .flat_map(|line| rune_term::width::wrap(line, width))
                 .collect();
-            draw_prompt(reader, host, out, &menu, &prompt_marker(host), None)?;
+            let notice = line_break_notice(reader);
+            draw_prompt(reader, host, out, &menu, &prompt_marker(host), notice)?;
         }
         reader.set_context(rune_term::keys::Context::Editor);
-        let key = reader.poll_key(POLL);
+        let key = reader.poll_key(POLL).map(|key| whole_key(reader, key));
         reader.set_context(rune_term::keys::Context::Menu);
         changed = key.is_some() || host.resize_wait().is_some();
+        let sent = matches!(key, Some(KeyAction::Submit | KeyAction::Queue));
+        if pasted_key(&reader.expanded_line(), sent, host.setup.is_connected()).is_some() {
+            reader.forget();
+            host.commit_lines(&[KEY_NOT_SENT.to_owned()]);
+            continue;
+        }
         match key {
             Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return Ok(false),
             Some(KeyAction::Suspend) => suspend_session(host, out)?,
             // A message finished while this runs is sent after it.
-            Some(KeyAction::Submit)
-                if !reader.line().trim().is_empty() && !host.setup.hold(reader.line(), false) =>
-            {
-                reader.forget();
+            Some(KeyAction::Submit | KeyAction::Queue) => host.queue_typed(reader),
+            Some(KeyAction::PullQueued) => {
+                host.pull_queued(reader);
             }
             _ => {}
         }
+        host.keep_typed(&reader.expanded_line());
     }
     Ok(true)
 }

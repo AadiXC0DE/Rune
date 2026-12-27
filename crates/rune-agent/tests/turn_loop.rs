@@ -3527,7 +3527,7 @@ fn compact_leaves_history_unchanged_on_a_short_summary() {
         })
         .expect_err("a two-byte summary is refused");
     assert!(
-        err.message().contains("nothing usable"),
+        err.message().contains("no summary that can be used"),
         "{}",
         err.message()
     );

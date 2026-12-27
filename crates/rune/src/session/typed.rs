@@ -17,7 +17,7 @@ use super::commands::Step;
 use super::line::{Conversation, Keys};
 use super::pickers::confirm_choice;
 use super::screen::{LockedSink, flush_lines};
-use super::turns::{close_turn, run_accessible, run_steerable};
+use super::turns::{Runs, close_turn, run_accessible, run_steerable};
 use super::{SessionHost, lock_value};
 
 impl SessionHost {
@@ -72,7 +72,8 @@ impl SessionHost {
         let (output, ran) = match self.execute("shell", &arguments) {
             Ok(output) => (output, true),
             Err(err) if err.code() == ErrorCode::Cancelled => {
-                (ToolOutput::failure("interrupted"), false)
+                self.commit_lines(&self.stopped_rows());
+                return;
             }
             Err(err) => (ToolOutput::from_error(&err), false),
         };
@@ -152,7 +153,14 @@ impl Conversation<'_> {
         let steered = if let Some(input) = keys.lines.as_deref_mut() {
             run_accessible(self.history, host, input, job)
         } else {
-            run_steerable(self.history, host, keys.reader, keys.gesture, None, job)
+            run_steerable(
+                self.history,
+                host,
+                keys.reader,
+                keys.gesture,
+                &Runs::Other(""),
+                job,
+            )
         };
         host.clear_events();
         let mut lines: Vec<String> = steered.diagnostic.into_iter().collect();

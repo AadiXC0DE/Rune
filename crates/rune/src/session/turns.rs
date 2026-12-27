@@ -25,7 +25,7 @@ use super::commands::{
     TurnCommandKind, TurnCommands, turn_command, turn_command_kind, turn_command_later,
     turn_command_mistyped, turn_quit_queued,
 };
-use super::composer::{edit_draft, prompt_marker, put_in_draft};
+use super::composer::{edit_draft, names_lines, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
 use super::setup::draft_rows;
@@ -36,6 +36,9 @@ use super::{SessionHost, lock_value, setup};
 /// Messages typed while a turn runs, not yet part of it.
 #[derive(Default)]
 pub(super) struct Lanes {
+    /// Since when something runs that is no turn and takes no corrections, and what it
+    /// is, where no row of its own says so.
+    pub(super) other: Mutex<Option<(&'static str, std::time::Instant)>>,
     /// Messages to run as turns after the running one, oldest first.
     pub(super) queued: Mutex<std::collections::VecDeque<Queued>>,
     /// Steering submitted and not yet taken in by the turn, oldest first.
@@ -43,7 +46,7 @@ pub(super) struct Lanes {
 }
 
 /// Whether a message is the wish to leave, however it is written.
-fn leaves(message: &Queued) -> bool {
+pub(super) fn leaves(message: &Queued) -> bool {
     matches!(
         super::line::typed_line(message.text.trim()),
         Input::Command { name, .. } if matches!(name.as_str(), "quit" | "exit")
@@ -56,6 +59,39 @@ impl SessionHost {
     fn keep_notice(&self, said: &str, reader: &rune_term::input::KeyReader) {
         self.commit_lines(&self.entry_rows(&[Entry::notice(said)]));
         self.draw_stream_with(reader.line(), reader.column());
+    }
+
+    /// Has what is in the prompt sent after what is going on.
+    pub(super) fn queue_typed(&self, reader: &mut rune_term::input::KeyReader) {
+        let text = lane_text(reader);
+        if text.is_empty() {
+            return;
+        }
+        lock_value(&self.lanes.queued).push_back(Queued::of(reader, text));
+        reader.clear();
+    }
+
+    /// Brings the newest message that waits for its turn back into the prompt. Returns
+    /// false when none does.
+    pub(super) fn pull_queued(&self, reader: &mut rune_term::input::KeyReader) -> bool {
+        let Some(message) = lock_value(&self.lanes.queued).pop_back() else {
+            return false;
+        };
+        pull(reader, message);
+        true
+    }
+
+    /// Whether a message waits for somewhere to go.
+    pub(super) fn is_holding(&self) -> bool {
+        self.setup.is_holding() || !lock_value(&self.lanes.queued).is_empty()
+    }
+
+    /// Whether the next message in line has nowhere to go: no provider, or no model.
+    pub(super) fn is_stuck(&self) -> bool {
+        !self.can_send()
+            && lock_value(&self.lanes.queued)
+                .front()
+                .is_some_and(|next| setup::needs_connection(&Input::parse(&next.text)))
     }
 
     /// Whether the session is to end once the turn has, however that goes.
@@ -346,14 +382,29 @@ pub(super) fn run_turn_steerable(
     gesture: &mut rune_term::shell::EscapeGesture,
     commands: &TurnCommands<'_>,
 ) -> Steered<turn::TurnOutcome> {
-    run_steerable(history, host, reader, gesture, Some(commands), |taken| {
-        host.run_turn(taken)
-            .and_then(turn::TurnOutcome::into_strict)
-    })
+    run_steerable(
+        history,
+        host,
+        reader,
+        gesture,
+        &Runs::Turn(commands),
+        |taken| {
+            host.run_turn(taken)
+                .and_then(turn::TurnOutcome::into_strict)
+        },
+    )
 }
 
 /// Tool calls in one turn after which the transcript hint appears.
 pub(super) const TRANSCRIPT_HINT_CALLS: usize = 3;
+
+/// What runs while the keyboard stays live.
+pub(super) enum Runs<'a> {
+    /// A turn of the model, with what its commands need.
+    Turn(&'a TurnCommands<'a>),
+    /// Something of the user's own, with what the row says of it.
+    Other(&'static str),
+}
 
 /// Runs `work` on its own thread while the keyboard stays live, with the
 /// same steering, cancellation and approval handling as a turn.
@@ -362,9 +413,13 @@ pub(super) fn run_steerable<T: Send>(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     gesture: &mut rune_term::shell::EscapeGesture,
-    commands: Option<&TurnCommands<'_>>,
+    runs: &Runs<'_>,
     work: impl FnOnce(&mut History) -> Result<T> + Send,
 ) -> Steered<T> {
+    let commands = match runs {
+        Runs::Turn(commands) => Some(*commands),
+        Runs::Other(_) => None,
+    };
     host.clear_finished_agents();
     if !reader.is_active() {
         // Without a terminal there are no keys to read, so the work runs here
@@ -380,6 +435,10 @@ pub(super) fn run_steerable<T: Send>(
     // it starts from the reader's line rather than whatever the last turn left.
     if let Ok(mut typed) = host.typed.lock() {
         *typed = (reader.line().to_owned(), reader.column());
+    }
+    if let Runs::Other(what) = runs {
+        *lock_value(&host.lanes.other) = Some((what, std::time::Instant::now()));
+        host.draw_stream_with(reader.line(), reader.column());
     }
     let mut submitted: Vec<String> = Vec::new();
     let mut lanes: Vec<Lane> = Vec::new();
@@ -413,7 +472,9 @@ pub(super) fn run_steerable<T: Send>(
         if !gesture.is_armed() {
             host.arm_escape_hint(false);
         }
+        host.keep_typed(&reader.expanded_line());
         if let Some(request) = stashed.take().or_else(|| pending.try_recv().ok()) {
+            host.keep_typed_now(&reader.expanded_line());
             gesture.disarm();
             host.arm_escape_hint(false);
             let answer = collect_approval(&request, host, reader);
@@ -426,6 +487,7 @@ pub(super) fn run_steerable<T: Send>(
             return;
         }
         if let Ok(request) = pending_questions.try_recv() {
+            host.keep_typed_now(&reader.expanded_line());
             gesture.disarm();
             host.arm_escape_hint(false);
             let _asking = host.asking(&questions_line(&request.questions));
@@ -448,6 +510,7 @@ pub(super) fn run_steerable<T: Send>(
             return;
         };
         host.note_line_break(reader.took_enter_for_paste());
+
         // A key is no correction either. What to do with it is asked after the turn.
         let sent = matches!(key, KeyAction::Submit | KeyAction::Queue);
         if let Some(words) = setup::take_pasted_key(host, reader, sent) {
@@ -455,6 +518,7 @@ pub(super) fn run_steerable<T: Send>(
             host.draw_notice_with(&words, "", 0);
             return;
         }
+        host.keep_typed_at(key, reader);
         match key {
             KeyAction::ExternalEditor => {
                 gesture.disarm();
@@ -571,10 +635,15 @@ pub(super) fn run_steerable<T: Send>(
                     return;
                 }
                 // A correction is words alone, so this waits for its own turn.
-                if !message.images.is_empty() {
+                let more = if message.images.is_empty() {
+                    names_lines(host, &message.text).then_some(LINES_WAIT)
+                } else {
+                    Some(IMAGE_WAITS)
+                };
+                if let Some(why) = more {
                     lock_value(&host.lanes.queued).push_back(message);
                     lanes.push(Lane::Queue);
-                    host.draw_notice_with(IMAGE_WAITS, "", 0);
+                    host.draw_notice_with(why, "", 0);
                     return;
                 }
                 // Held over both, so a turn that takes the message in at once
@@ -649,26 +718,19 @@ pub(super) fn run_steerable<T: Send>(
             // steering message the turn already took in is skipped.
             KeyAction::PullQueued => {
                 gesture.disarm();
-                let mut recovered: Option<Queued> = None;
-                while recovered.is_none() {
-                    let Some(lane) = lanes.pop() else {
-                        break;
-                    };
-                    recovered = match lane {
-                        Lane::Queue => lock_value(&host.lanes.queued).pop_back(),
-                        Lane::Steer => host.steering.take_newest().map(|text| {
-                            lock_value(&host.lanes.steered).pop();
-                            submitted.pop();
-                            text.into()
-                        }),
-                    };
+                // Without one of this turn it is one that waited for an earlier turn.
+                while lanes.pop() == Some(Lane::Steer) {
+                    if let Some(text) = host.steering.take_newest() {
+                        lock_value(&host.lanes.steered).pop();
+                        submitted.pop();
+                        pull(reader, text.into());
+                        host.draw_stream_with(reader.line(), reader.column());
+                        return;
+                    }
                 }
-                let Some(message) = recovered else {
-                    return;
-                };
-                let typed = Queued::of(reader, reader.expanded_line());
-                put_in_draft(reader, &[typed, message]);
-                host.draw_stream_with(reader.line(), reader.column());
+                if host.pull_queued(reader) {
+                    host.draw_stream_with(reader.line(), reader.column());
+                }
             }
             KeyAction::TogglePlan => {
                 host.toggle_plan();
@@ -706,6 +768,7 @@ pub(super) fn run_steerable<T: Send>(
         }
     });
     host.arm_escape_hint(false);
+    lock_value(&host.lanes.other).take();
     if let Ok(mut slot) = host.approvals.requests.lock() {
         *slot = None;
     }
@@ -862,6 +925,24 @@ impl Queued {
         Self { text, images }
     }
 
+    /// A message that was taken out of the prompt, with the images its labels stand for.
+    pub(super) fn with_files(text: String, files: &[std::path::PathBuf]) -> Self {
+        let labels = text.match_indices("[image #").filter_map(|(at, _)| {
+            let label = text.get(at..)?.split_inclusive(']').next()?;
+            let number = label.strip_prefix("[image #")?.strip_suffix(']')?;
+            number.parse::<u32>().ok().map(|_| label.to_owned())
+        });
+        let images = files
+            .iter()
+            .zip(labels)
+            .map(|(path, label)| {
+                let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
+                (path.clone(), bytes, label)
+            })
+            .collect();
+        Self { text, images }
+    }
+
     pub(super) fn files(&self) -> Vec<std::path::PathBuf> {
         self.images
             .iter()
@@ -882,6 +963,9 @@ const MESSAGE_WAITS: &str = "queued: sent when this has ended";
 /// Said when a message with an image is sent while a turn runs.
 const IMAGE_WAITS: &str = "a message with an image is sent when this turn has finished";
 
+/// Said when a message that names lines of a file is sent while a turn runs.
+const LINES_WAIT: &str = "a message with lines of a file is sent when this turn has finished";
+
 /// Which lane a message typed during a turn went to, newest last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Lane {
@@ -896,14 +980,59 @@ pub(super) fn lane_text(reader: &rune_term::input::KeyReader) -> String {
     reader.expanded_line().trim().to_owned()
 }
 
+/// Puts one message back into the prompt, after what is being typed.
+fn pull(reader: &mut rune_term::input::KeyReader, message: Queued) {
+    let typed = Queued::of(reader, reader.expanded_line());
+    put_in_draft(reader, &[typed, message]);
+}
+
+/// Gives back messages that were not sent, with every one that waits behind them, so
+/// that nothing starts by itself. Leaving happens all the same. Returns the line that
+/// says where they are, if there were any.
+///
+/// They go into the prompt, before what stands there, when the user `asked` for it or
+/// nobody is typing. Somebody who is would send them with the rest, unseen: they are
+/// under Up then.
+pub(super) fn give_back(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    mut unsent: Vec<Queued>,
+    asked: bool,
+) -> Option<String> {
+    let leaving = host.is_leaving();
+    {
+        let mut queued = lock_value(&host.lanes.queued);
+        unsent.extend(queued.drain(..).filter(|message| !leaves(message)));
+        if leaving {
+            queued.push_back("/quit".to_owned().into());
+        }
+    }
+    let count = unsent.len();
+    if count == 0 {
+        return None;
+    }
+    let typing = !reader.line().is_empty();
+    // An image is only ever in the prompt, and what is left at the end is taken from there.
+    let images = unsent.iter().any(|message| !message.images.is_empty());
+    if typing && !asked && !leaving && !images {
+        host.keep_for_up(unsent.into_iter().map(|message| message.text).collect());
+        return Some(format!(
+            "{count} unsent message(s) kept: up brings back the last one"
+        ));
+    }
+    unsent.push(Queued::of(reader, reader.expanded_line()));
+    put_in_draft(reader, &unsent);
+    Some(format!("{count} unsent message(s) returned to the draft"))
+}
+
 /// Draws the frame that closes a turn: its settled lines, then the input row.
 ///
 /// The input row shows whatever the reader holds, because a user who typed
 /// during the turn is still typing. A correction the turn ended before taking
-/// is put back on the line rather than dropped, where one more Enter sends it.
-/// Work that was interrupted or failed also returns every queued message, so
-/// nothing starts by itself after a turn the user stopped. Only leaving, once asked for,
-/// happens all the same, and what was not sent is then the draft of the next session.
+/// was sent all the same, so it is the next message. Work that was interrupted or
+/// failed returns it with every queued message, so nothing starts by itself after a turn
+/// the user stopped. Only leaving, once asked for, happens all the same, and what was
+/// not sent is kept for the next session then.
 pub(super) fn close_turn(
     host: &SessionHost,
     sink: &mut LockedSink,
@@ -916,37 +1045,22 @@ pub(super) fn close_turn(
     host.refresh_branch();
     // Read again in the background, so `@` finds what the turn made.
     host.files.refresh_if_changed(&lock_value(&host.touched));
-    let mut notice = activity.map(str::to_owned);
-    let mut returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
-    let leaving = host.is_leaving();
-    if ended_early {
-        let mut queued = lock_value(&host.lanes.queued);
-        returned.extend(queued.drain(..).filter(|message| !leaves(message)));
-        if leaving {
-            queued.push_back("/quit".to_owned().into());
-        }
-    }
-    if !returned.is_empty() {
-        let count = returned.len();
-        returned.push(Queued::of(reader, reader.expanded_line()));
-        put_in_draft(reader, &returned);
-        notice = Some(if ended_early {
-            format!("{count} unsent message(s) returned to the draft")
-        } else {
-            String::from("the turn ended before this was sent; press Enter to send it")
-        });
-    }
     let mut lines = std::borrow::Cow::Borrowed(lines);
-    if leaving {
-        let unsent = reader.expanded_line();
-        if !unsent.trim().is_empty()
-            && let Some(autosave) = lock_value(&host.drafts.autosave).as_mut()
-        {
-            autosave.flush(&unsent);
-            let kept = Entry::notice("what was not sent is in the prompt when you come back");
-            lines.to_mut().extend(host.entry_rows(&[kept]));
+    let returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
+    if ended_early {
+        // Of one that leaves it is said once it ends.
+        let leaving = host.is_leaving();
+        let said = give_back(host, reader, returned, host.cancellation.is_cancelled());
+        if let Some(said) = said.filter(|_| !leaving) {
+            lines
+                .to_mut()
+                .extend(host.entry_rows(&[Entry::notice(said)]));
         }
-        notice = None;
+    } else {
+        let mut queued = lock_value(&host.lanes.queued);
+        for message in returned.into_iter().rev() {
+            queued.push_front(message);
+        }
     }
     let marker = &prompt_marker(host);
     sync_layout(reader, host, marker);
@@ -972,7 +1086,7 @@ pub(super) fn close_turn(
             .push(entry.clone());
         lines.to_mut().extend(host.entry_rows(&[entry]));
     }
-    let painted = host.paint(&lines, notice.as_deref(), &prompt_rows, &[], caret)?;
+    let painted = host.paint(&lines, activity, &prompt_rows, &[], caret)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
         sink.flush()?;
@@ -1302,6 +1416,7 @@ mod tests {
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
         reader.replace("typing");
+        host.cancellation.cancel();
         close_turn(
             &host,
             &mut sink,
@@ -1368,10 +1483,16 @@ mod tests {
         );
         let files: Vec<_> = reader.images().into_iter().map(|image| image.0).collect();
         assert_eq!(files, ["one.png", "two.png"].map(std::path::PathBuf::from));
+        // Also one that had left the prompt already.
+        let message = Queued::with_files(reader.expanded_line(), &files);
+        reader.clear();
+        give_back(&host, &mut reader, vec![message], true);
+        let again: Vec<_> = reader.images().into_iter().map(|image| image.0).collect();
+        assert_eq!(again, files, "{}", reader.line());
     }
 
     #[test]
-    fn a_finished_turn_keeps_the_queue_and_restores_steering_with_blank_lines() {
+    fn a_correction_that_came_too_late_is_the_next_message() {
         let host = test_host();
         lock_value(&host.lanes.queued).push_back("next".to_owned().into());
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -1379,6 +1500,8 @@ mod tests {
             stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
+        // In the prompt it would grow together with what is being typed there.
+        reader.replace("typing");
         close_turn(
             &host,
             &mut sink,
@@ -1389,8 +1512,31 @@ mod tests {
             false,
         )
         .expect("closed");
-        assert_eq!(reader.line(), "one\n\ntwo");
-        assert_eq!(lock_value(&host.lanes.queued).len(), 1);
+        assert_eq!(reader.line(), "typing");
+        let queued = lock_value(&host.lanes.queued);
+        let texts: Vec<&str> = queued.iter().map(|message| message.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two", "next"]);
+    }
+
+    /// A turn that fails by itself ends in the middle of a sentence.
+    #[test]
+    fn a_failed_turn_leaves_what_is_being_typed_alone() {
+        let host = test_host();
+        lock_value(&host.lanes.queued).push_back("next".to_owned().into());
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = LockedSink {
+            stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
+        };
+        let mut reader = rune_term::input::KeyReader::line_mode();
+        reader.replace("typing");
+        let unsent = ["late".to_owned()];
+        close_turn(&host, &mut sink, &mut reader, &[], None, &unsent, true).expect("closed");
+        assert_eq!(reader.line(), "typing");
+        assert!(lock_value(&host.lanes.queued).is_empty());
+        let shown = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
+        let said = "2 unsent message(s) kept: up brings back the last one";
+        assert!(shown.contains(said), "{shown:?}");
+        assert_eq!(host.recall_list(&[]), ["late", "next"]);
     }
 
     #[test]

@@ -74,6 +74,37 @@ Notable changes, newest first. Each entry describes what a user can observe.
   10)`.
 
 ### Fixed
+- What an earlier session left unsent is no longer put in the prompt, where it was sent as one
+  message with what you typed at the start. A line says what it was, and Up brings it back.
+- A message you send while a `session_start` hook runs or `/mcp reconnect` connects a server is
+  sent, whatever you type after it. It stayed in the prompt in one piece with the rest.
+- What you typed, queued or sent as a correction while the model works is there again after the
+  window was closed or Rune was ended. Only what stood in the prompt between two turns was kept.
+- A `user_prompt` hook no longer freezes the terminal. A line says what is waited for, what you
+  type is shown and sent afterwards, line by line, and Escape stops the hook and gives the message
+  back unsent.
+- `/mcp login` no longer freezes the terminal until the browser has answered or five minutes are
+  over. The address stands under the prompt, you can go on typing, and Escape stops waiting.
+- `alt-up edit queued` takes back a message that was queued in an earlier turn. It was shown and
+  did nothing.
+- While a `!` command or `/compact` runs, the row above the prompt names the keys that do something
+  then, and `/compact` says that it is at work until it has ended. It looked idle after the first
+  key.
+- While a question waits for yes or no, the row above the prompt no longer names keys that do
+  nothing then.
+- A `!` command you stop is marked `interrupted` and keeps what it printed. One stopped in `/tasks` is
+  named in its row.
+- The reason shown under a command that failed is what failed. A test that passed stood there when
+  its name had `error` or `not found` in it, and `10 errors` was passed over.
+- A correction that came too late for the turn is sent as the next message. It went back into the
+  prompt, where it grew together with what was being typed. When a turn fails while you type, your
+  words stay alone in the prompt, and what was waiting is under Up.
+- On a terminal with 16 colours errors, keywords and the bar before your messages are bright. They
+  were hard to read with the colours of Windows.
+- That an Enter became a line break is said until the next key, not for three seconds.
+- Nothing of a list that is open stays above the prompt when the window gets narrower or lower, in
+  terminals with the newer Windows console.
+- `@file#1-20` in a message typed while the model works brings the lines along. They were left out.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.
 - A proxy that does not answer is named, with the variable it comes from. Rune said that the

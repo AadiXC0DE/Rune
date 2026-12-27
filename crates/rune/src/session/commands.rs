@@ -289,8 +289,7 @@ impl Conversation<'_> {
             Handled::Network(requested) => note(set_network(host, requested.as_deref())),
             Handled::Mcp(Some(requested)) if requested.starts_with("login ") => {
                 let name = requested.trim_start_matches("login ").trim();
-                let (settings, paths) = (&config.settings, &config.paths);
-                match mcp_login(host, settings, paths, &config.workspace, name) {
+                match mcp_login(host, config, name, &sink.stream, keys)? {
                     Ok(said) => {
                         note(said);
                         note(servers::reconnect(host, config, name, &sink.stream, keys)?);
@@ -626,7 +625,11 @@ pub(super) fn turn_command_mistyped(line: &str, context: &TurnCommands<'_>) -> O
     let line = line.trim();
     let name = line.strip_prefix('/')?;
     let word = !name.is_empty() && !name.contains(char::is_whitespace);
-    if !word || Utf8Path::new(line).exists() || context.workspace.join(name).exists() {
+    // `/Undo` is one, also where a file is called `undo` and case does not count.
+    let known = rune_term::commands::canonical(&name.to_ascii_lowercase()).to_owned();
+    let known = rune_term::commands::find(&known).is_some();
+    let is_path = || Utf8Path::new(line).exists() || context.workspace.join(name).exists();
+    if !word || !known && is_path() {
         return None;
     }
     let custom = context.commands.commands.iter();
@@ -1627,6 +1630,11 @@ mod tests {
             typed("/udno", folder),
             None,
             "a folder of that name is there"
+        );
+        std::fs::create_dir(Utf8Path::new(folder).join("Undo")).expect("folder");
+        assert_eq!(
+            typed("/Undo", folder).as_deref(),
+            Some("unknown command `/Undo`; did you mean /undo?")
         );
         for name in TURN_SAFE_COMMANDS {
             assert!(

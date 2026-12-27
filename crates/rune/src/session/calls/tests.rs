@@ -270,6 +270,9 @@ fn an_edit_row_shows_the_line_counts() {
     assert_eq!(result_summary("edit_file", &edited, false), "+3 -1");
     let created = ToolOutput::success("Wrote `/w/b.rs` (new file, 12 lines, lines 1-12)");
     assert_eq!(result_summary("write_file", &created, false), "12 lines");
+    // The row has both names already.
+    let renamed = ToolOutput::success("Renamed `d/t.txt` to `d/t2.txt`");
+    assert_eq!(result_summary("rename_file", &renamed, false), "");
 }
 
 #[test]

@@ -107,6 +107,9 @@ pub struct Inline {
     shown_widths: Vec<usize>,
     /// Rows of the region that were settled into the flow when last drawn.
     shown_settled: usize,
+    /// Rows the region takes below the cursor since the width changed, until the next
+    /// frame.
+    below: Option<usize>,
 }
 
 impl Inline {
@@ -123,6 +126,7 @@ impl Inline {
             shown: Vec::new(),
             shown_widths: Vec::new(),
             shown_settled: 0,
+            below: None,
         }
     }
 
@@ -160,6 +164,7 @@ impl Inline {
                     .checked_div(wide)
                     .unwrap_or_default(),
             );
+            self.below = Some(self.rows_below(wide));
             self.cursor_row = u16::try_from(reflowed).unwrap_or(u16::MAX);
             self.cursor_col = self.cursor_col.checked_rem(cols).unwrap_or_default();
             self.shown.clear();
@@ -167,6 +172,35 @@ impl Inline {
             self.shown_settled = 0;
         }
         self.cols = cols;
+    }
+
+    /// The rows the region takes below the cursor in a terminal this wide.
+    fn rows_below(&self, wide: usize) -> usize {
+        self.shown_widths
+            .iter()
+            .skip(usize::from(self.cursor_row).saturating_add(1))
+            .map(|width| width.div_ceil(wide).max(1))
+            .sum()
+    }
+
+    /// Finds the region again after a change of the size, from the row of the window the
+    /// cursor is on, where a terminal tells it for nothing.
+    ///
+    /// The console of newer Windows terminals pushes rows out at the top when they no
+    /// longer fit and leaves the cursor where it was, which is then in the middle of the
+    /// list under the prompt. That is seen from the rows below it: they would not fit.
+    pub fn find_again(&mut self, cursor: u16, height: u16) {
+        if !self.drawn {
+            return;
+        }
+        let below = self.below.take();
+        let below = below.unwrap_or_else(|| self.rows_below(usize::from(self.cols.max(1))));
+        let moved = usize::from(cursor)
+            .saturating_add(1)
+            .saturating_add(below)
+            .saturating_sub(usize::from(height));
+        let moved = u16::try_from(moved).unwrap_or(u16::MAX);
+        self.cursor_row = self.cursor_row.saturating_add(moved);
     }
 
     /// Changes how many rows the region may occupy.
@@ -519,6 +553,7 @@ impl Inline {
         out.push_str(SHOW_CURSOR);
 
         self.shown_widths = rows.iter().map(|row| str_width(row)).collect();
+        self.below = None;
         self.shown = rows;
         self.shown_settled = settled.len();
         self.cursor_row = caret_row;
@@ -1060,6 +1095,32 @@ mod tests {
             Some(ERASE_BELOW),
             "{seq:?}"
         );
+    }
+
+    /// A list was open under the prompt when the window got narrower, and a part of it
+    /// stayed above the new one for good.
+    #[test]
+    fn a_cursor_the_console_left_too_low_is_found_again() {
+        let walks = |cursor: u16, height: u16| {
+            let mut inline = Inline::new(80);
+            let footer = rows(&["status"]);
+            let prompt = rows(&["> /"]);
+            let wide = "x".repeat(70);
+            let menu = rows(&[wide.as_str(), "a", wide.as_str(), "b"]);
+            let _ = frame_with_menu(&mut inline, &footer, &prompt, &menu, (0, 3));
+            inline.set_width(40);
+            inline.set_max_rows(height - 2);
+            inline.find_again(cursor, height);
+            let bytes = frame_with_menu(&mut inline, &footer, &prompt, &[], (0, 3));
+            let seq = escapes(&bytes);
+            seq.into_iter().find(|step| step.ends_with('A'))
+        };
+        // Six rows are below the cursor now, so in ten rows it stands on the fourth at
+        // most. On the eighth it is four too low.
+        assert_eq!(walks(3, 10).as_deref(), Some("\u{1b}[1A"));
+        assert_eq!(walks(7, 10).as_deref(), Some("\u{1b}[5A"));
+        // Where the rows below it fit, it is where it should be.
+        assert_eq!(walks(7, 30).as_deref(), Some("\u{1b}[1A"));
     }
 
     #[test]

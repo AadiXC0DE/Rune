@@ -248,14 +248,40 @@ pub(super) fn wait_for_start(
         /// Columns of the message that are shown.
         const SHOWN: usize = 60;
         let text = shorten(&transcript::sanitize(&text), SHOWN, host.ascii);
-        let doing = [
-            format!("> {text}"),
-            "waits for the session_start hook".to_owned(),
-        ];
-        setup::wait_beside(host, reader, out, &doing, &thread)?;
+        let doing = [format!("\"{text}\" waits for the session_start hook")];
+        setup::wait_beside(host, reader, out, &|| doing.to_vec(), &thread)?;
     }
     host.show_hook_notices();
     Ok(())
+}
+
+/// Asks the `user_prompt` hooks about a message, beside a prompt that stays alive where
+/// keys are read. `None` when the user stopped them: the message is not to be sent then,
+/// since one of them may be there to hold it back.
+pub(super) fn ask_about_prompt(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    out: &LiveSink,
+    text: &str,
+) -> Result<Option<crate::hooks::PromptOutcome>> {
+    let event = rune_core::config::HookEvent::UserPrompt;
+    // A fresh token: the last turn's may still be cancelled.
+    let cancellation = Cancellation::new();
+    if !reader.is_active() || !host.hooks.iter().any(|hook| hook.event == event) {
+        let said = host.with_event_hooks(&cancellation, |hooks| hooks.user_prompt(text));
+        return Ok(Some(said));
+    }
+    let (hooks, warn) = host.detached();
+    let (stop, text) = (cancellation.clone(), text.to_owned());
+    let doing = ["waits for the user_prompt hook".to_owned()];
+    let said = setup::meanwhile(host, reader, out, &doing, move || {
+        hooks.events(&stop, &warn).user_prompt(&text)
+    })?;
+    if said.is_none() {
+        cancellation.cancel();
+    }
+    host.show_hook_notices();
+    Ok(said)
 }
 
 /// Runs a session's `session_end` hooks when it is dropped.

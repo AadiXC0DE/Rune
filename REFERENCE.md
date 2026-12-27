@@ -1570,8 +1570,11 @@ console does not tell it from Ctrl-J. Not every terminal reports Shift-Enter:
 `/terminal-setup` configures yours, or says how. Draft newlines appear on separate rows and reach
 the provider as newline characters. Left and Right move across line breaks;
 the terminal caret follows the line being edited. Long lines scroll horizontally
-and tall drafts scroll vertically to keep the caret visible. An unsent draft of a session
-that ends without leaving, as in a crash, comes back in the next one opened in that folder.
+and tall drafts scroll vertically to keep the caret visible. What a session
+could not send when it ended, as in a crash or when its window is closed, is kept, also what
+was typed or queued while the model worked: the next one opened in that folder says so, and Up
+brings it back, the last message first. It is never put in the prompt by itself, where it could be sent
+together with what you type.
 
 What you type while Rune starts or is busy is not lost: one line with its Enter is sent as
 soon as it can be. On Windows a paste arrives as single keys, so more lines than one that
@@ -1676,8 +1679,8 @@ action each belongs to. Those used most:
 
 | Key | What it does |
 | --- | --- |
-| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image is attached. It waits above the prompt and then stays in the conversation where the model got it; a turn that ends first gives it back to the prompt |
-| Tab, while a turn runs | keep the message for after the turn; Alt-Up takes it back to edit |
+| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image or lines of a file come with it. It waits above the prompt and then stays in the conversation where the model got it; when the turn ends first it is the next message |
+| Tab, while a turn runs | keep the message for after the turn; Alt-Up takes it back to edit. After a turn you stop, what waited is in the prompt; after one that fails while you type it is under Up |
 | Escape | stop the turn; twice on an empty prompt, go back to an earlier message |
 | Shift-Tab | go from `ask` to `auto` to plan mode; never to `full-access` |
 | Ctrl-O | open the whole transcript |
@@ -3712,7 +3715,9 @@ is given the new text, and the session says which hook rewrote it. A rewritten t
 when a turn is about to end by itself and can continue it at most three times
 in a row; a tool call resets the count. `turn_end` text and `post_tool` output
 are cut at 16 KiB and have credentials removed. Notification hooks run in the
-background in an interactive session, so a slow one never delays the terminal.
+background in an interactive session, so a slow one never delays the terminal. While a
+`session_start` or `user_prompt` hook is waited for you can go on typing. Escape stops waiting:
+the message then goes out without the first, and comes back into the prompt without the second.
 [`examples/hooks/notify.py`](examples/hooks/notify.py) is a ready
 `notification` hook: a desktop notification on Windows, macOS and Linux when a
 turn waits for approval or ends, or a phone push through an ntfy topic or a

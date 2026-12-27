@@ -300,6 +300,12 @@ impl SessionHost {
             // last row, which is what makes it scroll, and the rows above it
             // keep showing what reached scrollback last.
             inline.set_max_rows(rows.saturating_sub(2));
+            #[cfg(windows)]
+            if self.screen.pinned_size.is_none()
+                && let Some(row) = rune_term::shell::cursor_row()
+            {
+                inline.find_again(row, rows);
+            }
         }
         false
     }
@@ -344,9 +350,9 @@ impl SessionHost {
         caret: (u16, u16),
         paced: bool,
     ) -> Result<Vec<u8>> {
-        self.paint_in(
-            None, settled, activity, prompt, arriving, menu, caret, paced,
-        )
+        // What stands under the input names the keys that work now.
+        let ui = (!menu.is_empty()).then_some(UiState::Card);
+        self.paint_in(ui, settled, activity, prompt, arriving, menu, caret, paced)
     }
 
     /// Draws the live region with the footer hints of `ui`, when a menu, picker

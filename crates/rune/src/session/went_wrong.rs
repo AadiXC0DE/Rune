@@ -135,25 +135,108 @@ fn of_a_command(printed: &[&str]) -> Told {
     }
 }
 
-/// Whether a line of output says that something failed.
+/// Whether a line of output says that something failed. The name of a test, of a file
+/// or of a library with such a word in it says nothing.
 fn names_an_error(line: &str) -> bool {
-    const SIGNS: [&str; 8] = [
+    const SIGNS: [&str; 11] = [
         "error",
+        "errors",
+        "err!",
         "exception",
         "panicked",
         "fatal",
+        "fail",
         "failed",
+        "failure",
         "denied",
-        "not found",
         "traceback",
     ];
-    let line = line.trim().to_ascii_lowercase();
+    let line = line.trim();
+    let small = line.to_ascii_lowercase();
     // The heading of a Python trace; what failed is at its end.
-    !line.ends_with("(most recent call last):")
-        && !["0 error", "0 failed", "no error"]
-            .iter()
-            .any(|none| line.contains(none))
-        && SIGNS.iter().any(|sign| line.contains(sign))
+    if small.ends_with("(most recent call last):") || small.contains("no error") {
+        return false;
+    }
+    if let Some(some) = counts_failures(&small) {
+        return some;
+    }
+    if says_passed(line) {
+        return false;
+    }
+    let names = |word: &str| {
+        let word = word.trim_end_matches('.');
+        // As in `link-error`, and not as in `error-chain` or in the name of a file.
+        let word = if word.contains(['/', '\\', '.']) {
+            word
+        } else {
+            word.rsplit('-').next().unwrap_or(word)
+        };
+        SIGNS.iter().any(|sign| word.eq_ignore_ascii_case(sign))
+            // As in `ValueError`, and not as in `thiserror`.
+            || ["Error", "Exception"].iter().any(|end| word.ends_with(end))
+    };
+    small.contains("not found")
+        || small.starts_with("not ok")
+        || line
+            .replace("::", "_")
+            .split(|ch: char| ch.is_whitespace() || ":;,()[]<>\"'`=*|".contains(ch))
+            .any(names)
+}
+
+/// Whether the failures a line counts are any; `None` when it counts none, as most do.
+fn counts_failures(small: &str) -> Option<bool> {
+    const COUNTED: [&str; 4] = ["error", "failed", "failure", "failing"];
+    let mut counted = None;
+    for word in COUNTED {
+        for (at, _) in small.match_indices(word) {
+            let (before, rest) = small.split_at(at);
+            let number = before
+                .trim_end()
+                .rsplit(|ch: char| !(ch.is_ascii_digit() || ch == ','))
+                .next()
+                .filter(|_| before.ends_with(' '))
+                .unwrap_or_default();
+            // As in `Failures: 0`. After `error:` a number is part of what is said.
+            let rest = rest
+                .strip_prefix(word)
+                .map(|rest| (rest, rest.trim_start_matches('s')))
+                .filter(|(rest, after)| rest.len() > after.len() || word == "failed")
+                .and_then(|(_, after)| after.strip_prefix([':', '=']))
+                .map(str::trim_start)
+                .unwrap_or_default();
+            let end = rest
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(rest.len());
+            for number in [number, rest.get(..end).unwrap_or_default()] {
+                if number.ends_with(|ch: char| ch.is_ascii_digit()) {
+                    let some = number.contains(|ch: char| ('1'..='9').contains(&ch));
+                    counted = Some(some || counted == Some(true));
+                }
+            }
+        }
+    }
+    counted
+}
+
+/// Whether a line says that one test passed or was left out, whatever its name is.
+fn says_passed(line: &str) -> bool {
+    const TICKS: [char; 3] = ['\u{2713}', '\u{2714}', '\u{221a}'];
+    let first = line.split_whitespace().next().unwrap_or_default();
+    // What follows is how long it took or how far the run is.
+    let mut words = line.split_whitespace().rev().skip_while(|word| {
+        word.ends_with(['%', ']', ')'])
+            || word.starts_with(|ch: char| ch.is_ascii_digit() || "[(".contains(ch))
+            || matches!(*word, "sec" | "s" | "ms" | "in")
+    });
+    let last = words.next().unwrap_or_default().to_ascii_lowercase();
+    first.starts_with(TICKS)
+        || first.eq_ignore_ascii_case("ok")
+        || first == "PASS"
+        || line.starts_with("--- PASS")
+        || matches!(
+            last.as_str(),
+            "ok" | "pass" | "passed" | "ignored" | "skipped"
+        )
 }
 
 /// The error of a tool in words for somebody who does not know how it is called.
@@ -249,6 +332,71 @@ mod tests {
         assert_eq!(rows(&["a", "", "b", "c"]), ["a", "b", "c"]);
         assert_eq!(rows(&["1", "0 errors", "3", "4", "5"])[0], "3");
         assert!(rows(&[]).is_empty());
+    }
+
+    /// The name of a test that passed stood there as the reason of the failure.
+    #[test]
+    fn only_what_failed_is_shown_as_the_reason() {
+        let printed = [
+            "running 3 tests",
+            "test net::error::parses ... ok",
+            "test net::error::not_found ... ok",
+            "test db::insert ... FAILED",
+            "failures:",
+            "  left: 1",
+            " right: 2",
+            "test result: FAILED. 2 passed; 1 failed",
+            "a",
+            "b",
+        ];
+        assert_eq!(rows(&printed)[0], "test db::insert ... FAILED");
+        let checker = ["collected", "Found 10 errors in 3 files", "1", "2", "3"];
+        assert_eq!(rows(&checker)[0], "Found 10 errors in 3 files");
+        for failed in [
+            "20 failed",
+            "=== 1 failed, 2 passed in 0.10s ===",
+            "0 errors, 3 failed",
+            "Tests run: 3, Failures: 1, Errors: 0, Skipped: 0",
+            "error[E0308]: mismatched types",
+            "error: 0 is no port",
+            "src/app.py:3:5: error: unexpected token",
+            "E   AssertionError: assert 1 == 2",
+            "java.lang.IllegalStateException: closed",
+            "ERROR:root:it broke",
+            "make: *** [Makefile:3: all] Error 2",
+            "npm ERR! code ELIFECYCLE",
+            "bash: jq: command not found",
+            "git@github.com: Permission denied (publickey).",
+            "--- FAIL: TestPort (0.00s)",
+            "not ok 2 - opens the port",
+            "FAILED tests/test_app.py::test_port",
+            "a link-error in main",
+            "thread 'main' panicked at src/main.rs:3:5:",
+        ] {
+            assert!(names_an_error(failed), "{failed}");
+        }
+        for fine in [
+            "test net::error::parses ... ok",
+            "test net::error::slow ... ignored",
+            "tests/test_error.py::test_not_found PASSED    [ 50%]",
+            "ErrorTest > denied() PASSED",
+            "--- PASS: TestErrorDenied (0.00s)",
+            "ok      example.com/app/errors  0.004s",
+            "ok 1 - says not found",
+            "PASS src/error.test.js",
+            "  \u{2713} shows an error (3 ms)",
+            "1/3 Test #1: error_parse ......   Passed    0.01 sec",
+            "test result: ok. 3 passed; 0 failed; 0 ignored",
+            "Tests run: 3, Failures: 0, Errors: 0, Skipped: 0",
+            "0 errors",
+            "   Compiling thiserror v1.0.1",
+            "   Compiling error-chain v0.12.4",
+            "copied src/error.rs",
+            "copied src/on-error",
+            "running 3 tests",
+        ] {
+            assert!(!names_an_error(fine), "{fine}");
+        }
     }
 
     #[test]

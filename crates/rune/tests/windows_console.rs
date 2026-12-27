@@ -564,7 +564,9 @@ fn saved_draft(fixture: &Fixture, text: &str) {
     loop {
         let drafts = std::fs::read_dir(fixture.path("state").join("drafts"));
         let found = drafts.into_iter().flatten().flatten().any(|entry| {
-            std::fs::read_to_string(entry.path()).is_ok_and(|draft| draft.contains(text))
+            // One is written beside it first, and then takes its place.
+            entry.path().extension().is_some_and(|end| end == "txt")
+                && std::fs::read_to_string(entry.path()).is_ok_and(|draft| draft.contains(text))
         });
         if found {
             return;
@@ -597,7 +599,7 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
             screen.contains("/ commands") && prompt_rows(screen) == [">"]
         })
         .unwrap_or_else(|message| panic!("{message}"));
-    assert!(!screen.contains("restored the unsent draft"), "{screen}");
+    assert!(!screen.contains("not sent last time"), "{screen}");
     second.write(b"another").expect("type");
     saved_draft(&fixture, "another");
     saved_draft(&fixture, "pasted line 40");
@@ -605,8 +607,10 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
     // The first ends without leaving, as when its window is closed.
     drop(first);
     let mut third = fixture.spawn(&[], 100, 50);
-    let screen = expect_screen(&mut third, "restored the unsent draft");
-    assert!(!screen.contains("[pasted #1"), "{screen}");
+    let screen = expect_screen(&mut third, "not sent last time: \"see pasted line 1 pasted");
+    let prompt = prompt_rows(&screen).concat();
+    assert!(!prompt.contains("pasted"), "{screen}");
+    third.write(b"\x1b[A").expect("up");
     expect_screen(&mut third, "pasted line 40");
 }
 
@@ -1224,6 +1228,36 @@ fn an_answer_among_typed_keys_is_told_from_them() {
     expect_colour(&mut console, LIGHT_ACCENT);
     let sent = console.transcript();
     assert!(!sent.contains(DARK_ACCENT), "{sent:?}");
+}
+
+/// The console of newer terminals wraps the rows of an open list and leaves the cursor
+/// among them, and those above it stayed on the screen for good.
+#[test]
+fn a_narrower_window_leaves_nothing_of_an_open_list_behind() {
+    let fixture = Fixture::new(Vec::new());
+    let Some(mut console) = in_a_passing_console(&fixture) else {
+        return;
+    };
+    expect_screen(&mut console, "/ commands");
+    // Something has to stand above, so that not all of it fits once it is wrapped.
+    submit(&mut console, "/status");
+    expect_screen(&mut console, "context");
+    console.write(b"/").expect("type");
+    expect_screen(&mut console, "choose   enter take");
+    for (cols, cut) in [(50, true), (100, false)] {
+        console.resize(cols, 24).expect("resize");
+        console
+            .wait_until("the list at this width", WAIT, |screen| {
+                screen.contains("choose   enter take") && screen.contains('\u{2026}') == cut
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+    console.write(b"\x1b\x15").expect("close");
+    console
+        .wait_until("nothing of the list", WAIT, |screen| {
+            screen.contains("/ commands") && !screen.contains("/undo")
+        })
+        .unwrap_or_else(|message| panic!("{message}"));
 }
 
 #[test]
