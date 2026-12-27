@@ -1416,9 +1416,9 @@ fn write_preview(
             let noun = if count == 1 { "line" } else { "lines" };
             std::iter::once(format!("new file, {count} {noun}"))
                 .chain(
-                    content
-                        .lines()
-                        .map(|line| format!("+ {}", transcript::sanitize(line))),
+                    content.lines().map(|line| {
+                        format!("+ {}", show_hidden(&rune_term::width::expand_tabs(line)))
+                    }),
                 )
                 .collect()
         }

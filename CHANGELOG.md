@@ -179,6 +179,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   is in the history of your shell.
 - Enter pressed once too often, or held, while a server is added no longer moves the session to
   it. The last question waits for a moment without an Enter, and the numbered one wants a `y`.
+- Characters that are not seen, change the direction or look like a space are shown by their
+  number on a permission, as in `<2060>`. Some of them were, but most went to the terminal as they
+  are.
 
 ## 0.2.1
 

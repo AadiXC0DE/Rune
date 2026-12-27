@@ -6,12 +6,21 @@ use std::fmt::Write as _;
 use rune_core::error::RuneError;
 use rune_term::transcript;
 
-/// Returns true for the zero-width and direction-changing characters that
-/// can make text read differently from what it is.
+/// Returns true for characters that are not seen, or not told from a space, and for those
+/// that change the direction: they can make text read differently from what it is, and a
+/// text can be hidden in them. These are the classes "format" and "separator" but for the
+/// space, and what fills or varies a letter.
 const fn is_invisible_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}'
+            | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}'
+            | '\u{1680}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{2000}'..='\u{200f}' | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}'
+            | '\u{2800}' | '\u{3000}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+            | '\u{13430}'..='\u{1345f}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
@@ -220,6 +229,11 @@ mod tests {
             (r"echo \x1b[2J", r"echo \x1b[2J"),
             (&format!("a{}b", " ".repeat(41)), "a<41 spaces>b"),
             ("  a  b ", "  a  b "),
+            // Letters of other scripts are letters.
+            (
+                "\u{e9}\u{4e2d}\u{645}\u{1f600}",
+                "\u{e9}\u{4e2d}\u{645}\u{1f600}",
+            ),
             ("<\u{1b}>", "<<1b>>"),
             // An ordinary redirection stays readable.
             (
@@ -228,6 +242,23 @@ mod tests {
             ),
         ] {
             assert_eq!(show_hidden(text), shown, "{text:?}");
+        }
+        for ch in [
+            '\u{2060}',
+            '\u{61c}',
+            '\u{e0072}',
+            '\u{3164}',
+            '\u{2028}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{180e}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{a0}',
+            '\u{3000}',
+        ] {
+            let shown = show_hidden(&format!("make A{ch}B ok"));
+            assert_eq!(shown, format!("make A<{:02x}>B ok", u32::from(ch)));
         }
     }
 }

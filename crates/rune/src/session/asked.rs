@@ -54,7 +54,7 @@ fn told(text: &str) -> Vec<String> {
     rune_term::width::expand_tabs(&transcript::sanitize(text.trim()))
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(str::to_owned)
+        .map(show_hidden)
         .collect()
 }
 
