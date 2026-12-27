@@ -137,8 +137,10 @@ class SessionTest(unittest.TestCase):
             screen = recorder.Screen()
             for _, data in recording["events"]:
                 screen.feed(data)
-            for text in ("fix the failing test", "read_file bill.py", "edit_file bill.py", "All three tests pass."):
-                self.assertIn(text, screen.text())
+            # The words of a row stand in a column, with room between them.
+            said = " ".join(screen.text().split())
+            for text in ("fix the failing test", "read bill.py", "edited bill.py", "All three tests pass."):
+                self.assertIn(text, said)
             try:
                 from PIL import Image
             except ImportError:
