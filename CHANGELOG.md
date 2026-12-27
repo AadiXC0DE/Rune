@@ -159,6 +159,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   as in `<2400 spaces>`, since it could push the rest of a line out of sight.
 - A permission for `rm a; sudo rm a` says that a part runs as the administrator and marks it. A
   command that contained an earlier one as text was left out.
+- A dangerous part of a command that goes on in the next line is marked in both. Nothing was
+  marked, and nothing named it.
 
 ## 0.2.1
 

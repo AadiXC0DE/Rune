@@ -681,16 +681,13 @@ impl ApprovalRequest {
                 .map(|name| format!("Subagent {} asks", show_hidden(called(name)))),
         );
         notes.extend(self.why.notes.iter().cloned());
-        // Without colours the dangerous part cannot be marked, so it is named.
+        let (mut about, unmarked) = marked(&self.act.about, &self.why.parts, &look.strong);
+        // A dangerous part that is not marked in the command is named: without colours,
+        // and where its script writes it otherwise.
         let whole = show_hidden(self.target.trim());
-        if look.strong.is_empty() && self.why.parts.iter().all(|part| *part != whole) {
-            let parts = self.why.parts.iter();
-            notes.extend(parts.map(|part| format!("This part: {part}")));
+        if self.why.parts.iter().all(|part| *part != whole) {
+            notes.extend(unmarked.iter().map(|part| format!("This part: {part}")));
         }
-        let lines = self.act.about.iter();
-        let mut about: Vec<String> = lines
-            .map(|line| marked(line, &self.why.parts, &look.strong))
-            .collect();
         about.extend(
             self.cwd
                 .iter()

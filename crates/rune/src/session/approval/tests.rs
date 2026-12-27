@@ -824,6 +824,19 @@ fn a_permission_is_a_card_with_one_set_of_keys() {
     assert!(card.notes.is_empty(), "{:?}", card.notes);
     let strong = format!("&& {}git push origin main\u{1b}[0m", look.strong);
     assert!(!look.strong.is_empty() && card.about.contains(&strong));
+    // Also where it goes on in the next line.
+    let line = "git status && git push \\\n  --force origin main && ls\ngit log";
+    let card = shell_request(line).card(&look);
+    assert!(card.notes.is_empty(), "{:?}", card.notes);
+    let marked = |text: &str| format!("{}{text}\u{1b}[0m", look.strong);
+    assert_eq!(
+        card.about,
+        [
+            format!("git status && {}", marked(r"git push \<0a>")),
+            format!("{} && ls<0a>", marked("  --force origin main")),
+            "git log".to_owned(),
+        ]
+    );
     // Nothing is cut on a narrow screen, however narrow.
     for width in [40, 20] {
         let rows = drawn(&request, &menu, false, width);

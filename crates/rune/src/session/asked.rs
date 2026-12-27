@@ -11,7 +11,9 @@ use rune_term::transcript;
 use rune_tools::apply_patch::Section;
 
 use super::approval::{NO_CHECKPOINTS, PLAIN_APPROVAL_REASON, names_command};
-use super::text::{RESET, show_hidden};
+#[cfg(test)]
+use super::text::RESET;
+use super::text::{show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
 
 /// The most of a task or a message that a card shows, about six rows of it.
@@ -205,29 +207,58 @@ fn command_lines(line: &str) -> Vec<&str> {
     lines
 }
 
-/// Draws the dangerous parts of a line in `style`.
-pub(super) fn marked(line: &str, parts: &[String], style: &str) -> String {
+/// Draws the dangerous parts of a command in `style`, whose `lines` belong together: a
+/// part can go on in the next one. Returns the lines and the parts that are in none of
+/// them, such as one that a script writes otherwise.
+pub(super) fn marked<'a>(
+    lines: &[String],
+    parts: &'a [String],
+    style: &str,
+) -> (Vec<String>, Vec<&'a String>) {
     if style.is_empty() {
-        return line.to_owned();
+        return (lines.to_vec(), parts.iter().collect());
     }
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+    let whole = lines.concat();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
     // The next part to begin, the longest one where several do.
     while let Some((at, part)) = parts
         .iter()
         .filter(|part| !part.is_empty())
-        .filter_map(|part| Some((rest.find(part.as_str())?, part)))
+        .filter_map(|part| Some((whole.get(from..)?.find(part.as_str())?, part)))
         .min_by_key(|(at, part)| (*at, std::cmp::Reverse(part.len())))
     {
-        let end = at.saturating_add(part.len());
-        out.push_str(rest.get(..at).unwrap_or_default());
-        out.push_str(style);
-        out.push_str(part);
-        out.push_str(RESET);
-        rest = rest.get(end..).unwrap_or_default();
+        let start = from.saturating_add(at);
+        from = start.saturating_add(part.len());
+        spans.push((start, from));
     }
-    out.push_str(rest);
-    out
+    let shown = |part: &&String| {
+        let part = part.as_str();
+        !part.is_empty()
+            && (spans.iter()).any(|(from, to)| {
+                let span = whole.get(*from..*to).unwrap_or_default();
+                span.contains(part)
+            })
+    };
+    let missing = parts.iter().filter(|part| !shown(part)).collect();
+    let mut before = 0_usize;
+    let drawn = lines.iter().map(|line| {
+        let begins = before;
+        before = before.saturating_add(line.len());
+        let mut out = String::with_capacity(line.len());
+        let mut at = begins;
+        for (from, to) in &spans {
+            let (from, to) = ((*from).max(at), (*to).min(before));
+            if from < to {
+                out.push_str(whole.get(at..from).unwrap_or_default());
+                out.push_str(&styled(style, whole.get(from..to).unwrap_or_default()));
+                at = to;
+            }
+        }
+        out.push_str(whole.get(at..before).unwrap_or_default());
+        out
+    });
+    (drawn.collect(), missing)
 }
 
 /// What a tool of a connected server would be told, an argument to a line.
@@ -818,12 +849,30 @@ mod tests {
 
     #[test]
     fn every_dangerous_part_is_marked_and_no_letter_is_lost() {
-        let parts = ["rm x".to_owned(), "git push".to_owned()];
+        let parts = ["rm x".to_owned(), "git push <0a>  --force".to_owned()];
+        let all = |lines: &[&str], style: &str| {
+            let lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+            let (drawn, missing) = marked(&lines, &parts, style);
+            (drawn, missing.len())
+        };
+        // A part can go on in the next line.
         assert_eq!(
-            marked("ls; rm x; git push", &parts, "<b>"),
-            format!("ls; <b>rm x{RESET}; <b>git push{RESET}")
+            all(
+                &["ls; rm x; git push <0a>", "  --force && ls<0a>", "ls"],
+                "<b>"
+            ),
+            (
+                vec![
+                    format!("ls; <b>rm x{RESET}; <b>git push <0a>{RESET}"),
+                    format!("<b>  --force{RESET} && ls<0a>"),
+                    "ls".to_owned()
+                ],
+                0
+            )
         );
-        assert_eq!(marked("ls; rm x", &parts, ""), "ls; rm x");
+        // What is in no line is told apart, and so is everything without colours.
+        assert_eq!(all(&["ls; rm x"], "<b>").1, 1);
+        assert_eq!(all(&["ls; rm x"], ""), (vec!["ls; rm x".to_owned()], 2));
     }
 
     #[test]
