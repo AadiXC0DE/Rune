@@ -42,6 +42,7 @@ use super::turn_report::Recovery;
 use super::{
     CONNECTION_UNCHANGED, SessionConfig, SessionHost, Standing, assemble, lock_value, plan_sign_in,
 };
+use crate::connect_flow::Address::Known;
 use crate::connect_flow::{self, Choice, Key, Picked};
 use crate::provider_setup::{self, Answer, Ready};
 
@@ -895,7 +896,7 @@ impl SessionHost {
     pub(super) fn key_in_use(&self) -> Key {
         let settings = &self.permission_settings;
         let paths = self.usage_paths.clone().unwrap_or_else(Paths::from_process);
-        connect_flow::exported_key(&paths, settings, false).map_or_else(
+        connect_flow::exported_key(&paths, settings, Known).map_or_else(
             || Key::given(lock_value(&self.endpoint).credential.clone()),
             |(key, _)| key,
         )
@@ -1273,7 +1274,11 @@ pub(super) fn connect(
                 None => return Ok(back(None)),
             }
         };
-        let typed = place.is_none() && !connect_flow::is_known(&config.paths, settings, name, &url);
+        let how = if place.is_none() {
+            connect_flow::Address::given(&config.paths, settings, name, &url)
+        } else {
+            Known
+        };
         let mut target = connect_flow::target_settings(settings, name, &url);
         if let Some(agreed) = address.as_ref().and_then(|address| address.agreed.clone()) {
             connect_flow::allow_plain_http(&mut target, agreed);
@@ -1283,7 +1288,7 @@ pub(super) fn connect(
             // The one there was refused just now. A list of models may be open to anybody,
             // so asking for it once more would prove nothing.
             None if act.is_some() || host.wanted_key_of(&entry.provider()) => None,
-            None => first_key(reader, host, out, config, &target, typed)?,
+            None => first_key(reader, host, out, config, &target, how)?,
         };
         let unchecked = address.as_ref().is_some_and(|address| address.unchecked);
         let asked = ask_until_answered(
@@ -1472,20 +1477,20 @@ pub(super) enum Asked {
     Back(Option<String>),
 }
 
-/// The exported key to try a provider with. Its host has to be OpenAI's, or one
-/// the user agreed to, before it gets a key that was exported for OpenAI.
+/// The exported key to try a provider with. Its host has to be the vendor's, or one
+/// the user agreed to, before it gets a key that was exported for the vendor.
 fn first_key(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     config: &Standing,
     target: &Settings,
-    typed: bool,
+    address: connect_flow::Address,
 ) -> Result<Option<Key>> {
     if target.anonymous || crate::chatgpt::signs_in(target.provider.as_str()) {
         return Ok(None);
     }
-    let Some((key, stranger)) = connect_flow::exported_key(&config.paths, target, typed) else {
+    let Some((key, stranger)) = connect_flow::exported_key(&config.paths, target, address) else {
         return Ok(None);
     };
     if let Some(stranger) = stranger {
@@ -1493,7 +1498,8 @@ fn first_key(
         if !confirm_choice(reader, host, out, &question)? {
             return Ok(None);
         }
-        crate::connections::allow_key(&config.paths, &stranger);
+        let variable = key.variable().unwrap_or(connect_flow::OPENAI_KEY);
+        crate::connections::allow_key(&config.paths, variable, &stranger);
     }
     Ok(Some(key))
 }
@@ -1525,7 +1531,7 @@ fn ask_until_answered(
     let mut tried: Option<Key> = None;
     let (mut instead_of, mut refused) = (None, None);
     if first.is_none() && host.wanted_key_of(&entry.provider()) {
-        let key = connect_flow::exported_key(&config.paths, target, false).map(|(key, _)| key);
+        let key = connect_flow::exported_key(&config.paths, target, Known).map(|(key, _)| key);
         instead_of = key.as_ref().and_then(Key::variable).map(str::to_owned);
         refused = Some(match &instead_of {
             Some(variable) => format!("{name} refused the key in {variable}"),
@@ -1545,7 +1551,7 @@ fn ask_until_answered(
             let offer = connect_flow::unset_variable(&config.paths, target);
             // One that is there is told of, since this one takes its place.
             let there = instead_of.clone().or_else(|| {
-                let (key, _) = connect_flow::exported_key(&config.paths, target, false)?;
+                let (key, _) = connect_flow::exported_key(&config.paths, target, Known)?;
                 key.variable().map(str::to_owned)
             });
             let title = match there {

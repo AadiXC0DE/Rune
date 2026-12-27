@@ -134,6 +134,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A key typed behind "no, and say what to do instead" is not sent, not saved and not drawn, and
   one among other words is hidden there as it is in a message. The same holds for what you tell a
   running subagent and for a key alone behind a command or a `#`.
+- An exported key goes only to its vendor. `rune connect anthropic --url ADDRESS` sent
+  `ANTHROPIC_API_KEY` to that address, and so did `rune connect claude --url ADDRESS`, which now
+  adds a server called `claude`. Rune asks first and names the key and the host; a script names
+  the variable with `--key-env`. A saved key no longer follows a server to another address either.
 
 ## 0.2.1
 

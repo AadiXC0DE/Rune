@@ -869,10 +869,19 @@ fn a_second_server_is_named_in_the_numbered_questions() {
     assert!(asked.status.success(), "{asked:?}");
     assert_eq!(corp.messages().len(), 1);
 
-    // Naming the first one with another address says what that does.
+    // Naming the first one with another address and a key for it says what that does.
     let url = lab.url();
-    let args = ["connect", "chat_completions", "--url", &url, "--json"];
-    let said = String::from_utf8_lossy(&home.run(&args, &[]).stdout).into_owned();
+    let args = [
+        "connect",
+        "chat_completions",
+        "--url",
+        &url,
+        "--key-env",
+        "LAB_KEY",
+        "--json",
+    ];
+    let output = home.run(&args, &[("LAB_KEY", "lab-fixture-key")]);
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         said.contains(&format!("it takes the place of {}", corp.url())),
         "{said}"
@@ -951,7 +960,8 @@ fn a_key_pasted_as_an_address_goes_nowhere() {
     enter(&mut terminal);
     terminal.see("address of the server");
     terminal.press(&key);
-    terminal.see(part(&key));
+    let screen = terminal.see("(hidden, 73 characters)");
+    assert!(!screen.contains(part(&key)), "it was drawn: {screen}");
     enter(&mut terminal);
     terminal.see("that looks like an API key, not an address");
     assert_eq!(outside.lines(), Vec::<String>::new());
@@ -1293,7 +1303,15 @@ fn a_wrong_key_is_refused_where_the_list_of_models_is_open() {
         } else {
             "OPENROUTER_API_KEY"
         };
-        let args = ["connect", name, "--url", &url, "--json"];
+        let args = [
+            "connect",
+            name,
+            "--url",
+            &url,
+            "--key-env",
+            variable,
+            "--json",
+        ];
         let before = home.config();
         let refused = home.run(&args, &[(variable, "wrong-fixture-key")]);
         assert_eq!(refused.status.code(), Some(1), "{refused:?}");
@@ -1308,4 +1326,125 @@ fn a_wrong_key_is_refused_where_the_list_of_models_is_open() {
         let connected = home.run(&args, &[(variable, "good-fixture-key")]);
         assert!(connected.status.success(), "{connected:?}");
     }
+}
+
+/// The key of a vendor stays with the vendor: an address given with the command has not
+/// been said to be for it.
+#[test]
+fn an_exported_key_goes_to_no_new_address_without_a_word_about_it() {
+    let service = Service::serving("", "house-model");
+    let url = service.url();
+    let key = key_like("sk-ant-api03-");
+    let exported: &[(&'static str, &str)] = &[("ANTHROPIC_API_KEY", &key)];
+    // Whoever gives an address and says "claude" names a server of their own.
+    let home = Home::new("");
+    let output = home.run(&["connect", "claude", "--url", &url, "--json"], exported);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        home.config().contains("provider = \"claude\""),
+        "{}",
+        home.config()
+    );
+    assert!(!service.keys().contains(&key), "{:?}", service.keys());
+
+    let home = Home::new("");
+    let before = (home.config(), service.server.asked().len());
+    let connect = ["connect", "anthropic", "--url", &url, "--json"];
+    let refused = home.run(&connect, exported);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    let place = url.trim_start_matches("http://").trim_end_matches("/v1");
+    assert!(
+        said.contains(&format!(
+            "the key in ANTHROPIC_API_KEY may not be meant for {place}"
+        )),
+        "{said}"
+    );
+    assert_eq!((home.config(), service.server.asked().len()), before);
+
+    // With a person there it is a question that names both, and the answer is no.
+    let ask = |answers: &str| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(&connect[..4])
+            .env_clear()
+            .envs(home.environment(exported))
+            .current_dir(home.0.path().join("project"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("rune");
+        std::io::Write::write_all(child.stdin.as_mut().expect("input"), answers.as_bytes())
+            .expect("answers");
+        child.wait_with_output().expect("output")
+    };
+    let kept = ask("\n\n");
+    let said = String::from_utf8_lossy(&kept.stdout).into_owned();
+    assert!(
+        said.contains(&format!("send the key in ANTHROPIC_API_KEY to {place}?")),
+        "{said}"
+    );
+    assert_eq!((home.config(), service.server.asked().len()), before);
+
+    // Naming the variable for this address is the word.
+    let named = [&connect[..], &["--key-env", "ANTHROPIC_API_KEY"]].concat();
+    let connected = home.run(&named, exported);
+    assert!(connected.status.success(), "{connected:?}");
+    let sent = service.server.asked();
+    assert_eq!(
+        sent.last().expect("asked").header("x-api-key"),
+        Some(key.as_str())
+    );
+}
+
+/// A saved key and a variable named for a server belong to where that server is.
+#[test]
+fn a_key_of_a_server_does_not_follow_it_to_another_address() {
+    let first = Service::serving("", "first-model");
+    let second = Service::serving("", "second-model");
+    let home = Home::new("");
+    let connect = |url: &str, more: &[&str], variables: &[(&'static str, &str)]| {
+        let args = [&["connect", "corp", "--url", url, "--json"], more].concat();
+        home.run(&args, variables)
+    };
+    let exported = [("CORP_KEY", "corp-fixture-key")];
+    let named = connect(&first.url(), &["--key-env", "CORP_KEY"], &exported);
+    assert!(named.status.success(), "{named:?}");
+    let before = home.config();
+    let refused = connect(&second.url(), &[], &exported);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("the key in CORP_KEY may not be meant"),
+        "{refused:?}"
+    );
+    assert_eq!(home.config(), before);
+
+    // The same for one that was given by hand, which is in the file for keys.
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    give_address(&mut terminal, &first.url());
+    terminal.see("API key for your own server");
+    terminal.press("corp-fixture-key");
+    terminal.see("(hidden, 16 characters)");
+    enter(&mut terminal);
+    terminal.see("> local");
+    enter(&mut terminal);
+    terminal.see("connected local; this session uses first-model");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    let args = ["connect", "local", "--url", &second.url(), "--json"];
+    let refused = home.run(&args, &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("the key saved for local was not given for"),
+        "{refused:?}"
+    );
+    assert!(second.server.asked().is_empty(), "something was sent");
+    // At the address it was given for it is used as before.
+    let args = ["connect", "local", "--url", &first.url(), "--json"];
+    let again = home.run(&args, &[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(first.keys().last().expect("asked"), "corp-fixture-key");
 }

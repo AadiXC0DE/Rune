@@ -391,8 +391,9 @@ keys are in `credentials.json` in the state folder, which only you can read.
 `api_key_env`. Where `chat_completions` has such a variable, `OPENAI_API_KEY` is not used
 when it is missing.
 
-`OPENAI_API_KEY` is exported for many programs, so Rune asks before it sends that key to
-an address you type that is not OpenAI's:
+A key goes to the provider it was given for. `OPENAI_API_KEY` is exported for many programs,
+and any other key can be too, so Rune asks before it sends an exported key to an address you
+give that is not the vendor's:
 
 ```sh
 rune connect chat_completions --url https://gateway.example/v1
@@ -402,7 +403,10 @@ rune connect chat_completions --url https://gateway.example/v1 --key-env OPENAI_
 The first asks, and remembers a yes for that host. After a no it asks for the service's
 own key and never uses the variable there. The second is the answer for a script, which
 is refused otherwise. An address in the configuration, in `RUNE_BASE_URL`, or one you
-connected before is used with the exported key as it is, without a question.
+connected before is used with the exported key as it is, without a question. A server that
+you connect at another address needs its key again, or its variable named with `--key-env`:
+the one it had belongs to the old address. `claude` and `gpt` with `--url` are names of
+servers of your own; without it they mean `anthropic` and `openai`.
 
 ### Continue with ChatGPT
 
