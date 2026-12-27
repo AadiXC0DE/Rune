@@ -153,6 +153,7 @@ with tempfile.TemporaryDirectory(prefix="rune-image-") as directory:
                 time.sleep(0.2)
                 os.write(master, key)
                 wait_for(f"queued {number}: [image #1] {word}", at)
+            start = len(transcript)
             release.set()
             deadline = time.monotonic() + 15
             while len(requests) < 3:
@@ -165,8 +166,11 @@ with tempfile.TemporaryDirectory(prefix="rune-image-") as directory:
                 kinds = [part["type"] for part in content]
                 assert kinds.count("image_url") == 1, content
                 assert word in content[0]["text"], content
-            start = len(transcript)
-            wait_for("SAW-IT", start)
+            # The answers may be drawn before the last request is seen here.
+            while transcript[start:].count(b"SAW-IT") < 3:
+                assert time.monotonic() < deadline, transcript.decode(errors="replace")
+                if select.select([master], [], [], 0.05)[0]:
+                    transcript.extend(os.read(master, 65536))
         else:
             os.write(master, b"/image notes.txt\r")
             wait_for("notes.txt is not a PNG, JPEG, GIF or WebP image", start)

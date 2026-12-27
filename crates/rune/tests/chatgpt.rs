@@ -842,7 +842,10 @@ fn no_token_is_shown_logged_sent_or_given_to_a_command() {
         .to_string();
     // A sandbox hides the file. Without one its rest came through, so the command
     // did read it.
-    if !result.contains("chatgpt.json: No such file") {
+    let hidden = ["No such file", "Operation not permitted"]
+        .iter()
+        .any(|why| result.contains(&format!("chatgpt.json: {why}")));
+    if !hidden {
         assert!(result.contains("oaiapp_registered-1"), "{result}");
         assert!(result.contains("[redacted credential]"), "{result}");
     }

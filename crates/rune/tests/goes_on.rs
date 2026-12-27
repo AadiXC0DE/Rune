@@ -29,7 +29,14 @@ fn server() -> RouteServer {
         let told = last["content"].as_str().unwrap_or_default();
         // The reviewer reads the same words, and has no tools.
         if last["role"] == "user" && told.contains("make it") && !asked.json()["tools"].is_null() {
-            let write = json!({"action": "run", "command": "echo x > made.txt"});
+            // One nobody has to look at where a sandbox holds it, as macOS always does,
+            // unless a program of its own writes the file.
+            let write = if cfg!(target_os = "macos") {
+                r#"awk 'BEGIN { print "x" > "made.txt" }'"#
+            } else {
+                "echo x > made.txt"
+            };
+            let write = json!({"action": "run", "command": write});
             return Reply::events(&[
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{
                     "index":0,"id":format!("call-{}", asked.body.len()),"type":"function",

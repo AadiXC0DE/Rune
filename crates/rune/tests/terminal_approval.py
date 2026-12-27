@@ -281,7 +281,8 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         time.sleep(0.4)
         send(b"p")
         wait_for("Save this rule to your user configuration?", start)
-        wait_for('allow shell "git status *" in ', start)
+        # A long name of the folder begins the next line.
+        wait_for('allow shell "git status *" in', start)
         assert "git status" not in config_file.read_text(), "rule saved before yes"
         # No goes back to the menu and saves nothing.
         back = len(transcript)

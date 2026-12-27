@@ -400,7 +400,11 @@ mod tests {
                 "data/deep/two.csv data/two.csv".to_owned(),
             ),
             (
-                "sed -i s/x/y/ a.local && touch b.local",
+                if cfg!(target_os = "macos") {
+                    "sed -i '' s/x/y/ a.local && touch b.local"
+                } else {
+                    "sed -i s/x/y/ a.local && touch b.local"
+                },
                 "a.local b.local".to_owned(),
             ),
             ("python gen.py; rm $X", String::new()),

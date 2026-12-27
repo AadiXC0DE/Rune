@@ -159,7 +159,11 @@ impl Terminal {
 
     /// Waits for the end of the program and returns its status.
     pub fn ended(&mut self) -> Option<u32> {
-        self.console.wait_exit(WAIT)
+        let code = self.console.wait_exit(WAIT);
+        if code.is_none() {
+            println!("it did not end:\n{}", self.console.screen());
+        }
+        code
     }
 
     pub fn screen(&mut self) -> String {

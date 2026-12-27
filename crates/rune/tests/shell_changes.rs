@@ -122,7 +122,11 @@ impl Run {
     }
 }
 
+/// A command that edits in place with `sed` is written as this system's `sed` takes it:
+/// the one of macOS wants to be told the ending of a copy.
 fn shell(id: &str, command: &str) -> Turn {
+    let ending = if cfg!(target_os = "macos") { "'' " } else { "" };
+    let command = command.replace("sed -i ", &format!("sed -i {ending}"));
     let arguments = serde_json::json!({"action": "run", "command": command});
     Turn::call(id, "shell", &arguments.to_string())
 }
