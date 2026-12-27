@@ -104,7 +104,7 @@ fn card_room(width: usize) -> usize {
 }
 
 /// The columns a line of what a card is about has on a screen of `width` columns.
-pub(super) fn line_room(width: usize) -> usize {
+fn line_room(width: usize) -> usize {
     width.min(WIDEST).saturating_sub(6).max(1)
 }
 

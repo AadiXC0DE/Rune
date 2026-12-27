@@ -22,9 +22,9 @@ use rune_term::transcript::{self, Entry};
 use rune_tools::contract::ToolOutput;
 
 use super::answer::{NEXT_LETTER, QUIET, QUIET_AFTER_TYPING, Reply, WRITING, Yes, wait_for_yes};
-use super::asked::{Act, Why, marked, not_done};
+use super::asked::{Act, Why, covered, marked, not_done};
 use super::calls::edit_hunks;
-use super::card::{Card, Guard, Look, Shown, line_room};
+use super::card::{Card, Guard, Look, Shown};
 use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::screen::{LockedSink, RowKind};
@@ -68,6 +68,8 @@ pub(super) struct ApprovalRequest {
     /// The rule an "always allow in this project" answer saves, when one may be
     /// saved: never for an action that is not rememberable.
     pub(super) project_pattern: Option<String>,
+    /// What an answer that is remembered covers, as [`covered`] tells it.
+    pub(super) covers: String,
     /// What the call would change, drawn under the question, for an edit.
     pub(super) preview: Vec<String>,
     /// The subagent that asks, when it is not the main agent.
@@ -172,11 +174,14 @@ impl SessionHost {
             return (decision.outcome, decision.explain());
         }
         let mode = self.mode();
+        // A subagent has no target of its own, and a rule can tell those that may change
+        // files from those that only read.
+        let kind = (name == "subagent" && target.is_none()).then(|| covered(name, name, arguments));
         let (outcome, reason) = crate::mcp::decide_call(
             &lock_rules(&self.rules),
             mode,
             name,
-            target,
+            target.or(kind.as_deref()),
             self.context.workspace(),
         );
         if outcome != Outcome::Ask {
@@ -223,7 +228,7 @@ impl SessionHost {
             .approvals
             .grants
             .lock()
-            .is_ok_and(|grants| grants.allows(name, action));
+            .is_ok_and(|grants| grants.allows(name, &covered(name, action, arguments)));
         if granted {
             return self.request_approval(name, action, reason);
         }
@@ -254,11 +259,13 @@ impl SessionHost {
         target: &str,
         reason: String,
     ) -> (Outcome, String) {
+        let call = lock_value(&self.approvals.call).clone();
+        let covers = covered(tool, target, &call);
         if self
             .approvals
             .grants
             .lock()
-            .is_ok_and(|grants| grants.allows(tool, target))
+            .is_ok_and(|grants| grants.allows(tool, &covers))
         {
             return (
                 Outcome::Allow,
@@ -288,7 +295,10 @@ impl SessionHost {
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
         let (answer, response) = channel::bounded(1);
         let rememberable = rememberable(tool, target);
-        let call = lock_value(&self.approvals.call).clone();
+        let act = self.act(tool, target, &call);
+        let pattern = rememberable
+            .then(|| saved_pattern(tool, target, &covers, act.is_told))
+            .flatten();
         // Without colours a diff needs no escapes to end them.
         let style = if self.accessible || self.look().ask.is_empty() {
             rune_term::diff::DiffStyle::plain()
@@ -298,19 +308,15 @@ impl SessionHost {
         let request = ApprovalRequest {
             tool: tool.to_owned(),
             target: target.to_owned(),
-            act: self.act(tool, target, &call),
+            act,
             why: self.why(tool, target, &reason),
             rememberable,
-            project_pattern: rememberable
-                .then(|| rune_policy::approval::project_pattern(tool, target))
-                .flatten()
-                // Hosts are listed in the configuration, not in a rule.
-                .filter(|_| tool != hosts::TOOL),
+            project_pattern: pattern.clone(),
+            covers: covers.clone(),
             preview: approval_preview(
                 tool,
                 &call,
                 &rune_agent::acting::workspace(self.context.workspace()),
-                line_room(usize::from(self.width())),
                 self.ascii,
                 &style,
             ),
@@ -340,7 +346,7 @@ impl SessionHost {
                 }
                 Ok(ApprovalOutcome::RememberForSession) if !self.cancellation.is_cancelled() => {
                     if let Ok(mut grants) = self.approvals.grants.lock() {
-                        grants.insert(SessionGrant::literal(tool, target));
+                        grants.insert(SessionGrant::literal(tool, covers));
                     }
                     return (
                         Outcome::Allow,
@@ -351,7 +357,7 @@ impl SessionHost {
                     if always && !self.cancellation.is_cancelled() =>
                 {
                     // A rule that cannot be saved still approves this call.
-                    let line = match self.save_project_rule(tool, target) {
+                    let line = match self.save_project_rule(tool, pattern.as_deref()) {
                         Ok(_) => None,
                         Err(err) => Some(err.hint().map_or_else(
                             || err.message().to_owned(),
@@ -426,11 +432,11 @@ impl SessionHost {
     ///
     /// Returns the rule as shown: `allow shell "cargo test *" in {workspace}`.
     /// The rule is never written into the repository.
-    fn save_project_rule(&self, tool: &str, target: &str) -> Result<String> {
-        let pattern = rune_policy::approval::project_pattern(tool, target).ok_or_else(|| {
+    fn save_project_rule(&self, tool: &str, pattern: Option<&str>) -> Result<String> {
+        let pattern = pattern.map(str::to_owned).ok_or_else(|| {
             RuneError::new(
                 ErrorCode::InvalidField,
-                format!("could not save the rule: no rule may be saved for `{target}`"),
+                format!("could not save the rule: none may be saved for this call of `{tool}`"),
             )
         })?;
         let workspace = self.rule_workspace();
@@ -573,19 +579,42 @@ impl ApprovalMenu {
             "yes, this once"
         };
         let mut rows = vec![("approve_once", once.to_owned(), ApprovalOutcome::RunOnce)];
+        // What it covers is said, since that is more than what stands on the card.
+        let (all, always) = match request.tool.as_str() {
+            "subagent" if request.covers.ends_with(":write") => (
+                "yes, and every subagent that may change files in this session",
+                "subagents that may change files",
+            ),
+            "subagent" if request.covers.ends_with(":message") => (
+                "yes, and every message to a subagent in this session",
+                "messages to subagents",
+            ),
+            "subagent" => (
+                "yes, and every subagent that only reads in this session",
+                "subagents that only read",
+            ),
+            "shell" => ("allow this command for this session", ""),
+            tool if FILE_TOOLS.contains(&tool) => (
+                "yes, and every such change to it in this session",
+                "every such change to it",
+            ),
+            _ if request.act.is_told => (
+                "yes, whatever it is told, for the rest of this session",
+                "it, whatever it is told,",
+            ),
+            _ => ("yes, and for the rest of this session", "this"),
+        };
         if request.rememberable {
             let host = request.target.strip_prefix("domain:");
-            let text = match (request.tool.as_str(), host) {
-                ("shell", _) => "allow this command for this session".to_owned(),
-                (_, Some(host)) => {
+            let text = host.map_or_else(
+                || all.to_owned(),
+                |host| {
                     format!(
                         "yes, and every page of {} in this session",
                         show_hidden(host)
                     )
-                }
-                ("subagent", _) => "yes, and every subagent of this session".to_owned(),
-                _ => "yes, and for the rest of this session".to_owned(),
-            };
+                },
+            );
             rows.push(("approve_session", text, ApprovalOutcome::RememberForSession));
         }
         if let Some(pattern) = &request.project_pattern {
@@ -593,7 +622,7 @@ impl ApprovalMenu {
             let what = match host {
                 Some(host) => show_hidden(host),
                 None if runs => show_hidden(pattern),
-                None => "this".to_owned(),
+                None => always.to_owned(),
             };
             rows.push((
                 "approve_always",
@@ -1230,6 +1259,21 @@ pub(super) fn rememberable(tool: &str, target: &str) -> bool {
     tool != "shell" || crate::auto_review::needs_a_person(target).is_none()
 }
 
+/// The rule that may be saved for a call whose remembered answer `covers` this, when a
+/// rule can say it.
+fn saved_pattern(tool: &str, target: &str, covers: &str, is_told: bool) -> Option<String> {
+    match tool {
+        // Hosts are listed in the configuration, not in a rule.
+        hosts::TOOL => None,
+        "subagent" => Some(covers.to_owned()),
+        // A rule names one file, and no folder a command runs in.
+        "apply_patch" | "rename_file" if covers != target => None,
+        // It has no target, so the rule is about the tool.
+        _ if tool == target => is_told.then(|| "*".to_owned()),
+        _ => rune_policy::approval::project_pattern(tool, target),
+    }
+}
+
 /// Tools whose target is a path they would change.
 const FILE_TOOLS: &[&str] = &[
     "write_file",
@@ -1294,25 +1338,22 @@ pub(super) fn draw_choice(
     Ok(())
 }
 
-/// Rows an approval prompt shows for a change.
-const APPROVAL_PREVIEW_LINES: usize = 20;
-
 /// The largest file an approval diffs against what a write would leave.
 const APPROVAL_PREVIEW_BYTES: usize = 256 * 1024;
 
 /// What an approval shows a call would change, in plain text: the diff of an
-/// edit, a patch or a write over an existing file, or the head of a new
-/// file. A command shows nothing here, since its layout already has it all.
+/// edit, a patch or a write over an existing file, or a new file. All of it, to
+/// the end of each line, since the card wraps and moves what is too much. A command
+/// shows nothing here, since its layout already has it all.
 pub(super) fn approval_preview(
     name: &str,
     arguments: &serde_json::Value,
     workspace: &Utf8Path,
-    width: usize,
     ascii: bool,
     style: &rune_term::diff::DiffStyle,
 ) -> Vec<String> {
     let render = |hunks: &[rune_term::diff::Hunk<'_>]| {
-        rune_term::diff::render(hunks, style, Some(APPROVAL_PREVIEW_LINES), width, ascii)
+        rune_term::diff::render(hunks, style, None, usize::MAX, ascii)
     };
     match name {
         "edit_file" => render(&edit_hunks(
@@ -1335,8 +1376,7 @@ pub(super) fn approval_preview(
     }
 }
 
-/// A `write_file` preview: the diff against the file it replaces, or the head
-/// of a new one.
+/// A `write_file` preview: the diff against the file it replaces, or the new one.
 fn write_preview(
     arguments: &serde_json::Value,
     workspace: &Utf8Path,
@@ -1378,7 +1418,6 @@ fn write_preview(
                 .chain(
                     content
                         .lines()
-                        .take(APPROVAL_PREVIEW_LINES)
                         .map(|line| format!("+ {}", transcript::sanitize(line))),
                 )
                 .collect()

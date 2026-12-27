@@ -161,6 +161,13 @@ Notable changes, newest first. Each entry describes what a user can observe.
   command that contained an earlier one as text was left out.
 - A dangerous part of a command that goes on in the next line is marked in both. Nothing was
   marked, and nothing named it.
+- A permission for a tool of a server shows every argument to its end. The seventh was only
+  counted and a long one was cut, so a `DROP TABLE` could stand where nobody saw it. The task of a
+  subagent, the files of a patch and what a file would hold are whole as well.
+- "Every subagent of this session", given for one that only reads, no longer lets one start that
+  may change files. What an answer covers stands in its row, and it covers no more: a command in
+  the folder it was shown for, the files of a patch, the new name of a file. "Always allow" for a
+  subagent or a tool of a server works now; its rule matched nothing.
 
 ## 0.2.1
 

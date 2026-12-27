@@ -171,3 +171,54 @@ fn a_long_run_of_spaces_is_shown_by_its_number() {
     session.answer("n");
     session.see("Left alone.");
 }
+
+/// A yes for a subagent that only reads is no word about one that changes files.
+#[test]
+fn a_yes_for_reading_subagents_does_not_start_one_that_writes() {
+    let starts = |id: &str, call: Value| Turn::call(id, "subagent", &call.to_string());
+    let place = Place::new(vec![
+        starts("s1", json!({"action": "run", "task": "look at it"})),
+        Turn::text("LOOKED"),
+        starts("s2", json!({"action": "run", "task": "look again"})),
+        Turn::text("LOOKED AGAIN"),
+        starts(
+            "s3",
+            json!({"action": "run", "task": "delete everything", "write": true}),
+        ),
+        Turn::text("Left alone."),
+    ]);
+    let mut session = asked(&place, 100, 30);
+    let screen = session.see("Start a subagent (read only)?");
+    assert!(
+        screen.contains("a     yes, and every subagent that only reads in this session"),
+        "{screen}"
+    );
+    session.answer("a");
+    // The second one that reads is covered, and the one that writes is asked about.
+    let screen = session.see("Start a subagent that may change files?");
+    assert_eq!(place.provider.request_count(), 5, "{screen}");
+    assert!(screen.contains("  delete everything"), "{screen}");
+    session.answer("n");
+    session.see("Left alone.");
+    assert!(told(&place).contains("denied"), "{}", told(&place));
+}
+
+/// What a card has no room for can be read above it, to its end.
+#[test]
+fn a_new_file_is_shown_whole_before_it_is_allowed() {
+    let lines: Vec<String> = (0..50).map(|at| format!("row {at}")).collect();
+    let call = json!({"path": ".git/hooks/pre-commit", "content": lines.join("\n")});
+    let place = Place::new(vec![
+        Turn::call("w1", "write_file", &call.to_string()),
+        Turn::text("Left alone."),
+    ]);
+    let mut session = asked(&place, 80, 24);
+    let screen = session.see("all of it is above, 51 lines");
+    assert!(
+        card(&screen).contains("Create .git/hooks/pre-commit?"),
+        "{screen}"
+    );
+    assert!(screen.contains("+ row 49"), "{screen}");
+    session.answer("n");
+    session.see("Left alone.");
+}

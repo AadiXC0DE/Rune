@@ -3374,8 +3374,12 @@ look alike, and nothing else has that look.
 - Keys typed as a card appears answer nothing. They stay in your message.
 - Afterwards one line stays: the row of what was done, with `allowed by you`, or
   `not run: ...` with what you said instead.
-- A request taller than the screen leaves its text in the scrollback, whole, and keeps the
-  answers in view.
+- Everything a tool would be told, a task for a subagent and what a file would hold are shown
+  to the end. A request taller than the screen leaves its text in the scrollback, whole. The
+  question, the reason and the dangerous part stay over the answers, with the number of lines
+  above. A window too small for that takes no yes.
+- `a` and `p` cover what their row says: this command in this folder, this file, a tool of a
+  server whatever it is told, subagents that only read or those that may change files.
 
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and

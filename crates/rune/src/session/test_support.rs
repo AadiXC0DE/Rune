@@ -85,6 +85,7 @@ pub(super) fn request(tool: &str, target: &str, reason: &str) -> super::approval
         project_pattern: rememberable
             .then(|| rune_policy::approval::project_pattern(tool, target))
             .flatten(),
+        covers: target.to_owned(),
         preview: Vec::new(),
         who: None,
         cwd: None,

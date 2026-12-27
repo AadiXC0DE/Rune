@@ -16,13 +16,6 @@ use super::text::RESET;
 use super::text::{show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
 
-/// The most of a task or a message that a card shows, about six rows of it.
-const TASK_SHOWN: usize = 420;
-
-/// The most arguments of a server's tool that a card shows, and of each one.
-const ARGUMENTS_SHOWN: usize = 6;
-const ARGUMENT_SHOWN: usize = 160;
-
 /// What would be done.
 #[derive(Default)]
 pub(super) struct Act {
@@ -30,6 +23,8 @@ pub(super) struct Act {
     pub(super) title: String,
     /// What it is about, one line each, with hidden characters shown.
     pub(super) about: Vec<String>,
+    /// Whether that is what a tool is told, which can be something else the next time.
+    pub(super) is_told: bool,
 }
 
 /// What there is to know before deciding.
@@ -50,19 +45,10 @@ fn sentence(text: &str) -> String {
     first.unwrap_or_default() + letters.as_str()
 }
 
-/// At most `limit` characters of `text`, with a mark where it was cut.
-fn cut(text: &str, limit: usize, ascii: bool) -> String {
-    let mut shown: String = text.chars().take(limit).collect();
-    if shown.len() < text.len() {
-        shown.push_str(if ascii { "..." } else { "\u{2026}" });
-    }
-    shown
-}
-
-/// A text of the model for a card, a line each, without its empty lines.
-fn told(text: &str, ascii: bool) -> Vec<String> {
-    let text = rune_term::width::expand_tabs(&transcript::sanitize(text.trim()));
-    cut(&text, TASK_SHOWN, ascii)
+/// A text of the model for a card, a line each, without its empty lines. It is whole: the
+/// model chooses what comes last.
+fn told(text: &str) -> Vec<String> {
+    rune_term::width::expand_tabs(&transcript::sanitize(text.trim()))
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(str::to_owned)
@@ -261,54 +247,102 @@ pub(super) fn marked<'a>(
     (drawn.collect(), missing)
 }
 
-/// What a tool of a connected server would be told, an argument to a line.
-fn arguments_of(call: &serde_json::Value, ascii: bool) -> Vec<String> {
-    let Some(fields) = call.as_object() else {
-        return Vec::new();
-    };
-    let mut lines: Vec<String> = fields
-        .iter()
-        .take(ARGUMENTS_SHOWN)
-        .map(|(name, value)| {
-            let value = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned);
-            show_hidden(&cut(&format!("{name}: {value}"), ARGUMENT_SHOWN, ascii))
+/// What a tool of a connected server would be told, an argument to a line: all of them,
+/// and each to its end, since the model chooses their order and their length.
+fn arguments_of(call: &serde_json::Value) -> Vec<String> {
+    let fields = call.as_object().into_iter().flatten();
+    fields
+        .map(|(name, value)| match value.as_str() {
+            Some(text) => show_hidden(&format!("{name}: {text}")),
+            None => show_hidden(&format!("{name}: {value}")),
         })
-        .collect();
-    let more = fields.len().saturating_sub(lines.len());
-    if more > 0 {
-        lines.push(format!("and {more} more"));
-    }
-    lines
+        .collect()
 }
 
-/// The question about a patch: what it does to its file, or to its first one.
-fn patch_title(input: &str, target: &str) -> String {
+/// The question about a patch: what it does to its file, or to its first one with what it
+/// does to each of them.
+fn patch_act(input: &str, target: &str) -> Act {
     let sections = rune_tools::apply_patch::parse(input)
         .map(|patch| patch.sections)
         .unwrap_or_default();
-    let verb = if sections.is_empty() {
-        "Change"
-    } else if sections
-        .iter()
-        .all(|part| matches!(part, Section::Add { .. }))
-    {
-        "Create"
-    } else if sections
-        .iter()
-        .all(|part| matches!(part, Section::Delete { .. }))
-    {
-        "Delete"
-    } else {
-        "Change"
+    let named = |part: &Section| match part {
+        Section::Add { path, .. } => ("Create", show_hidden(path)),
+        Section::Delete { path } => ("Delete", show_hidden(path)),
+        Section::Update { path, move_to, .. } => {
+            let to = move_to.as_ref();
+            let to = to.map_or_else(String::new, |to| format!(", moved to {}", show_hidden(to)));
+            ("Change", format!("{}{to}", show_hidden(path)))
+        }
     };
-    let more = match sections.len().saturating_sub(1) {
+    let files: Vec<(&str, String)> = sections.iter().map(named).collect();
+    let verb = match files.split_first() {
+        Some(((verb, _), rest)) if rest.iter().all(|(other, _)| other == verb) => verb,
+        _ => "Change",
+    };
+    let more = match files.len().saturating_sub(1) {
         0 => String::new(),
         1 => " and 1 more file".to_owned(),
         more => format!(" and {more} more files"),
     };
-    format!("{verb} {}{more}?", show_hidden(target))
+    let several = files.len() > 1 || files.iter().any(|(_, file)| *file != show_hidden(target));
+    Act {
+        title: format!("{verb} {}{more}?", show_hidden(target)),
+        about: files
+            .into_iter()
+            .filter(|_| several)
+            .map(|(verb, file)| format!("{verb} {file}"))
+            .collect(),
+        ..Act::default()
+    }
+}
+
+/// What a yes that is remembered covers, as its key: the target, and whatever else the
+/// card told apart. A subagent that only reads is no word about one that changes files.
+pub(super) fn covered(tool: &str, target: &str, call: &serde_json::Value) -> String {
+    let text = |name: &str| call.get(name).and_then(serde_json::Value::as_str);
+    let more = match tool {
+        "subagent" => match subagent_kind(call) {
+            Subagent::Reads => return target.to_owned(),
+            Subagent::Writes => "write",
+            Subagent::Told => "message",
+        },
+        "rename_file" => text("new_path").unwrap_or_default(),
+        "apply_patch" => {
+            let paths = rune_tools::apply_patch::paths(text("input").unwrap_or_default());
+            if paths.len() < 2 {
+                return target.to_owned();
+            }
+            return paths.join("\n");
+        }
+        "shell" => match text("cwd") {
+            Some(cwd) => cwd,
+            None => return target.to_owned(),
+        },
+        _ => return target.to_owned(),
+    };
+    format!("{target}:{more}")
+}
+
+/// What a call about subagents does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Subagent {
+    /// It starts one that only reads.
+    Reads,
+    /// It starts one that may change files, or goes on with one that perhaps does.
+    Writes,
+    /// It tells something to one that is there.
+    Told,
+}
+
+pub(super) fn subagent_kind(call: &serde_json::Value) -> Subagent {
+    let write = call.get("write").and_then(serde_json::Value::as_bool);
+    if call.get("message").is_some() {
+        Subagent::Told
+    } else if write.unwrap_or(call.get("continue").is_some()) {
+        Subagent::Writes
+    } else {
+        Subagent::Reads
+    }
 }
 
 impl SessionHost {
@@ -325,6 +359,7 @@ impl SessionHost {
         let act = |title: &str, about: Vec<String>| Act {
             title: title.to_owned(),
             about,
+            is_told: false,
         };
         match tool {
             "shell" if text("action") == Some("interact") => {
@@ -347,19 +382,24 @@ impl SessionHost {
                 let name = show_hidden(text("agent").unwrap_or_default());
                 act(
                     &format!("Write to subagent {name}?"),
-                    told(text("message").unwrap_or_default(), self.ascii),
+                    told(text("message").unwrap_or_default()),
                 )
             }
             "subagent" => {
-                let title = match (
-                    call.get("write").and_then(serde_json::Value::as_bool),
-                    text("agent"),
-                ) {
-                    (Some(true), _) => "Start a subagent that may change files?".to_owned(),
-                    (None, Some(name)) => format!("Start the subagent {}?", show_hidden(name)),
-                    _ => "Start a subagent (read only)?".to_owned(),
+                let writes = subagent_kind(call) == Subagent::Writes;
+                let what = if writes {
+                    "that may change files"
+                } else {
+                    "(read only)"
                 };
-                act(&title, told(text("task").unwrap_or_default(), self.ascii))
+                let title = match (text("continue"), text("agent")) {
+                    (Some(name), _) => format!("Go on with subagent {} {what}?", show_hidden(name)),
+                    (None, Some(name)) => {
+                        format!("Start the subagent {} {what}?", show_hidden(name))
+                    }
+                    _ => format!("Start a subagent {what}?"),
+                };
+                act(&title, told(text("task").unwrap_or_default()))
             }
             "write_file" => {
                 let there = Utf8Path::new(&self.shown_workspace()).join(target).exists();
@@ -367,10 +407,7 @@ impl SessionHost {
                 act(&format!("{verb} {shown}?"), Vec::new())
             }
             "edit_file" => act(&format!("Change {shown}?"), Vec::new()),
-            "apply_patch" => act(
-                &patch_title(text("input").unwrap_or_default(), target),
-                Vec::new(),
-            ),
+            "apply_patch" => patch_act(text("input").unwrap_or_default(), target),
             "rename_file" => {
                 let to = text("new_path")
                     .map_or_else(String::new, |to| format!(" to {}", show_hidden(to)));
@@ -386,10 +423,11 @@ impl SessionHost {
                     .strip_prefix("mcp:")
                     .and_then(|name| name.split_once('/'));
                 let (server, name) = named.unwrap_or(("a connected server", target));
-                act(
-                    &format!("Let {} do {}?", show_hidden(server), show_hidden(name)),
-                    arguments_of(call.get("arguments").unwrap_or_default(), self.ascii),
-                )
+                Act {
+                    title: format!("Let {} do {}?", show_hidden(server), show_hidden(name)),
+                    about: arguments_of(call.get("arguments").unwrap_or_default()),
+                    is_told: true,
+                }
             }
             _ => {
                 let known = self.mcp.as_ref().and_then(|client| {
@@ -403,7 +441,11 @@ impl SessionHost {
                         format!("Let {} do {}?", show_hidden(server), show_hidden(name))
                     },
                 );
-                act(&title, arguments_of(call, self.ascii))
+                Act {
+                    title,
+                    about: arguments_of(call),
+                    is_told: true,
+                }
             }
         }
     }
@@ -665,10 +707,57 @@ mod tests {
             assert_eq!(act.title, title);
             assert_eq!(act.about, about, "{title}");
         }
-        let long = json!({"task": "word ".repeat(400)});
+        // What the model puts last is what it may hope that nobody sees.
+        let long = json!({"task": format!("{}THE END", "word ".repeat(400))});
         let act = host.act("subagent", "subagent", &long);
-        assert!(act.about.concat().ends_with('\u{2026}'));
-        assert!(act.about.concat().chars().count() <= TASK_SHOWN + 1);
+        assert!(act.about.concat().ends_with("THE END"));
+        let sql = format!("SELECT {}; DROP TABLE customers", "a, ".repeat(60));
+        let call = json!({"arguments": {
+            "a_note": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "sql": sql,
+        }});
+        let act = host.act("mcp_call", "mcp:db/query", &call);
+        assert_eq!(act.about.len(), 7);
+        assert_eq!(act.about[6], format!("sql: {sql}"));
+        // Every file of a patch has its line.
+        let input = "*** Begin Patch\n*** Update File: a.txt\n@@\n-1\n+2\n*** Delete File: b.txt\n\
+                     *** Add File: c.txt\n+3\n*** End Patch\n";
+        let act = host.act("apply_patch", "a.txt", &json!({"input": input}));
+        assert_eq!(act.title, "Change a.txt and 2 more files?");
+        assert_eq!(act.about, ["Change a.txt", "Delete b.txt", "Create c.txt"]);
+    }
+
+    #[test]
+    fn a_remembered_yes_covers_what_the_card_told_apart() {
+        let read = json!({"action": "run", "task": "look"});
+        let write = json!({"action": "run", "task": "fix", "write": true});
+        let again = json!({"action": "run", "task": "more", "continue": "ada"});
+        let told = json!({"action": "message", "agent": "ada", "message": "stop"});
+        let keys = [&read, &write, &again, &told].map(|call| covered("subagent", "subagent", call));
+        assert_eq!(
+            keys,
+            [
+                "subagent",
+                "subagent:write",
+                "subagent:write",
+                "subagent:message"
+            ]
+        );
+        let patch = |files: &str| {
+            let input = format!("*** Begin Patch\n{files}*** End Patch\n");
+            covered("apply_patch", "a.txt", &json!({ "input": input }))
+        };
+        assert_eq!(patch("*** Delete File: a.txt\n"), "a.txt");
+        assert_ne!(
+            patch("*** Delete File: a.txt\n*** Delete File: b.txt\n"),
+            "a.txt"
+        );
+        let there = json!({"command": "make", "cwd": "sub"});
+        assert_ne!(
+            covered("shell", "make", &there),
+            covered("shell", "make", &json!({"command": "make"}))
+        );
+        let to = |name: &str| covered("rename_file", "a", &json!({"path": "a", "new_path": name}));
+        assert_ne!(to("b"), to("c"));
     }
 
     #[test]
