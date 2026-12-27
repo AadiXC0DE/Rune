@@ -1,6 +1,8 @@
 //! Small changes to text that is shown: cutting, counting, and taking out what a
 //! terminal would act on.
 
+use std::fmt::Write as _;
+
 use rune_core::error::RuneError;
 use rune_term::transcript;
 
@@ -13,8 +15,13 @@ const fn is_invisible_format(ch: char) -> bool {
     )
 }
 
+/// The longest run of spaces that is shown as it is. A longer one could push what
+/// follows it out of sight.
+const SPACES_SHOWN: usize = 40;
+
 /// Shows control characters and invisible format characters by their number, as
-/// in `<1b>`, so a line cannot hide what follows it.
+/// in `<1b>`, and a long run of spaces by its length, as in `<200 spaces>`, so a line
+/// cannot hide what follows it.
 ///
 /// Text that already reads like such a number has its bracket shown the same
 /// way, `<3c>1b>`, so what is written out can never pass for a hidden character.
@@ -22,7 +29,13 @@ const fn is_invisible_format(ch: char) -> bool {
 pub(super) fn show_hidden(text: &str) -> String {
     let number = |ch: char| format!("<{:02x}>", u32::from(ch));
     let mut out = String::with_capacity(text.len());
+    let mut spaces = 0_usize;
     for (at, ch) in text.char_indices() {
+        if ch == ' ' {
+            spaces = spaces.saturating_add(1);
+            continue;
+        }
+        push_spaces(&mut out, std::mem::take(&mut spaces));
         let reads_as_number = || {
             let rest = text.get(at.saturating_add(1)..).unwrap_or_default();
             rest.split_once('>').is_some_and(|(digits, _)| {
@@ -35,7 +48,17 @@ pub(super) fn show_hidden(text: &str) -> String {
             out.push(ch);
         }
     }
+    push_spaces(&mut out, spaces);
     out
+}
+
+/// Adds a run of spaces, or its length.
+fn push_spaces(out: &mut String, count: usize) {
+    if count > SPACES_SHOWN {
+        let _ = write!(out, "<{count} spaces>");
+    } else {
+        out.extend(std::iter::repeat_n(' ', count));
+    }
 }
 
 /// Closes a styled row.
@@ -195,6 +218,8 @@ mod tests {
             // The same letters typed out are not the character.
             ("echo <1b>[2J", "echo <3c>1b>[2J"),
             (r"echo \x1b[2J", r"echo \x1b[2J"),
+            (&format!("a{}b", " ".repeat(41)), "a<41 spaces>b"),
+            ("  a  b ", "  a  b "),
             ("<\u{1b}>", "<<1b>>"),
             // An ordinary redirection stays readable.
             (

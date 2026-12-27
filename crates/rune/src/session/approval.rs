@@ -24,7 +24,7 @@ use rune_tools::contract::ToolOutput;
 use super::answer::{NEXT_LETTER, QUIET, QUIET_AFTER_TYPING, Reply, WRITING, Yes, wait_for_yes};
 use super::asked::{Act, Why, marked, not_done};
 use super::calls::edit_hunks;
-use super::card::{Card, Look, Shown, line_room};
+use super::card::{Card, Guard, Look, Shown, line_room};
 use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::screen::{LockedSink, RowKind};
@@ -632,6 +632,15 @@ impl ApprovalMenu {
             .map(|(_, _, outcome)| *outcome)
     }
 
+    /// Puts the answers on a card.
+    fn stand_on(&self, card: &mut Card, armed: bool, keymap: &rune_term::keys::Keymap) {
+        card.answers = self.answers(armed, keymap);
+        card.marked = if armed { Some(0) } else { self.highlight };
+        if let Some(guards) = &mut card.guards {
+            guards.refusals = self.deny_row()..self.rows.len();
+        }
+    }
+
     /// The answers of the card, each led by the first key bound to it. While
     /// `armed` only Enter is left to run it.
     fn answers(&self, armed: bool, keymap: &rune_term::keys::Keymap) -> Vec<(String, String)> {
@@ -693,11 +702,21 @@ impl ApprovalRequest {
             notes,
             about,
             prose: self.tool == "subagent",
+            guards: Some(Guard {
+                whole: if names_command(&self.tool) {
+                    "the whole command"
+                } else {
+                    "all of it"
+                },
+                parts: self.why.parts.clone(),
+                refusals: 0..0,
+            }),
             ..Card::default()
         }
     }
 
     /// The card with the answers of its menu.
+    #[cfg(test)]
     fn menu_card(
         &self,
         look: &Look,
@@ -705,11 +724,9 @@ impl ApprovalRequest {
         armed: bool,
         keymap: &rune_term::keys::Keymap,
     ) -> Card {
-        Card {
-            answers: menu.answers(armed, keymap),
-            marked: if armed { Some(0) } else { menu.highlight },
-            ..self.card(look)
-        }
+        let mut card = self.card(look);
+        menu.stand_on(&mut card, armed, keymap);
+        card
     }
 }
 
@@ -823,6 +840,10 @@ fn approval_comment(
     ]
     .map(|(key, text)| (key.to_owned(), text.to_owned()))
     .to_vec();
+    // None of them is a yes.
+    if let Some(guards) = &mut card.guards {
+        guards.refusals = 0..card.answers.len();
+    }
     // The field is edited like a draft, so the approval keys do not apply.
     reader.set_context(rune_term::keys::Context::Editor);
     let comment = reader.with_temporary_line(|field| {
@@ -1035,6 +1056,11 @@ fn confirm_rule(
     let card = Card {
         title: "Save this rule to your user configuration?".to_owned(),
         about: vec![show_hidden(rule)],
+        guards: Some(Guard {
+            whole: "the whole rule",
+            parts: Vec::new(),
+            refusals: 1..2,
+        }),
         answers: answers
             .map(|(key, text)| (key.to_owned(), text.to_owned()))
             .to_vec(),
@@ -1053,7 +1079,7 @@ fn confirm_rule(
     if matches!(reply, Ok(Reply::Stopped)) {
         host.interrupt();
     }
-    matches!(reply, Ok(Reply::Yes))
+    matches!(reply, Ok(Reply::Yes)) && shown.takes_yes
 }
 
 /// Shows the request on a card, then waits for a one-key answer.
@@ -1081,11 +1107,12 @@ fn collect_approval_inner(
     let mut settled = false;
     let mut typed = None;
     let mut idle = false;
+    let mut card = request.card(&look);
     loop {
         if host.cancellation.is_cancelled() {
             return ApprovalOutcome::Deny.into();
         }
-        let card = request.menu_card(&look, &menu, armed, reader.keymap());
+        menu.stand_on(&mut card, armed, reader.keymap());
         // Also refreshes dimensions when no input arrives.
         let line = (reader.line(), reader.column());
         if shown.draw(&card, line, idle).is_err() {
@@ -1123,8 +1150,15 @@ fn collect_approval_inner(
         } else {
             approval_key(key, &mut menu)
         };
+        // Nobody can say yes to what has no room on the screen.
+        if armed && !shown.takes_yes {
+            armed = false;
+            continue;
+        }
         match step {
             ApprovalStep::Stay => {}
+            ApprovalStep::Answer(outcome)
+                if outcome != ApprovalOutcome::Deny && !shown.takes_yes => {}
             ApprovalStep::Answer(ApprovalOutcome::AlwaysForProject) => {
                 if let Some(pattern) = &request.project_pattern {
                     let rule = project_rule_text(&request.tool, pattern, &host.rule_workspace());
@@ -1139,14 +1173,16 @@ fn collect_approval_inner(
                 return ApprovalOutcome::Deny.into();
             }
             ApprovalStep::Suspend => rune_term::modes::suspend(),
-            ApprovalStep::Comment => match approval_comment(host, reader, &mut shown, card) {
-                Comment::Sent(message) => return ApprovalAnswer::no_and(&message),
-                Comment::Back => {}
-                Comment::Interrupt => {
-                    host.interrupt();
-                    return ApprovalOutcome::Deny.into();
+            ApprovalStep::Comment => {
+                match approval_comment(host, reader, &mut shown, request.card(&look)) {
+                    Comment::Sent(message) => return ApprovalAnswer::no_and(&message),
+                    Comment::Back => {}
+                    Comment::Interrupt => {
+                        host.interrupt();
+                        return ApprovalOutcome::Deny.into();
+                    }
                 }
-            },
+            }
         }
     }
 }

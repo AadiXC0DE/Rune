@@ -153,6 +153,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   key. Now a question waits for a moment without a key, a letter followed by another is text for
   your draft, and removing a provider wants `y` and Enter. The same holds for saving a rule,
   restoring files, sending a message again and every other question with yes and no.
+- A permission for a command higher than the screen keeps the question, the reason and the
+  dangerous part over its answers, and says how many lines stand above. Only the answers were left
+  to see. A window too small for that offers no yes. A long run of spaces is shown by its length,
+  as in `<2400 spaces>`, since it could push the rest of a line out of sight.
 
 ## 0.2.1
 
