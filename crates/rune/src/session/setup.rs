@@ -1262,8 +1262,14 @@ pub(super) fn wait_beside(
     Ok(true)
 }
 
-/// Where a provider is reached, when nobody has to be asked.
-fn known_place(host: &SessionHost, config: &Standing, entry: &KnownProvider) -> Option<String> {
+/// Where a provider is reached, when nobody has to be asked. `stays` says that a key is
+/// given to the one that is connected, so its address is no question.
+fn known_place(
+    host: &SessionHost,
+    config: &Standing,
+    entry: &KnownProvider,
+    stays: bool,
+) -> Option<String> {
     let settings = config.to_connect();
     if let Some(url) = entry.base_url {
         // Connecting the provider in use again keeps an address set for it.
@@ -1276,8 +1282,8 @@ fn known_place(host: &SessionHost, config: &Standing, entry: &KnownProvider) -> 
     }
     connect_flow::known_address(&config.paths, settings, entry.name).or_else(|| {
         // It is connected already, and what it lacks is a key.
-        let same = host.wanted_key_of(&entry.provider());
-        settings.base_url.clone().filter(|_| same)
+        let same = stays || host.wanted_key_of(&entry.provider());
+        connect_flow::address_of(&config.paths, settings, entry).filter(|_| same)
     })
 }
 
@@ -1326,7 +1332,9 @@ pub(super) fn connect(
     let name = entry.name;
     let settings = config.to_connect();
     let mut given = host.setup.take_key(entry);
-    let place = known_place(host, config, entry);
+    let stays =
+        act == Some(Act::Key) || given.is_some() && host.can_send() && is_in_use(host, entry);
+    let place = known_place(host, config, entry, stays);
     let mut address: Option<Address> = None;
     let mut problem = None;
     let (target, asked) = loop {

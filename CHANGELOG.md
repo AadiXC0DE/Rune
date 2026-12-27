@@ -170,6 +170,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   subagent or a tool of a server works now; its rule matched nothing.
 - Text for a program that already runs is asked about as `Type this into a running command?` also
   when it is dangerous. It said `Run this?`, though the program can be a shell on another machine.
+- "Give it another key" for a server of your own asks for the key alone. For the first server you
+  connected it asked for the address again, with an empty field.
 
 ## 0.2.1
 
