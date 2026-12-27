@@ -1185,12 +1185,12 @@ const fn high_contrast_color(slot: Slot) -> (Color, Ansi16) {
         Slot::Bg => (rgb(0x00_0000), Ansi16::Default),
         Slot::Accent => (rgb(0x5f_d7ff), Ansi16::Cyan),
         Slot::Dim => (rgb(0xd7_d7d7), Ansi16::BrightBlack),
-        Slot::Error => (rgb(0xff_8787), Ansi16::Red),
+        Slot::Error => (rgb(0xff_8787), Ansi16::BrightRed),
         Slot::Success => (rgb(0x87_ff87), Ansi16::Green),
         Slot::Link => (rgb(0x5f_d7ff), Ansi16::Cyan),
         Slot::Divider => (rgb(0xd7_d7d7), Ansi16::BrightBlack),
-        Slot::UserRail => (rgb(0xd7_afff), Ansi16::Magenta),
-        Slot::Keyword => (rgb(0xd7_afff), Ansi16::Magenta),
+        Slot::UserRail => (rgb(0xd7_afff), Ansi16::BrightMagenta),
+        Slot::Keyword => (rgb(0xd7_afff), Ansi16::BrightMagenta),
         Slot::String => (rgb(0x87_ff87), Ansi16::Green),
         Slot::Number => (rgb(0xff_d75f), Ansi16::Yellow),
         Slot::Comment => (rgb(0xd7_d7d7), Ansi16::BrightBlack),
@@ -1210,19 +1210,19 @@ const fn high_contrast_color(slot: Slot) -> (Color, Ansi16) {
 /// Returns the built-in dark palette.
 ///
 /// Blue text is the hardest of the 16 colors to read on black, so the choices that
-/// would use it take cyan instead.
+/// would use it take cyan instead. Red and magenta are the next, so they are bright.
 const fn dark_color(slot: Slot) -> (Color, Ansi16) {
     match slot {
         Slot::Fg => (rgb(0xe6_e6e6), Ansi16::Default),
         Slot::Bg => (rgb(0x10_1014), Ansi16::Default),
         Slot::Accent => (rgb(0x7a_a2f7), Ansi16::Cyan),
         Slot::Dim => (rgb(0x9a_a2b1), Ansi16::BrightBlack),
-        Slot::Error => (rgb(0xf7_768e), Ansi16::Red),
+        Slot::Error => (rgb(0xf7_768e), Ansi16::BrightRed),
         Slot::Success => (rgb(0x9e_ce6a), Ansi16::Green),
         Slot::Link => (rgb(0x7d_cfff), Ansi16::Cyan),
         Slot::Divider => (rgb(0x9a_a2b1), Ansi16::BrightBlack),
-        Slot::UserRail => (rgb(0xbb_9af7), Ansi16::Magenta),
-        Slot::Keyword => (rgb(0xbb_9af7), Ansi16::Magenta),
+        Slot::UserRail => (rgb(0xbb_9af7), Ansi16::BrightMagenta),
+        Slot::Keyword => (rgb(0xbb_9af7), Ansi16::BrightMagenta),
         Slot::String => (rgb(0x9e_ce6a), Ansi16::Green),
         Slot::Number => (rgb(0xff_9e64), Ansi16::Yellow),
         Slot::Comment => (rgb(0x7a_84b0), Ansi16::BrightBlack),
@@ -1774,10 +1774,13 @@ mod tests {
                 "{slot:?}"
             );
         }
-        assert_eq!(
-            theme.style(Slot::Error, ColorDepth::Ansi16).fg,
-            Color::Indexed(1)
-        );
+        // The dark red and the dark magenta of Windows cannot be read on black.
+        for (slot, bright) in [(Slot::Error, 9), (Slot::Keyword, 13), (Slot::UserRail, 13)] {
+            assert_eq!(
+                theme.style(slot, ColorDepth::Ansi16).fg,
+                Color::Indexed(bright)
+            );
+        }
     }
 
     #[test]
