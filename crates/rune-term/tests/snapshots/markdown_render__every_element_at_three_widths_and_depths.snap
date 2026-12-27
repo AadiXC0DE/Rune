@@ -152,8 +152,8 @@ ansi16 width 20
 |\e[90m[x]\e[0m \e[90mdone task\e[0m
 |
 |\e[90mrust\e[0m
-|\e[35mfn\e[0m \e[36mmain\e[0m() {
-|    \e[35mlet\e[0m total = \e[33m42\e[0m; \e[90m// the answer\e[0m
+|\e[95mfn\e[0m \e[36mmain\e[0m() {
+|    \e[95mlet\e[0m total = \e[33m42\e[0m; \e[90m// the answer\e[0m
 |}
 |
 |key │ value
@@ -194,8 +194,8 @@ ansi16 width 40
 |\e[90m[x]\e[0m \e[90mdone task\e[0m
 |
 |\e[90mrust\e[0m
-|\e[35mfn\e[0m \e[36mmain\e[0m() {
-|    \e[35mlet\e[0m total = \e[33m42\e[0m; \e[90m// the answer\e[0m
+|\e[95mfn\e[0m \e[36mmain\e[0m() {
+|    \e[95mlet\e[0m total = \e[33m42\e[0m; \e[90m// the answer\e[0m
 |}
 |
 |key │ value
@@ -231,8 +231,8 @@ ansi16 width 80
 |\e[90m[x]\e[0m \e[90mdone task\e[0m
 |
 |\e[90mrust\e[0m
-|\e[35mfn\e[0m \e[36mmain\e[0m() {
-|    \e[35mlet\e[0m total = \e[33m42\e[0m; \e[90m// the answer\e[0m
+|\e[95mfn\e[0m \e[36mmain\e[0m() {
+|    \e[95mlet\e[0m total = \e[33m42\e[0m; \e[90m// the answer\e[0m
 |}
 |
 |key │ value

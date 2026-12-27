@@ -165,6 +165,12 @@ fn names_an_error(line: &str) -> bool {
     }
     let names = |word: &str| {
         let word = word.trim_end_matches('.');
+        // As in `link-error`, and not as in `error-chain` or in the name of a file.
+        let word = if word.contains(['/', '\\', '.']) {
+            word
+        } else {
+            word.rsplit('-').next().unwrap_or(word)
+        };
         SIGNS.iter().any(|sign| word.eq_ignore_ascii_case(sign))
             // As in `ValueError`, and not as in `thiserror`.
             || ["Error", "Exception"].iter().any(|end| word.ends_with(end))
@@ -364,6 +370,7 @@ mod tests {
             "--- FAIL: TestPort (0.00s)",
             "not ok 2 - opens the port",
             "FAILED tests/test_app.py::test_port",
+            "a link-error in main",
             "thread 'main' panicked at src/main.rs:3:5:",
         ] {
             assert!(names_an_error(failed), "{failed}");
@@ -385,6 +392,7 @@ mod tests {
             "   Compiling thiserror v1.0.1",
             "   Compiling error-chain v0.12.4",
             "copied src/error.rs",
+            "copied src/on-error",
             "running 3 tests",
         ] {
             assert!(!names_an_error(fine), "{fine}");

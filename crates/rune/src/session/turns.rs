@@ -509,7 +509,7 @@ pub(super) fn run_steerable<T: Send>(
             return;
         };
         host.note_line_break(reader.took_enter_for_paste());
-        host.keep_typed_at(key, reader);
+
         // A key is no correction either. What to do with it is asked after the turn.
         let sent = matches!(key, KeyAction::Submit | KeyAction::Queue);
         if let Some(words) = setup::take_pasted_key(host, reader, sent) {
@@ -517,6 +517,7 @@ pub(super) fn run_steerable<T: Send>(
             host.draw_notice_with(&words, "", 0);
             return;
         }
+        host.keep_typed_at(key, reader);
         match key {
             KeyAction::ExternalEditor => {
                 gesture.disarm();
@@ -1009,10 +1010,7 @@ pub(super) fn give_back(
     if count == 0 {
         return None;
     }
-    let typing = !reader.line().is_empty()
-        || reader
-            .typed_at()
-            .is_some_and(|at| at.elapsed() < super::approval::WRITING);
+    let typing = !reader.line().is_empty();
     // An image is only ever in the prompt, and what is left at the end is taken from there.
     let images = unsent.iter().any(|message| !message.images.is_empty());
     if typing && !asked && !leaving && !images {

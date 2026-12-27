@@ -74,12 +74,11 @@ with tempfile.TemporaryDirectory(prefix="rune-bang-") as directory:
         wait_for("/ commands")
         os.write(master, b"!echo BANG-OUT\r")
         seen = wait_for("ran      echo BANG-OUT")
-        seen = wait_for("/ commands", seen)
+        # The row names other keys until the command has ended.
         wait_for("/ commands", seen)
         mark = len(transcript)
         os.write(master, b"!!echo LOCAL-ONLY\r")
         seen = wait_for("ran      echo LOCAL-ONLY", mark)
-        seen = wait_for("/ commands", seen)
         wait_for("/ commands", seen)
         print("ROW", flush=True)
         assert sys.stdin.readline().strip() == "go"

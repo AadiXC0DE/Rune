@@ -666,11 +666,10 @@ fn what_is_typed_and_queued_during_a_turn_is_there_after_the_window_was_closed()
     drop(session);
 
     let mut session = place.start(&[], 100, 40);
-    let screen = session.see("3 messages were not sent last time; up brings them back");
-    assert!(
-        prompts(&screen, "> say what to change, or ask about this project"),
-        "{screen}"
-    );
+    session.see("3 messages were not sent last time; up brings them back");
+    session.until("an empty prompt", |screen| {
+        prompts(screen, "> say what to change, or ask about this project")
+    });
     for text in ["> half a thought", "> queued one", "> a correction"] {
         session.press("\u{1b}[A");
         session.see(text);

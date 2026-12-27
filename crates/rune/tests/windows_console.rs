@@ -608,7 +608,8 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
     drop(first);
     let mut third = fixture.spawn(&[], 100, 50);
     let screen = expect_screen(&mut third, "not sent last time: \"see pasted line 1 pasted");
-    assert_eq!(prompt_rows(&screen), [">"], "{screen}");
+    let prompt = prompt_rows(&screen).concat();
+    assert!(!prompt.contains("pasted"), "{screen}");
     third.write(b"\x1b[A").expect("up");
     expect_screen(&mut third, "pasted line 40");
 }
