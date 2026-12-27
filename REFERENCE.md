@@ -1556,8 +1556,10 @@ console does not tell it from Ctrl-J. Not every terminal reports Shift-Enter:
 `/terminal-setup` configures yours, or says how. Draft newlines appear on separate rows and reach
 the provider as newline characters. Left and Right move across line breaks;
 the terminal caret follows the line being edited. Long lines scroll horizontally
-and tall drafts scroll vertically to keep the caret visible. An unsent draft of a session
-that ends without leaving, as in a crash, comes back in the next one opened in that folder.
+and tall drafts scroll vertically to keep the caret visible. What a session
+could not send when it ended, as in a crash, is kept: the next one opened in that folder says
+so, and Up brings it back. It is never put in the prompt by itself, where it could be sent
+together with what you type.
 
 What you type while Rune starts or is busy is not lost: one line with its Enter is sent as
 soon as it can be. On Windows a paste arrives as single keys, so more lines than one that

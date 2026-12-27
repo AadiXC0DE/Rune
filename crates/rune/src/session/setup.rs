@@ -769,7 +769,7 @@ pub(super) fn take_pasted_key(
 ) -> Option<String> {
     let found = pasted_key(&reader.expanded_line(), sent, host.setup.is_connected())?;
     reader.forget();
-    host.clear_draft();
+    host.keep_typed_now("");
     Some(offer_key(host, found))
 }
 
@@ -880,7 +880,7 @@ pub(super) fn card_key(
             .is_some_and(|card| card.mark_named(reader.line().trim()))
     {
         reader.clear();
-        host.clear_draft();
+        host.keep_typed_now("");
         return CardKey::Used;
     }
     let chosen = {

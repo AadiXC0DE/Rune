@@ -475,16 +475,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .as_ref()
         .and_then(|_| crate::goes_on::unlisted(&settings, &config.paths, &settings.model));
 
-    // A draft a session in this workspace could not send comes back.
-    let restored_notice = if keyed && !config.accessible {
+    // What a session in this workspace could not send comes back.
+    let left_notice = if keyed && !config.accessible {
         let (place, left) = crate::draft::open(&config.paths, &config.workspace);
         *lock_value(&host.drafts.autosave) = place;
-        left.map(|text| {
-            if reader.line().is_empty() {
-                reader.replace(&text);
-            }
-            crate::draft::RESTORED
-        })
+        host.take_up_left(left)
     } else {
         None
     };
@@ -575,7 +570,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(moved.iter().map(|other| Entry::notice(other.moved_line())))
             .chain(unlisted.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
-            .chain(restored_notice.iter().map(|text| Entry::notice(*text)))
+            .chain(left_notice.iter().map(Entry::notice))
             .chain(console_notice.iter().map(|text| Entry::notice(*text)))
             .collect();
         opening.extend(host.entry_rows(&notices));

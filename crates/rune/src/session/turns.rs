@@ -42,7 +42,7 @@ pub(super) struct Lanes {
 }
 
 /// Whether a message is the wish to leave, however it is written.
-fn leaves(message: &Queued) -> bool {
+pub(super) fn leaves(message: &Queued) -> bool {
     matches!(
         super::line::typed_line(message.text.trim()),
         Input::Command { name, .. } if matches!(name.as_str(), "quit" | "exit")
@@ -937,14 +937,7 @@ pub(super) fn close_turn(
     }
     let mut lines = std::borrow::Cow::Borrowed(lines);
     if leaving {
-        let unsent = reader.expanded_line();
-        if !unsent.trim().is_empty()
-            && let Some(autosave) = lock_value(&host.drafts.autosave).as_mut()
-        {
-            autosave.flush(&unsent);
-            let kept = Entry::notice("what was not sent is in the prompt when you come back");
-            lines.to_mut().extend(host.entry_rows(&[kept]));
-        }
+        // What was not sent is kept, and that is said once it ends.
         notice = None;
     }
     let marker = &prompt_marker(host);

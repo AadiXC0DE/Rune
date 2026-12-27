@@ -320,6 +320,7 @@ impl Conversation<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .user_message(&text)?;
+        lock_value(&host.drafts.sending).take();
         if command.is_some() || typed != text {
             lock_value(recorder).typed(command.as_deref().unwrap_or(&typed))?;
         }

@@ -597,7 +597,7 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
             screen.contains("/ commands") && prompt_rows(screen) == [">"]
         })
         .unwrap_or_else(|message| panic!("{message}"));
-    assert!(!screen.contains("restored the unsent draft"), "{screen}");
+    assert!(!screen.contains("not sent last time"), "{screen}");
     second.write(b"another").expect("type");
     saved_draft(&fixture, "another");
     saved_draft(&fixture, "pasted line 40");
@@ -605,8 +605,9 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
     // The first ends without leaving, as when its window is closed.
     drop(first);
     let mut third = fixture.spawn(&[], 100, 50);
-    let screen = expect_screen(&mut third, "restored the unsent draft");
-    assert!(!screen.contains("[pasted #1"), "{screen}");
+    let screen = expect_screen(&mut third, "not sent last time: \"see pasted line 1 pasted");
+    assert_eq!(prompt_rows(&screen), [">"], "{screen}");
+    third.write(b"\x1b[A").expect("up");
     expect_screen(&mut third, "pasted line 40");
 }
 

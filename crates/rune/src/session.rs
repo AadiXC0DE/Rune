@@ -561,6 +561,7 @@ fn converse(live: Live) -> Result<Ended> {
             // itself. A turn that failed or was interrupted has already put
             // the queue back in the draft, so nothing is left here then.
             let next = || lock_value(&host.lanes.queued).pop_front();
+            lock_value(&host.drafts.sending).take();
             let input = if let Some(text) = retry_next.take() {
                 Input::Prompt(text)
             } else if std::mem::take(&mut pick_first) {
@@ -892,6 +893,7 @@ fn converse(live: Live) -> Result<Ended> {
     // it continues on a screen that is not half a frame.
     let mut cleared = host.clear_region()?;
     let kept = host.had_turn.load(std::sync::atomic::Ordering::Relaxed);
+    let unsent = host.leave_unsent(&reader.expanded_line());
     if keyed || config.accessible {
         let label = if config.accessible { "Notice: " } else { "" };
         let end = if keyed { "\r\n" } else { "\n" };
@@ -900,8 +902,8 @@ fn converse(live: Live) -> Result<Ended> {
             let stopped = saved::named(&task.command);
             cleared.extend_from_slice(format!("{label}stopped: {stopped}{end}").as_bytes());
         }
-        if kept {
-            cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+        for said in unsent.into_iter().chain(kept.then_some(GOES_ON)) {
+            cleared.extend_from_slice(format!("{label}{said}{end}").as_bytes());
         }
     }
     if !cleared.is_empty()

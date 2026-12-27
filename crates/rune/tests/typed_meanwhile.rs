@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rune_testkit::scripted::Turn;
-use support::terminal::{Place, Terminal};
+use support::terminal::{Place, Terminal, WAIT};
 
 /// Types as a person does, one key after the other.
 fn type_on(session: &mut Terminal, keys: &str) {
@@ -61,6 +61,53 @@ fn a_message_typed_while_it_starts_is_sent() {
     let sent = place.provider.requests();
     assert_eq!(sent.len(), 1);
     assert!(sent[0].body.contains("fix it"), "{}", sent[0].body);
+}
+
+/// Waits until `text` is saved as not sent.
+fn saved(place: &Place, text: &str) {
+    let folder = place.root.path().join("state/drafts");
+    let started = std::time::Instant::now();
+    loop {
+        let found = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|file| std::fs::read_to_string(file.path()).is_ok_and(|kept| kept.contains(text)));
+        if found {
+            return;
+        }
+        assert!(started.elapsed() < WAIT, "{text:?} was not saved");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The words of an earlier session stood in front of the ones typed at the start, and
+/// both were sent as one message.
+#[test]
+fn what_an_earlier_session_left_is_never_part_of_what_is_typed_at_the_start() {
+    let place = Place::new(vec![Turn::text("A-RUST-PROJECT")]);
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.press("delete the whole build folder and");
+    session.see("> delete the whole build folder and");
+    saved(&place, "delete the whole build folder and");
+    // Its window is closed.
+    drop(session);
+    let mut session = place.start(&[], 100, 30);
+    type_on(&mut session, "what is this?\r");
+    let screen = session.see("A-RUST-PROJECT");
+    let said = "not sent last time: \"delete the whole build folder and\"; up brings it back";
+    assert!(screen.contains(said), "{screen}");
+    let sent = place.provider.requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body.contains("what is this?"), "{}", sent[0].body);
+    assert!(
+        !sent[0].body.contains("delete the whole"),
+        "{}",
+        sent[0].body
+    );
+    session.press("\u{1b}[A");
+    session.see("> delete the whole build folder and");
 }
 
 #[test]
