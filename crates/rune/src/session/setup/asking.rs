@@ -367,7 +367,7 @@ pub(super) fn ask_key(
         (_, Some(variable)) => {
             format!("it is kept in a file on this computer; {variable} works too")
         }
-        _ => "it is kept in a file on this computer that only you can read".to_owned(),
+        _ => format!("it is kept in {}", connect_flow::KEPT_IN),
     });
     let empty = without || tried.is_some();
     let check = |value: &str| {

@@ -184,6 +184,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   are.
 - The price a gateway lists is the one that is shown and counted, where an older one built into
   Rune or published elsewhere won before.
+- On Windows Rune no longer says that only you can read the file with the keys. The file has the
+  rights of its folder there.
 
 ## 0.2.1
 

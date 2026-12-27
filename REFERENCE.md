@@ -394,7 +394,8 @@ one, until it is refused and you give another in its place, in `rune connect` or
 `/connect NAME`. The stored key is then used for
 that provider while the variable is still set, in every session and run, and
 `rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable. Stored
-keys are in `credentials.json` in the state folder, which only you can read.
+keys are in `credentials.json` in the state folder, which only you can read on Linux and
+macOS. On Windows the file has the rights of that folder, which is in your user profile.
 `--key-env VARIABLE` names the variable to read the key from, and keeps its name as
 `api_key_env`. Where `chat_completions` has such a variable, `OPENAI_API_KEY` is not used
 when it is missing.

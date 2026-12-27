@@ -555,7 +555,7 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
     if let Some(page) = key_page(name) {
         println!("Make one at {page}");
     }
-    println!("It is stored privately and never printed again.");
+    println!("It is kept in {KEPT_IN} and never printed again.");
     if let Some(why) = rune_net::auth::exported_for_another(name) {
         println!("{why}.");
     }
@@ -591,6 +591,14 @@ fn ask_credential(name: &str, variable: Option<&str>, answers: &mut dyn Answers)
     }
     Ok(Key::typed(&value))
 }
+
+/// Where a key that was given is kept. The file has the rights of its folder on Windows,
+/// and others may have a part in those.
+pub const KEPT_IN: &str = if cfg!(windows) {
+    "a file on this computer"
+} else {
+    "a file on this computer that only you can read"
+};
 
 /// Where a key of a provider is made.
 fn key_page(name: &str) -> Option<&'static str> {

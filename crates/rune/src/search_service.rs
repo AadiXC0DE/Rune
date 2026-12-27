@@ -344,7 +344,8 @@ pub fn connect(
                 "Paste your {label} API key. Make one at {}",
                 service.keys_page()
             );
-            println!("It is stored privately and never printed again.");
+            let kept = crate::connect_flow::KEPT_IN;
+            println!("It is kept in {kept} and never printed again.");
             println!();
             crate::connect_flow::Answers::secret(
                 &mut crate::connect_flow::StandardInput,
