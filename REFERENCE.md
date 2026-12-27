@@ -284,7 +284,7 @@ without one and shows a list of providers under the prompt:
   saves the connection without checking it. The mark in the list stays on what you tried.
 - For a server of your own you give its address. `https://` and `/v1` may be left out. A
   number of your own network, such as `192.168.1.20:8000`, is reached without encryption
-  after you said yes to that.
+  after you said yes to that. `0.0.0.0`, which servers print when they start, is this machine.
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.

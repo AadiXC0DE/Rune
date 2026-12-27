@@ -464,9 +464,9 @@ pub fn forget(paths: &Paths, provider: &str) -> rune_core::error::Result<()> {
             edits.extend(place.iter().map(|key| Edit::remove(&[*key])));
         }
         // What was agreed and chosen for a server of one's own is no word about the next
-        // one of its name.
+        // one of its name, and a header of it can be a secret.
         if own {
-            edits.push(Edit::remove(&["providers", provider, "plain_http"]));
+            edits.push(Edit::remove(&["providers", provider]));
             edits.push(Edit::remove(&["models", provider]));
         }
         edits

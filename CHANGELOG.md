@@ -186,6 +186,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   Rune or published elsewhere won before.
 - On Windows Rune no longer says that only you can read the file with the keys. The file has the
   rights of its folder there.
+- A server that takes the connection and stays silent is named, with the proxy before it, and
+  `0.0.0.0`, which vLLM and others print when they start, is taken for this machine. A key that
+  another window was given meanwhile is used before Rune asks for one. A key in a message is
+  hidden in the history of the arrow up as well. Removing a server of your own removes its
+  headers.
 
 ## 0.2.1
 

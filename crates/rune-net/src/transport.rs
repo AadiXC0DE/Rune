@@ -2139,7 +2139,11 @@ fn classify_behind(err: &ureq::Error, url: &str, proxy: Option<&str>) -> NetErro
         ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => {
             (FailureKind::Timeout, false)
         }
-        ureq::Error::Timeout(_) => return NetError::new(FailureKind::Timeout, said),
+        ureq::Error::Timeout(_) => {
+            let through = proxy.map_or_else(String::new, |proxy| format!(" through {proxy}"));
+            let message = format!("{host} did not answer in time{through}");
+            return NetError::new(FailureKind::Timeout, message).with_platform(said);
+        }
         ureq::Error::RedirectFailed => return NetError::new(FailureKind::InvalidRequest, said),
         _ => return NetError::new(FailureKind::Network, said),
     };

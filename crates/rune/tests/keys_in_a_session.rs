@@ -1767,3 +1767,89 @@ fn a_key_given_to_a_command_is_not_repeated() {
     );
     assert_eq!(home.config(), before);
 }
+
+/// Two windows on one provider: what one of them was given is there for the other.
+#[test]
+fn a_key_another_session_was_given_is_used_before_one_is_asked_for() {
+    let service = Service::taking("new-fixture-key");
+    let home = Home::on(&service);
+    let stored = |key: &str| {
+        let folder = home.0.path().join("state");
+        let paths = rune_core::paths::Paths::resolve(
+            None,
+            None,
+            None,
+            None,
+            Some(folder.to_str().expect("a path")),
+        );
+        rune_net::auth::store(&paths, "groq", key).expect("stored");
+    };
+    stored("old-fixture-key");
+    let mut terminal = home.start(&[]);
+    terminal.see("/ commands");
+    terminal.submit("fix the sum");
+    terminal.see("enter gives another one and sends the message");
+    stored("new-fixture-key");
+    enter(&mut terminal);
+    let screen = terminal.see("HOUSE-ANSWER");
+    assert!(!screen.contains("API key for groq"), "{screen}");
+}
+
+/// The file of what was typed before is for the arrow up, and a file like any other.
+#[test]
+fn a_key_in_a_message_is_in_no_history() {
+    let service = Service::serving("", "house-model");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "fixture-key")]);
+    terminal.see("/ commands");
+    let key = key_like("sk-ant-api03-");
+    terminal.press(&format!("why is {key} refused?"));
+    terminal.see("refused?");
+    enter(&mut terminal);
+    terminal.see("HOUSE-ANSWER");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    assert!(!home.holding("refused?").is_empty());
+    assert_eq!(home.holding(part(&key)), Vec::<String>::new());
+}
+
+/// A server that takes the connection and says nothing is named, and so is the proxy that
+/// does so. A server that was removed leaves nothing for the next one of its name.
+#[test]
+fn what_is_silent_is_named_and_what_is_removed_is_gone() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let place = listener.local_addr().expect("address").to_string();
+    let home = Home::new("");
+    let url = format!("http://{place}/v1");
+    let output = home.run(&["connect", "corp", "--url", &url, "--json"], &[]);
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        said.contains(&format!("{place} did not answer in time")),
+        "{said}"
+    );
+    assert!(!said.contains("global"), "{said}");
+    drop(listener);
+
+    let service = Service::serving("", "house-model");
+    let url = service.url();
+    let home = Home::new(&format!(
+        "provider = \"corp\"\nbase_url = \"{url}\"\n[models]\ncorp = \"house-model\"\n\
+         [providers.corp.headers]\nx-house = \"header-fixture-secret\"\n"
+    ));
+    let connected = home.run(&["connect", "corp", "--url", &url, "--json"], &[]);
+    assert!(connected.status.success(), "{connected:?}");
+    let mut terminal = home.start(&[]);
+    terminal.see("/ commands");
+    choose(
+        &mut terminal,
+        &[(0, "> choose another model"), (2, "y then enter remove it")],
+    );
+    terminal.answer("y");
+    enter(&mut terminal);
+    terminal.see("removed corp");
+    assert!(
+        !home.config().contains("header-fixture-secret"),
+        "{}",
+        home.config()
+    );
+}

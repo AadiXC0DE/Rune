@@ -333,6 +333,18 @@ fn ready_among(
 #[must_use]
 pub fn typed_address(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
+    // What a server prints that listens to everybody is no address to reach it at.
+    let (scheme, place) = typed.split_once("://").unwrap_or(("", typed));
+    if let Some(rest) = place.strip_prefix("0.0.0.0")
+        && (rest.is_empty() || rest.starts_with([':', '/']))
+    {
+        let here = format!("127.0.0.1{rest}");
+        return typed_address(&if scheme.is_empty() {
+            here
+        } else {
+            format!("{scheme}://{here}")
+        });
+    }
     if typed.contains("://") {
         return typed.to_owned();
     }
@@ -1581,6 +1593,10 @@ mod tests {
             ("host.example/v1", "https://host.example/v1"),
             ("192.168.1.20:11434", "http://192.168.1.20:11434/v1"),
             ("8.8.8.8", "https://8.8.8.8"),
+            // As a server prints it that listens to everybody.
+            ("0.0.0.0:8000", "http://127.0.0.1:8000/v1"),
+            ("http://0.0.0.0:8000/v1", "http://127.0.0.1:8000/v1"),
+            ("0.0.0.0.example.com", "https://0.0.0.0.example.com"),
             ("", ""),
             // What cannot be the name of a host stays as it is, and is refused.
             ("gateway", "gateway"),

@@ -744,6 +744,7 @@ fn is_in_use(host: &SessionHost, entry: &KnownProvider) -> bool {
 }
 
 /// A key found where a message is typed.
+#[derive(Clone, Copy)]
 struct Pasted<'a> {
     /// What it is, when it has the shape of one.
     kind: Option<&'static str>,
@@ -1362,9 +1363,12 @@ pub(super) fn connect(
         }
         let first = match given.take() {
             Some(key) => Some(key),
+            None if act.is_none() && host.wanted_key_of(&entry.provider()) => {
+                newer_key(host, &config.paths, &target)
+            }
             // The one there was refused just now. A list of models may be open to anybody,
             // so asking for it once more would prove nothing.
-            None if act.is_some() || host.wanted_key_of(&entry.provider()) => None,
+            None if act.is_some() => None,
             None => first_key(reader, host, out, config, &target, how)?,
         };
         let unchecked = address.as_ref().is_some_and(|address| address.unchecked);
@@ -1552,6 +1556,22 @@ pub(super) enum Asked {
     Unreached(Option<Key>, String),
     /// Back to the list, with what went wrong.
     Back(Option<String>),
+}
+
+/// The key that is stored or exported by now, when it is not the one that was refused:
+/// another session may have been given one meanwhile.
+fn newer_key(host: &SessionHost, paths: &Paths, target: &Settings) -> Option<Key> {
+    let name = target.provider.as_str();
+    let found = rune_net::auth::resolve(paths, name, target.api_key_env.as_deref()).ok()??;
+    let refused = lock_value(&host.endpoint).credential == found.expose();
+    let from = match connect_flow::exported_key(paths, target, Known) {
+        Some((key, _)) if key.value == found.expose() => key.from,
+        _ => connect_flow::KeyFrom::Stored,
+    };
+    (!refused && !target.anonymous).then(|| Key {
+        from,
+        ..Key::given(found.expose().to_owned())
+    })
 }
 
 /// The exported key to try a provider with. Its host has to be the vendor's, or one
@@ -1905,6 +1925,8 @@ fn number_flow(
                     println!();
                     println!("Your message is kept, and is sent once a provider is connected.");
                 }
+                // An answer can be given again, but not where none can be read.
+                Err(err) if err.code() != ErrorCode::InvalidConfiguration => return Err(err),
                 Err(err) => {
                     println!();
                     println!("{}", error_note(&err));
