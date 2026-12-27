@@ -273,7 +273,9 @@ fn cut_off_and_then(next: &str) {
     let store = stores.find(|path| path.is_dir()).expect("a store");
     let id = home.stored().file_name().expect("id").to_owned();
     let note = store.join(format!("rune-restoring-{}", id.to_string_lossy()));
-    std::fs::write(&note, restored["event"].to_string()).expect("note");
+    // Only a private file is taken for one of Rune's own.
+    let place = camino::Utf8Path::from_path(&note).expect("text");
+    rune_core::paths::write_private(place, &restored["event"].to_string()).expect("note");
 
     let shown = home.session(&server, &["-c"], &[next]);
     assert!(shown.contains("the last step back was cut off"), "{shown}");

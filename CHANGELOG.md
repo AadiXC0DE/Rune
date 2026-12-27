@@ -74,6 +74,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   10)`.
 
 ### Fixed
+- `rune sessions prune --older-than 0` names every session, also one from just before the clock of
+  the machine was set back.
 - What an earlier session left unsent is no longer put in the prompt, where it was sent as one
   message with what you typed at the start. A line says what it was, and Up brings it back.
 - A message you send while a `session_start` hook runs or `/mcp reconnect` connects a server is

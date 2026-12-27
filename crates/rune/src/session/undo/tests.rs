@@ -569,7 +569,7 @@ fn undo_then_redo_round_trips() {
         .expect("lines");
     assert_eq!(
         again,
-        vec!["nothing to undo: no turn in this session changed files".to_owned()]
+        vec!["nothing to undo: each turn that changed files is taken back".to_owned()]
     );
     let redone = host
         .checkpoint_restore(RestoreAsk::Redo, false)

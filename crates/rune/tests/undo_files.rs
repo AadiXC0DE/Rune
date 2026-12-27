@@ -318,7 +318,13 @@ fn a_folder_that_was_removed_comes_back_but_for_what_is_named() {
     project.write("data/mine.txt", "notes\n");
     project.write("data/deep/more.txt", "more\n");
     project.write("data/repo/work.py", "work\n");
-    git(&project.path("data/repo"), &["init", "-q"]);
+    // With its hooks elsewhere: those a sandbox would keep, and so the whole folder.
+    let apart = project.dir.path().join("apart");
+    let apart = apart.to_str().expect("text");
+    git(
+        &project.path("data/repo"),
+        &["init", "-q", "--separate-git-dir", apart],
+    );
     link(&project.path("real"), &project.path("data/ln"));
     let output = project.turn(vec![
         shell("1", "rm -rf data; echo q > app.py"),

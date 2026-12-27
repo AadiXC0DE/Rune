@@ -205,8 +205,28 @@ fn a_session_nobody_said_anything_in_is_in_no_list() {
     assert!(last.contains("hi there"), "{last}");
 
     // They are still there for who removes them.
-    let removed = looked(&["sessions", "prune", "--older-than", "0", "--dry-run"], "");
+    let all = ["sessions", "prune", "--older-than", "0", "--dry-run"];
+    let removed = looked(&all, "");
     assert!(removed.lines().count() >= 4, "{removed}");
+
+    // The clock was set back a little since: they are from a time still to come.
+    for session in std::fs::read_dir(place.root.path().join("state/sessions")).expect("sessions") {
+        let dir = session.expect("session").path();
+        let log = dir.join("events.jsonl");
+        let text = std::fs::read_to_string(&log).expect("log");
+        let later = text.lines().map(|line| {
+            let mut frame: serde_json::Value = serde_json::from_str(line).expect("frame");
+            let at = frame["timestamp_ms"].as_u64().expect("time");
+            frame["timestamp_ms"] = (at + 30_000).into();
+            format!("{frame}\n")
+        });
+        let later: String = later.collect();
+        std::fs::write(&log, later).expect("log");
+        std::fs::remove_file(dir.join("session.json")).expect("summary");
+    }
+    assert_eq!(looked(&all, "").lines().count(), removed.lines().count());
+    let old = looked(&["sessions", "prune", "--older-than", "1", "--dry-run"], "");
+    assert!(old.starts_with("0 sessions"), "{old}");
 }
 
 #[test]

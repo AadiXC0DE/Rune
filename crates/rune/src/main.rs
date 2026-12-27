@@ -3490,7 +3490,11 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
             .map_or(0, |elapsed| elapsed.as_millis()),
     )
     .unwrap_or(u64::MAX);
-    let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
+    // Every session is older than nothing, also one from before the clock was set back.
+    let cutoff = match days {
+        0 => u64::MAX,
+        days => now.saturating_sub(days.saturating_mul(86_400_000)),
+    };
     let mut removed = Vec::new();
     let mut bytes = 0_u64;
     let mut lines = Vec::new();
