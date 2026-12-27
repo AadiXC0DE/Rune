@@ -284,7 +284,7 @@ without one and shows a list of providers under the prompt:
   saves the connection without checking it. The mark in the list stays on what you tried.
 - For a server of your own you give its address. `https://` and `/v1` may be left out. A
   number of your own network, such as `192.168.1.20:8000`, is reached without encryption
-  after you said yes to that.
+  after you said yes to that. `0.0.0.0`, which servers print when they start, is this machine.
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.
@@ -296,7 +296,10 @@ without one and shows a list of providers under the prompt:
 - The same holds in a session that has a provider, also while a turn runs, for every key
   whose shape is known. Enter then uses it for the provider in use, in place of the key that
   is there, or connects the provider it belongs to. While a turn runs the question waits for
-  its end.
+  its end. Where a saved key would be deleted for it, `y` and Enter does, and nothing else.
+- An Enter is an answer only after a moment without one, so the one pressed by habit after
+  pasting sends the key nowhere. A key that many services could have issued is offered with
+  the host it would go to.
 - The name of a provider, typed and entered, marks its row.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
@@ -306,6 +309,17 @@ above the list. With `--accessible` the choice is a numbered question that start
 itself; an empty answer or `/cancel` leaves it, and any other command is run. A run
 without a terminal is asked nothing: it says what is missing and exits 1.
 
+`/connect` alone shows first what is connected: which one is in use, where it is and where
+its key comes from. Enter on one of them lets the session go on with it, gives it another
+key, or removes it after a question that wants `y` and Enter. Removing deletes its key and
+its address from this computer; saved sessions stay, and a key in a variable stays there. A
+session whose provider is removed goes on with the one used before it, or waits for another.
+The numbered questions list what is connected as well; `rune auth logout NAME` in a shell
+removes a key.
+
+A question with yes and no takes no answer in the first moment, nor while you type: what you
+write then goes into the draft, and a letter with another one right after it is a word.
+
 `/connect NAME` connects a provider from inside a session, or replaces its key. A session
 that has a provider stays on it when another one is added: Enter goes on with the new one,
 here and in new sessions, and Escape leaves it for later, when `/model` goes there. The
@@ -314,7 +328,8 @@ restart is needed.
 
 A server of your own gets a name, which is proposed from its address: `corp` for
 `llm.corp.example`. It stands in `/model` and in the settings, and each server keeps its
-address, its key and its model. The same address again replaces its key. In a shell,
+address, its key and its model. The names of providers and of search services are taken, and
+so is `default`. The same address again replaces its key. In a shell,
 `rune connect NAME --url ADDRESS` gives the name. Such a server may need no key: leave the
 question empty, and with `--json` the server is asked without one.
 
@@ -379,13 +394,15 @@ one, until it is refused and you give another in its place, in `rune connect` or
 `/connect NAME`. The stored key is then used for
 that provider while the variable is still set, in every session and run, and
 `rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable. Stored
-keys are in `credentials.json` in the state folder, which only you can read.
+keys are in `credentials.json` in the state folder, which only you can read on Linux and
+macOS. On Windows the file has the rights of that folder, which is in your user profile.
 `--key-env VARIABLE` names the variable to read the key from, and keeps its name as
 `api_key_env`. Where `chat_completions` has such a variable, `OPENAI_API_KEY` is not used
 when it is missing.
 
-`OPENAI_API_KEY` is exported for many programs, so Rune asks before it sends that key to
-an address you type that is not OpenAI's:
+A key goes to the provider it was given for. `OPENAI_API_KEY` is exported for many programs,
+and any other key can be too, so Rune asks before it sends an exported key to an address you
+give that is not the vendor's:
 
 ```sh
 rune connect chat_completions --url https://gateway.example/v1
@@ -395,7 +412,10 @@ rune connect chat_completions --url https://gateway.example/v1 --key-env OPENAI_
 The first asks, and remembers a yes for that host. After a no it asks for the service's
 own key and never uses the variable there. The second is the answer for a script, which
 is refused otherwise. An address in the configuration, in `RUNE_BASE_URL`, or one you
-connected before is used with the exported key as it is, without a question.
+connected before is used with the exported key as it is, without a question. A server that
+you connect at another address needs its key again, or its variable named with `--key-env`:
+the one it had belongs to the old address. `claude` and `gpt` with `--url` are names of
+servers of your own; without it they mean `anthropic` and `openai`.
 
 ### Continue with ChatGPT
 
@@ -504,9 +524,11 @@ all of them:
 
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
-  not known is called unknown. Type to narrow the list, by provider name too; an id
+  not known is called unknown. Where a gateway lists its prices they are the ones shown. Type to narrow the list, by provider name too; an id
   that is not listed is used as typed, on the provider in use, after you press Enter
-  once more.
+  once more. The nearest listed name stands above it.
+- A model that calls no tools can talk, but not read or change files. It stands after the
+  others with `no tools` in place of a price, and Rune asks before it is used.
 - Left and right change the reasoning effort within what the highlighted model takes.
 - The list opens on what each provider listed before and is updated as they answer.
   One that is slow or does not answer is named under the list, and its earlier models
@@ -521,11 +543,16 @@ all of them:
   provider are used where the provider is
   known to serve them. After a move, one it did not list is set aside and named. So is
   one left over from an earlier provider when a session, an editor or `rune ask` starts.
-- The choice applies at once and is saved, per provider, for the next session.
+- Enter applies the choice at once and saves it, per provider, for new sessions. Tab
+  applies it to this session alone. An id that nobody lists is saved once it has answered.
 - The last row adds a provider.
 
-`/model ID` does the same without the list, and moves to another connected provider when
-only that one is known to serve the id. `/model provider::model` says which one. The
+`/model ID` does the same without the list, for this session, and moves to another connected
+provider when only that one is known to serve the id. `/model provider::model` says which
+one, and new sessions start there too. A part of a name, as in `/model opus`, is the one
+model of the provider in use that has it. Where several have it, or none, the list opens; a
+session without a terminal keeps its model when several are meant, and takes an id nobody
+lists as it is, with the nearest name beside it. The
 addresses, last models and last listings are kept in `connections.json` in the state
 directory, without keys.
 
@@ -612,6 +639,9 @@ get a longer window. For Ollama that is the context length slider in its app, or
 `OLLAMA_CONTEXT_LENGTH=64000 ollama serve`; its OpenAI-compatible API has no field
 for it. One model alone can be given a longer window with a Modelfile holding
 `PARAMETER num_ctx 64000`. Ollama recommends at least 64,000 tokens for coding tools.
+Where the list of `/model` or the card of a new connection says `too small for Rune`, Rune
+offers to make such a copy: it is called `qwen3:8b-64k`, uses the same files on disk and
+needs more memory while it runs. `ollama rm qwen3:8b-64k` removes it.
 
 A model whose server does not separate its thinking sends it in the answer between
 `<think>` tags. Rune shows it as thinking and leaves it out of the answer, when the
@@ -690,6 +720,10 @@ written there is refused, since the file is copied and shared. [MCP server decla
 file can say about a server. A name that is taken is refused. Neither command writes a
 project's `.mcp.json`, and the servers it declares still start only after
 `rune projects approve`.
+
+A session connects the servers there were when it started. `/mcp` lists one that was added
+since, and where the model finds tools by search `/mcp reconnect <name>` connects it; else it
+takes a new start. The same holds for hooks, which `/reload` names when they differ.
 
 `rune mcp import claude-desktop <file>` converts Claude Desktop's local stdio
 `mcpServers` JSON into a validated Rune project configuration printed to stdout.
@@ -978,8 +1012,9 @@ with `action: "interact"`, give input, or stop. `wait_for` returns once the
 output matches a pattern, and `until: "exit"` waits for the command to end
 however much it prints meanwhile, so a long build costs one call. A session
 that ends while no call is waiting on it is announced once, in a
-`<context-update>` after the next tool result, with how much of its output is
-unread. In an editor connection each session's commands are its own: another
+`<context-update>` after the next tool result or, in the terminal, with your next message,
+with how much of its output is unread. The terminal says it within a second, also
+while nobody types. In an editor connection each session's commands are its own: another
 session can neither read nor stop them.
 
 What the model reads of a command's output has no carriage returns before line
@@ -1051,9 +1086,11 @@ Setting `RUNE_MODEL` to a different identifier discards the configured model's
 declared window. Until the new model's capacity is resolved, configuration
 reports the default 128000-token window.
 
-A model's prices are the ones you declare, else those in the cached models.dev
-catalog, else the ones built into Rune for the models it starts on, so a first run
-knows them before anything was downloaded. The catalog is fetched in the
+A model's prices are the ones you declare, else those a gateway lists beside it, else
+those in the cached models.dev catalog, else the ones built into Rune for the models it
+starts on, so a first run knows them before anything was downloaded. Some gateways list the
+price of a token and some that of a million; Rune tells by the size of the numbers, and
+believes a list that could be either not at all. The catalog is fetched in the
 background when it is missing or a day old. You declare prices for a model the
 catalog does not have, or has wrong, in millionths of a dollar per million tokens
 ($0.28 and $0.42 here):
@@ -1367,11 +1404,20 @@ goes with the prompt.
 
 `rune -c` opens the latest session of this folder, `rune -c "..."`
 continues it with a prompt, `rune --resume <id>` opens one by its id, and `rune -r`, or
-`rune --resume` without an id, lists the sessions to choose from. A session you said nothing in is in none of these, nor in
+`rune --resume` without an id, lists the sessions to choose from. The newest 50 are there
+at once and the older ones a moment later. A session you said nothing in is in none of these, nor in
 `rune sessions`; `rune sessions prune` still removes it. In a folder without a session
 `rune -c` says so and opens a new one. A session that had a turn ends with
 `saved; rune -c goes on here`. Commands that still run then are stopped and named, and when
 the session is opened again you and the model are told that they ended.
+
+A session belongs to the folder it last worked in. Opened by its id in another one, a
+terminal asks whether to go there or to go on here; without a terminal it is refused unless
+`--here` is given. When its folder is gone, because the project was renamed or moved, it goes
+on here and belongs to this folder from then on, and `rune -c` in a folder without a session
+offers the last one of a folder that is gone and had the same name or stood in the same place.
+You and the model are told of the new folder. `/undo` takes back only what was done in it; what
+was done in the one before can be taken back there.
 
 The folder Rune is started in is the project. In a subfolder of a repository it has sessions
 of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
@@ -1498,9 +1544,11 @@ high-contrast is selected. Accessible mode continues to produce colorless output
 Four more palettes ship with Rune: `ember` (warm), `fjord` (cool), `moss`
 (green) and `dusk` (violet). Each has a dark and a light variant; the bare name
 follows the terminal's background and `-dark` or `-light` pins one, as in
-`theme = "fjord-light"`. Every text colour in them reads at 4.5:1 or better on
-the palette's own background, secondary text at 3:1, and a test keeps it so.
-`dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
+`theme = "fjord-light"`. What the interface says in words and signs, the grey ones too, reads
+at 4.5:1 or better in every palette, on its own background and on those that Windows
+Terminal, editors and other dark or light terminals have. A test keeps it so. A colour means
+one thing: green is done or added, red is failed or removed, amber asks or warns, and the
+accent marks where you are. `dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
 own 16 colours) are the others. `auto` asks the terminal for its background and picks
 dark or light. Windows Terminal answers since version 1.22. Another console on Windows may
 not, and `/status` then says `background unknown`: text keeps the terminal's own colour
@@ -1523,8 +1571,16 @@ console does not tell it from Ctrl-J. Not every terminal reports Shift-Enter:
 `/terminal-setup` configures yours, or says how. Draft newlines appear on separate rows and reach
 the provider as newline characters. Left and Right move across line breaks;
 the terminal caret follows the line being edited. Long lines scroll horizontally
-and tall drafts scroll vertically to keep the caret visible. An unsent draft of a session
-that ends without leaving, as in a crash, comes back in the next one opened in that folder.
+and tall drafts scroll vertically to keep the caret visible. What a session
+could not send when it ended, as in a crash or when its window is closed, is kept, also what
+was typed or queued while the model worked: the next one opened in that folder says so, and Up
+brings it back, the last message first. It is never put in the prompt by itself, where it could be sent
+together with what you type.
+
+What you type while Rune starts or is busy is not lost: one line with its Enter is sent as
+soon as it can be. On Windows a paste arrives as single keys, so more lines than one that
+waited together are taken for a paste: they stay in the prompt, and a line above it says
+that Enter became a line break.
 
 At the idle prompt, Tab completes the workspace path at the caret. A unique
 match is inserted immediately; multiple matches open a menu where Up/Down
@@ -1541,10 +1597,13 @@ spend a step reading them (at most 400 lines; the block says where the rest
 is). A line that starts with `!` runs a command in the workspace under the same
 policy as the model's commands and hands what it printed to the next prompt;
 `!!` runs it the same way and keeps the output on the screen only. Both print the last 40
-lines of what the command printed.
+lines of what the command printed. Typed while something runs, such a line waits for its end
+and then runs. A message typed while a `!` command runs is sent when that has ended, with what
+it printed; if you stop the command, the message comes back into the prompt.
 
 The list under `@` holds up to 50,000 files of the workspace. It is read again in the
-background after a turn that may have changed files, and once more when nothing in it
+background after a turn that may have changed files, each time the list opens where that
+takes less than 0.2 seconds, and once more when nothing in it
 matches what you type, so a file made a moment ago is found too.
 
 At the idle prompt, Ctrl-R searches recorded prompts from the current workspace,
@@ -1575,20 +1634,22 @@ history. Press Alt with lowercase `r`.
 
 ### Session commands
 
-Type `/` to see them, with those of your project and your own. `/help` prints the list
-with the keys.
+Type `/` to see them, what is used most first, with those of your project and your own. What
+can follow a name is shown once the name is complete. `/help` has the list with the keys.
+`/usage`, `/config`, `/sessions`, `/models`, `/login` and `/exit` work too: they are `/cost`,
+`/settings`, `/resume`, `/model`, `/connect` and `/quit`.
 
 | Command | What it does |
 | --- | --- |
-| `/model [id]`, `/models` | choose a model, of any connected provider |
-| `/connect [provider]` | connect a provider or replace its key |
+| `/model [id]` | choose a model, of any connected provider |
+| `/connect [provider]` | connect, change or remove a provider |
 | `/effort [level]` | show or set the reasoning effort |
 | `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
 | `/permissions [mode\|delete <n>]` | show the mode and the rules, switch the mode, delete a saved rule |
 | `/network [on\|off]` | network access for commands, for this session |
 | `/mcp [reconnect\|login\|disable <server>]` | show MCP servers, or act on one |
 | `/agent [name]` | list agent profiles, or switch to one |
-| `/tasks` | list the commands still running, show their output or stop them; leaving the session ends them |
+| `/tasks` | list the commands still running, show their output or stop them, and show once what those that ended printed last; leaving the session ends them |
 | `/btw <question>` | ask on the side, leaving nothing in the conversation |
 | `/goal [--judge] [--budget <tokens>] [objective]` | set or show the objective; `--judge` keeps working until it is met |
 | `/pin [constraint]` | keep a constraint word for word, or list what is pinned |
@@ -1596,7 +1657,7 @@ with the keys.
 | `/undo [preview\|confirm]`, `/redo [confirm]` | take back the files of the last turn that changed some, or put them back; `confirm` goes ahead although you changed one of them since |
 | `/rewind [<n> [conversation\|files\|both]]` | go back to before a message |
 | `/diff [path]` | read what this session changed and comment on it, see [below](#reading-what-changed) |
-| `/new`, `/fork`, `/resume [id]`, `/rename <title>` | start, branch, open or name a session |
+| `/new`, `/fork`, `/resume [id\|words]`, `/rename <title>` | start, branch, open or name a session; words search the list |
 | `/tree`, `/history [here\|session-id\|clear]` | the turns of this session; recorded prompts |
 | `/compact [preview]`, `/context` | summarize older turns, which Escape stops as it stops a turn; show what fills the context window |
 | `/reload` | read instructions, skills and the repository map again |
@@ -1606,18 +1667,21 @@ with the keys.
 | `/export [html] [path] [--json \| --html]` | write the conversation to a file |
 | `/cost`, `/budget [dollars\|off]` | what the session has spent, and its limit |
 | `/status`, `/statusline [field]` | show the setup; turn a field of the status row on or off for this session |
+| `/settings` | what the session is set to, as a list whose entries can be changed |
+| `/skills` | the skills the model can use here |
 | `/theme [name]`, `/terminal-setup` | colours; make Shift-Enter insert a newline |
 | `/help`, `/quit` | commands and keys; leave. `exit`, `quit` or `:q` alone at the prompt leaves too |
 
 ### Keys
 
-`?` on an empty prompt lists every key, and `rune keys` lists them with the name of the
+`/help` opens one page with the first steps, the commands by what they are about, and every
+key; `?` on an empty prompt opens it at the keys. `rune keys` lists them with the name of the
 action each belongs to. Those used most:
 
 | Key | What it does |
 | --- | --- |
-| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image is attached. It waits above the prompt and then stays in the conversation where the model got it; a turn that ends first gives it back to the prompt |
-| Tab, while a turn runs | keep the message for after the turn; Alt-Up takes it back to edit |
+| Enter | send; while a turn runs, tell the model this at its next step, or after the turn when an image or lines of a file come with it. It waits above the prompt and then stays in the conversation where the model got it; when the turn ends first it is the next message |
+| Tab, while a turn runs | keep the message for after the turn; Alt-Up takes it back to edit. After a turn you stop, what waited is in the prompt; after one that fails while you type it is under Up |
 | Escape | stop the turn; twice on an empty prompt, go back to an earlier message |
 | Shift-Tab | go from `ask` to `auto` to plan mode; never to `full-access` |
 | Ctrl-O | open the whole transcript |
@@ -1879,7 +1943,8 @@ session came from `rune ask`, a terminal or an editor: the exchange is added to 
 log, and the run opens with the instructions and tools the session was started with,
 so the provider's prompt cache still applies. What changed on disk since, such as an
 edited `AGENTS.md`, is told in the new message. Another model or provider, chosen on
-the command line or in the configuration, builds the instructions anew. A session
+the command line or in the configuration, builds the instructions anew. A session of
+another folder is refused unless `--here` is given. A session
 that another process has open is refused with `locked`, and `--no-save` cannot be
 combined with it. `--max-cost` and `session_spend_cents` count this run alone, while a
 limit that `/budget` gave the session counts all of it: see
@@ -2506,11 +2571,15 @@ Going back takes away what the session's turns changed and nothing else. What ch
 between two turns, or since the last one, is yours: a file only you touched stays as it is,
 also with several `/undo` in a row. A file you had changed before a turn did goes back to
 your version, and so does one you saved while the turn ran, if the turn had not touched it
-before. One the turn did not touch at all stays, as long as the turn used only file tools:
-a command can change any file, so after one what changed during the turn goes back with it.
-Where you changed a file after a turn had, nothing is written: the file is named, and
+before. One the turn did not touch at all stays. A command can change any file, so what
+changed while one ran is taken for its work and goes back with the turn; what you saved at
+another time is yours, and so is what another session in the same folder changed with its
+file tools.
+Where you changed a file after a turn had, also while that turn still ran, nothing is
+written: the file is named, and
 `/undo confirm`, `confirm` after `/rewind` or `--force` goes ahead. The same holds for what a
-turn changed that was cut off by a crash, since nothing says which changes were its own. The
+turn changed that was cut off by a crash, since nothing says which changes were its own, and
+for a file you saved while tests ran after the turn had edited it. The
 files as they were are kept in any case, and `/redo` brings them back.
 
 `rune session restore --dry-run` says the same, and with
@@ -2519,25 +2588,45 @@ files as they were are kept in any case, and `/redo` brings them back.
 it takes one in the middle of a turn. When a
 turn changed the ignore rules, going back keeps what the older rules cover, and the
 list says `keep` for each such file. A restored file has the permissions it had, so one
-only you could read is not opened to others.
+only you could read is not opened to others. On Windows a file that may only be read keeps
+that mark, unless it was gone and a checkpoint had it.
 
 Some files are in no checkpoint: those git ignores, those in a repository inside the project
 such as a submodule, those over 2 MiB, private ones, and files outside the project.
-Before a file tool changes one, or a command that names it deletes or overwrites it, Rune keeps
-what it holds in the session's folder, up to 64 MiB for a turn and 256 MiB for a session, and
-the same `/undo` and `/redo` cover it. Of a private file and of a `.env` file nothing is
-written there: they are kept in memory, so only until you leave. A file that cannot be put
+Before a file tool changes one, or a command that names it, or a folder it is in, deletes,
+moves or overwrites it, Rune keeps
+what it holds in the session's folder, up to 5,000 files and 64 MiB for a turn and 256 MiB for
+a session, and
+the same `/undo` and `/redo` cover it. What such a command makes, as at the place it moves a
+folder to, goes with it. Of a private file and of a `.env` file nothing is
+written there: they are kept in memory, so only until you leave. Of a folder that is removed,
+a repository inside it is not kept, nor are `node_modules`, `__pycache__`, a cache such as
+cargo's `target` or a Python environment, which a tool can make again. A link comes back as a
+link, but on Windows it is only named.
+
+What undo will not bring back is said under the turn that did it: `undo does not cover
+data/repo/ (it is a repository of its own)`. A file that cannot be put
 back is listed as `not restored`, with the reason, the first line then counts the files
 (`restored 1 of 2 files to before turn 3`), and the model is told which ones. `--json` has them
 under `not_restored`. A nested repository itself is never put back to another commit, which is
-said too. Rune cannot know what a command does to files git ignores that it does not name,
-such as build output.
+said too. Once what kept a file from going back is solved, another program having it open for
+one, the next `/undo` puts back that file and nothing else, also after a restart, and `/redo`
+does the same the other way; `/undo confirm` goes on without it. A file that is still not back
+is named again with each `/undo`. An undo that was cut off is finished the same way.
+
+Rune cannot know what a script or a program does to files git ignores that its command line
+does not name. After one `/undo` says `restored all Rune knows of` in place of `restored the
+workspace`. Checks and builds do not count, since what they write can be made again.
 
 A session starts its first checkpoint as it opens. What git tracks is taken over from
 the project's own repository, which is only read: the objects the checkpoint needs are
 copied into Rune's store, so a later `git gc` takes nothing from it. Files git does not
 track are read and stored once, which takes longer the more there are. A home folder or
 a whole drive gets no checkpoints, since that would copy everything in it.
+
+Commands such as `/new` and `/resume` do not wait for that first one. `/undo`, `/redo` and
+`/rewind` do where there is something to take back, and say so; what you type meanwhile is
+kept, and Escape stops waiting.
 
 A turn waits up to 15 seconds for its checkpoint before it changes anything, and then goes
 on. Until it is there, Rune keeps what the files hold that file tools change, so the turn
@@ -2549,7 +2638,9 @@ endings, encodings or filters. A checkpoint an earlier version took holds what g
 of some of them. Going back to one gives a file the line endings or the encoding it has
 now, or those git gives it on a checkout when the file is gone. A file that cannot be
 read, because another program holds it, and a repository in the project that has no
-commit yet are left out of a checkpoint, and undo leaves them as they are.
+commit yet are left out of a checkpoint, and undo leaves them as they are. When git cannot
+take the checkpoint at the end of a turn, `/undo` asks before it takes that turn back, since
+nothing says any more which changes were its own.
 
 ### When a provider refuses or a limit is reached
 
@@ -2908,8 +2999,8 @@ described nowhere else here:
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
 | `session_titles` | `true`, `false` | name a session after its first prompt |
-| `banner` | `true`, `false` | open a session with the version and a tip |
-| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed` (shown as `no sandbox`), `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
+| `banner` | `true`, `false` | open a session with the version, the folder, the instruction files that are read and the last session here |
+| `statusline` | all but `workspace` and `session` | the fields of the status row, the most important first: `mode`, `queued`, `agents`, `model`, `effort`, `branch`, `context` (amber from 80%, red from 95%), `cost`, `unsandboxed` (shown as `no sandbox`), `net`, `mcp`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
 | `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |
@@ -3315,8 +3406,12 @@ look alike, and nothing else has that look.
 - Keys typed as a card appears answer nothing. They stay in your message.
 - Afterwards one line stays: the row of what was done, with `allowed by you`, or
   `not run: ...` with what you said instead.
-- A request taller than the screen leaves its text in the scrollback, whole, and keeps the
-  answers in view.
+- Everything a tool would be told, a task for a subagent and what a file would hold are shown
+  to the end. A request taller than the screen leaves its text in the scrollback, whole. The
+  question, the reason and the dangerous part stay over the answers, with the number of lines
+  above. A window too small for that takes no yes.
+- `a` and `p` cover what their row says: this command in this folder, this file, a tool of a
+  server whatever it is told, subagents that only read or those that may change files.
 
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and
@@ -3605,7 +3700,8 @@ timeout_ms = 5000
 | `on_error` | `deny` or `allow`: what a failing hook means |
 | `tools` | Tool names a `pre_tool` or `post_tool` hook applies to; absent means all |
 
-Hooks run as you, outside the sandbox, with a minimal environment.
+Hooks run as you, outside the sandbox, with a minimal environment. In the terminal a
+`session_start` hook runs beside the prompt, and the first message waits until it has ended.
 
 To run a formatter after each edit, give a `post_tool` hook the tools that edit. The program
 finds the file under `arguments.path` of what it reads:
@@ -3646,7 +3742,9 @@ is given the new text, and the session says which hook rewrote it. A rewritten t
 when a turn is about to end by itself and can continue it at most three times
 in a row; a tool call resets the count. `turn_end` text and `post_tool` output
 are cut at 16 KiB and have credentials removed. Notification hooks run in the
-background in an interactive session, so a slow one never delays the terminal.
+background in an interactive session, so a slow one never delays the terminal. While a
+`session_start` or `user_prompt` hook is waited for you can go on typing. Escape stops waiting:
+the message then goes out without the first, and comes back into the prompt without the second.
 [`examples/hooks/notify.py`](examples/hooks/notify.py) is a ready
 `notification` hook: a desktop notification on Windows, macOS and Linux when a
 turn waits for approval or ends, or a phone push through an ntfy topic or a
@@ -3656,7 +3754,8 @@ A hook fails when it cannot start, passes its deadline, exits with any other
 nonzero status, prints something that is not an accepted reply, or prints too much. A failure denies
 the call or blocks the prompt when `on_error` is `deny`, the default for
 `pre_tool` and `user_prompt`; for every other event the default is `allow`,
-and a failure only shows a warning.
+and a failure is a warning in the conversation, with the reason the first time and
+with the number of failures after 10, 100 and more of them.
 
 ## Skills
 

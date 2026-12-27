@@ -145,7 +145,7 @@ fn run_with(
         if started.elapsed() >= timeout {
             return Err(RuneError::new(
                 ErrorCode::LimitExceeded,
-                "hook exceeded its deadline",
+                format!("hook exceeded its deadline of {} ms", hook.timeout_ms),
             ));
         }
         if let Some(exit) = process.exit() {
@@ -288,13 +288,10 @@ impl ToolHooks<'_> {
                     OnError::Deny => {
                         return Ok(PreToolOutcome::Veto(HookVeto {
                             name: hook.name.clone(),
-                            reason: format!("hook failed: {error}"),
+                            reason: format!("hook failed: {}", why(&error)),
                         }));
                     }
-                    OnError::Allow => (self.warn)(&redact(
-                        &format!("pre-tool hook `{}` failed: {error}", hook.name),
-                        self.credential,
-                    )),
+                    OnError::Allow => (self.warn)(&redact(&failed(hook, &error), self.credential)),
                 },
             }
         }
@@ -328,10 +325,7 @@ impl ToolHooks<'_> {
                 })) => appended.push(text),
                 Ok(_) => {}
                 Err(error) if error.code() == ErrorCode::Cancelled => return None,
-                Err(error) => (self.warn)(&redact(
-                    &format!("post-tool hook `{}` failed: {error}", hook.name),
-                    self.credential,
-                )),
+                Err(error) => (self.warn)(&redact(&failed(hook, &error), self.credential)),
             }
         }
         let appended = appended.join("\n");
@@ -466,10 +460,7 @@ impl EventHooks<'_> {
     }
 
     fn failure(&self, hook: &Hook, error: &RuneError) -> String {
-        redact(
-            &format!("hook {} failed: {error}", hook.name),
-            self.credential,
-        )
+        redact(&failed(hook, error), self.credential)
     }
 
     /// Runs every `user_prompt` hook in order. The first block wins; context
@@ -626,6 +617,18 @@ fn parse_turn_end(reply: Option<Value>) -> Result<Option<String>> {
             "a turn_end reply gives a message without a decision",
         )),
     }
+}
+
+/// Says which hook failed and why, in words for whoever wrote it. The code of the
+/// error is about Rune: a hook that ends with status 1 has nothing to do with permissions.
+fn failed(hook: &Hook, error: &RuneError) -> String {
+    format!("hook \"{}\" failed: {}", hook.name, why(error))
+}
+
+/// Why a hook failed, without saying again that it is a hook.
+fn why(error: &RuneError) -> &str {
+    let message = error.message();
+    message.strip_prefix("hook ").unwrap_or(message)
 }
 
 /// The owned parts of an [`EventHooks`], for hooks run on another thread.
@@ -1049,7 +1052,7 @@ mod tests {
         assert!(matches!(
             outcome,
             PreToolOutcome::Veto(HookVeto { ref reason, .. })
-                if reason == "hook failed: limit_exceeded: hook exceeded its deadline"
+                if reason == "hook failed: exceeded its deadline of 150 ms"
         ));
         assert!(fixture.path("started").exists());
         std::thread::sleep(Duration::from_millis(1200));
@@ -1084,7 +1087,7 @@ mod tests {
         ));
         assert_eq!(
             *fixture.warnings.lock().expect("warnings"),
-            ["pre-tool hook `fixture hook` failed: permission_denied: hook exited with status 3"]
+            ["hook \"fixture hook\" failed: exited with status 3"]
         );
     }
 
@@ -1099,7 +1102,7 @@ mod tests {
         assert!(matches!(
             outcome,
             PreToolOutcome::Veto(HookVeto { ref reason, .. })
-                if reason == "hook failed: too_large: hook output exceeds 16384 bytes"
+                if reason == "hook failed: output exceeds 16384 bytes"
         ));
         let mut long = hook(
             HookEvent::PostTool,
@@ -1113,7 +1116,7 @@ mod tests {
         assert_eq!(effect, None);
         assert_eq!(
             *fixture.warnings.lock().expect("warnings"),
-            ["post-tool hook `long` failed: too_large: hook append exceeds 4096 bytes"]
+            ["hook \"long\" failed: append exceeds 4096 bytes"]
         );
     }
 
@@ -1221,7 +1224,7 @@ mod tests {
         );
         assert_eq!(
             *warnings.lock().expect("warnings"),
-            ["hook fixture hook failed: permission_denied: hook exited with status 4"]
+            ["hook \"fixture hook\" failed: exited with status 4"]
         );
         let payload: Value =
             serde_json::from_slice(&std::fs::read(fixture.path("prompt.json")).expect("payload"))
@@ -1322,7 +1325,7 @@ mod tests {
             outcome,
             PromptOutcome::Blocked {
                 hook: "slow".to_owned(),
-                reason: "hook slow failed: limit_exceeded: hook exceeded its deadline".to_owned()
+                reason: "hook \"slow\" failed: exceeded its deadline of 150 ms".to_owned()
             }
         );
         // A reply that is not one of the accepted shapes is a failure.

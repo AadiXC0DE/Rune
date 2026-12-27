@@ -130,7 +130,7 @@ impl Command {
     }
 
     /// Whether the command prints one answer to a prompt and ends.
-    const fn answers_once(self) -> bool {
+    pub const fn answers_once(self) -> bool {
         matches!(self, Self::Ask | Self::Run)
     }
 }
@@ -177,6 +177,8 @@ pub struct Launch {
     pub theme: Option<String>,
     /// Use ASCII terminal decorations for this process.
     pub ascii: bool,
+    /// Whether a saved session of another folder goes on in this one.
+    pub here: bool,
     /// Provider order override.
     pub provider_order: Option<String>,
     /// Whether requests are restricted to the listed providers.
@@ -293,6 +295,7 @@ pub fn parse(args: Vec<OsString>, benchmark: bool) -> Result<Launch> {
         agent: None,
         theme: None,
         ascii: false,
+        here: false,
         provider_order: None,
         provider_strict: None,
         offline: false,
@@ -540,6 +543,7 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
             | "--json"
             | "--accessible"
             | "--ascii"
+            | "--here"
     ) {
         if inline.is_some() {
             return Err(RuneError::invalid_field(
@@ -558,6 +562,7 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
             "--network" => launch.network = true,
             "--accessible" => launch.accessible = true,
             "--ascii" => launch.ascii = true,
+            "--here" => launch.here = true,
             _ => launch.json = true,
         }
         *index = (*index).saturating_add(1);
@@ -588,6 +593,13 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
         }
         None => take_value(tokens, index, canonical)?,
     };
+    // It would be sent as the name of a model.
+    if matches!(canonical, "--model" | "--child-model") && rune_core::secrets::holds_key(&value) {
+        return Err(
+            RuneError::invalid_field(canonical, crate::connect_flow::KEY_AS_MODEL)
+                .with_hint(crate::connect_flow::KEY_IN_HISTORY),
+        );
+    }
     match canonical {
         "--model" => launch.model = Some(value),
         "--provider" => launch.provider = Some(value),

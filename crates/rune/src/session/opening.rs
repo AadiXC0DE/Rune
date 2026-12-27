@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use camino::Utf8Path;
 use rune_agent::history::History;
-use rune_agent::steering::{Cancellation, SteeringQueue};
+use rune_agent::steering::SteeringQueue;
 use rune_core::config::AutoUpgrade;
 use rune_core::error::Result;
 use rune_core::id::SessionId;
@@ -30,9 +30,10 @@ use super::plan_block::{PLAN_PIN_MIN_HEIGHT, PlanBlock};
 use super::prefix::Prefix;
 use super::saved::{attach_results, interrupted_prompt, replayed, unfinished_stop};
 use super::screen::{LiveSink, Screen, supports_progress, terminal_height, terminal_width};
+use super::setup::draft_rows;
 use super::status::git_branch;
 use super::stream::{ReasoningMode, Stream};
-use super::text::{shorten, styled};
+use super::text::{shorten, shorten_middle, styled};
 use super::theme::resolve_theme;
 use super::turn_report::Recovery;
 use super::turns::Lanes;
@@ -107,6 +108,11 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         },
     );
 
+    // Looked for before this one is there, which would be the newest then.
+    let last_here = (config.resume.is_none() && settings.banner && !config.accessible)
+        .then(|| session_log::newest_in(&config.paths, &config.workspace))
+        .flatten();
+
     // A resumed session continues its stored conversation; a new one starts
     // empty and writes a fresh log.
     let (recorder, mut history, resumed) = if let Some(id) = &config.resume {
@@ -120,6 +126,13 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         recorder.set_workspace(&config.workspace)?;
         (recorder, History::new(), None)
     };
+    let moved = resumed.as_ref().and_then(|state| {
+        crate::session_folder::Other::than(&config.workspace, state.workspace.as_deref())
+    });
+    if moved.is_some() {
+        // Before the checkpoints are read: those of the other folder are not of this one.
+        recorder.set_workspace(&config.workspace)?;
+    }
     // Pins added from here on reach the model as updates, not in the prefix.
     history.freeze_pins();
     let results_notice = attach_results(&mut history, &config.paths, &recorder.id());
@@ -157,7 +170,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         TerminalEnv::from_lookup(|k| std::env::var(k).ok()),
         keyed && !config.accessible && std::env::var("RUNE_NO_PROBE").as_deref() != Ok("1"),
     );
-    reader.type_ahead(&probe.typed);
+    reader.take_early(&probe.typed, probe.pasted);
     rune_term::modes::push_keyboard(probe.caps.key_protocol());
     // A Windows console reports the focus without being asked.
     if probe.ran && !cfg!(windows) {
@@ -216,6 +229,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     let (preimage_dir, resumed_undo) = if no_repository {
         let dir = config.paths.session_dir(&session_id).join("preimages");
         let mut loaded = load_preimages(&dir);
+        loaded.keep_those_of(&config.paths, &session_id);
         if let Ok(mut notices) = checkpoint_notices.lock() {
             notices.append(&mut loaded.notices);
         }
@@ -388,6 +402,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         helper_usage,
         undo: Undo::new(checkpoints, checkpoint_notices, preimage_dir, resumed_undo),
         hook_notices: Arc::default(),
+        hook_failures: Mutex::default(),
+        starting: Mutex::default(),
+        ended: Mutex::default(),
         warming: Warming::new(crate::cache_warming::WARM_INTERVAL),
         asides: Arc::default(),
         pending_model: Mutex::new(None),
@@ -411,6 +428,9 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
     };
     for left in left {
         host.queue_update(left.update());
+    }
+    if let Some(other) = &moved {
+        host.queue_update(other.update(&config.workspace));
     }
     if let Some(limit) = config.spend_limit {
         host.costs.set_limit(limit);
@@ -456,24 +476,20 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         .as_ref()
         .and_then(|_| crate::goes_on::unlisted(&settings, &config.paths, &settings.model));
 
-    // A draft a session in this workspace could not send comes back.
-    let restored_notice = if keyed && !config.accessible {
+    // What a session in this workspace could not send comes back.
+    let left_notice = if keyed && !config.accessible {
         let (place, left) = crate::draft::open(&config.paths, &config.workspace);
         *lock_value(&host.drafts.autosave) = place;
-        left.map(|text| {
-            if reader.line().is_empty() {
-                reader.replace(&text);
-            }
-            crate::draft::RESTORED
-        })
+        host.take_up_left(left)
     } else {
         None
     };
 
-    // What runs where comes first. The session identifier closes the opening, so
-    // a script or a report can name the session without consulting the listing.
-    // It goes through the renderer like everything else, so the rows it occupies
-    // are known to the component that later redraws over them.
+    // Where it runs comes first. Where lines are read the session identifier closes
+    // the opening, so a script or a report can name the session without consulting
+    // the listing; `/status` has it elsewhere. It goes through the renderer like
+    // everything else, so the rows it occupies are known to the component that later
+    // redraws over them.
     {
         let banner = format!(
             "session {}",
@@ -482,7 +498,8 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .id()
         );
-        let about = settings.banner.then(|| {
+        let lines = config.accessible || !keyed;
+        let about = (settings.banner && lines).then(|| {
             version_row(
                 crate::version::VERSION,
                 // It stays on the screen, so it does not say what will soon be different.
@@ -504,13 +521,30 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
                 "accessible mode: enter one line per prompt; /cancel stops a running turn; /exit quits",
             ));
             transcript::accessible_lines(&entries)
+        } else if lines {
+            about.into_iter().chain([banner]).collect()
+        } else if settings.banner {
+            let files: Vec<String> = host
+                .prefix
+                .opening
+                .watched()
+                .file_records()
+                .iter()
+                .filter(|file| file.path.starts_with(&config.workspace))
+                .map(|file| rune_context::instructions::shown_path(&file.path, &config.workspace))
+                .collect();
+            start_rows(
+                &shown_folder(
+                    &config.workspace,
+                    rune_core::paths::home_directory().as_deref(),
+                ),
+                &files,
+                last_here.as_ref(),
+                (usize::from(host.width()), host.ascii),
+                &host.theme().sgr(Slot::Dim, host.depth),
+            )
         } else {
-            let dim = host.theme().sgr(Slot::Dim, host.depth);
-            let tip = (about.is_some() && keyed).then(|| next_tip(&config.paths.state_root));
-            // One row: the line is a summary, cut rather than wrapped.
-            let width = usize::from(host.width());
-            let about = about.map(|about| shorten(&about, width, host.ascii));
-            intro_rows(&banner, about, tip, &dim)
+            Vec::new()
         };
         let place = (keyed || config.accessible)
             .then(|| {
@@ -534,9 +568,10 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
             .chain(unsandboxed.iter().map(|text| Entry::notice(*text)))
             .chain(results_notice.iter().map(Entry::notice))
             .chain(config.note.iter().map(Entry::notice))
+            .chain(moved.iter().map(|other| Entry::notice(other.moved_line())))
             .chain(unlisted.iter().map(Entry::notice))
             .chain(takeover_notice.iter().map(Entry::notice))
-            .chain(restored_notice.iter().map(|text| Entry::notice(*text)))
+            .chain(left_notice.iter().map(Entry::notice))
             .chain(console_notice.iter().map(|text| Entry::notice(*text)))
             .collect();
         opening.extend(host.entry_rows(&notices));
@@ -549,7 +584,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         let (prompt_row, caret) = if reader.line().is_empty() {
             host.idle_prompt()
         } else {
-            transcript::render_draft_at(
+            draft_rows(
                 &prompt_marker(&host),
                 reader.line(),
                 reader.column(),
@@ -578,12 +613,7 @@ pub fn run<R: BufRead + Send + 'static, W: std::io::Write + Send + 'static>(
         host.files = crate::file_index::SharedIndex::start(host.context.workspace().to_owned());
     }
 
-    host.with_event_hooks(&Cancellation::new(), |hooks| {
-        hooks.observe(
-            rune_core::config::HookEvent::SessionStart,
-            &crate::hooks::payload("resumed", config.resume.is_some()),
-        );
-    });
+    host.start_hooks(config.resume.is_some(), keyed && !config.accessible);
 
     // A resumed session keeps the title it was given.
     let is_first_prompt = settings.session_titles
@@ -649,18 +679,6 @@ fn end_what_runs() {
     rune_exec::session::end_all();
 }
 
-/// One tip per session start, in turn. Each names a feature that exists.
-const TIPS: &[&str] = &[
-    "@ mentions a file; tab completes it",
-    "tab queues a message while a turn runs; enter steers it",
-    "ctrl-o opens the full transcript; / searches it",
-    "esc twice on an empty prompt rewinds to an earlier message",
-    "shift-tab cycles ask, auto and plan",
-    "! runs a shell command; # adds a note to AGENTS.md",
-    "/copy code copies the last code block",
-    "? on an empty prompt shows every key",
-];
-
 /// Says what a session in the home folder or at the root of a drive takes for
 /// its project, or `None` anywhere else.
 fn whole_place(workspace: &Utf8Path, home: Option<&Utf8Path>) -> Option<String> {
@@ -682,8 +700,30 @@ fn whole_place(workspace: &Utf8Path, home: Option<&Utf8Path>) -> Option<String> 
     ))
 }
 
-/// The opening line: version, model, mode and the workspace with the home
-/// directory as `~`.
+/// A folder with the home directory as `~`.
+fn shown_folder(folder: &Utf8Path, home: Option<&Utf8Path>) -> String {
+    // A Windows path keeps its backslashes after the `~`, so the row never
+    // mixes the two separators.
+    let separator = if folder.as_str().contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    home.and_then(|home| folder.strip_prefix(home).ok())
+        .map_or_else(
+            || folder.to_string(),
+            |rest| {
+                if rest.as_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~{separator}{rest}")
+                }
+            },
+        )
+}
+
+/// The opening line of a session of lines, which has no status row: version, model,
+/// mode and folder.
 fn version_row(
     version: &str,
     model: &str,
@@ -692,25 +732,7 @@ fn version_row(
     home: Option<&Utf8Path>,
     ascii: bool,
 ) -> String {
-    // A Windows path keeps its backslashes after the `~`, so the row never
-    // mixes the two separators.
-    let separator = if workspace.as_str().contains('\\') {
-        '\\'
-    } else {
-        '/'
-    };
-    let place = home
-        .and_then(|home| workspace.strip_prefix(home).ok())
-        .map_or_else(
-            || workspace.to_string(),
-            |rest| {
-                if rest.as_str().is_empty() {
-                    "~".to_owned()
-                } else {
-                    format!("~{separator}{rest}")
-                }
-            },
-        );
+    let place = shown_folder(workspace, home);
     let dot = if ascii { "-" } else { "\u{b7}" };
     let model = if model.is_empty() {
         String::new()
@@ -720,35 +742,42 @@ fn version_row(
     format!("rune {version} {dot} {model}{mode} {dot} {place}")
 }
 
-/// The opening rows in `dim`: with the banner on the version line and a tip, then
-/// `session {id}`, which nobody needs first.
-fn intro_rows(session: &str, about: Option<String>, tip: Option<&str>, dim: &str) -> Vec<String> {
-    about
-        .into_iter()
-        .chain(tip.map(|tip| format!("tip: {tip}")))
-        .chain([session.to_owned()])
-        .map(|row| styled(dim, &row))
-        .collect()
-}
-
-/// The tip at `index`, rotating through the list.
-fn tip_at(index: usize) -> &'static str {
-    TIPS.get(index.checked_rem(TIPS.len()).unwrap_or_default())
-        .copied()
-        .unwrap_or_default()
-}
-
-/// Shows the next tip: `<state root>/tip-index` holds the next index (missing
-/// or unreadable counts as 0) and is moved on by one. Errors are ignored.
-fn next_tip(state_root: &Utf8Path) -> &'static str {
-    let path = state_root.join("tip-index");
-    let index = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| text.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let _ = rune_core::paths::create_missing_dir(state_root);
-    let _ = std::fs::write(&path, index.saturating_add(1).to_string());
-    tip_at(index)
+/// The rows a session opens with: where it runs, and what there is to know of the
+/// place, if anything. The rest stands in the row above the prompt.
+fn start_rows(
+    folder: &str,
+    files: &[String],
+    last: Option<&session_log::Summary>,
+    (width, ascii): (usize, bool),
+    dim: &str,
+) -> Vec<String> {
+    /// The most columns of the title of the session before.
+    const TITLE: usize = 40;
+    let version = format!("rune {} in ", crate::version::VERSION);
+    let room = width.saturating_sub(rune_term::width::str_width(&version));
+    let mut rows = vec![format!(
+        "{}{}",
+        styled(dim, &version),
+        shorten_middle(folder, room, ascii)
+    )];
+    let read = match files {
+        [] => None,
+        [one] => Some(format!("{one} is read")),
+        [one, two] => Some(format!("{one} and {two} are read")),
+        [one, more @ ..] => Some(format!("{one} and {} more files are read", more.len())),
+    };
+    let last = last.map(|last| {
+        let title = shorten(&crate::overview::title_of(last), TITLE, ascii);
+        let ago = crate::overview::ago(last, crate::overview::now_ms());
+        format!("last here, {ago}: \"{title}\", /resume")
+    });
+    let known: Vec<String> = read.into_iter().chain(last).collect();
+    if !known.is_empty() {
+        let known = known.join(if ascii { " - " } else { " \u{b7} " });
+        let known = rune_term::width::wrap(&known, width.max(1));
+        rows.extend(known.iter().map(|row| styled(dim, row)));
+    }
+    rows
 }
 
 /// What a Windows console without terminal sequences is told at the start.
@@ -805,8 +834,6 @@ impl NewerRelease {
 
 #[cfg(test)]
 mod tests {
-    use camino::Utf8PathBuf;
-
     use super::*;
 
     #[test]
@@ -832,9 +859,30 @@ mod tests {
             true,
         );
         assert_eq!(elsewhere, "rune 1 - m - ask - /srv/x");
-        let rows = intro_rows("session abc", Some(row), Some("a tip"), "");
-        assert!(rows[0].starts_with("rune 1.2.3"));
-        assert_eq!(rows[1..], ["tip: a tip", "session abc"]);
+    }
+
+    #[test]
+    fn a_session_opens_with_its_folder_and_what_is_known_of_it() {
+        let rows = |files: &[&str], width| {
+            let files: Vec<String> = files.iter().map(|file| (*file).to_owned()).collect();
+            start_rows("~/src/app", &files, None, (width, false), "")
+        };
+        let first = format!("rune {} in ~/src/app", crate::version::VERSION);
+        assert_eq!(rows(&[], 80), std::slice::from_ref(&first));
+        assert_eq!(
+            rows(&["AGENTS.md"], 80),
+            [first.clone(), "AGENTS.md is read".to_owned()]
+        );
+        assert_eq!(
+            rows(&["AGENTS.md", "CLAUDE.md"], 80)[1],
+            "AGENTS.md and CLAUDE.md are read"
+        );
+        assert_eq!(
+            rows(&["a.md", "b.md", "c.md"], 80)[1],
+            "a.md and 2 more files are read"
+        );
+        // The end of a long folder says most.
+        assert!(rows(&[], 20)[0].ends_with("app"), "{:?}", rows(&[], 20));
     }
 
     #[cfg(windows)]
@@ -849,11 +897,6 @@ mod tests {
             true,
         );
         assert_eq!(row, r"rune 1 - m - ask - ~\src\app");
-    }
-
-    #[test]
-    fn banner_false_keeps_only_the_session_row() {
-        assert_eq!(intro_rows("session abc", None, None, ""), ["session abc"]);
     }
 
     #[test]
@@ -873,22 +916,5 @@ mod tests {
         let said = whole_place(root, Some(home)).expect("a line");
         assert!(!said.contains("home"), "{said}");
         assert!(said.contains(" counts as the project;"), "{said}");
-    }
-
-    #[test]
-    fn tips_rotate_by_index() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
-        let first = next_tip(&root);
-        let second = next_tip(&root);
-        assert_eq!(first, TIPS[0]);
-        assert_eq!(second, TIPS[1]);
-        assert_eq!(
-            std::fs::read_to_string(root.join("tip-index")).expect("index"),
-            "2"
-        );
-        std::fs::write(root.join("tip-index"), "not a number").expect("write");
-        assert_eq!(next_tip(&root), TIPS[0]);
-        assert_eq!(tip_at(TIPS.len()), TIPS[0]);
     }
 }

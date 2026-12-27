@@ -58,7 +58,7 @@ impl Server {
     pub const fn how_to_raise(self) -> &'static str {
         match self {
             Self::Ollama => {
-                "for a longer window, set the context length in the Ollama app, or start it with OLLAMA_CONTEXT_LENGTH=64000"
+                "for a longer window, choose the model again with /model, which offers a copy with one, or set the context length in the Ollama app, or start it with OLLAMA_CONTEXT_LENGTH=64000"
             }
             Self::LmStudio => {
                 "for a longer window, load the model with a larger context length in LM Studio, or with `lms load <model> --context-length 64000`"

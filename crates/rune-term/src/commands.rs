@@ -12,210 +12,272 @@ pub struct Builtin {
     pub name: &'static str,
     /// Argument hint, shown after the name. Empty when it takes none.
     pub arguments: &'static str,
+    /// What it is about, which is where help lists it.
+    pub group: Group,
     /// One line describing what it does.
     pub summary: &'static str,
 }
 
-/// Every command the session handles, in the order they are listed.
+/// What a command is about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    /// The conversation itself.
+    Conversation,
+    /// The files of the project.
+    Files,
+    /// The model, who serves it and what it costs.
+    Model,
+    /// What may run.
+    Permissions,
+    /// The program around all that.
+    Rune,
+}
+
+/// Every command the session handles, what people reach for most first: a bare
+/// `/` shows them in this order.
 ///
 /// The dispatcher matches on these names, so an entry here is a command that
-/// works. `/models` is listed because it is accepted as a spelling of `/model`,
-/// and a spelling nobody can see is one nobody uses.
+/// works.
 pub const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "model",
         arguments: "[id]",
-        summary: "choose a model, or switch to one named here",
-    },
-    Builtin {
-        name: "models",
-        arguments: "",
-        summary: "same as /model",
-    },
-    Builtin {
-        name: "budget",
-        arguments: "[dollars|off]",
-        summary: "show or set the session's spend limit",
-    },
-    Builtin {
-        name: "network",
-        arguments: "[on|off]",
-        summary: "show or set network access for shell commands",
-    },
-    Builtin {
-        name: "mcp",
-        arguments: "[reconnect|login|disable <server>]",
-        summary: "show MCP servers, or reconnect, log in to, or disable one",
-    },
-    Builtin {
-        name: "plan",
-        arguments: "[task|off]",
-        summary: "plan read-only before acting, or leave plan mode",
-    },
-    Builtin {
-        name: "fork",
-        arguments: "",
-        summary: "branch this conversation and continue in the branch",
-    },
-    Builtin {
-        name: "rewind",
-        arguments: "[<n> [conversation|files|both]]",
-        summary: "take the conversation, the files or both back to before a message",
-    },
-    Builtin {
-        name: "permissions",
-        arguments: "[mode|delete <n>]",
-        summary: "show the mode and saved rules, switch mode, or delete a saved rule",
-    },
-    Builtin {
-        name: "agent",
-        arguments: "[name]",
-        summary: "list agent profiles, or switch the session to one",
-    },
-    Builtin {
-        name: "effort",
-        arguments: "[level]",
-        summary: "show the reasoning effort, or set it for the next requests",
-    },
-    Builtin {
-        name: "status",
-        arguments: "",
-        summary: "show the model, provider, context, and session",
-    },
-    Builtin {
-        name: "statusline",
-        arguments: "[field]",
-        summary: "show the status fields, or turn one on or off for this session",
-    },
-    Builtin {
-        name: "cost",
-        arguments: "",
-        summary: "show what this session has spent",
-    },
-    Builtin {
-        name: "tasks",
-        arguments: "",
-        summary: "list running commands, show their output or stop them",
-    },
-    Builtin {
-        name: "compact",
-        arguments: "[preview]",
-        summary: "summarize older turns, or preview record counts without changes",
-    },
-    Builtin {
-        name: "context",
-        arguments: "",
-        summary: "show what fills the context window",
-    },
-    Builtin {
-        name: "theme",
-        arguments: "[name]",
-        summary: "choose a colour theme, or switch to one named here",
-    },
-    Builtin {
-        name: "reload",
-        arguments: "",
-        summary: "re-read instructions, skills and the repository map now",
-    },
-    Builtin {
-        name: "pin",
-        arguments: "[constraint]",
-        summary: "pin a user constraint across compaction, or list current pins",
-    },
-    Builtin {
-        name: "btw",
-        arguments: "<question>",
-        summary: "ask about the conversation on the side, leaving nothing in it",
+        group: Group::Model,
+        summary: "choose a model",
     },
     Builtin {
         name: "undo",
         arguments: "[preview|confirm]",
-        summary: "restore the files of the last turn that changed them, or preview it",
-    },
-    Builtin {
-        name: "redo",
-        arguments: "[confirm]",
-        summary: "put back what the last /undo restored",
-    },
-    Builtin {
-        name: "tree",
-        arguments: "",
-        summary: "show the turns recorded in this session",
-    },
-    Builtin {
-        name: "copy",
-        arguments: "[code [n]|all]",
-        summary: "put the last reply, a code block or the conversation on the clipboard",
-    },
-    Builtin {
-        name: "image",
-        arguments: "<path>",
-        summary: "attach an image file to the next message",
+        group: Group::Files,
+        summary: "take back the file changes of the last turn",
     },
     Builtin {
         name: "diff",
         arguments: "[path]",
-        summary: "read what this session changed and comment on it",
-    },
-    Builtin {
-        name: "export",
-        arguments: "[html] [path] [--json | --html]",
-        summary: "write this conversation to a file",
-    },
-    Builtin {
-        name: "new",
-        arguments: "",
-        summary: "start a fresh conversation",
-    },
-    Builtin {
-        name: "rename",
-        arguments: "<title>",
-        summary: "name this session",
+        group: Group::Files,
+        summary: "read what this session changed, and comment on it",
     },
     Builtin {
         name: "resume",
-        arguments: "[id]",
-        summary: "switch to a saved session",
+        arguments: "[id|words]",
+        group: Group::Conversation,
+        summary: "go on with an earlier conversation",
     },
     Builtin {
-        name: "goal",
-        arguments: "[--judge] [--budget <tokens>] [objective]",
-        summary: "set or show the objective; --judge keeps working until it is met",
+        name: "plan",
+        arguments: "[task|off]",
+        group: Group::Conversation,
+        summary: "make a plan first, with nothing changed",
     },
     Builtin {
-        name: "history",
-        arguments: "[here|session-id|clear]",
-        summary: "show recorded prompts",
+        name: "compact",
+        arguments: "[preview]",
+        group: Group::Conversation,
+        summary: "summarize older turns to make room",
+    },
+    Builtin {
+        name: "cost",
+        arguments: "",
+        group: Group::Model,
+        summary: "what this session has spent",
     },
     Builtin {
         name: "help",
         arguments: "",
-        summary: "list commands and active keyboard bindings",
+        group: Group::Rune,
+        summary: "every command and key",
     },
     Builtin {
-        name: "init",
+        name: "new",
         arguments: "",
-        summary: "ask the model to write AGENTS.md for this repository",
+        group: Group::Conversation,
+        summary: "start a new conversation",
+    },
+    Builtin {
+        name: "permissions",
+        arguments: "[mode|delete <n>]",
+        group: Group::Permissions,
+        summary: "what runs without asking, and the saved rules",
+    },
+    Builtin {
+        name: "effort",
+        arguments: "[level]",
+        group: Group::Model,
+        summary: "how long the model thinks before it answers",
+    },
+    Builtin {
+        name: "context",
+        arguments: "",
+        group: Group::Conversation,
+        summary: "what fills the context window",
+    },
+    Builtin {
+        name: "rewind",
+        arguments: "[<n> [conversation|files|both]]",
+        group: Group::Files,
+        summary: "go back to before one of your messages",
+    },
+    Builtin {
+        name: "copy",
+        arguments: "[code [n]|all]",
+        group: Group::Conversation,
+        summary: "copy the last answer, a code block or everything",
+    },
+    Builtin {
+        name: "status",
+        arguments: "",
+        group: Group::Rune,
+        summary: "the model, the folder, the permissions and the session",
+    },
+    Builtin {
+        name: "tasks",
+        arguments: "",
+        group: Group::Rune,
+        summary: "commands that still run; show or stop them",
+    },
+    Builtin {
+        name: "btw",
+        arguments: "<question>",
+        group: Group::Conversation,
+        summary: "ask on the side, leaving nothing in the conversation",
     },
     Builtin {
         name: "retry",
         arguments: "",
-        summary: "send the last failed or interrupted message again",
+        group: Group::Conversation,
+        summary: "send the last failed message again",
     },
     Builtin {
         name: "connect",
         arguments: "[provider]",
-        summary: "connect a provider or replace its key",
+        group: Group::Model,
+        summary: "connect, change or remove a provider",
+    },
+    Builtin {
+        name: "goal",
+        arguments: "[--judge] [--budget <tokens>] [text]",
+        group: Group::Conversation,
+        summary: "set or show a goal; --judge works until it is met",
+    },
+    Builtin {
+        name: "redo",
+        arguments: "[confirm]",
+        group: Group::Files,
+        summary: "bring back what /undo took back",
+    },
+    Builtin {
+        name: "fork",
+        arguments: "",
+        group: Group::Conversation,
+        summary: "go on in a copy of this conversation",
+    },
+    Builtin {
+        name: "rename",
+        arguments: "<title>",
+        group: Group::Conversation,
+        summary: "name this conversation",
+    },
+    Builtin {
+        name: "history",
+        arguments: "[here|session-id|clear]",
+        group: Group::Conversation,
+        summary: "messages you sent before",
+    },
+    Builtin {
+        name: "export",
+        arguments: "[html] [path] [--json | --html]",
+        group: Group::Conversation,
+        summary: "write this conversation to a file",
+    },
+    Builtin {
+        name: "image",
+        arguments: "<path>",
+        group: Group::Files,
+        summary: "attach a picture to the next message",
+    },
+    Builtin {
+        name: "init",
+        arguments: "",
+        group: Group::Files,
+        summary: "have the model write AGENTS.md for this project",
+    },
+    Builtin {
+        name: "pin",
+        arguments: "[constraint]",
+        group: Group::Conversation,
+        summary: "keep a rule word for word when older turns are summarized",
+    },
+    Builtin {
+        name: "budget",
+        arguments: "[dollars|off]",
+        group: Group::Model,
+        summary: "limit what this session may spend",
+    },
+    Builtin {
+        name: "network",
+        arguments: "[on|off]",
+        group: Group::Permissions,
+        summary: "let commands use the network, or not",
+    },
+    Builtin {
+        name: "agent",
+        arguments: "[name]",
+        group: Group::Model,
+        summary: "list agent profiles, or use one",
+    },
+    Builtin {
+        name: "mcp",
+        arguments: "[reconnect|login|disable <server>]",
+        group: Group::Rune,
+        summary: "tool servers: list, reconnect, log in or disable",
+    },
+    Builtin {
+        name: "settings",
+        arguments: "",
+        group: Group::Rune,
+        summary: "what this session is set to, and change it",
+    },
+    Builtin {
+        name: "skills",
+        arguments: "",
+        group: Group::Rune,
+        summary: "the skills the model can use here",
+    },
+    Builtin {
+        name: "theme",
+        arguments: "[name]",
+        group: Group::Rune,
+        summary: "choose the colours",
+    },
+    Builtin {
+        name: "statusline",
+        arguments: "[field]",
+        group: Group::Rune,
+        summary: "what the row above the prompt shows",
+    },
+    Builtin {
+        name: "reload",
+        arguments: "",
+        group: Group::Rune,
+        summary: "read instructions, skills and the repository map again",
+    },
+    Builtin {
+        name: "tree",
+        arguments: "",
+        group: Group::Conversation,
+        summary: "the turns of this session",
     },
     Builtin {
         name: "terminal-setup",
         arguments: "",
-        summary: "configure this terminal so Shift-Enter inserts a newline",
+        group: Group::Rune,
+        summary: "make Shift-Enter start a new line in this terminal",
     },
     Builtin {
         name: "quit",
         arguments: "",
-        summary: "leave the session",
+        group: Group::Rune,
+        summary: "leave; the conversation is kept",
     },
 ];
 
@@ -223,13 +285,10 @@ pub const BUILTINS: &[Builtin] = &[
 const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
     (&["clear", "reset"], "/new starts a fresh conversation"),
     (
-        &["config", "preferences"],
+        &["preferences"],
         "/settings shows the settings in use, and `rune config set` in a shell changes them",
     ),
-    (
-        &["usage", "stats"],
-        "/cost shows what this session has spent",
-    ),
+    (&["stats"], "/cost shows what this session has spent"),
     (&["review"], "`rune review` in a shell reviews your changes"),
     (&["doctor"], "`rune doctor` in a shell checks this setup"),
     (
@@ -237,8 +296,8 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
         "`rune upgrade` in a shell installs a newer version",
     ),
     (
-        &["logout", "signout"],
-        "`rune auth logout <provider>` in a shell removes a stored key",
+        &["logout", "signout", "disconnect"],
+        "/connect shows what is connected, and removes it",
     ),
     (
         &["auth", "key", "keys", "provider", "providers"],
@@ -247,17 +306,10 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
     (&["memory", "remember"], "# <note> adds a note to AGENTS.md"),
     (&["agents", "subagents"], "/agent lists the agent profiles"),
     (
-        &["skills"],
-        "`rune skills list` in a shell lists the skills found here",
-    ),
-    (
         &["mode", "approvals", "allowed-tools", "sandbox"],
         "/permissions shows the mode and the saved rules",
     ),
-    (
-        &["sessions", "continue"],
-        "/resume switches to a saved session",
-    ),
+    (&["continue"], "/resume switches to a saved session"),
     (
         &["compress", "summarize"],
         "/compact summarizes older turns",
@@ -278,13 +330,29 @@ const KNOWN_ELSEWHERE: &[(&[&str], &str)] = &[
     (&["q", "bye"], "/quit leaves the session"),
 ];
 
-/// Names that work and are not listed: each is another name of a command that is.
-const UNLISTED: [&str; 4] = ["exit", "settings", "login", "models"];
+/// Other names of commands. They work, and are offered once they are typed.
+pub const ALIASES: &[(&str, &str)] = &[
+    ("models", "model"),
+    ("exit", "quit"),
+    ("login", "connect"),
+    ("usage", "cost"),
+    ("config", "settings"),
+    ("sessions", "resume"),
+];
+
+/// The name a command is known by, for another name of it.
+#[must_use]
+pub fn canonical(name: &str) -> &str {
+    ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map_or(name, |(_, target)| target)
+}
 
 /// Whether a command of this program has the name, listed or not.
 #[must_use]
 pub fn is_command(name: &str) -> bool {
-    find(name).is_some() || UNLISTED.contains(&name)
+    find(canonical(name)).is_some()
 }
 
 /// Says what to type instead of a command there is not: what does the same
@@ -311,7 +379,12 @@ pub fn nearly<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> Option<S
         .iter()
         .map(|entry| entry.name)
         // `/models` is as near as `/model`, which does the same.
-        .chain(UNLISTED.into_iter().filter(|name| *name != "models"))
+        .chain(
+            ALIASES
+                .iter()
+                .map(|(alias, _)| *alias)
+                .filter(|name| *name != "models"),
+        )
         .chain(custom)
         .filter_map(|known| {
             // Two edits turn a short name into any other, so two thirds of it
@@ -342,8 +415,7 @@ pub fn nearly<'a>(name: &str, custom: impl Iterator<Item = &'a str>) -> Option<S
 pub fn setting(line: &str) -> Option<String> {
     use rune_core::config::{SCALAR_KEYS, USER_KEYS};
     let name = line.trim().strip_prefix('/')?.replace('-', "_");
-    // `/models` is taken for `/model`.
-    if !USER_KEYS.contains(&name.as_str()) || find(&name).is_some() || name == "models" {
+    if !USER_KEYS.contains(&name.as_str()) || is_command(&name) {
         return None;
     }
     let how = if SCALAR_KEYS.contains(&name.as_str()) {
@@ -398,21 +470,38 @@ pub fn render_first_steps(keys: bool, mode_key: &str) -> String {
             "leave; the conversation is kept, and `rune -c` goes on",
         ),
     ]
-    .map(|(left, summary)| help_row(left, summary))
+    .map(|(left, summary)| help_row(&format!("  {left}"), summary))
     .join("\n")
 }
 
-/// Renders the table as the help text, every description at the same column.
+/// The groups help lists the commands in, each under its heading.
+const GROUPS: [(Group, &str); 5] = [
+    (Group::Conversation, "This conversation"),
+    (Group::Files, "Files"),
+    (Group::Model, "Model and cost"),
+    (Group::Permissions, "Permissions"),
+    (Group::Rune, "Rune"),
+];
+
+/// Renders the table as the help text: a heading for each group, and every
+/// description at the same column.
 #[must_use]
 pub fn render_help() -> String {
-    BUILTINS
+    GROUPS
         .iter()
-        .map(|entry| {
-            let left = format!("/{} {}", entry.name, entry.arguments);
-            help_row(left.trim_end(), entry.summary)
+        .map(|(group, heading)| {
+            let rows = BUILTINS.iter().filter(|entry| entry.group == *group);
+            let rows = rows.map(|entry| {
+                let left = format!("  /{} {}", entry.name, entry.arguments);
+                help_row(left.trim_end(), entry.summary)
+            });
+            std::iter::once((*heading).to_owned())
+                .chain(rows)
+                .collect::<Vec<_>>()
+                .join("\n")
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n\n")
 }
 
 /// Returns the indexes of `names` that match `word`, best first.
@@ -493,8 +582,8 @@ mod tests {
                 "there is no `/clear` here; /new starts a fresh conversation",
             ),
             (
-                "usage",
-                "there is no `/usage` here; /cost shows what this session has spent",
+                "stats",
+                "there is no `/stats` here; /cost shows what this session has spent",
             ),
             (
                 "review",
@@ -515,11 +604,7 @@ mod tests {
             }
             for word in instead.split([' ', ',', ';']) {
                 if let Some(command) = word.strip_prefix('/') {
-                    // Handled, and not listed because it is for looking only.
-                    assert!(
-                        command == "settings" || find(command).is_some(),
-                        "`/{command}` does not exist"
-                    );
+                    assert!(find(command).is_some(), "`/{command}` does not exist");
                 }
             }
         }
@@ -528,16 +613,30 @@ mod tests {
     #[test]
     fn a_bare_slash_offers_every_command() {
         assert_eq!(matching("").len(), BUILTINS.len());
+        // What people do most is on the first screen of the list.
+        let first: Vec<&str> = BUILTINS.iter().take(8).map(|entry| entry.name).collect();
+        assert_eq!(
+            first,
+            [
+                "model", "undo", "diff", "resume", "plan", "compact", "cost", "help"
+            ]
+        );
+    }
+
+    #[test]
+    fn another_name_leads_to_a_command_and_is_none_itself() {
+        for (alias, target) in ALIASES {
+            assert!(find(target).is_some(), "/{alias} leads to /{target}");
+            assert_eq!(find(alias), None, "/{alias} is listed");
+        }
     }
 
     #[test]
     fn a_prefix_narrows_the_list_in_table_order() {
-        let got: Vec<&str> = matching("mo").iter().map(|e| e.name).collect();
-        assert_eq!(got[..2], ["model", "models"]);
+        let got: Vec<&str> = matching("re").iter().map(|e| e.name).collect();
+        assert_eq!(got[..3], ["resume", "rewind", "retry"]);
         let got: Vec<&str> = matching("mode").iter().map(|e| e.name).collect();
-        assert_eq!(got, vec!["model", "models"]);
-        // `/mod` is the case that must offer both, so a user typing it can pick.
-        assert_eq!(matching("mod").len(), 2);
+        assert_eq!(got, vec!["model"]);
     }
 
     #[test]
@@ -570,12 +669,17 @@ mod tests {
     fn something_that_is_not_a_command_offers_nothing() {
         assert!(matching("zzz").is_empty());
         assert!(matching("usage").is_empty());
+        // It works all the same.
+        assert_eq!(canonical("usage"), "cost");
     }
 
     #[test]
     fn a_name_resolves_to_its_entry() {
         assert_eq!(find("model").map(|e| e.name), Some("model"));
-        assert_eq!(find("models").map(|e| e.name), Some("models"));
+        assert_eq!(find("models"), None);
+        assert_eq!(canonical("models"), "model");
+        assert_eq!(canonical("model"), "model");
+        assert!(is_command("models") && !is_command("nope"));
         assert_eq!(find("nope"), None);
     }
 
@@ -610,7 +714,7 @@ mod tests {
             let steps = render_first_steps(keys, "shift-tab");
             assert_eq!(steps.lines().count(), 6, "{steps}");
             for line in steps.lines() {
-                let typed = line.split("  ").next().unwrap_or_default();
+                let typed = line.trim_start().split("  ").next().unwrap_or_default();
                 if let Some(name) = typed.strip_prefix('/') {
                     // `/cancel` is read by a session of lines while a turn runs.
                     assert!(name == "cancel" || find(name).is_some(), "{line}");

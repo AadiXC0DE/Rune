@@ -246,9 +246,12 @@ pub fn address(host: &str, path: &str) -> String {
 #[must_use]
 pub fn configured(paths: &Paths) -> Option<(Service, Credential)> {
     let stored = auth::stored_providers(paths).unwrap_or_default();
+    let known = crate::connections::Connections::load(paths);
     let found = Service::ALL
         .into_iter()
         .filter(|service| stored.iter().any(|name| name == service.name()))
+        // The key of a server that somebody gave this name is none of the service's.
+        .filter(|service| known.address(service.name()).is_none())
         .find_map(|service| {
             let key = auth::resolve(paths, service.name(), None).ok()??;
             Some((service, key))
@@ -304,6 +307,9 @@ pub fn credential_named(
             {
                 return Ok(known);
             }
+            if rune_core::secrets::holds_key(name) {
+                return Err(crate::connect_flow::unknown_provider(name));
+            }
             Err(RuneError::invalid_field(
                 "name",
                 format!("`{name}` is neither a provider nor a search service"),
@@ -341,7 +347,8 @@ pub fn connect(
                 "Paste your {label} API key. Make one at {}",
                 service.keys_page()
             );
-            println!("It is stored privately and never printed again.");
+            let kept = crate::connect_flow::KEPT_IN;
+            println!("It is kept in {kept} and never printed again.");
             println!();
             crate::connect_flow::Answers::secret(
                 &mut crate::connect_flow::StandardInput,

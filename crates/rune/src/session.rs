@@ -48,7 +48,7 @@ use background::{choose_task, task_list};
 use calls::Calls;
 use commands::Step;
 use completing::command_candidates;
-use composer::{Drafts, await_submission};
+use composer::{Drafts, await_submission, take_submission};
 use context_meter::Meter;
 use costs::Costs;
 use hooks::SessionEnd;
@@ -67,6 +67,7 @@ use turns::Lanes;
 use undo::{Undo, report_undo};
 use warming::Warming;
 
+mod answer;
 mod approval;
 mod aside;
 mod asked;
@@ -79,6 +80,7 @@ mod completing;
 mod composer;
 mod context_meter;
 mod costs;
+mod did;
 mod doing;
 mod export;
 mod go_on;
@@ -86,6 +88,7 @@ mod hooks;
 mod host;
 mod hosts;
 mod line;
+mod local_models;
 mod mentions;
 mod message;
 mod model_picker;
@@ -113,7 +116,7 @@ mod spending;
 mod status;
 mod stream;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod text;
 mod theme;
 mod turn_report;
@@ -122,6 +125,7 @@ mod typed;
 mod undo;
 mod viewer;
 mod warming;
+mod went_wrong;
 
 pub(crate) use calls::{call_line, handed_over, refusal_line};
 pub(crate) use export::call_subject;
@@ -339,6 +343,12 @@ struct SessionHost {
     undo: Undo,
     /// Failures of hooks run on their own thread, not yet in the transcript.
     hook_notices: Arc<Mutex<Vec<String>>>,
+    /// How often each hook has failed in this session.
+    hook_failures: Mutex<rune_core::SortedMap<String, u64>>,
+    /// The `session_start` hooks, until they were waited for.
+    starting: Mutex<Option<hooks::Starting>>,
+    /// Commands left running that have ended, until `/tasks` showed them.
+    ended: Mutex<Vec<rune_tools::EndedTask>>,
     /// Whether the session on screen has had a turn here, which makes it the
     /// one that `rune -c` opens.
     had_turn: std::sync::atomic::AtomicBool,
@@ -401,7 +411,7 @@ impl SessionHost {
             }
             return lines;
         }
-        let mut lines = self.styled_tool_rows(&row, output.is_error);
+        let mut lines = self.styled_tool_rows(&row);
         if !output.is_error {
             lines.extend(self.change_preview(call, output));
         }
@@ -502,7 +512,7 @@ fn converse(live: Live) -> Result<Ended> {
         return Err(rune_core::config::unconfigured_model_error());
     }
     if !config.connected && keyed {
-        host.setup.open(None);
+        host.open_card(None);
     }
 
     let mut completion_context = ExecutionContext::new(config.workspace.clone());
@@ -544,6 +554,8 @@ fn converse(live: Live) -> Result<Ended> {
         // what was typed rather than waiting for the terminal to decide the
         // line is finished.
         let mut reason = ExitReason::EndOfInput;
+        // Whether what a message in line waits for was asked for.
+        let mut offered = false;
         loop {
             write_sequence(&out, crate::program_resume::report(&host.session_id_name()));
             crate::herdr::session(&host.session_id_name());
@@ -551,19 +563,33 @@ fn converse(live: Live) -> Result<Ended> {
             // A message queued during the last turn starts the next one by
             // itself. A turn that failed or was interrupted has already put
             // the queue back in the draft, so nothing is left here then.
+            let stuck = host.is_stuck();
             let next = || lock_value(&host.lanes.queued).pop_front();
+            lock_value(&host.drafts.sending).take();
+            // It is asked once for what it waits for, and then on Enter.
+            if stuck && !std::mem::replace(&mut offered, true) {
+                if host.setup.is_connected() {
+                    pick_first = true;
+                } else if !host.setup.is_asking() {
+                    host.open_card(None);
+                }
+            }
+            offered &= stuck;
             let input = if let Some(text) = retry_next.take() {
                 Input::Prompt(text)
             } else if std::mem::take(&mut pick_first) {
                 setup::pick_model()
             } else if let Some(input) = setup::send_held(&host, &mut reader) {
                 input
-            } else if let Some(message) = next() {
-                *lock_value(&host.drafts.pending_images) = message.files();
-                Input::parse(&message.text)
+            } else if let Some(message) = (!stuck).then(next).flatten() {
+                let input = Input::parse(&message.text);
+                take_submission(&host, &input, message.files());
+                host.keep_typed_now(&reader.expanded_line());
+                input
             } else {
                 match await_submission(
                     &completions,
+                    &commands,
                     &mut reader,
                     &host,
                     &out,
@@ -583,6 +609,7 @@ fn converse(live: Live) -> Result<Ended> {
                 pick_first = host.setup.is_connected();
                 continue;
             }
+            hooks::wait_for_start(&host, &mut reader, &out, &input)?;
             let mut sink = LockedSink {
                 stream: Arc::clone(&out),
             };
@@ -599,15 +626,23 @@ fn converse(live: Live) -> Result<Ended> {
                     reason = ExitReason::Requested;
                     break;
                 }
-                Step::PickModel | Step::UseModel { .. } if !host.setup.is_connected() => {
-                    host.setup.open(None);
+                Step::PickModel(_) | Step::UseModel { .. } if !host.setup.is_connected() => {
+                    host.open_card(None);
                 }
-                Step::PickModel => {
-                    match model_picker::choose(&mut reader, &host, &out, &config, false, None)? {
+                Step::PickModel(query) => {
+                    match model_picker::choose(
+                        &mut reader,
+                        &host,
+                        &out,
+                        &config,
+                        false,
+                        None,
+                        &query,
+                    )? {
                         // A message that waited for the model is a draft again.
                         model_picker::Picked::Nothing => host.setup.release(),
                         model_picker::Picked::Here | model_picker::Picked::Wait => {}
-                        model_picker::Picked::Add => host.setup.open_again(),
+                        model_picker::Picked::Add => host.setup.open_again(true),
                         model_picker::Picked::Elsewhere(after) => {
                             moving = follow(&host, &mut sink, after)?;
                         }
@@ -633,12 +668,12 @@ fn converse(live: Live) -> Result<Ended> {
                     moving = Some(to);
                     retry_next = Some(text);
                 }
-                Step::Connect(None) => host.setup.open_again(),
+                Step::Connect(None) => host.setup.open_again(false),
                 Step::Connect(Some(name)) => {
                     let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
                     moving = follow(&host, &mut sink, after)?;
                     if let Some(to) = &moving
-                        && !host.setup.is_holding()
+                        && !host.is_holding()
                         && let Some(text) = host.failed_message()
                         // A key given in place of a refused one was given for this.
                         && (host.wanted_key_of(to.provider())
@@ -693,6 +728,7 @@ fn converse(live: Live) -> Result<Ended> {
             } else if let Some(text) = host.ask_about_plan(&mut *source) {
                 Input::Prompt(text)
             } else {
+                host.look_around();
                 host.show(&transcript::append_lines(&[
                     "Input: enter a prompt or slash command".to_owned(),
                 ]));
@@ -742,7 +778,7 @@ fn converse(live: Live) -> Result<Ended> {
                         setup::connect_by_number(&host, &mut *source, &config, provider.as_deref());
                     moving = follow(&host, &mut sink, after)?;
                 }
-                Step::PickModel => {
+                Step::PickModel(_) => {
                     flush_lines(&host, &mut sink, &model_picker::as_lines(&host, &config))?;
                 }
                 Step::UseModel { model, keep } => {
@@ -797,7 +833,7 @@ fn converse(live: Live) -> Result<Ended> {
                     report_undo(&host, &mut sink, ask)?;
                     Ok(Action::Continue)
                 }
-                Step::PickModel => {
+                Step::PickModel(_) => {
                     let _ = writeln!(
                         sink,
                         "a model picker needs a terminal; use /model <id> and run `rune models` to list ids"
@@ -872,6 +908,7 @@ fn converse(live: Live) -> Result<Ended> {
     // it continues on a screen that is not half a frame.
     let mut cleared = host.clear_region()?;
     let kept = host.had_turn.load(std::sync::atomic::Ordering::Relaxed);
+    let unsent = host.leave_unsent(&reader.expanded_line());
     if keyed || config.accessible {
         let label = if config.accessible { "Notice: " } else { "" };
         let end = if keyed { "\r\n" } else { "\n" };
@@ -880,8 +917,8 @@ fn converse(live: Live) -> Result<Ended> {
             let stopped = saved::named(&task.command);
             cleared.extend_from_slice(format!("{label}stopped: {stopped}{end}").as_bytes());
         }
-        if kept {
-            cleared.extend_from_slice(format!("{label}{GOES_ON}{end}").as_bytes());
+        for said in unsent.into_iter().chain(kept.then_some(GOES_ON)) {
+            cleared.extend_from_slice(format!("{label}{said}{end}").as_bytes());
         }
     }
     if !cleared.is_empty()
@@ -910,7 +947,7 @@ fn follow(
 ) -> Result<Option<Box<reconnect::Destination>>> {
     match after {
         reconnect::After::Stay(lines) => flush_lines(host, sink, &lines)?,
-        reconnect::After::Card(problem) => host.setup.open(problem),
+        reconnect::After::Card(problem) => host.open_card(problem),
         reconnect::After::Move(to) => {
             host.chose_model();
             return Ok(Some(to));
@@ -1194,14 +1231,15 @@ mod tests {
                 host.theme = Mutex::new(theme.clone());
                 host.depth = depth;
                 assert!(host.status_line(100).is_ascii());
-                let rows = completion_rows(&commands, "/", 0, &theme, depth, 8);
+                let look = host.menu_look();
+                let rows = completion_rows(&commands, "/", 0, &look, 8);
                 assert!(rows.iter().all(|row| row.is_ascii()));
                 let paths = crate::path_completion::Paths {
                     // The values are content, while the selection is a decoration.
                     range: 0..0,
                     matches: vec!["one".to_owned(), "two".to_owned()],
                 };
-                let rows = path_completion_rows(&paths, 0, &theme, depth, 8);
+                let rows = path_completion_rows(&paths, 0, &look, 8);
                 assert!(rows.iter().all(|row| row.is_ascii()));
             }
         }

@@ -192,7 +192,8 @@ pub fn is_change(call: &CallResult) -> bool {
 }
 
 /// Whether a tool's arguments say which files it changes.
-pub(crate) fn names_paths(tool: &str) -> bool {
+#[must_use]
+pub fn names_paths(tool: &str) -> bool {
     matches!(
         tool,
         "write_file" | "edit_file" | "rename_file" | "apply_patch"
@@ -405,15 +406,36 @@ pub fn paths_in(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// The files the calls of a turn changed, as the model named them. `None` when they
-/// do not tell: after a command, a child or a tool of a server, which can change any.
+/// What the calls of a turn tell of the files it changed.
+#[derive(Debug, Default)]
+pub struct Changed<'a> {
+    /// Those its file tools changed, as the model named them.
+    pub named: Vec<String>,
+    /// What was found changed after each command, with when it ran.
+    pub commands: Vec<&'a rune_tools::changes::Changes>,
+    /// Whether something ran that can change any file and was not followed: a child, a
+    /// tool of a server, or a command with something in the background beside it.
+    pub unseen: bool,
+}
+
+/// Which files the calls of a turn changed, as far as they tell.
 #[must_use]
-pub fn changed_by_name(calls: &[CallResult]) -> Option<Vec<String>> {
+pub fn changed(calls: &[CallResult]) -> Changed<'_> {
     use rune_tools::Activity;
-    let mut named = Vec::new();
-    for call in calls.iter().filter(|call| call.executed) {
+    let mut found = Changed::default();
+    for call in calls {
+        if let Some(changes) = &call.output.changes
+            && changes.ran.is_some()
+            && changes.gap.is_none()
+        {
+            found.commands.push(changes);
+            continue;
+        }
+        if !call.executed {
+            continue;
+        }
         if names_paths(&call.call.name) {
-            named.extend(named_paths(&call.call));
+            found.named.extend(named_paths(&call.call));
             continue;
         }
         let reads = || {
@@ -421,12 +443,12 @@ pub fn changed_by_name(calls: &[CallResult]) -> Option<Vec<String>> {
                 .is_some_and(|command| checks::reads_only(&command))
         };
         match crate::turn::infer_activity(&call.call.name) {
-            Activity::Delegate => return None,
-            Activity::Execute if call.call.name != "shell" || !reads() => return None,
+            Activity::Delegate => found.unseen = true,
+            Activity::Execute if call.call.name != "shell" || !reads() => found.unseen = true,
             _ => {}
         }
     }
-    Some(named)
+    found
 }
 
 /// Returns the check a call ran, once its outcome is known.
@@ -712,10 +734,32 @@ pub fn summarize(calls: &[CallResult], stall_noted: bool) -> CheckSummary {
     }
 }
 
-/// The paths without repeats, in their first order.
-fn distinct(paths: impl Iterator<Item = String>) -> Vec<String> {
+/// The paths without repeats, in their first order. A file counts once, whatever a call
+/// calls it.
+pub fn distinct(paths: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    paths.filter(|path| seen.insert(path.clone())).collect()
+    paths.filter(|path| seen.insert(one_name(path))).collect()
+}
+
+/// A path as every other spelling of it comes out too. Windows and most Macs do not tell
+/// names apart by their case.
+fn one_name(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| !matches!(*last, ".." | "")) => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let name = parts.join("/");
+    if crate::views::ONE_CASE {
+        name.to_lowercase()
+    } else {
+        name
+    }
 }
 
 /// Returns true when a shell call ran something other than a plain read.
@@ -975,6 +1019,7 @@ mod tests {
             rewritten: Vec::new(),
             gap,
             newest: None,
+            ..rune_tools::changes::Changes::default()
         }));
         result
     }

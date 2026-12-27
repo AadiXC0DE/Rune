@@ -85,6 +85,7 @@ pub(super) fn request(tool: &str, target: &str, reason: &str) -> super::approval
         project_pattern: rememberable
             .then(|| rune_policy::approval::project_pattern(tool, target))
             .flatten(),
+        covers: target.to_owned(),
         preview: Vec::new(),
         who: None,
         cwd: None,
@@ -361,6 +362,9 @@ pub(super) fn test_host() -> SessionHost {
         helper_usage: crate::helper_usage::HelperUsage::default(),
         undo: Undo::default(),
         hook_notices: Arc::default(),
+        hook_failures: Mutex::default(),
+        starting: Mutex::default(),
+        ended: Mutex::default(),
         had_turn: std::sync::atomic::AtomicBool::new(false),
         planning: std::sync::atomic::AtomicBool::new(false),
         left_to_plan: Mutex::new(None),
@@ -430,4 +434,93 @@ pub(super) fn checkpointed_turn(host: &SessionHost, turn: u64, change: impl FnOn
     change();
     checkpoints.turn_finished(turn, None);
     assert!(checkpoints.wait_idle(std::time::Duration::from_secs(30)));
+}
+
+/// A file nobody can read for as long as this is held, as one that is open in a program
+/// that lets nobody else at it.
+pub(crate) struct Unreadable {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    path: Utf8PathBuf,
+}
+
+impl Unreadable {
+    /// `None` where that cannot be had: some users can read any file.
+    pub(crate) fn new(path: &Utf8Path) -> Option<Self> {
+        #[cfg(windows)]
+        let closed = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path);
+            Self {
+                _open: open.expect("the file alone"),
+            }
+        };
+        #[cfg(unix)]
+        let closed = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let nobody = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(path, nobody).expect("permissions");
+            Self {
+                path: path.to_owned(),
+            }
+        };
+        std::fs::read(path).is_err().then_some(closed)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// A file in a folder of its own that can be read and not replaced for as long as this is
+/// held, as one that is open in another program.
+pub(crate) struct Stuck {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    folder: Utf8PathBuf,
+}
+
+impl Stuck {
+    /// `None` where that cannot be had: some users can write anywhere.
+    pub(crate) fn new(path: &Utf8Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path);
+            Some(Self {
+                _open: open.expect("the file"),
+            })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let folder = path.parent().expect("a folder").to_owned();
+            let closed = std::fs::Permissions::from_mode(0o555);
+            std::fs::set_permissions(&folder, closed).expect("permissions");
+            let stuck = Self { folder };
+            let tried = std::fs::write(stuck.folder.join("tried"), "");
+            tried.is_err().then_some(stuck)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_file(self.folder.join("tried"));
+    }
 }

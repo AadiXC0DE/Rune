@@ -9,25 +9,75 @@ use crate::session::mentions::path_key;
 use crate::session::pickers::picker_menu;
 use crate::session::test_support::{test_host, test_info};
 
+/// A menu of 80 columns.
+fn look(theme: &Theme) -> MenuLook {
+    MenuLook {
+        theme: theme.clone(),
+        depth: ColorDepth::Ansi256,
+        width: 80,
+        ascii: false,
+    }
+}
+
+#[test]
+fn a_row_of_the_dropdown_fits_and_says_where_it_was_cut() {
+    let commands = command_candidates(&[]);
+    for width in [80, 60, 50, 40, 24] {
+        let look = MenuLook {
+            width,
+            ..look(&Theme::no_color())
+        };
+        let rows = completion_rows(&commands, "/", 0, &look, usize::MAX);
+        assert_eq!(rows.len(), COMPLETION_WINDOW + 2, "{rows:?}");
+        for row in &rows {
+            assert!(rune_term::width::str_width(row) < width, "{width}: {row:?}");
+            assert!(
+                !row.contains('['),
+                "the arguments are not there yet: {row:?}"
+            );
+        }
+        let undo = rows.iter().find(|row| row.contains("/undo")).expect("undo");
+        let whole = undo.ends_with("take back the file changes of the last turn");
+        assert!(
+            whole || width < 80 && undo.ends_with('\u{2026}') || width == 24,
+            "{undo:?}"
+        );
+    }
+    // Once the name stands there, what can follow it does too.
+    let rows = completion_rows(&commands, "/mcp", 0, &look(&Theme::no_color()), usize::MAX);
+    assert_eq!(rows[1], "    /mcp [reconnect|login|disable <server>]");
+    assert_eq!(completion_matches(&commands, "/mcp"), 1);
+    // Its keys are the last row, and say that Enter runs what is whole.
+    assert_eq!(
+        rows.last().map(String::as_str),
+        Some("\u{2191}\u{2193} choose   enter run   esc back")
+    );
+}
+
+#[test]
+fn another_name_of_a_command_is_offered_once_it_is_typed() {
+    let commands = command_candidates(&[]);
+    let names = |line: &str| -> Vec<&str> {
+        let found = matching_commands(&commands, line);
+        found.iter().map(|command| command.name).collect()
+    };
+    assert_eq!(names("/mode"), ["model"]);
+    assert_eq!(names("/models"), ["models"]);
+    assert_eq!(names("/exi"), ["exit"]);
+    assert!(!names("/").contains(&"exit"));
+}
+
 #[test]
 fn the_dropdown_offers_a_command_being_typed() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
-    let rows = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows[0].starts_with("> /model"), "{rows:?}");
-    assert!(rows[1].starts_with("  /models"), "{rows:?}");
+    let rows = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[0].starts_with("> /status "), "{rows:?}");
+    assert!(rows[1].starts_with("  /statusline "), "{rows:?}");
     // Each row carries what the command does, which is what makes the list
     // usable without trying every name.
-    assert!(rows[0].contains("choose a model"), "{rows:?}");
-    assert!(rows[1].contains("same as"), "{rows:?}");
+    assert!(rows[0].contains("the model, the folder"), "{rows:?}");
 }
 
 #[test]
@@ -52,15 +102,11 @@ fn discovered_custom_command_completes_and_expands_for_review() {
         let mut reader = rune_term::input::KeyReader::new();
         reader.replace("/audit");
         let mut selected = 0;
-        let rows = completion_rows(
-            &commands,
-            reader.line(),
-            selected,
-            &theme,
-            ColorDepth::Ansi256,
-            8,
+        let rows = completion_rows(&commands, reader.line(), selected, &look(&theme), 8);
+        assert_eq!(
+            rows[..1],
+            ["> /audit-command  Describe audit command files."]
         );
-        assert_eq!(rows, ["> /audit-command  Describe audit command files."]);
         assert_eq!(completion_matches(&commands, reader.line()), 1);
         assert!(!path_key(
             &commands,
@@ -86,14 +132,7 @@ fn discovered_custom_command_completes_and_expands_for_review() {
         ));
         assert_eq!(reader.line(), "/audit-command");
 
-        let rows = completion_rows(
-            &commands,
-            reader.line(),
-            selected,
-            &theme,
-            ColorDepth::Ansi256,
-            8,
-        );
+        let rows = completion_rows(&commands, reader.line(), selected, &look(&theme), 8);
         let Idle::Submit(Input::Command { name, arguments }) = idle_key(
             &commands,
             KeyAction::Submit,
@@ -150,22 +189,23 @@ fn custom_completion_navigation_includes_project_and_user_commands() {
     let discovery =
         rune_context::commands::discover(&root, &root.join("config")).expect("discover commands");
     let commands = command_candidates(&discovery.commands);
-    assert_eq!(commands.len(), rune_term::commands::BUILTINS.len() + 9);
-    let theme = Theme::no_color();
-    let rows = completion_rows(&commands, "/mod", 2, &theme, ColorDepth::Ansi256, 8);
-    assert_eq!(rows.len(), 3);
-    assert!(rows[0].starts_with("  /model [id]"));
-    assert!(rows[1].starts_with("  /models"));
-    assert!(rows[2].starts_with("> /model-notes <id>"));
-    assert!(rows[2].contains("Describe a model"));
     assert_eq!(
-        open_completion(&commands, "/mod", &rows, 2)
+        commands.len(),
+        rune_term::commands::BUILTINS.len() + rune_term::commands::ALIASES.len() + 9
+    );
+    let theme = Theme::no_color();
+    let rows = completion_rows(&commands, "/mod", 1, &look(&theme), 8);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].starts_with("  /model "));
+    assert!(rows[1].starts_with("> /model-notes  Describe a model"));
+    assert_eq!(
+        open_completion(&commands, "/mod", &rows, 1)
             .expect("user candidate")
             .name,
         "model-notes"
     );
     for line in ["/model-notes arg", "/audit-0 ", "/unknown", "prompt"] {
-        assert!(completion_rows(&commands, line, 0, &theme, ColorDepth::Ansi256, 8).is_empty());
+        assert!(completion_rows(&commands, line, 0, &look(&theme), 8).is_empty());
         assert_eq!(completion_matches(&commands, line), 0);
     }
 
@@ -177,14 +217,7 @@ fn custom_completion_navigation_includes_project_and_user_commands() {
             reader.replace(prefix);
             let mut selected = 0;
             for expected in &matches {
-                let rows = completion_rows(
-                    &commands,
-                    prefix,
-                    selected,
-                    &theme,
-                    ColorDepth::Ansi256,
-                    room,
-                );
+                let rows = completion_rows(&commands, prefix, selected, &look(&theme), room);
                 assert!(rows.len() <= room);
                 assert!(
                     rows.iter()
@@ -211,14 +244,7 @@ fn custom_completion_navigation_includes_project_and_user_commands() {
                 assert_eq!(reader.line(), prefix);
             }
             assert_eq!(selected, matches.len() - 1);
-            let rows = completion_rows(
-                &commands,
-                prefix,
-                selected,
-                &theme,
-                ColorDepth::Ansi256,
-                room,
-            );
+            let rows = completion_rows(&commands, prefix, selected, &look(&theme), room);
             assert!(matches!(
                 idle_key(
                     &commands,
@@ -232,14 +258,7 @@ fn custom_completion_navigation_includes_project_and_user_commands() {
                 Idle::Stay
             ));
             assert_eq!(selected, matches.len() - 2);
-            let rows = completion_rows(
-                &commands,
-                prefix,
-                selected,
-                &theme,
-                ColorDepth::Ansi256,
-                room,
-            );
+            let rows = completion_rows(&commands, prefix, selected, &look(&theme), room);
             let expected = matches[selected].name;
             assert!(matches!(
                 idle_key(
@@ -266,16 +285,22 @@ fn a_bare_slash_offers_a_window_and_says_how_many_there_are() {
     // the screen for a list a reader only ever takes the top few rows of, so
     // a window is shown with a row saying how far through it is.
     let theme = Theme::no_color();
-    let rows = completion_rows(&commands, "/", 0, &theme, ColorDepth::Ansi256, usize::MAX);
+    let rows = completion_rows(&commands, "/", 0, &look(&theme), usize::MAX);
     let total = rune_term::commands::BUILTINS.len();
-    assert_eq!(rows.len(), COMPLETION_WINDOW.saturating_add(1), "{rows:?}");
+    assert_eq!(rows.len(), COMPLETION_WINDOW.saturating_add(2), "{rows:?}");
     assert!(rows[0].starts_with("> /model"), "{rows:?}");
     assert!(
-        rows.last().is_some_and(|r| r.contains("1-6 of")),
+        rows.iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|r| r.contains("1-8 of")),
         "{rows:?}"
     );
     assert!(
-        rows.last().is_some_and(|r| r.contains(&total.to_string())),
+        rows.iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|r| r.contains(&total.to_string())),
         "{rows:?}"
     );
 }
@@ -284,15 +309,8 @@ fn a_bare_slash_offers_a_window_and_says_how_many_there_are() {
 fn a_list_that_fits_carries_no_position_row() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
-    let rows = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    let rows = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
+    assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(!rows.iter().any(|r| r.contains(" of ")), "{rows:?}");
 }
 
@@ -336,14 +354,7 @@ fn the_highlight_is_always_inside_the_window() {
     let theme = Theme::no_color();
     let count = rune_term::commands::BUILTINS.len();
     for selected in 0..count {
-        let rows = completion_rows(
-            &commands,
-            "/",
-            selected,
-            &theme,
-            ColorDepth::Ansi256,
-            usize::MAX,
-        );
+        let rows = completion_rows(&commands, "/", selected, &look(&theme), usize::MAX);
         let marked = rows.iter().filter(|r| r.starts_with('>')).count();
         assert_eq!(marked, 1, "selection {selected} marked {marked} rows");
     }
@@ -356,7 +367,7 @@ fn short_completion_menus_keep_every_command_visible_and_selectable() {
     let count = rune_term::commands::BUILTINS.len();
     for room in 1..=8 {
         for selected in 0..count {
-            let rows = completion_rows(&commands, "/", selected, &theme, ColorDepth::Ansi256, room);
+            let rows = completion_rows(&commands, "/", selected, &look(&theme), room);
             assert!(rows.len() <= room, "{rows:?}");
             let chosen = open_completion(&commands, "/", &rows, selected).expect("completion");
             assert!(
@@ -366,7 +377,7 @@ fn short_completion_menus_keep_every_command_visible_and_selectable() {
             );
         }
     }
-    assert!(completion_rows(&commands, "/", 0, &theme, ColorDepth::Ansi256, 0).is_empty());
+    assert!(completion_rows(&commands, "/", 0, &look(&theme), 0).is_empty());
 }
 
 #[test]
@@ -379,18 +390,18 @@ fn model_menus_keep_the_selection_visible_after_resizing_and_narrowing() {
     );
     picker.to(14);
     for room in [16, 4, 3, 2, 1, 16] {
-        let menu = picker_menu(&mut picker, &theme, ColorDepth::Ansi256, room);
+        let menu = picker_menu(&mut picker, "enter use", &look(&theme), room);
         assert!(menu.len() <= room, "{menu:?}");
         assert_eq!(picker.selected(), Some("model-15"));
         assert!(menu.iter().any(|row| row == "> model-15"), "{menu:?}");
     }
-    assert!(picker_menu(&mut picker, &theme, ColorDepth::Ansi256, 0).is_empty());
+    assert!(picker_menu(&mut picker, "enter use", &look(&theme), 0).is_empty());
     picker.set_query("model-03");
-    let menu = picker_menu(&mut picker, &theme, ColorDepth::Ansi256, 4);
+    let menu = picker_menu(&mut picker, "enter use", &look(&theme), 4);
     assert!(menu.iter().any(|row| row == "> model-03"), "{menu:?}");
     assert!(!menu.iter().any(|row| row.contains(" of ")), "{menu:?}");
     picker.set_query("missing");
-    let menu = picker_menu(&mut picker, &theme, ColorDepth::Ansi256, 1);
+    let menu = picker_menu(&mut picker, "enter use", &look(&theme), 1);
     assert_eq!(menu.len(), 1);
     assert!(menu[0].contains("no match"), "{menu:?}");
 }
@@ -400,21 +411,14 @@ fn accepting_uses_the_selection_the_window_is_showing() {
     let commands = command_candidates(&[]);
     // The position row must not be mistaken for a command.
     let theme = Theme::no_color();
-    let rows = completion_rows(&commands, "/", 0, &theme, ColorDepth::Ansi256, usize::MAX);
+    let rows = completion_rows(&commands, "/", 0, &look(&theme), usize::MAX);
     let chosen = open_completion(&commands, "/", &rows, 0).expect("a completion");
     assert_eq!(chosen.name, "model");
     // Every command is reachable, including the ones past the first window:
     // clamping on the drawn rows instead of the matches left the tail of the
     // list unselectable.
     let last = rune_term::commands::BUILTINS.len().saturating_sub(1);
-    let rows = completion_rows(
-        &commands,
-        "/",
-        last,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
+    let rows = completion_rows(&commands, "/", last, &look(&theme), usize::MAX);
     assert!(rows.iter().any(|r| r.starts_with('>')), "{rows:?}");
     let chosen = open_completion(&commands, "/", &rows, last).expect("a completion");
     assert_eq!(chosen.name, "quit");
@@ -426,46 +430,22 @@ fn the_dropdown_is_absent_unless_a_command_is_being_typed() {
     let theme = Theme::no_color();
     for line in ["", "hello", "/help me", "/model x", "a/b", "/zzz"] {
         assert!(
-            completion_rows(&commands, line, 0, &theme, ColorDepth::Ansi256, usize::MAX).is_empty(),
+            completion_rows(&commands, line, 0, &look(&theme), usize::MAX).is_empty(),
             "{line:?} offered rows"
         );
     }
     // A whole command name is still offered, so the row does not vanish as
     // the last letter is typed.
-    assert!(
-        !completion_rows(
-            &commands,
-            "/help",
-            0,
-            &theme,
-            ColorDepth::Ansi256,
-            usize::MAX
-        )
-        .is_empty()
-    );
+    assert!(!completion_rows(&commands, "/help", 0, &look(&theme), usize::MAX).is_empty());
 }
 
 #[test]
 fn the_highlighted_row_is_the_one_the_arrows_moved_to() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
-    let first = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
+    let first = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
     assert!(first[0].starts_with('>'), "{first:?}");
-    let second = completion_rows(
-        &commands,
-        "/mod",
-        1,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
+    let second = completion_rows(&commands, "/stat", 1, &look(&theme), usize::MAX);
     assert!(second[1].starts_with('>'), "{second:?}");
     assert!(second[0].starts_with("  "), "{second:?}");
 }
@@ -474,15 +454,8 @@ fn the_highlighted_row_is_the_one_the_arrows_moved_to() {
 fn the_rows_line_up_their_descriptions() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
-    let rows = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
-    let summaries = rune_term::commands::matching("mod");
+    let rows = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
+    let summaries = rune_term::commands::matching("stat");
     let columns: Vec<usize> = rows
         .iter()
         .zip(summaries.iter())
@@ -491,7 +464,7 @@ fn the_rows_line_up_their_descriptions() {
                 .unwrap_or_else(|| panic!("no summary in {row:?}"))
         })
         .collect();
-    assert_eq!(columns.len(), rows.len(), "{rows:?}");
+    assert_eq!(columns.len(), rows.len() - 1, "{rows:?}");
     for column in &columns {
         assert_eq!(*column, columns[0], "the rows are ragged: {rows:?}");
     }
@@ -503,26 +476,12 @@ fn accepting_the_highlighted_row_names_it() {
     // Tab completes to the highlighted command, and Enter takes it too when
     // the name is not yet whole, so a half-typed command is never run.
     let theme = Theme::no_color();
-    let rows = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
-    let chosen = open_completion(&commands, "/mod", &rows, 0).expect("a completion");
-    assert_eq!(chosen.name, "model");
-    let rows = completion_rows(
-        &commands,
-        "/mod",
-        1,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
-    let chosen = open_completion(&commands, "/mod", &rows, 1).expect("a completion");
-    assert_eq!(chosen.name, "models");
+    let rows = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
+    let chosen = open_completion(&commands, "/stat", &rows, 0).expect("a completion");
+    assert_eq!(chosen.name, "status");
+    let rows = completion_rows(&commands, "/stat", 1, &look(&theme), usize::MAX);
+    let chosen = open_completion(&commands, "/stat", &rows, 1).expect("a completion");
+    assert_eq!(chosen.name, "statusline");
     // With no dropdown there is nothing to accept.
     assert!(open_completion(&commands, "hello", &[], 0).is_none());
 }
@@ -531,27 +490,13 @@ fn accepting_the_highlighted_row_names_it() {
 fn a_colorless_theme_emits_no_escapes_in_the_dropdown() {
     let commands = command_candidates(&[]);
     let theme = Theme::no_color();
-    let plain = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &theme,
-        ColorDepth::Ansi256,
-        usize::MAX,
-    );
+    let plain = completion_rows(&commands, "/stat", 0, &look(&theme), usize::MAX);
     assert!(!plain.is_empty(), "nothing matched");
     for row in plain {
         assert!(!row.contains('\u{1b}'), "{row:?}");
     }
     // A colored theme does style them.
-    let styled_rows = completion_rows(
-        &commands,
-        "/mod",
-        0,
-        &Theme::dark(),
-        ColorDepth::TrueColor,
-        usize::MAX,
-    );
+    let styled_rows = completion_rows(&commands, "/stat", 0, &look(&Theme::dark()), usize::MAX);
     assert!(
         styled_rows.iter().any(|r| r.contains('\u{1b}')),
         "{styled_rows:?}"
@@ -601,8 +546,8 @@ fn custom_expansion_fills_the_draft() {
     );
     let candidates = command_candidates(&discovery.commands);
     let theme = Theme::no_color();
-    let rows = completion_rows(&candidates, "/gree", 0, &theme, ColorDepth::Ansi256, 8);
-    assert!(rows[0].starts_with("> /greet <name>"), "{rows:?}");
+    let rows = completion_rows(&candidates, "/greet", 0, &look(&theme), 8);
+    assert_eq!(rows[1], "    /greet <name>");
 }
 
 #[test]
@@ -617,11 +562,10 @@ fn values_mark_the_current_permission_mode() {
         &matching_values(&values, ""),
         values.1.as_deref(),
         0,
-        &theme,
-        ColorDepth::Ansi256,
+        &look(&theme),
         8,
     );
-    assert_eq!(rows, ["> ask", "  auto (current)", "  full_access"]);
+    assert_eq!(rows[..3], ["> ask", "  auto (current)", "  full_access"]);
     let narrowed = matching_values(&values, "fa");
     assert_eq!(narrowed.len(), 1);
     assert_eq!(narrowed[0].value, "full_access");

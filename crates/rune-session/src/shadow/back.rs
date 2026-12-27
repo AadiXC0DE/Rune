@@ -103,6 +103,24 @@ impl Shadow {
         self.with_files(tree, &entries)
     }
 
+    /// `tree` with these paths, and what is below them, as `now` has it.
+    pub fn leaving(&self, tree: &str, now: &str, paths: &[String]) -> Result<String> {
+        if paths.is_empty() || tree == now {
+            return Ok(tree.to_owned());
+        }
+        let below = |file: &str| {
+            let below = |path: &String| file.strip_prefix(path.as_str());
+            paths
+                .iter()
+                .filter_map(below)
+                .any(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let changed = self.touched(&[(now.to_owned(), tree.to_owned())])?;
+        let left = changed.iter().flatten().filter(|file| below(&file.path));
+        let left = left.map(|file| (file.path.as_str(), file.before.as_ref()));
+        self.with_files(tree, &left.collect())
+    }
+
     /// The tree that `now` becomes when `steps` are taken one after another.
     ///
     /// Only files a step changed are touched. One that somebody else changed after

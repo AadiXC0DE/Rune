@@ -420,7 +420,9 @@ fn brought(done: &[Returned]) -> Settled {
         names.push(match one.kind {
             ChangeKind::Added => format!("{} (new)", one.path),
             ChangeKind::Deleted => format!("{} (deleted)", one.path),
-            ChangeKind::Modified | ChangeKind::Kept | ChangeKind::Repository => one.path.clone(),
+            ChangeKind::Modified | ChangeKind::Kept | ChangeKind::Repository | ChangeKind::Link => {
+                one.path.clone()
+            }
         });
         changes.files.push(one.path.clone());
     }

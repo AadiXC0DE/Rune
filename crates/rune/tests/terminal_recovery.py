@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
     def countdown(start):
         """Returns the newest countdown number drawn after `start`."""
         # Only changed cells are redrawn, so the number is read on its own.
-        found = re.findall(rb"(\d+)s \(attempt", bytes(transcript[start:]))
+        found = re.findall(rb"(\d+)s \(", bytes(transcript[start:]))
         assert found, transcript[start:].decode(errors="replace")
         return int(found[-1])
 
@@ -152,14 +152,14 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("error: ", start)
             wait_for("enter retries", start)
             wait_for("/ commands", transcript.index(b"enter retries", start))
-            time.sleep(0.2)
+            time.sleep(0.6)  # An Enter right after the prompt opened may be a held one.
             again = len(transcript)
             os.write(master, b"\r")
             wait_for("RECOVERED", again)
             assert requests == ["please work", "please work"], requests
         elif scenario == "rate":
-            wait_for("rate limited, retrying in", start)
-            wait_for("(attempt 2 of 5)", start)
+            wait_for("limits requests; again in", start)
+            wait_for("(2 of 5)", start)
             first = countdown(start)
             mark = len(transcript)
             # What was drawn before may arrive late, so the lower number is waited for.
@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             until = time.monotonic() + 10
             while second >= first and time.monotonic() < until:
                 read_some(0.2)
-                if b"s (attempt" in transcript[mark:]:
+                if b" of 5)" in transcript[mark:]:
                     second = countdown(mark)
             assert second < first, (first, second)
             interrupted = len(transcript)
@@ -178,7 +178,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("refused the key in RUNE_RECOVERY_TEST_KEY", start)
             wait_for("enter gives another one", start)
             wait_for("/ commands", transcript.index(b"enter gives another one", start))
-            time.sleep(0.2)
+            time.sleep(0.6)  # An Enter right after the prompt opened may be a held one.
             # Enter on an empty draft asks for another key and sends nothing before it.
             count = len(requests)
             asked = len(transcript)

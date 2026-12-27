@@ -112,7 +112,7 @@ impl SessionHost {
     }
 
     /// Goes on with what the session gone over to was left on, but for its provider,
-    /// and returns what to say of it.
+    /// and returns what that is.
     pub(super) fn take_up(&self, left: &Choice, settings: &Settings) -> String {
         let (mode, planning, said) = crate::goes_on::mode(settings, left);
         if mode != self.mode() {
@@ -130,7 +130,7 @@ impl SessionHost {
         }
         let on = crate::goes_on::with(&left.model, left.effort, mode, planning);
         let limit = crate::goes_on::limit_words(left.spend_limit);
-        format!("it goes on with {on}{limit}{said}")
+        format!("{on}{limit}{said}")
     }
 
     /// Notes that the user chose the model in use, whichever it is: plan mode

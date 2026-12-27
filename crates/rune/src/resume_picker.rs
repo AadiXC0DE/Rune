@@ -10,12 +10,14 @@
 
 use std::cell::OnceCell;
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::SortedSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_core::secrets::hidden_while_typed;
 use rune_session::event::SessionEvent;
 use rune_session::live::{Glance, State};
 use rune_session::store::{SessionState, load_read_only};
@@ -25,6 +27,7 @@ use rune_term::theme::{ColorDepth, Slot, Theme};
 use rune_term::width::str_width;
 
 use crate::overview::{self, age_of, fit, log_size, note_of, now_ms, title_of};
+use crate::session_folder::Other;
 use crate::session_log::{self, Summary};
 
 /// Shown when the workspace has no saved session.
@@ -37,8 +40,8 @@ const STOPPING: &str = "stopping it";
 const RESET: &str = "\u{1b}[0m";
 
 /// Rows the frame needs besides the list: the title, the query, the
-/// preview, the range row and the status rows of a session.
-const FRAME_ROWS: usize = 10;
+/// preview, the range row, the keys and the status rows of a session.
+const FRAME_ROWS: usize = 11;
 
 /// Narrowest terminal that also shows turns and the model.
 const WIDE: usize = 60;
@@ -111,9 +114,17 @@ impl ResumeRow {
     }
 }
 
+/// The thread that reads the older sessions, and where it leaves them.
+type Older = (std::thread::JoinHandle<()>, Arc<Mutex<Vec<Summary>>>);
+
 /// The sessions on screen, kept current.
+///
+/// The ones used last are there at once. The older ones come from a thread of
+/// their own, since reading thousands can take seconds.
 struct Listed {
     rows: Vec<ResumeRow>,
+    /// The sessions of the whole scope, while they are being read.
+    older: Option<Older>,
     /// Every stored session when the rows were read, to notice a new one.
     known: SortedSet<Utf8PathBuf>,
     /// Sessions waiting for the user in other folders.
@@ -123,22 +134,70 @@ struct Listed {
 
 impl Listed {
     fn read(paths: &Paths, scope: Option<&Utf8Path>) -> Self {
+        let rows = rows(paths, scope);
+        // A list that is not full has them all.
+        let older = (rows.len() >= session_log::LIST_LIMIT)
+            .then(|| read_older(paths, scope))
+            .flatten();
         Self {
             known: overview::session_dirs(paths),
-            rows: rows(paths, scope),
+            rows,
+            older,
             elsewhere: scope.map_or(0, |here| overview::waiting_elsewhere(paths, here)),
             looks: 0,
         }
     }
 
-    /// Looks at every session again. `watched` is the one whose preview shows.
+    /// Takes in the older sessions once they are read. Returns whether they came.
+    fn take_older(&mut self) -> bool {
+        let Some((_, all)) = self.older.take_if(|(thread, _)| thread.is_finished()) else {
+            return false;
+        };
+        let all = std::mem::take(&mut *all.lock().unwrap_or_else(PoisonError::into_inner));
+        self.add(all.into_iter().map(ResumeRow::new).collect());
+        true
+    }
+
+    /// Adds the rows that are not in the list.
+    fn add(&mut self, rows: Vec<ResumeRow>) {
+        // Those there are the newest, and few.
+        let there = self.rows.len();
+        for row in rows {
+            let known = self.rows.get(..there).unwrap_or_default();
+            if !known.iter().any(|known| known.summary.id == row.summary.id) {
+                self.rows.push(row);
+            }
+        }
+        sort(&mut self.rows);
+    }
+
+    /// How many older sessions are still being looked through.
+    fn looking_through(&self) -> Option<usize> {
+        self.older
+            .is_some()
+            .then(|| self.known.len().saturating_sub(self.rows.len()))
+    }
+
+    /// Looks at the sessions again. `watched` is the one whose preview shows. The
+    /// others looked at are those that may be at work: what is older is at rest, and
+    /// thousands of files a second would be read for it.
     fn refresh(&mut self, paths: &Paths, scope: Option<&Utf8Path>, watched: Option<&str>) {
-        if overview::session_dirs(paths) != self.known {
-            *self = Self::read(paths, scope);
+        let known = overview::session_dirs(paths);
+        if known != self.known {
+            let mut before = std::mem::take(&mut self.rows);
+            before.retain(|row| known.contains(&row.summary.dir));
+            let older = self.older.take();
+            self.known = known;
+            self.rows = rows(paths, scope);
+            self.add(before);
+            self.older = older;
             return;
         }
-        for row in &mut self.rows {
-            row.refresh(watched == Some(row.summary.id.as_str()));
+        for (at, row) in self.rows.iter_mut().enumerate() {
+            let watched = watched == Some(row.summary.id.as_str());
+            if watched || at < session_log::LIST_LIMIT || row.summary.status.state.is_live() {
+                row.refresh(watched);
+            }
         }
         sort(&mut self.rows);
         self.looks = self.looks.wrapping_add(1);
@@ -148,6 +207,18 @@ impl Listed {
             self.elsewhere = overview::waiting_elsewhere(paths, here);
         }
     }
+}
+
+/// Reads every session of `scope` on a thread of its own.
+fn read_older(paths: &Paths, scope: Option<&Utf8Path>) -> Option<Older> {
+    let older = Arc::<Mutex<Vec<Summary>>>::default();
+    let (paths, scope, put) = (paths.clone(), scope.map(Utf8Path::to_owned), older.clone());
+    let work = move || {
+        let all = session_log::list_every(&paths, scope.as_deref());
+        *put.lock().unwrap_or_else(PoisonError::into_inner) = all;
+    };
+    let thread = crate::on_thread("rune-older-sessions", Box::new(work)).ok()?;
+    Some((thread, older))
 }
 
 /// Puts what waits for the user first, then what works, each newest first.
@@ -171,18 +242,35 @@ pub fn rows(paths: &Paths, workspace: Option<&Utf8Path>) -> Vec<ResumeRow> {
     rows
 }
 
-/// Renders one row: state, title and age, then the folder when the list is of
-/// every folder, or turns and model where there is room for them.
+/// The state of a session where it says something: that it waits, works or ended
+/// badly. Nearly all are done, and one that is new has not begun.
+fn telling_state(row: &ResumeRow) -> Option<&'static str> {
+    let state = row.summary.status.state;
+    (!matches!(state, State::Done | State::New)).then(|| state.label())
+}
+
+/// Renders one row: state, where the list has `states`, title and age, then the
+/// folder when the list is of every folder, or turns and model where there is room.
 #[must_use]
-pub fn row_text(row: &ResumeRow, everywhere: bool, now_ms: u64, width: usize) -> String {
+pub fn row_text(
+    row: &ResumeRow,
+    (states, everywhere): (bool, bool),
+    now_ms: u64,
+    width: usize,
+) -> String {
     let summary = &row.summary;
-    let head = format!("{:7}  ", summary.status.state.label());
+    let head = if states {
+        format!("{:7}  ", telling_state(row).unwrap_or_default())
+    } else {
+        String::new()
+    };
     let mut tail = format!("  {}", age_of(summary, now_ms));
     if !everywhere && width >= WIDE {
         let _ = write!(
             tail,
-            "  {} turns  {}",
+            "  {} {}  {}",
             summary.turns,
+            if summary.turns == 1 { "turn" } else { "turns" },
             summary.model.as_deref().unwrap_or("-"),
         );
     }
@@ -214,9 +302,7 @@ pub fn value_label(summary: &Summary) -> String {
 /// it ended, then its last exchange.
 fn details(row: &ResumeRow) -> [String; 3] {
     let [user, reply, more] = row.preview().clone();
-    let stops =
-        crate::background::can_stop(&row.summary.glance).then(|| "ctrl-x stops it".to_owned());
-    match note_of(&row.summary).or(stops) {
+    match note_of(&row.summary) {
         Some(note) => [note, user, reply],
         None => [user, reply, more],
     }
@@ -258,18 +344,19 @@ pub fn preview(state: &SessionState) -> [String; 3] {
 /// Builds the picker for one scope.
 fn picker_for(listed: &Listed, everywhere: bool, width: usize) -> Picker {
     let title = match (everywhere, listed.elsewhere) {
-        (true, _) => "sessions in every workspace (tab: this workspace)".to_owned(),
-        (false, 0) => "sessions in this workspace (tab: all workspaces)".to_owned(),
+        (true, _) => "sessions in every workspace".to_owned(),
+        (false, 0) => "sessions in this workspace".to_owned(),
         (false, count) => {
-            format!("sessions in this workspace (tab: all, {count} waiting)")
+            format!("sessions in this workspace; {count} waiting in others")
         }
     };
     let listed = &listed.rows;
     let now = now_ms();
+    let states = listed.iter().any(|row| telling_state(row).is_some());
     // The picker draws a two-column marker before each item.
     let items: Vec<String> = listed
         .iter()
-        .map(|row| row_text(row, everywhere, now, width.saturating_sub(2)))
+        .map(|row| row_text(row, (states, everywhere), now, width.saturating_sub(2)))
         .collect();
     let haystack = items
         .iter()
@@ -296,17 +383,15 @@ fn styled(open: &str, text: &str) -> String {
 
 /// Refuses a session recorded in another workspace.
 fn refuse_elsewhere(summary: &Summary, workspace: &Utf8Path) -> Result<()> {
-    let here = rune_policy::trust::canonical_workspace(workspace);
-    match summary.workspace.as_deref() {
-        Some(there) if there != here.as_str() => {
-            let there = rune_core::paths::display_path(there);
-            Err(RuneError::new(
-                ErrorCode::InvalidConfiguration,
-                format!("session {} ran in {there}", summary.id),
-            )
-            .with_hint(format!("run `rune --resume {}` in that folder", summary.id)))
-        }
-        _ => Ok(()),
+    let other = Other::than(workspace, summary.workspace.as_deref());
+    // One whose folder is gone goes on here.
+    match other.filter(|other| !other.gone) {
+        Some(there) => Err(RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            format!("session {} belongs to {}", summary.id, there.folder),
+        )
+        .with_hint(format!("run `rune --resume {}` in that folder", summary.id))),
+        None => Ok(()),
     }
 }
 
@@ -320,35 +405,45 @@ pub fn pick(
     draw: &mut Draw<'_>,
     paths: &Paths,
     workspace: &Utf8Path,
+    ascii: bool,
 ) -> Result<Option<String>> {
     let depth = rune_term::theme::detect_depth(
         "auto",
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         |key| std::env::var(key).ok(),
     );
-    pick_styled(reader, draw, paths, workspace, &Theme::dark(), depth)
+    pick_styled(
+        reader,
+        draw,
+        paths,
+        workspace,
+        "",
+        (&Theme::dark(), depth, ascii),
+    )
 }
 
-/// Runs the picker with the colours of a running session.
+/// Runs the picker with the colours of a running session, searching for `query`.
 pub fn pick_styled(
     reader: &mut KeyReader,
     draw: &mut Draw<'_>,
     paths: &Paths,
     workspace: &Utf8Path,
-    theme: &Theme,
-    depth: ColorDepth,
+    query: &str,
+    (theme, depth, ascii): (&Theme, ColorDepth, bool),
 ) -> Result<Option<String>> {
     // A reader that sees no keys would leave this loop waiting forever.
     if !reader.is_active() {
         return Ok(None);
     }
     let draft = reader.line().to_owned();
-    reader.clear();
+    reader.replace(query);
     let dim = theme.sgr(Slot::Dim, depth);
+    let open = theme.sgr(Slot::Accent, depth);
     let (mut cols, _) = rune_term::shell::terminal_size().unwrap_or((80, 24));
     let mut everywhere = false;
     let mut listed = Listed::read(paths, Some(workspace));
     let mut picker = picker_for(&listed, everywhere, usize::from(cols));
+    picker.set_query(query);
     let mut looked = Instant::now();
     // Said under the list until the next key.
     let mut said: Option<String> = None;
@@ -361,9 +456,21 @@ pub fn pick_styled(
             picker.set_query(reader.line());
         }
         picker.set_window(DEFAULT_WINDOW.min(usize::from(height).saturating_sub(FRAME_ROWS)));
-        let mut frame = vec![picker.title().to_owned(), format!("> {}", reader.line())];
+        let mut frame = vec![
+            format!(
+                "{}{}",
+                styled(&open, "> "),
+                hidden_while_typed(reader.line())
+                    .as_deref()
+                    .unwrap_or(reader.line())
+            ),
+            picker.title().to_owned(),
+        ];
         if listed.rows.is_empty() {
             frame.push(styled(&dim, &format!("  {EMPTY}")));
+        } else if let Some(count) = listed.looking_through().filter(|_| !picker.has_matches()) {
+            let line = format!("  looking through {count} older sessions...");
+            frame.push(styled(&dim, &line));
         } else {
             frame.extend(picker.rows(theme, depth));
         }
@@ -378,18 +485,36 @@ pub fn pick_styled(
                 .iter()
                 .map(|line| styled(&dim, &format!("    {}", fit(line, room)))),
         );
+        let mut more = vec![if everywhere {
+            "tab this workspace"
+        } else {
+            "tab all workspaces"
+        }];
+        if selected.is_some_and(|row| crate::background::can_stop(&row.summary.glance)) {
+            more.push("ctrl-x stop");
+        }
+        more.push("type to search");
+        let width = usize::from(cols).saturating_sub(1);
+        frame.push(styled(
+            &dim,
+            &rune_term::footer::list_keys("enter open", &more, "esc back", width, ascii),
+        ));
         let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
-        draw(&frame, (1, column))?;
+        draw(&frame, (0, column))?;
 
         // The draft's keys, and the one that stops what runs.
         reader.set_context(rune_term::keys::Context::Turn);
-        let key = next_key(reader, looked);
+        let key = next_key(reader, looked, listed.older.is_some());
         reader.set_context(rune_term::keys::Context::Editor);
         let Some(key) = key else {
             // The highlight stays on its session wherever that moves to.
             let id = selected.map(|row| row.summary.id.clone());
-            listed.refresh(paths, (!everywhere).then_some(workspace), id.as_deref());
-            looked = Instant::now();
+            if looked.elapsed() >= REFRESH {
+                listed.refresh(paths, (!everywhere).then_some(workspace), id.as_deref());
+                looked = Instant::now();
+            } else if !listed.take_older() {
+                continue;
+            }
             picker = picker_for(&listed, everywhere, usize::from(cols));
             picker.set_query(reader.line());
             let position = picker.matches().iter().position(|index| {
@@ -474,8 +599,8 @@ fn highlighted<'a>(picker: &Picker, listed: &'a Listed) -> Option<&'a ResumeRow>
 }
 
 /// Waits for a key, or returns `None` once it is time to look at the sessions
-/// again.
-fn next_key(reader: &mut KeyReader, looked: Instant) -> Option<KeyAction> {
+/// again, or at whether the `older` ones have been read.
+fn next_key(reader: &mut KeyReader, looked: Instant, older: bool) -> Option<KeyAction> {
     // Short, so a resumed process redraws without waiting for a key.
     const WAIT: Duration = Duration::from_millis(100);
     loop {
@@ -488,6 +613,9 @@ fn next_key(reader: &mut KeyReader, looked: Instant) -> Option<KeyAction> {
         }
         if let Some(key) = reader.poll_key(left.min(WAIT)) {
             return Some(key);
+        }
+        if older {
+            return None;
         }
     }
 }
@@ -508,6 +636,41 @@ mod tests {
             picker.set_query(typed);
             assert_eq!(picker.selected().is_some(), found, "{typed}");
         }
+    }
+
+    #[test]
+    fn older_sessions_than_the_newest_are_found_too() {
+        let (_dir, paths, first) = stored(vec![SessionEvent::UserMessage {
+            text: "the invoice rounding problem".to_owned(),
+        }]);
+        for number in 0..=session_log::LIST_LIMIT {
+            let id = SessionId::generate();
+            drop(rune_session::store::SessionStore::create(&paths, &id).expect("create"));
+            let frame = EventFrame::new(
+                EventSeq(1),
+                2_000,
+                SessionEvent::UserMessage {
+                    text: format!("something else {number}"),
+                },
+            );
+            rune_session::store::write_log_atomic(&paths.session_dir(&id), &[frame]).expect("log");
+        }
+        let mut listed = Listed::read(&paths, None);
+        assert_eq!(listed.rows.len(), session_log::LIST_LIMIT);
+        assert_eq!(listed.looking_through(), Some(2));
+        while !listed.take_older() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(listed.looking_through(), None);
+        assert_eq!(listed.rows.len(), session_log::LIST_LIMIT + 2);
+        let mut picker = picker_for(&listed, true, 100);
+        picker.set_query("invoice");
+        let found = highlighted(&picker, &listed).expect("the old one");
+        assert_eq!(found.summary.id, first.to_string());
+        // One that is removed leaves the list, and the older ones stay in it.
+        std::fs::remove_dir_all(&listed.rows[0].summary.dir).expect("removed");
+        listed.refresh(&paths, None, None);
+        assert_eq!(listed.rows.len(), session_log::LIST_LIMIT + 1);
     }
 
     /// Writes one session holding `events` and returns its directory's owner.
@@ -569,20 +732,20 @@ mod tests {
         let minute = 60_000;
         let hour = 60 * minute;
         assert_eq!(
-            row_text(&row, false, then + 5_000, 80),
-            "new      parser work  now  0 turns  fixture-model"
+            row_text(&row, (false, false), then + 5_000, 80),
+            "parser work  now  0 turns  fixture-model"
         );
-        assert!(row_text(&row, false, then + 7 * minute, 80).contains("  7m  "));
-        assert!(row_text(&row, false, then + 47 * hour, 80).contains("  47h  "));
-        assert!(row_text(&row, false, then + 72 * hour, 80).contains("  3d  "));
+        assert!(row_text(&row, (false, false), then + 7 * minute, 80).contains("  7m  "));
+        assert!(row_text(&row, (false, false), then + 47 * hour, 80).contains("  47h  "));
+        assert!(row_text(&row, (false, false), then + 72 * hour, 80).contains("  3d  "));
 
         let mut unnamed = row.clone();
         unnamed.summary.model = None;
-        assert!(row_text(&unnamed, false, then, 80).ends_with("0 turns  -"));
+        assert!(row_text(&unnamed, (false, false), then, 80).ends_with("0 turns  -"));
 
         let mut long = row.clone();
         long.summary.title = Some("x".repeat(100));
-        let text = row_text(&long, false, then, 40);
+        let text = row_text(&long, (false, false), then, 40);
         assert_eq!(str_width(&text), 40, "{text}");
         assert!(text.contains("x…  now"), "{text}");
     }
@@ -624,11 +787,11 @@ mod tests {
     fn untitled_sessions_use_the_first_prompt() {
         let untitled = row(None, Some("fix the lexer\nwith detail"));
         let then = untitled.summary.updated_at_ms();
-        let text = row_text(&untitled, false, then, 80);
-        assert!(text.starts_with("new      fix the lexer  now"), "{text}");
+        let text = row_text(&untitled, (false, false), then, 80);
+        assert!(text.starts_with("fix the lexer  now"), "{text}");
         let titled = row(Some("renamed"), Some("fix the lexer"));
-        assert!(row_text(&titled, false, then, 80).starts_with("new      renamed  now"));
+        assert!(row_text(&titled, (false, false), then, 80).starts_with("renamed  now"));
         let bare = row(None, None);
-        assert!(row_text(&bare, false, then, 80).starts_with("new      untitled  now"));
+        assert!(row_text(&bare, (false, false), then, 80).starts_with("untitled  now"));
     }
 }

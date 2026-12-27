@@ -541,6 +541,14 @@ pub fn terminal_size() -> Option<(u16, u16)> {
     crossterm::terminal::size().ok()
 }
 
+/// The row of the window the cursor is on, counted from its top. A Windows console says
+/// so at once; elsewhere it is a question the terminal answers among the keys.
+#[cfg(windows)]
+#[must_use]
+pub fn cursor_row() -> Option<u16> {
+    crossterm::cursor::position().ok().map(|(_, row)| row)
+}
+
 /// Renders the notice shown when a turn is cancelled.
 #[must_use]
 pub fn cancelled_notice() -> &'static str {

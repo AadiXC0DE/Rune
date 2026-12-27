@@ -86,7 +86,7 @@ impl AgentRow {
     pub fn text(&self, width: usize) -> String {
         let mut head = format!(
             "{}  {}  {}  {}",
-            self.name,
+            called(&self.name),
             self.state.label(),
             elapsed_text(self.elapsed),
             token_text(self.tokens)
@@ -115,8 +115,8 @@ impl AgentRow {
     pub fn ended_notice(&self) -> String {
         let runs_on = self.runs_on.as_ref();
         format!(
-            "agent {} {} ({}, {}{})",
-            self.name,
+            "subagent {} {} ({}, {}{})",
+            called(&self.name),
             self.state.ended(),
             elapsed_text(self.elapsed),
             token_text(self.tokens),
@@ -128,7 +128,13 @@ impl AgentRow {
 /// The accessible line for a child that started.
 #[must_use]
 pub fn started_notice(name: &str, task: &str) -> String {
-    format!("agent {name} started: {}", first_line(task))
+    format!("subagent {} started: {}", called(name), first_line(task))
+}
+
+/// What a child is called on the screen: its number, or the name of its role with it.
+#[must_use]
+pub fn called(name: &str) -> &str {
+    name.strip_prefix("child-").unwrap_or(name)
 }
 
 /// Whole seconds, minutes or hours, such as `12s`, `3m04s` or `1h02m`.
@@ -549,7 +555,7 @@ mod tests {
         assert_ne!(board.version(1), Some(before));
         let last = board.transcript(1).pop().expect("closing line");
         assert!(
-            last.text.starts_with("agent child-1 finished ("),
+            last.text.starts_with("subagent 1 finished ("),
             "{}",
             last.text
         );
@@ -604,7 +610,7 @@ mod tests {
         // Its work ends on a cancellation error; the board says stopped.
         let row = board.finish(1, AgentState::Failed).expect("row");
         assert_eq!(row.state, AgentState::Stopped);
-        assert!(row.ended_notice().starts_with("agent child-1 stopped ("));
+        assert!(row.ended_notice().starts_with("subagent 1 stopped ("));
         board.steer(2, " look again ").expect("steer");
         assert!(queue.is_empty());
         assert!(board.steer(1, "late").is_err());
@@ -631,7 +637,7 @@ mod tests {
         assert_eq!(row.text(10), "reviewer-3  running  1m15s  3.4k tokens");
         assert_eq!(
             started_notice("child-1", "\n  find it \n then more"),
-            "agent child-1 started: find it"
+            "subagent 1 started: find it"
         );
         assert_eq!(
             AgentRow {
@@ -639,7 +645,7 @@ mod tests {
                 ..row.clone()
             }
             .ended_notice(),
-            "agent reviewer-3 failed (1m15s, 3.4k tokens)"
+            "subagent reviewer-3 failed (1m15s, 3.4k tokens)"
         );
         let elsewhere = AgentRow {
             runs_on: Some("small on second".to_owned()),
@@ -651,7 +657,7 @@ mod tests {
         );
         assert_eq!(
             elsewhere.ended_notice(),
-            "agent reviewer-3 finished (1m15s, 3.4k tokens, small on second)"
+            "subagent reviewer-3 finished (1m15s, 3.4k tokens, small on second)"
         );
         assert_eq!(elapsed_text(Duration::from_secs(3_725)), "1h02m");
     }

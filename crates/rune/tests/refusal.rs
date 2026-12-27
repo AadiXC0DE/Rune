@@ -201,7 +201,7 @@ fn a_message_queued_during_a_declined_turn_waits_for_the_user() {
     let home = two_providers::Home::new(&first, &second, "auto_upgrade = false");
     let mut console = two_providers::Keys::start(&home);
     console.submit("sharpen the knife module");
-    console.see("tab queue");
+    console.see("tab send later");
     console.type_then("and then test it", "	");
     console.see("queued 1: and then test it");
     queued.store(true, Ordering::SeqCst);

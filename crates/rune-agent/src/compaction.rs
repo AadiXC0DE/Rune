@@ -41,6 +41,8 @@ pub struct ServedWindow {
     pub server: rune_net::served::Server,
     /// The window in tokens, no larger than the one the user configured.
     pub tokens: u64,
+    /// Whether the user has just been told how to get a longer one.
+    pub told: bool,
 }
 
 impl ServedWindow {
@@ -66,15 +68,19 @@ impl ServedWindow {
         if err.code() != ErrorCode::TooLarge {
             return err;
         }
-        RuneError::new(
+        let err = RuneError::new(
             ErrorCode::TooLarge,
             format!(
                 "the request does not fit the {}-token window {} loaded the model with",
                 self.tokens,
                 self.server.label()
             ),
-        )
-        .with_hint(self.server.how_to_raise())
+        );
+        if self.told {
+            err
+        } else {
+            err.with_hint(self.server.how_to_raise())
+        }
     }
 }
 
@@ -259,15 +265,15 @@ fn summarize_and_apply(
             host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
-                "compaction produced an incomplete summary: the summarizer reached the token limit; nothing was changed",
+                "the conversation was not shortened: the model's summary reached its token limit; nothing was changed",
             ));
         } else {
             host.compaction_abandoned(&usage, None);
             return Err(RuneError::new(
                 ErrorCode::InvalidState,
-                "compaction produced nothing usable: the summarizer did not return a checkpoint",
+                "the conversation was not shortened: the model wrote no summary that can be used",
             )
-            .with_hint("the previous context was kept"));
+            .with_hint("the conversation is as it was"));
         }
     };
     if let Some(archive) = archive {
@@ -2288,6 +2294,7 @@ mod tests {
         let window = |server| ServedWindow {
             server,
             tokens: 4096,
+            told: false,
         };
         let ollama = window(rune_net::served::Server::Ollama);
         assert_eq!(ollama.to_fit(), Window(3687));
@@ -2810,7 +2817,7 @@ mod tests {
         let err = result.expect_err("nothing usable");
         assert_eq!(
             err.message(),
-            "compaction produced nothing usable: the summarizer did not return a checkpoint"
+            "the conversation was not shortened: the model wrote no summary that can be used"
         );
         assert_eq!(fetch.bodies().len(), 2);
         assert_eq!(history.turns(), before.turns());

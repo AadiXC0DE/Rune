@@ -7,6 +7,7 @@ use rune_term::theme::{ColorDepth, Slot, Theme};
 use rune_term::transcript;
 
 use super::SessionHost;
+use super::completing::MenuLook;
 use super::composer::{draw_prompt, suspend_session};
 use super::pickers::picker_menu;
 use super::screen::LiveSink;
@@ -33,24 +34,32 @@ pub(super) fn search_prompt_history(
         let mut everywhere = false;
         let mut picker = history_picker(recall, everywhere);
         loop {
-            let rows = picker_menu(
-                &mut picker,
-                &Theme::no_color(),
-                ColorDepth::None,
-                host.menu_room(),
-            )
-            .into_iter()
-            .map(|row| {
-                let preview = history_preview(&row, host.ascii);
-                let slot = if row.starts_with("> ") {
-                    Slot::Accent
-                } else {
-                    Slot::Dim
-                };
-                styled(&host.theme().sgr(slot, host.depth), &preview)
-            })
-            .collect::<Vec<_>>();
-            draw_prompt(query, host, out, &rows, rune_term::shell::prompt(), None)?;
+            // Coloured once it is cut to the width.
+            let look = MenuLook {
+                theme: Theme::no_color(),
+                depth: ColorDepth::None,
+                ..host.menu_look()
+            };
+            let rows = picker_menu(&mut picker, "enter take", &look, host.menu_room())
+                .into_iter()
+                .map(|row| {
+                    let preview = history_preview(&row, host.ascii);
+                    let slot = if row.starts_with("> ") {
+                        Slot::Accent
+                    } else {
+                        Slot::Dim
+                    };
+                    styled(&host.theme().sgr(slot, host.depth), &preview)
+                })
+                .collect::<Vec<_>>();
+            draw_prompt(
+                query,
+                host,
+                out,
+                &rows,
+                &super::composer::open_marker(host),
+                None,
+            )?;
             match query.read_key() {
                 KeyAction::Suspend => suspend_session(host, out)?,
                 KeyAction::Submit | KeyAction::Complete => {

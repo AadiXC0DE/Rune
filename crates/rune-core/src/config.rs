@@ -652,7 +652,7 @@ pub enum OnError {
 }
 
 /// One configured hook.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hook {
     /// Point of the session the hook runs at.
@@ -1462,7 +1462,12 @@ impl Default for Settings {
             notify: NOTIFY_VALUES[0].to_owned(),
             terminal_title: true,
             terminal_status: true,
-            statusline: STATUSLINE_FIELDS.map(str::to_owned).to_vec(),
+            // The folder and the session are named elsewhere.
+            statusline: STATUSLINE_FIELDS
+                .into_iter()
+                .filter(|field| !matches!(*field, "workspace" | "session"))
+                .map(str::to_owned)
+                .collect(),
             ascii: false,
             auto_upgrade: AutoUpgrade::Notify,
             offline: false,
@@ -2145,17 +2150,17 @@ pub const NOTIFY_VALUES: [&str; 3] = ["auto", "bell", "off"];
 
 /// The status row fields the `statusline` setting names, in the default order.
 pub const STATUSLINE_FIELDS: [&str; 14] = [
-    "model",
     "mode",
-    "unsandboxed",
-    "context",
     "queued",
     "agents",
+    "model",
     "effort",
-    "net",
     "branch",
-    "mcp",
+    "context",
     "cost",
+    "unsandboxed",
+    "net",
+    "mcp",
     "tasks",
     "workspace",
     "session",
@@ -6990,7 +6995,12 @@ theme = 3
     #[test]
     fn statusline_setting_lists_known_fields_from_the_profile() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(Settings::default().statusline, STATUSLINE_FIELDS);
+        // The folder and the session are told at the start and by `/status`.
+        let shown = Settings::default().statusline;
+        for name in STATUSLINE_FIELDS {
+            let told_elsewhere = matches!(name, "workspace" | "session");
+            assert_ne!(shown.iter().any(|field| field == name), told_elsewhere);
+        }
         let user = write(
             &dir,
             "config.toml",
@@ -7005,7 +7015,7 @@ theme = 3
                 && diagnostic
                     .hint
                     .as_deref()
-                    .is_some_and(|hint| hint.contains("model, mode, unsandboxed"))
+                    .is_some_and(|hint| hint.contains("mode, queued, agents, model"))
         }));
         let row = settings
             .explain()
@@ -7019,7 +7029,7 @@ theme = 3
         );
         let project = write(&dir, ".rune.toml", "statusline = [\"model\"]\n");
         let settings = load(Some(&project), None, &empty_env());
-        assert_eq!(settings.statusline, STATUSLINE_FIELDS);
+        assert_eq!(settings.statusline, shown);
     }
 
     #[test]

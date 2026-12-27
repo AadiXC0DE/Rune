@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use rune_agent::history::History;
 use rune_core::error::Result;
-use rune_core::secrets::key_in;
+
 use rune_term::shell::{Input, InputSource};
+use rune_term::transcript;
 
 use super::commands::{Step, report};
 use super::screen::LockedSink;
-use super::setup::KEY_NOT_SENT;
+use super::setup::{KEY_NOT_SENT, gives_key, is_key};
 use super::{SessionHost, Standing, lock_value};
 use crate::session_log::Recorder;
 
@@ -55,6 +56,12 @@ pub(super) struct Keys<'a> {
     pub(super) lines: Option<&'a mut dyn InputSource>,
 }
 
+/// A command as it was typed, in one line.
+pub(super) fn typed_command(name: &str, arguments: &str) -> String {
+    let first = arguments.trim().lines().next().unwrap_or_default();
+    transcript::sanitize(format!("/{name} {first}").trim_end())
+}
+
 impl Conversation<'_> {
     /// Does what a line asks for, and says what the loop is left to do.
     ///
@@ -77,19 +84,35 @@ impl Conversation<'_> {
             }
             input => input,
         };
+        // Where keys are read it never gets this far.
+        let connected = self.host.setup.is_connected();
+        let secret = match &input {
+            Input::Prompt(text) | Input::Memory(text) => gives_key(text, connected),
+            Input::Shell(line) | Input::LocalShell(line) => is_key(line),
+            Input::Command { name, arguments } => {
+                gives_key(&format!("/{name} {arguments}"), connected)
+            }
+            Input::Empty => false,
+        };
+        self.host.answers(match &input {
+            // A pipe has its lines before it, and a key is never shown.
+            Input::Command { name, arguments } if keys.reader.is_active() && !secret => {
+                Some(typed_command(name, arguments))
+            }
+            _ => None,
+        });
+        if secret {
+            let how = if connected {
+                format!("/connect {} asks for one", self.provider_name)
+            } else {
+                "/connect asks for one".to_owned()
+            };
+            return report(self.host, sink, &format!("{KEY_NOT_SENT}; {how}"));
+        }
         match input {
             Input::Command { name, arguments } => self.command(&name, &arguments, sink, keys),
             Input::Prompt(text) => match rune_term::commands::setting(&text) {
                 Some(words) => report(self.host, sink, &words),
-                // Where keys are read it never gets this far.
-                None if key_in(&text).is_some() => {
-                    let how = if self.host.setup.is_connected() {
-                        format!("/connect {} asks for one", self.provider_name)
-                    } else {
-                        "/connect asks for one".to_owned()
-                    };
-                    report(self.host, sink, &format!("{KEY_NOT_SENT}; {how}"))
-                }
                 None => self.message(text, sink, keys),
             },
             Input::Shell(command) => self.shell_line(&command, true, sink, keys),

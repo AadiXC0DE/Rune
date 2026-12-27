@@ -567,7 +567,7 @@ fn undo_leaves_a_file_only_the_user_saved_while_the_turn_ran() {
     let stdout = fixture.session(&model.address(), &[], &["go", "again", "/undo"]);
     assert_eq!(fixture.read("a.txt"), "a\nmine\nmore\n", "{stdout}");
     // The second turn changed nothing, so the first is the one taken back.
-    assert!(stdout.contains("before turn 1"), "{stdout}");
+    assert!(stdout.contains("before \"go\""), "{stdout}");
     assert!(stdout.contains("deleted other.txt"), "{stdout}");
     assert!(!exists(&fixture.file("other.txt")), "{stdout}");
 }
@@ -889,7 +889,7 @@ fn undo_covers_a_file_git_ignores_and_names_one_it_cannot_put_back() {
     let stdout = fixture.session(&model.address(), &[], &["go", "/undo"]);
     assert!(holds("mine\n"), "{stdout}");
     assert!(
-        stdout.contains("restored the workspace to before turn 1"),
+        stdout.contains("restored the workspace to before \"go\""),
         "{stdout}"
     );
     assert!(
@@ -901,11 +901,11 @@ fn undo_covers_a_file_git_ignores_and_names_one_it_cannot_put_back() {
     let stdout = fixture.session(&model.address(), &["-c"], &["/redo", "/undo"]);
     assert_eq!(fixture.read("settings.local.json"), "mine\n", "{stdout}");
     assert!(
-        stdout.contains("restored 2 of 3 files to after turn 1"),
+        stdout.contains("restored 2 of 3 files to after \"go\""),
         "{stdout}"
     );
     assert!(
-        stdout.contains("not restored: .env.local (git ignores it)"),
+        stdout.contains("not restored: .env.local (it may hold a secret"),
         "{stdout}"
     );
 }

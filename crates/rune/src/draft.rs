@@ -1,5 +1,5 @@
-//! Keeps the unsent draft on disk while it is typed, so a session that ends
-//! without a clean exit gives it back next time in the same workspace.
+//! Keeps what was typed and not sent on disk, so a session that ends in any way
+//! gives it back next time in the same workspace.
 
 use std::time::{Duration, Instant};
 
@@ -10,27 +10,28 @@ use sha2::{Digest, Sha256};
 /// How long after one write the next may follow.
 const WRITE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// The largest draft written.
-const MAX_DRAFT_BYTES: usize = 256 * 1024;
+/// The most that is written.
+const MAX_DRAFT_BYTES: usize = 2 * 1024 * 1024;
 
-/// What the session says when it brings a draft back.
-pub const RESTORED: &str = "restored the unsent draft from a session that did not exit cleanly";
+/// Stands between two messages in the file. Nothing typed or pasted holds it.
+const BETWEEN: char = '\u{1e}';
 
 /// Most sessions of one workspace that keep a draft at the same time.
 const PLACES: usize = 16;
 
-/// Finds a place for the draft of a session that opens in `workspace`, and the
-/// draft of one that did not exit cleanly there, which is taken out of its file.
+/// Finds a place for what is typed in a session that opens in `workspace`, and what
+/// one that is gone left unsent there, oldest first. It stays kept until the session
+/// ends as it should, or it is sent.
 ///
 /// Every open session has a place of its own, held by a lock that ends with its
 /// process. So nobody takes the draft of a session that is still open.
 #[must_use]
-pub fn open(paths: &Paths, workspace: &Utf8Path) -> (Option<Autosave>, Option<String>) {
+pub fn open(paths: &Paths, workspace: &Utf8Path) -> (Option<Autosave>, Vec<String>) {
     let first = path(paths, workspace);
     if let Some(folder) = first.parent() {
         let _ = rune_core::paths::create_missing_dir(folder);
     }
-    let (mut place, mut left) = (None, None);
+    let (mut place, mut left) = (None, Vec::new());
     for number in 1..=PLACES {
         let path = if number == 1 {
             first.clone()
@@ -45,7 +46,7 @@ pub fn open(paths: &Paths, workspace: &Utf8Path) -> (Option<Autosave>, Option<St
         let Ok(Some(lock)) = lock else {
             continue;
         };
-        if left.is_none() {
+        if left.is_empty() {
             left = take(&path);
         }
         if place.is_none() {
@@ -54,6 +55,10 @@ pub fn open(paths: &Paths, workspace: &Utf8Path) -> (Option<Autosave>, Option<St
                 ..Autosave::new(path)
             });
         }
+    }
+    if let Some(place) = &mut place {
+        place.before.clone_from(&left);
+        place.flush(&[], "");
     }
     (place, left)
 }
@@ -75,19 +80,26 @@ fn path(paths: &Paths, workspace: &Utf8Path) -> Utf8PathBuf {
     paths.state_root.join("drafts").join(format!("{name}.txt"))
 }
 
-/// Takes the draft a session that did not exit cleanly left, removing the file.
-fn take(path: &Utf8Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// Takes what a session left, removing the file.
+fn take(path: &Utf8Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
     let _ = std::fs::remove_file(path);
-    (!text.is_empty()).then_some(text)
+    text.split(BETWEEN)
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
-/// Writes the draft as it changes, at most every two seconds.
+/// Writes what is typed as it changes, at most every two seconds.
 #[derive(Debug)]
 pub struct Autosave {
     path: Utf8PathBuf,
     last_written: Option<Instant>,
     last_text: String,
+    /// The messages of the last write that wait to be sent.
+    waiting: Vec<String>,
+    /// What an earlier session left, until it is sent or this one ends.
+    before: Vec<String>,
     /// Keeps the place while the session is open.
     _lock: Option<std::fs::File>,
 }
@@ -100,66 +112,88 @@ impl Autosave {
             path,
             last_written: None,
             last_text: String::new(),
+            waiting: Vec::new(),
+            before: Vec::new(),
             _lock: None,
         }
     }
 
-    /// Writes `text` when it differs from what was written and two seconds
-    /// have passed since the last write.
-    pub fn observe(&mut self, text: &str) {
-        self.observe_at(text, Instant::now());
+    /// The file for these messages, oldest first. One an earlier session left belongs to
+    /// the prompt once it stands there: whoever changes or deletes it then means it.
+    fn text_of(&mut self, waiting: &[&str], draft: &str) -> String {
+        self.before.retain(|left| left != draft);
+        let left = self.before.iter().map(String::as_str);
+        let all: Vec<&str> = left
+            .chain(waiting.iter().copied())
+            .chain([draft])
+            .filter(|message| !message.trim().is_empty())
+            .collect();
+        all.join(BETWEEN.encode_utf8(&mut [0; 4]))
+    }
+
+    /// Writes what is `waiting` to be sent, oldest first, and the `draft`, when they
+    /// differ from what was written: the draft at most every two seconds, the rest at
+    /// once. Returns how long until a draft that is not written yet may be.
+    pub fn observe(&mut self, waiting: &[&str], draft: &str) -> Option<Duration> {
+        self.observe_at(waiting, draft, Instant::now())
     }
 
     /// [`Self::observe`] at a given time, for a test's clock.
-    pub fn observe_at(&mut self, text: &str, now: Instant) {
-        if text == self.last_text {
-            return;
-        }
-        if self
-            .last_written
-            .is_some_and(|last| now.saturating_duration_since(last) < WRITE_INTERVAL)
-        {
-            return;
-        }
-        self.write(text, now);
-    }
-
-    /// How long until a change to `text` may be written, when one is waiting.
-    #[must_use]
-    pub fn due_in(&self, text: &str) -> Option<Duration> {
+    pub fn observe_at(&mut self, waiting: &[&str], draft: &str, now: Instant) -> Option<Duration> {
+        let text = self.text_of(waiting, draft);
         if text == self.last_text {
             return None;
         }
-        Some(self.last_written.map_or(Duration::ZERO, |last| {
-            WRITE_INTERVAL.saturating_sub(last.elapsed())
-        }))
+        let left = self.last_written.map_or(Duration::ZERO, |last| {
+            WRITE_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+        });
+        if *waiting == self.waiting && !left.is_zero() {
+            return Some(left);
+        }
+        self.write(text, waiting, now);
+        None
     }
 
-    /// Writes `text` now.
-    pub fn flush(&mut self, text: &str) {
-        self.write(text, Instant::now());
+    /// Writes the same now.
+    pub fn flush(&mut self, waiting: &[&str], draft: &str) {
+        let text = self.text_of(waiting, draft);
+        if text != self.last_text {
+            self.write(text, waiting, Instant::now());
+        }
     }
 
-    /// Removes the saved draft: it was sent, or the session ended cleanly.
-    pub fn clear(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        self.last_text.clear();
+    /// Keeps messages that were given back, until they are sent or the session ends.
+    pub fn keep(&mut self, messages: &[String]) {
+        for message in messages {
+            if !self.before.contains(message) {
+                self.before.push(message.clone());
+            }
+        }
     }
 
-    fn write(&mut self, text: &str, now: Instant) {
+    /// Lets go of a message that was left or given back: it is sent now.
+    pub fn sent(&mut self, message: &str) {
+        self.before.retain(|left| left.trim() != message.trim());
+    }
+
+    /// Keeps only what this session leaves unsent as it ends.
+    pub fn close(&mut self, waiting: &[&str], draft: &str) {
+        self.before.clear();
+        self.flush(waiting, draft);
+    }
+
+    fn write(&mut self, text: String, waiting: &[&str], now: Instant) {
+        self.waiting = waiting.iter().map(|text| (*text).to_owned()).collect();
         self.last_written = Some(now);
-        text.clone_into(&mut self.last_text);
         if text.is_empty() {
             let _ = std::fs::remove_file(&self.path);
-            return;
+        } else if text.len() <= MAX_DRAFT_BYTES {
+            if let Some(parent) = self.path.parent() {
+                let _ = rune_core::paths::create_missing_dir(parent);
+            }
+            let _ = rune_core::paths::write_private_atomic(&self.path, &text);
         }
-        if text.len() > MAX_DRAFT_BYTES {
-            return;
-        }
-        if let Some(parent) = self.path.parent() {
-            let _ = rune_core::paths::create_missing_dir(parent);
-        }
-        let _ = rune_core::paths::write_private_atomic(&self.path, text);
+        self.last_text = text;
     }
 }
 
@@ -181,42 +215,77 @@ mod tests {
         let (_dir, path) = fixture();
         let mut autosave = Autosave::new(path.clone());
         let start = Instant::now();
-        autosave.observe_at("a", start);
-        assert_eq!(std::fs::read_to_string(&path).expect("first"), "a");
-        autosave.observe_at("ab", start + Duration::from_millis(500));
-        assert_eq!(std::fs::read_to_string(&path).expect("held"), "a");
-        autosave.observe_at("abc", start + Duration::from_secs(2));
-        assert_eq!(std::fs::read_to_string(&path).expect("second"), "abc");
-        assert_eq!(autosave.due_in("abc"), None);
-        assert!(autosave.due_in("abcd").is_some());
-        autosave.flush("abcd");
-        assert_eq!(std::fs::read_to_string(&path).expect("flushed"), "abcd");
+        let read = || std::fs::read_to_string(&path).expect("the file");
+        assert_eq!(autosave.observe_at(&[], "a", start), None);
+        assert_eq!(read(), "a");
+        let soon = start + Duration::from_millis(500);
+        assert_eq!(
+            autosave.observe_at(&[], "ab", soon),
+            Some(Duration::from_millis(1_500))
+        );
+        assert_eq!(read(), "a");
+        assert_eq!(
+            autosave.observe_at(&[], "abc", start + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(read(), "abc");
+        assert_eq!(autosave.observe(&[], "abc"), None);
+        assert!(autosave.observe(&[], "abcd").is_some());
+        autosave.flush(&[], "abcd");
+        assert_eq!(read(), "abcd");
     }
 
     #[test]
     fn an_empty_draft_removes_the_file() {
         let (_dir, path) = fixture();
         let mut autosave = Autosave::new(path.clone());
-        autosave.flush("draft");
+        autosave.flush(&[], "draft");
         assert!(path.exists());
-        autosave.flush("");
+        autosave.flush(&[""], " ");
         assert!(!path.exists());
-        autosave.flush("again");
-        autosave.clear();
-        assert!(!path.exists());
-        assert_eq!(take(&path), None);
+        assert!(take(&path).is_empty());
         std::fs::write(&path, "left").expect("left");
-        assert_eq!(take(&path).as_deref(), Some("left"));
+        assert_eq!(take(&path), ["left"]);
         assert!(!path.exists());
     }
 
-    /// The draft a closed session left. A process that another test starts just
+    #[test]
+    fn what_was_left_stays_kept_beside_what_is_typed_until_it_is_sent() {
+        let (_dir, path) = fixture();
+        let mut autosave = Autosave::new(path.clone());
+        autosave.before = vec!["one\ntwo".to_owned(), "three".to_owned()];
+        autosave.flush(&["queued"], "typing");
+        let mut again = Autosave::new(path.clone());
+        again.before = take(&path);
+        assert_eq!(again.before, ["one\ntwo", "three", "queued", "typing"]);
+        // Brought back into the prompt it is there once, and sent it is gone.
+        again.flush(&[], "three");
+        assert_eq!(take(&path), ["one\ntwo", "queued", "typing", "three"]);
+        // Deleted there it is gone too, and changed it is there as it is now.
+        again.flush(&[], "");
+        assert_eq!(take(&path), ["one\ntwo", "queued", "typing"]);
+        again.flush(&[], "typing");
+        again.flush(&[], "typing on");
+        assert_eq!(take(&path), ["one\ntwo", "queued", "typing on"]);
+        again.sent("queued ");
+        again.flush(&[], "");
+        assert_eq!(take(&path), ["one\ntwo"]);
+        again.close(&["last"], "");
+        assert_eq!(take(&path), ["last"]);
+        again.close(&[], "");
+        assert!(!path.exists());
+    }
+
+    /// What a closed session left. A process that another test starts just
     /// then can hold on to the lock for a moment.
-    fn left_in(paths: &Paths, workspace: &Utf8Path) -> Option<String> {
+    fn left_in(paths: &Paths, workspace: &Utf8Path) -> Vec<String> {
         let started = Instant::now();
         loop {
-            let (_, left) = open(paths, workspace);
-            if left.is_some() || started.elapsed() > Duration::from_secs(30) {
+            let (place, left) = open(paths, workspace);
+            if !left.is_empty() || started.elapsed() > Duration::from_secs(30) {
+                if let Some(mut place) = place {
+                    place.close(&[], "");
+                }
                 return left;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -230,20 +299,33 @@ mod tests {
         let work = Utf8Path::new("/work/one");
         let (first, left) = open(&paths, work);
         let mut first = first.expect("a place");
-        assert_eq!(left, None);
-        first.flush("the first draft");
+        assert!(left.is_empty());
+        first.flush(&[], "the first draft");
         let (second, left) = open(&paths, work);
         let mut second = second.expect("a place of its own");
-        assert_eq!(left, None, "the first session is still open");
-        second.flush("the second draft");
-        assert_eq!(open(&paths, work).1, None);
+        assert!(left.is_empty(), "the first session is still open");
+        second.flush(&[], "the second draft");
+        assert!(open(&paths, work).1.is_empty());
 
         // Dropped without a clean exit, as when the process ends.
         drop(second);
-        assert_eq!(left_in(&paths, work).as_deref(), Some("the second draft"));
+        assert_eq!(left_in(&paths, work), ["the second draft"]);
         drop(first);
-        assert_eq!(left_in(&paths, work).as_deref(), Some("the first draft"));
-        assert_eq!(open(&paths, work).1, None, "each comes back once");
+        assert_eq!(left_in(&paths, work), ["the first draft"]);
+        assert!(open(&paths, work).1.is_empty(), "each comes back once");
+    }
+
+    #[test]
+    fn what_was_left_and_not_taken_up_is_there_after_another_kill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::resolve(None, None, None, None, dir.path().to_str());
+        let work = Utf8Path::new("/work/two");
+        std::fs::create_dir_all(paths.state_root.join("drafts")).expect("folder");
+        std::fs::write(path(&paths, work), "old").expect("left");
+        let (place, left) = open(&paths, work);
+        assert_eq!(left, ["old"]);
+        drop(place);
+        assert_eq!(left_in(&paths, work), ["old"]);
     }
 
     #[test]

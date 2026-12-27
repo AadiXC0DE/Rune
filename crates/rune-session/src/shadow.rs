@@ -8,10 +8,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
 use rune_core::private_files::{Below, PrivateFiles};
+use rune_core::{SortedMap, SortedSet};
 use rune_exec::session::{Input, POLL_INTERVAL, Process};
 use sha2::{Digest as _, Sha256};
 
@@ -29,6 +29,8 @@ pub use touched::{Entry, HeldFile, Touched};
 
 /// Directory under the state root that holds one shadow per workspace.
 const CHECKPOINTS_DIR: &str = "checkpoints";
+/// File in a shadow with the list of what the last snapshot holds.
+const INDEX_FILE: &str = "rune-index";
 /// File in a shadow naming the workspace it belongs to.
 const WORKSPACE_FILE: &str = "rune-workspace";
 /// Untracked files larger than this are left out of a snapshot.
@@ -79,6 +81,8 @@ pub enum ChangeKind {
     /// Another repository in the project, which a restore leaves as it is. Only the
     /// commit it is at differs.
     Repository,
+    /// A link that this system does not let the user make, so a restore leaves it out.
+    Link,
 }
 
 impl FileChange {
@@ -102,7 +106,7 @@ impl FileChange {
     pub fn line(&self) -> String {
         let letter = match self.kind {
             ChangeKind::Added => 'A',
-            ChangeKind::Modified | ChangeKind::Repository => 'M',
+            ChangeKind::Modified | ChangeKind::Repository | ChangeKind::Link => 'M',
             ChangeKind::Deleted => 'D',
             ChangeKind::Kept => return self.undo_line(true),
         };
@@ -130,14 +134,19 @@ impl FileChange {
                 if done { "kept" } else { "keep" },
                 self.path
             ),
-            (ChangeKind::Repository, _, _) => format!(
-                "{}: {} (a repository of its own)",
+            (ChangeKind::Repository | ChangeKind::Link, _, _) => format!(
+                "{}: {} ({})",
                 if done {
                     "not restored"
                 } else {
                     "stays as it is"
                 },
-                self.path
+                self.path,
+                if self.kind == ChangeKind::Link {
+                    "a link, which Windows does not let Rune make"
+                } else {
+                    "a repository of its own"
+                }
             ),
             (ChangeKind::Added, _, _) => format!("delete{past} {}", self.path),
             (_, Some(added), Some(removed)) => {
@@ -167,6 +176,9 @@ pub struct Snapshot {
 }
 
 impl Shadow {
+    /// What the error of a restore names that left some files as they became.
+    pub const HALF: &str = "restored_whole";
+
     /// The store's git directory, as git is given it.
     #[must_use]
     pub fn git_dir(&self) -> &Utf8Path {
@@ -223,19 +235,39 @@ impl Shadow {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 paths.ensure_roots()?;
-                paths::create_dir_private(&paths.state_root.join(CHECKPOINTS_DIR))?;
-                shadow.create()?;
+                let stores = paths.state_root.join(CHECKPOINTS_DIR);
+                paths::create_dir_private(&stores)?;
+                if !shadow.take_over(&stores) {
+                    shadow.create()?;
+                }
             }
             Err(error) => return Err(error.into()),
         }
         Ok(Some(shadow))
     }
 
+    /// Takes over the store of this folder from before the case of its name was changed.
+    fn take_over(&self, stores: &Utf8Path) -> bool {
+        let stores = stores.read_dir_utf8().into_iter().flatten().flatten();
+        for store in stores {
+            let marker = store.path().join(WORKSPACE_FILE);
+            let Ok(recorded) = std::fs::read_to_string(&marker) else {
+                continue;
+            };
+            if rune_policy::trust::is_folder(recorded.trim_end(), &self.workspace) {
+                let name = format!("{}\n", self.workspace);
+                return std::fs::rename(store.path(), &self.git_dir).is_ok()
+                    && paths::write_private(&self.git_dir.join(WORKSPACE_FILE), &name).is_ok();
+            }
+        }
+        false
+    }
+
     /// The shadow of a canonical workspace path, whether or not it exists yet.
     fn at(paths: &Paths, workspace: Utf8PathBuf) -> Self {
         let git_dir = for_git(shadow_dir(paths, &workspace));
         Self {
-            index: git_dir.join("rune-index"),
+            index: git_dir.join(INDEX_FILE),
             exclude: git_dir.join("info").join("rune-exclude"),
             sessions: paths.sessions_dir(),
             git_dir,
@@ -479,6 +511,7 @@ impl Shadow {
         let mut changes = Vec::new();
         // One a store from an earlier version holds is not restored either.
         let private = self.private_files();
+        let links = std::cell::OnceCell::new();
         while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
             // `:<mode> <mode> <object> <object> <letter>`
             let modes = meta.get(1..14).unwrap_or_default();
@@ -489,15 +522,21 @@ impl Shadow {
                 {
                     ChangeKind::Repository
                 }
-                Some(b'A') => ChangeKind::Added,
                 Some(b'D') => ChangeKind::Deleted,
+                _ if modes.ends_with(b"120000")
+                    && !links.get_or_init(|| makes_links(&self.git_dir)) =>
+                {
+                    ChangeKind::Link
+                }
+                Some(b'A') => ChangeKind::Added,
                 _ => ChangeKind::Modified,
             };
             let path = String::from_utf8_lossy(path).into_owned();
             if private.holds(&self.workspace.join(&path)) {
                 continue;
             }
-            let counts = counts.get(&path).filter(|_| kind != ChangeKind::Repository);
+            let whole = !matches!(kind, ChangeKind::Repository | ChangeKind::Link);
+            let counts = counts.get(&path).filter(|_| whole);
             let (added, removed) = counts.copied().unwrap_or((None, None));
             changes.push(FileChange {
                 path,
@@ -690,17 +729,26 @@ impl Shadow {
         } else {
             format!("already changed and not put back: {}", stuck.join(", "))
         };
-        RuneError::new(error.code(), format!("{}; {left}", error.message()))
-            .with_hint("close the programs that use it, see that it can be written, and try again")
+        let whole = stuck.is_empty();
+        let error = RuneError::new(error.code(), format!("{}; {left}", error.message()))
+            .with_hint("close the programs that use it, see that it can be written, and try again");
+        if whole {
+            error
+        } else {
+            error.with_invariant(Self::HALF)
+        }
     }
 
     /// Why a file could not be put back or removed.
     fn stuck(&self, path: &str, error: &RuneError) -> RuneError {
         let folder = std::fs::symlink_metadata(self.workspace.join(path));
+        let source = std::error::Error::source(error);
         let why = if folder.is_ok_and(|meta| meta.is_dir()) {
-            "there is a folder in its place that has other files"
+            "there is a folder in its place that has other files".to_owned()
+        } else if let Some(error) = source.and_then(|error| error.downcast_ref()) {
+            paths::plain_reason(error)
         } else {
-            error.message()
+            error.message().to_owned()
         };
         RuneError::new(error.code(), format!("{path} could not be put back: {why}"))
     }
@@ -710,23 +758,25 @@ impl Shadow {
     pub fn begin_restore(&self, session: &str, event: &SessionEvent) -> Result<()> {
         let event = serde_json::to_string(event)
             .map_err(|error| RuneError::new(ErrorCode::Internal, error.to_string()))?;
-        paths::write_private(&self.restore_note(session), &event)
+        paths::write_private_atomic(&restore_note(&self.git_dir, session), &event)
     }
 
     /// Takes the note back, the files being as the log says or as they were.
     pub fn end_restore(&self, session: &str) {
-        let _ = std::fs::remove_file(self.restore_note(session));
+        let _ = std::fs::remove_file(restore_note(&self.git_dir, session));
     }
 
     /// What a session was about when it was killed while it put files back.
     #[must_use]
     pub fn cut_off_restore(&self, session: &str) -> Option<SessionEvent> {
-        let event = std::fs::read_to_string(self.restore_note(session)).ok()?;
-        serde_json::from_str(&event).ok()
+        Self::noted(&self.git_dir, session)
     }
 
-    fn restore_note(&self, session: &str) -> Utf8PathBuf {
-        self.git_dir.join(format!("rune-restoring-{session}"))
+    /// The same for the store in this folder, also while somebody works with it.
+    #[must_use]
+    pub fn noted(git_dir: &Utf8Path, session: &str) -> Option<SessionEvent> {
+        let event = std::fs::read_to_string(restore_note(git_dir, session)).ok()?;
+        serde_json::from_str(&event).ok()
     }
 
     /// The tree a commit or tree id names.
@@ -970,15 +1020,33 @@ impl Shadow {
         if mode == "120000" {
             #[cfg(unix)]
             std::os::unix::fs::symlink(String::from_utf8_lossy(bytes).as_ref(), &temporary)?;
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let to = String::from_utf8_lossy(bytes).replace('/', "\\");
+                let folder = destination.parent().unwrap_or(&destination);
+                if folder.join(&to).is_dir() {
+                    std::os::windows::fs::symlink_dir(&to, &temporary)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&to, &temporary)?;
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             std::fs::write(&temporary, bytes)?;
         } else {
             #[cfg(unix)]
             modes::write(&temporary, &destination, recorded, mode == "100755", bytes)?;
             #[cfg(not(unix))]
-            std::fs::write(&temporary, bytes)?;
+            {
+                std::fs::write(&temporary, bytes)?;
+                // The one mark a file has here for who may change it.
+                if let Ok(meta) = std::fs::symlink_metadata(&destination)
+                    && meta.permissions().readonly()
+                {
+                    std::fs::set_permissions(&temporary, meta.permissions())?;
+                }
+            }
         }
-        std::fs::rename(&temporary, &destination).map_err(|error| {
+        paths::move_into_place(&temporary, &destination).map_err(|error| {
             let _ = std::fs::remove_file(&temporary);
             error.into()
         })
@@ -1331,6 +1399,17 @@ pub fn remove_session(paths: &Paths, workspace: &Utf8Path, session: &str) -> Res
     Ok(())
 }
 
+/// The files the last snapshot in a store holds, by their paths from the workspace on.
+/// Whoever writes one replaces the list at once, so it can be read at any time.
+#[must_use]
+pub fn stored_names(git_dir: &Utf8Path) -> SortedSet<String> {
+    let index = std::fs::read(git_dir.join(INDEX_FILE)).ok();
+    let entries = index.and_then(|bytes| rune_core::git_index::parse(&bytes, 20));
+    let files = entries.into_iter().flatten();
+    let files = files.filter(|entry| entry.mode() != rune_core::git_index::SUBMODULE);
+    files.map(|entry| entry.path).collect()
+}
+
 /// Size in bytes of a workspace's checkpoint store, or None when it has none.
 pub fn store_size(paths: &Paths, workspace: &Utf8Path) -> Option<u64> {
     let shadow = Shadow::at(paths, rune_policy::trust::canonical_workspace(workspace));
@@ -1339,6 +1418,23 @@ pub fn store_size(paths: &Paths, workspace: &Utf8Path) -> Option<u64> {
         .join(WORKSPACE_FILE)
         .is_file()
         .then(|| shadow.size())
+}
+
+/// Whether links can be made in this folder, which Windows lets only some users do.
+fn makes_links(folder: &Utf8Path) -> bool {
+    let tried = folder.join("rune-link");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file("rune", &tried);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink("rune", &tried);
+    #[cfg(not(any(windows, unix)))]
+    let made = std::fs::write(&tried, "");
+    let _ = std::fs::remove_file(&tried);
+    made.is_ok()
+}
+
+fn restore_note(git_dir: &Utf8Path, session: &str) -> Utf8PathBuf {
+    git_dir.join(format!("rune-restoring-{session}"))
 }
 
 /// The shadow directory of a canonical workspace path.
@@ -1649,6 +1745,77 @@ mod tests {
         assert_eq!(shadow.restore(&now, &tree).expect("restored").len(), 1);
         let text = std::fs::read_to_string(folder.join("deep.txt")).expect("read");
         assert_eq!(text, "one\n");
+    }
+
+    /// Windows moves nothing over a file that may not be written, and one that was put
+    /// back lost the mark.
+    #[test]
+    fn a_file_that_may_not_be_changed_comes_back_as_such() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let path = fixture.workspace.join("a.txt");
+        let close = |closed: bool| {
+            let mut permissions = std::fs::metadata(&path).expect("there").permissions();
+            #[cfg(unix)]
+            std::os::unix::fs::PermissionsExt::set_mode(
+                &mut permissions,
+                if closed { 0o444 } else { 0o644 },
+            );
+            #[cfg(not(unix))]
+            permissions.set_readonly(closed);
+            std::fs::set_permissions(&path, permissions).expect("permissions");
+        };
+        close(true);
+        let (before, _) = shadow.stage().expect("staged");
+        close(false);
+        std::fs::write(&path, "changed\n").expect("file");
+        close(true);
+        let (now, _) = shadow.stage().expect("staged");
+        assert_eq!(shadow.restore(&now, &before).expect("restored").len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "a\n");
+        assert!(
+            std::fs::metadata(&path)
+                .expect("there")
+                .permissions()
+                .readonly()
+        );
+        close(false);
+    }
+
+    /// A text file with the target of the link was written in its place.
+    #[test]
+    fn a_link_is_made_again_or_named_and_never_becomes_a_file() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let (now, _) = shadow.stage().expect("staged");
+        let id = "0".repeat(40);
+        let listed = shadow.list(&now, &[]).expect("listed");
+        let object = stored(&listed)
+            .next()
+            .map_or(id.as_str(), |(_, stored)| stored.object);
+        // The content of a.txt stands for where it led.
+        let link = Entry {
+            mode: "120000".to_owned(),
+            object: object.to_owned(),
+        };
+        let files = [("ln", Some(&link))].into_iter().collect();
+        let with_link = shadow.with_files(&now, &files).expect("a tree");
+        let changes = shadow.restore(&now, &with_link).expect("restored");
+        assert_eq!(changes.len(), 1);
+        let made = std::fs::symlink_metadata(fixture.workspace.join("ln"));
+        if changes[0].kind == ChangeKind::Link {
+            assert!(cfg!(windows) && made.is_err());
+            let line = changes[0].reversed().undo_line(true);
+            assert!(line.starts_with("not restored: ln (a link"), "{line}");
+        } else {
+            assert!(made.expect("there").is_symlink());
+        }
     }
 
     #[test]

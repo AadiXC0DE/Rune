@@ -44,6 +44,8 @@ pub struct Picker {
     /// Whether entries holding the query's characters in order also match,
     /// after the entries containing it.
     fuzzy: bool,
+    /// Whether the highlight is on a row the caller draws below these.
+    away: bool,
 }
 
 impl Picker {
@@ -63,7 +65,14 @@ impl Picker {
             window: window.max(1),
             current: None,
             fuzzy: false,
+            away: false,
         }
+    }
+
+    /// Takes the highlight off the list, for a row the caller adds below it, or puts
+    /// it back.
+    pub const fn set_away(&mut self, away: bool) {
+        self.away = away;
     }
 
     /// Also matches entries that hold the query's characters in order, so
@@ -255,6 +264,12 @@ impl Picker {
         true
     }
 
+    /// How many matches are above the first one that is shown.
+    #[must_use]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
     /// Moves the window so the highlight is inside it.
     fn follow(&mut self) {
         let last = self.offset.saturating_add(self.window);
@@ -285,7 +300,9 @@ impl Picker {
             .collect::<Vec<usize>>();
 
         if shown.is_empty() {
-            return vec![styled(&dim, &format!("  no match for `{}`", self.query))];
+            let hidden = rune_core::secrets::hidden_while_typed(&self.query);
+            let query = hidden.as_deref().unwrap_or(&self.query);
+            return vec![styled(&dim, &format!("  no match for `{query}`"))];
         }
 
         let mut rows: Vec<String> = Vec::with_capacity(shown.len().saturating_add(1));
@@ -293,7 +310,7 @@ impl Picker {
             let Some(item) = self.items.get(*index) else {
                 continue;
             };
-            let here = self.offset.saturating_add(position) == self.cursor;
+            let here = !self.away && self.offset.saturating_add(position) == self.cursor;
             let mut row = if here {
                 styled(&accent, &format!("> {item}"))
             } else {
@@ -318,12 +335,6 @@ impl Picker {
             ));
         }
         rows
-    }
-
-    /// Returns the keys the picker responds to.
-    #[must_use]
-    pub const fn hint() -> &'static str {
-        "type to narrow, up/down choose, enter accept, esc cancel"
     }
 }
 

@@ -326,14 +326,14 @@
 <table>
 <thead><tr><th scope="col"></th><th scope="col">On disk</th><th scope="col">First usable screen</th><th scope="col">Memory, waiting</th><th scope="col"><code>--version</code></th></tr></thead>
 <tbody>
-<tr><th scope="row">Rune 0.2.0</th><td>7.9 MB</td><td>78 ms</td><td>8 MiB</td><td>2 ms</td></tr>
-<tr><th scope="row">pi 1.12.0</th><td>125 MB</td><td>419 ms</td><td>116 MiB</td><td>313 ms</td></tr>
-<tr><th scope="row">opencode 2.6.7</th><td>271 MB</td><td>550 ms</td><td>385 MiB</td><td>144 ms</td></tr>
-<tr><th scope="row">Claude Code 2.1.358</th><td>326 MB</td><td>676 ms</td><td>117 MiB</td><td>18 ms</td></tr>
+<tr><th scope="row">Rune 0.2.1</th><td>8.0 MB</td><td>51 ms</td><td>8 MiB</td><td>1 ms</td></tr>
+<tr><th scope="row">pi 1.12.0</th><td>125 MB</td><td>229 ms</td><td>116 MiB</td><td>182 ms</td></tr>
+<tr><th scope="row">opencode 2.6.7</th><td>271 MB</td><td>290 ms</td><td>386 MiB</td><td>76 ms</td></tr>
+<tr><th scope="row">Claude Code 2.1.358</th><td>326 MB</td><td>606 ms</td><td>117 MiB</td><td>10 ms</td></tr>
 </tbody>
 </table>
 <!-- /start table --></div>
-        <p>We installed the newest version of each on 26 December 2026 and started it ten times in turn, signed out. These are the medians.</p>
+        <p>We installed the newest version of each on 27 December 2026 and started it ten times in turn, signed out. These are the medians.</p>
         <p>On disk is the program and the packages it needs. pi also needs Node.js, another 125 MB that is not in its number. The opencode package brings four builds, about 1 GB; we count only the one it runs. The first usable screen is the prompt, or the first question a new user gets. For opencode it is timed with its background server already running, which is the faster case. Memory is every process of a waiting session, that server included.</p>
         <p>Repeat it with <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/start.py"><code>bench/start.py</code></a>. The numbers are in <a href="https://github.com/AadiXC0DE/Rune/blob/main/bench/rounds/start.json"><code>bench/rounds/start.json</code></a>.</p>
       </div>

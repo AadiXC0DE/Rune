@@ -148,7 +148,8 @@ impl History {
             return Ok(());
         }
         let mut entry = entry;
-        entry.text = text;
+        // It is a file like the others: a key in it is hidden as it is in the request.
+        entry.text = rune_core::secrets::mask_typed(&text).into_owned();
 
         let _lock = self.lock()?;
         let (entries, stored) = read(&self.path)?;

@@ -5,12 +5,14 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rune_core::error::Result;
+use rune_core::secrets::hidden_while_typed;
 use rune_term::footer::{self, UiState};
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Display, Entry};
 
 use super::calls::edit_hunks;
 use super::saved::event_entries;
+use super::text::styled;
 use super::{SessionHost, lock_value};
 
 /// Restores the main terminal even when rendering fails or unwinds.
@@ -278,13 +280,42 @@ pub(super) fn view_transcript(
     view_with(reader, host, &ViewerSource::Session)
 }
 
-/// Opens fixed text in the viewer, from its top, such as `/help`.
-pub(super) fn view_text(
+/// Opens a page laid out in two columns, at the heading `at` or at its top.
+pub(super) fn view_page(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
-    entries: Vec<Entry>,
+    text: String,
+    at: Option<&'static str>,
 ) -> Result<()> {
-    view_with(reader, host, &ViewerSource::Fixed(entries))
+    view_with(
+        reader,
+        host,
+        &ViewerSource::Page(vec![Entry::page(text)], at),
+    )
+}
+
+/// A row of a page: a heading, or a key or command and dim what it does.
+fn page_row(row: String, heading: &str, dim: &str) -> String {
+    /// From here on a row only goes on with what an earlier one says.
+    const SECOND: usize = 12;
+    let text = row.trim_start();
+    let indent = row.len().saturating_sub(text.len());
+    if text.is_empty() {
+        return row;
+    }
+    if indent == 0 {
+        return styled(heading, &row);
+    }
+    if indent >= SECOND {
+        return styled(dim, &row);
+    }
+    match text.find("  ") {
+        Some(gap) => {
+            let (left, right) = row.split_at(indent.saturating_add(gap));
+            format!("{left}{}", styled(dim, right))
+        }
+        None => row,
+    }
 }
 
 /// Opens one subagent's transcript, read only, kept current while it works.
@@ -301,8 +332,8 @@ pub(super) fn view_agent(
 enum ViewerSource<'a> {
     /// The live session.
     Session,
-    /// Entries that never change.
-    Fixed(Vec<Entry>),
+    /// A page in two columns, opened at one of its headings.
+    Page(Vec<Entry>, Option<&'static str>),
     /// One subagent's transcript, by its ordinal on the board.
     Agent(&'a crate::agent_board::Board, u64),
 }
@@ -312,7 +343,7 @@ impl ViewerSource<'_> {
     fn signature(&self, host: &SessionHost) -> (usize, usize, usize) {
         match self {
             Self::Session => viewer_signature(host),
-            Self::Fixed(_) => (0, 0, 0),
+            Self::Page(..) => (0, 0, 0),
             Self::Agent(board, seq) => board.version(*seq).map_or((0, 0, 0), |(version, state)| {
                 (
                     usize::try_from(version).unwrap_or(usize::MAX),
@@ -327,7 +358,7 @@ impl ViewerSource<'_> {
     fn entries(&self, host: &SessionHost) -> Vec<Entry> {
         match self {
             Self::Session => viewer_entries(host),
-            Self::Fixed(entries) => entries.clone(),
+            Self::Page(entries, _) => entries.clone(),
             Self::Agent(board, seq) => board.transcript(*seq),
         }
     }
@@ -349,7 +380,7 @@ fn view_with(
             .load(std::sync::atomic::Ordering::Relaxed),
     );
     let mut signature = source.signature(host);
-    let live = !matches!(source, ViewerSource::Fixed(_));
+    let live = !matches!(source, ViewerSource::Page(..));
     let mut details = match source {
         ViewerSource::Session => transcript::ToolDetails::new(viewer_entries(host))
             .with_cache(Arc::clone(&host.viewer_cache)),
@@ -371,10 +402,28 @@ fn view_with(
             host.ascii,
         );
     };
+    // The rows of a page have their colours put on here: what is searched is their text.
+    let theme = host.theme();
+    let heading = format!("\u{1b}[1m{}", theme.sgr(Slot::Heading, host.depth));
+    let quiet = theme.sgr(Slot::Dim, host.depth);
+    let painted = |rows: Vec<String>| -> Vec<String> {
+        if live {
+            return rows;
+        }
+        rows.into_iter()
+            .map(|row| page_row(row, &heading, &quiet))
+            .collect()
+    };
     let mut built = details.rows(display(size.0));
-    let mut view = rune_term::screen::Transcript::new(std::mem::take(&mut built.rows));
-    if live {
-        view.jump(usize::MAX, view.body(size.1.saturating_sub(1)));
+    let first = match source {
+        ViewerSource::Page(_, at) => {
+            at.and_then(|at| built.rows.iter().position(|row| row.trim_end() == at))
+        }
+        _ => None,
+    };
+    let mut view = rune_term::screen::Transcript::new(painted(std::mem::take(&mut built.rows)));
+    if let Some(first) = first.or(live.then_some(usize::MAX)) {
+        view.jump(first, view.body(size.1.saturating_sub(1)));
     }
     let mut starts = built.starts;
     let mut mode = ViewerMode::Browse;
@@ -430,7 +479,7 @@ fn view_with(
             let built = details.rows(display(size.0));
             starts = built.starts;
             let top = if following { usize::MAX } else { view.top() };
-            rebuild(&mut view, built.rows, top, height);
+            rebuild(&mut view, painted(built.rows), top, height);
             if !following {
                 new_rows = new_rows.saturating_add(view.len().saturating_sub(before));
             }
@@ -455,7 +504,9 @@ fn view_with(
             };
             let width = usize::from(size.0);
             let footer = match &mode {
-                ViewerMode::Search(query) => format!("/{query}"),
+                ViewerMode::Search(query) => {
+                    format!("/{}", hidden_while_typed(query).as_deref().unwrap_or(query))
+                }
                 ViewerMode::Browse => notice
                     .clone()
                     .or_else(|| follow_row(new_rows.min(below), following).map(|row| dim(&row)))
@@ -569,7 +620,7 @@ fn view_with(
                     following = false;
                     built.selected.unwrap_or(view.top())
                 };
-                rebuild(&mut view, built.rows, top, height);
+                rebuild(&mut view, painted(built.rows), top, height);
             }
             TranscriptAction::Char(_)
             | TranscriptAction::Backspace

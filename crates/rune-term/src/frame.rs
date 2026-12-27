@@ -908,7 +908,7 @@ mod tests {
         let composed = compose(&regions, 80, 24).expect("compose");
         assert_eq!(
             composed.row_text(23),
-            "claude-sonnet-4 | auto | ctx 12% | /Users/dev/rune 9f2c1a7b"
+            "auto \u{b7} claude-sonnet-4 \u{b7} ctx 12% \u{b7} /Users/dev/rune 9f2c1a7b"
         );
         assert_eq!(
             composed.row_text(22),

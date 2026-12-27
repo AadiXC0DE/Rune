@@ -74,6 +74,10 @@ const SCRIPT = [
   },
 ];
 
+// Rune asks once more when nothing has checked a change. It is no message of the person.
+const REMINDER = '<harness_check>';
+const NOT_CHECKED = { text: 'Not checked here: the tests need a machine that can run cargo.' };
+
 const OFF_SCRIPT = {
   text: 'This is the scripted model, and it knows one task. Type /model to use a real one, in this browser or through an endpoint you name, or /reset to watch the task again.',
 };
@@ -120,7 +124,7 @@ export function scriptedTransport() {
     const { task, replies } = position(body.messages || []);
     await sleep(240);
     const onScript = task.trim().toLowerCase() === SCRIPTED_TASK.toLowerCase();
-    const step = onScript ? SCRIPT[replies] : replies === 0 ? OFF_SCRIPT : null;
+    const step = task.startsWith(REMINDER) ? NOT_CHECKED : onScript ? SCRIPT[replies] : replies === 0 ? OFF_SCRIPT : null;
     return {
       status: 200,
       contentType: 'text/event-stream',

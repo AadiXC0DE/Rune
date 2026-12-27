@@ -67,6 +67,9 @@ pub struct Command {
     pub raw: String,
     /// The words after quoting is removed, redirections left out.
     pub words: Vec<String>,
+    /// How many of the commands right before it in the list stand inside it: in a
+    /// substitution, or in a script it hands to a shell.
+    pub inside: usize,
     /// True when only a rule naming the command exactly can allow it: it
     /// writes a file through a redirection, or its text could not be read to
     /// the end.
@@ -574,6 +577,8 @@ const RUNS_TEXT: &[&str] = &[
 #[derive(Debug)]
 struct Pending {
     start: usize,
+    /// How many commands were read before it.
+    before: usize,
     words: Vec<String>,
     shapes: Vec<Shape>,
     word: String,
@@ -596,9 +601,10 @@ struct Pending {
 }
 
 impl Pending {
-    fn at(start: usize) -> Self {
+    fn at(start: usize, before: usize) -> Self {
         Self {
             start,
+            before,
             words: Vec::new(),
             shapes: Vec::new(),
             word: String::new(),
@@ -736,7 +742,7 @@ impl Parser {
     /// Reads commands until `close` or the end of the line, returning true
     /// when the list ended where it was expected to.
     fn list(&mut self, close: Option<char>) -> bool {
-        let mut pending = Pending::at(self.pos);
+        let mut pending = Pending::at(self.pos, self.commands.len());
         while let Some(character) = self.peek(0) {
             if close == Some(character) {
                 self.finish(pending, self.pos);
@@ -771,7 +777,7 @@ impl Parser {
                     self.finish(pending, self.pos);
                     self.advance(1);
                     let _ = self.nest(Some(')'));
-                    pending = Pending::at(self.pos);
+                    pending = Pending::at(self.pos, self.commands.len());
                 }
                 ')' | ';' | '&' | '|' | '\n' => {
                     let before = self.commands.len();
@@ -794,7 +800,7 @@ impl Parser {
                     if character == '\n' {
                         self.read_documents();
                     }
-                    pending = Pending::at(self.pos);
+                    pending = Pending::at(self.pos, self.commands.len());
                 }
                 '#' if !pending.in_word => self.comment(),
                 // A carriage return ends a word on Windows and is part of one elsewhere.
@@ -902,7 +908,7 @@ impl Parser {
             return;
         }
         let mut nested = Self::new(body, self.depth.saturating_add(1));
-        let mut ignored = Pending::at(0);
+        let mut ignored = Pending::at(0, 0);
         while let Some(character) = nested.peek(0) {
             match character {
                 '\\' => nested.advance(2),
@@ -954,9 +960,10 @@ impl Parser {
             }
             from = after;
         }
-        let command = Command {
+        let mut command = Command {
             raw,
             words: pending.words,
+            inside: 0,
             needs_exact: pending.needs_exact,
             shapes: pending.shapes,
             bare: kept.join(" "),
@@ -969,6 +976,7 @@ impl Parser {
         for script in command.scripts() {
             self.nest_line(&script);
         }
+        command.inside = self.commands.len().saturating_sub(pending.before);
         if let Some(before) = pending.before_both
             && before < command.words.len()
         {

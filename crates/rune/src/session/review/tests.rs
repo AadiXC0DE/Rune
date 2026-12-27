@@ -489,7 +489,7 @@ fn a_change_in_a_large_file_is_in_the_review() {
         write("huge.py", &huge.replacen("value_100 ", "VALUE_100 ", 1));
     });
     let large = format!(
-        "huge.py|+0 -0|too large to show, {} bytes, was too large for a snapshot",
+        "huge.py|+0 -0|too large to show, {} bytes, was not kept: it is over 2 MiB",
         huge.len()
     );
     assert_eq!(listed(), ["big.py|+1 -1|", large.as_str()]);
@@ -505,7 +505,7 @@ fn a_change_in_a_large_file_is_in_the_review() {
         checkpoints.turn_started(turn);
         assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
         let change = crate::checkpoint::Change::of(vec!["other.py".to_owned()]);
-        checkpoints.before_change(false, &workspace, change, |_| {});
+        checkpoints.before_change(false, &workspace, change, &|_| {});
         write("other.py", text);
         checkpoints.turn_finished(turn, None);
         assert!(checkpoints.wait_idle(Duration::from_secs(60)));

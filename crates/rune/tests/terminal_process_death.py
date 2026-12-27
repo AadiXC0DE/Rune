@@ -183,10 +183,9 @@ with tempfile.TemporaryDirectory(prefix="rune-r058-") as directory:
         launch("resume", "last")
         wait_for("/ commands")
         replay = transcript.decode(errors="replace")
-        assert f"session {session_id}" in replay, replay
         for line in partial.splitlines():
             assert replay.count(line) == 1, replay
-        assert replay.count("[interrupted]") == 1, replay
+        assert replay.count("  interrupted") == 1, replay
         assert "STREAM-04" not in replay, replay
         # The last turn never finished, so the resumed session offers to
         # continue it, naming where it stopped.
@@ -212,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r058-") as directory:
         launch("resume", session_id)
         wait_for("/ commands")
         replay = transcript.decode(errors="replace")
-        for text in [*partial.splitlines(), "AFTER_RESUME_OK", "[interrupted]"]:
+        for text in [*partial.splitlines(), "AFTER_RESUME_OK", "  interrupted"]:
             assert replay.count(text) == 1, replay
         # A later turn finished, so nothing is offered again.
         assert "the last turn stopped before it finished" not in replay, replay

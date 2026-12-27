@@ -546,7 +546,7 @@ impl Host for SessionHost {
             } => self.call_finished(call, output, *elapsed),
             Event::ToolDenied { call, reason } => {
                 let mut lines = self.narration_rows();
-                lines.extend(self.refusal_rows(&call.name, reason));
+                lines.extend(self.refusal_rows(call, reason));
                 if lines.is_empty() {
                     self.draw_stream();
                 } else {
@@ -791,12 +791,15 @@ impl Host for SessionHost {
 impl SessionHost {
     /// The rows for a call that was not allowed. What the user decided was
     /// already said where they decided it, except in a session of lines.
-    fn refusal_rows(&self, name: &str, reason: &str) -> Vec<String> {
+    pub(super) fn refusal_rows(&self, call: &turn::PreparedCall, reason: &str) -> Vec<String> {
         if !is_users_own(reason) {
-            return self.entry_rows(&[Entry::notice(format!("refused {name}: {reason}"))]);
+            let arguments = serde_json::from_str(&call.arguments).unwrap_or_default();
+            let target = turn::permission_target_for(&self.registry, &call.name, &arguments);
+            let said = super::asked::refused(&call.name, target.as_deref(), reason);
+            return self.denial_rows(&said);
         }
         if self.accessible {
-            return self.denial_rows(&denial_row(name, None, None, self.named()));
+            return self.denial_rows(&denial_row(&call.name, None, None, self.named()));
         }
         Vec::new()
     }
@@ -871,7 +874,11 @@ impl crate::subagent::Home for SessionHost {
             name: "subagent".to_owned(),
             arguments: "{}".to_owned(),
         };
-        self.commit_finished(&call, output, std::time::Duration::ZERO);
+        let mut output = output.clone();
+        if super::did::child(&output.text).is_none() {
+            output.text = format!("child {name}: {}", output.text);
+        }
+        self.commit_finished(&call, &output, std::time::Duration::ZERO);
     }
 
     fn before_changes(&self, by: &str, existing: &[String], files: &[String]) {
@@ -997,7 +1004,7 @@ mod tests {
             report_turn(&stopped, &host, "")
                 .expect("notice")
                 .join("\n")
-                .contains("exhausted the objective token budget")
+                .contains("the tokens set for this goal are used up")
         );
         let requests = server.join().expect("server");
         assert_eq!(requests.len(), 2);

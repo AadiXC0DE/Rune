@@ -99,6 +99,14 @@ fn fingerprint(line: &[u8]) -> u64 {
     hasher.finish() & !SEEN
 }
 
+/// Whether names that differ in their case alone are those of one file.
+pub(crate) const ONE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether two paths are those of one file, as far as their letters tell.
+fn is_same(one: &Utf8Path, other: &Utf8Path) -> bool {
+    one == other || ONE_CASE && one.as_str().to_lowercase() == other.as_str().to_lowercase()
+}
+
 /// How a file differs from what the model knows of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Difference {
@@ -142,6 +150,8 @@ struct Known {
     /// What it held after a tool changed it, `None` for gone, and whether that was
     /// in this turn.
     left: Option<(Option<[u8; 32]>, bool)>,
+    /// Whether somebody else changed it in this turn after a tool had.
+    others: bool,
 }
 
 /// The files of a conversation as the model last saw them, and as this program
@@ -159,18 +169,17 @@ pub(crate) struct Views {
 impl Views {
     /// Starts a turn, in which nothing has been changed yet.
     pub(crate) fn begin_turn(&mut self) {
-        for (_, now) in self
-            .files
-            .iter_mut()
-            .filter_map(|known| known.left.as_mut())
-        {
-            *now = false;
+        for known in &mut self.files {
+            known.others = false;
+            if let Some((_, now)) = &mut known.left {
+                *now = false;
+            }
         }
         self.since = Some(SystemTime::now());
     }
 
     fn known(&self, path: &Utf8Path) -> Option<&Known> {
-        self.files.iter().find(|known| known.path == path)
+        self.files.iter().find(|known| is_same(&known.path, path))
     }
 
     fn view(&self, path: &Utf8Path) -> Option<&View> {
@@ -179,7 +188,8 @@ impl Views {
 
     /// What is remembered of the file, from now on.
     fn remember(&mut self, path: &Utf8Path) -> &mut Known {
-        let at = self.files.iter().position(|known| known.path == path);
+        let at = self.files.iter();
+        let at = at.into_iter().position(|known| is_same(&known.path, path));
         let at = at.unwrap_or_else(|| {
             if self.files.len() >= MAX_FILES {
                 self.files.remove(0);
@@ -188,6 +198,7 @@ impl Views {
                 path: path.to_owned(),
                 view: None,
                 left: None,
+                others: false,
             });
             self.files.len().saturating_sub(1)
         });
@@ -284,7 +295,8 @@ impl Views {
 
     /// Notes lines the model was shown, by their numbers, or that it knows the file.
     pub(crate) fn show(&mut self, path: &Utf8Path, numbers: Option<&[usize]>) {
-        let known = self.files.iter_mut().find(|known| known.path == path);
+        let mut known = self.files.iter_mut();
+        let known = known.find(|known| is_same(&known.path, path));
         let Some(view) = known.and_then(|known| known.view.as_mut()) else {
             return;
         };
@@ -360,18 +372,63 @@ impl Views {
         }
     }
 
-    /// The files a tool of this turn changed that hold something else by now, or are gone.
+    /// Looks which files a tool of this turn changed are not as it left them. Asked
+    /// before each command and at the end, so that what somebody saved in between is not
+    /// taken for the work of a command. `by_command` says whether a file is as one left
+    /// it, where that is known.
+    pub(crate) fn note_others(&mut self, mut by_command: impl FnMut(&Utf8Path) -> Option<bool>) {
+        for known in self.files.iter_mut().filter(|known| !known.others) {
+            let Some((left, true)) = &mut known.left else {
+                continue;
+            };
+            let now = Sight::of(&known.path).map(|now| now.digest);
+            if now == *left {
+                continue;
+            }
+            if by_command(&known.path) == Some(true) {
+                *left = now;
+            } else {
+                known.others = true;
+            }
+        }
+    }
+
+    /// Takes the files a command names as it left them. Those git ignores and those
+    /// outside the project are not compared, so its words are all that tells.
+    pub(crate) fn leave_named(&mut self, command: &str, root: Option<&Utf8Path>) {
+        let names: Vec<&str> = command
+            .split(|letter: char| letter.is_whitespace() || "'\";|&<>()=,".contains(letter))
+            .filter_map(|word| {
+                word.trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+            })
+            .collect();
+        let any = names.iter().any(|name| name.contains('*'));
+        for known in self.files.iter_mut().filter(|known| !known.others) {
+            let path = &known.path;
+            let inside = root.and_then(|root| path.strip_prefix(root).ok());
+            let mut parts = inside.unwrap_or(path).iter();
+            let named = match inside {
+                Some(_) => parts.any(|part| names.contains(&part)),
+                None => parts.next_back().is_some_and(|part| names.contains(&part)),
+            };
+            if let Some((left, true)) = &mut known.left
+                && (any || named)
+            {
+                *left = Sight::of(path).map(|now| now.digest);
+            }
+        }
+    }
+
+    /// The files a tool of this turn changed and somebody else after it.
     pub(crate) fn changed_after(&self) -> Vec<Utf8PathBuf> {
-        let left = |known: &Known| match known.left {
-            Some((Some(left), true)) => Some(left),
-            _ => None,
-        };
-        self.files
-            .iter()
-            .filter_map(|known| Some((known, left(known)?)))
-            .filter(|(known, left)| Sight::of(&known.path).is_none_or(|now| now.digest != *left))
-            .map(|(known, _)| known.path.clone())
-            .collect()
+        let others = self.files.iter().filter(|known| {
+            let now = || Sight::of(&known.path).map(|now| now.digest);
+            // Back as the tool left it, or changed again by one, which keeps theirs first.
+            known.others && known.left.is_none_or(|(left, _)| left != now())
+        });
+        others.map(|known| known.path.clone()).collect()
     }
 
     /// Moves what is known of a file along with it.
@@ -481,11 +538,60 @@ mod tests {
         // What it holds after a tool changed it, and after somebody else did.
         views.begin_turn();
         views.leave(&path, Some(&now));
+        views.note_others(|_| None);
         assert!(views.changed_after().is_empty());
         std::fs::write(&path, "theirs").expect("file");
+        views.note_others(|_| None);
         assert_eq!(views.changed_after(), std::slice::from_ref(&path));
         views.begin_turn();
         assert!(views.changed_after().is_empty());
+    }
+
+    /// What a command did to a file is the turn's own, unless somebody had saved the file
+    /// before that command began.
+    #[test]
+    fn a_file_a_command_changed_after_a_tool_is_not_somebody_elses() {
+        let folder = tempfile::tempdir().expect("folder");
+        let root = Utf8Path::from_path(folder.path()).expect("utf8");
+        let path = root.join("logs/a.local");
+        std::fs::create_dir(root.join("logs")).expect("folder");
+        let write = |text: &str| std::fs::write(&path, text).expect("file");
+        let mut views = Views::default();
+        let left = |views: &mut Views, text: &str| {
+            write(text);
+            views.begin_turn();
+            views.leave(&path, Sight::of(&path).as_ref());
+        };
+        for (command, theirs) in [
+            ("sed -i s/a/b/ logs/a.local", false),
+            ("rm -rf ./logs/", false),
+            ("rm logs/*", false),
+            ("python other.py", true),
+        ] {
+            left(&mut views, "tool");
+            write("command");
+            views.leave_named(command, Some(root));
+            views.note_others(|_| None);
+            assert_eq!(!views.changed_after().is_empty(), theirs, "{command}");
+        }
+        // Compared where git does not ignore it, and gone by a command.
+        left(&mut views, "tool");
+        std::fs::remove_file(&path).expect("removed");
+        views.note_others(|_| Some(true));
+        assert!(views.changed_after().is_empty());
+        // Saved before the command began, whatever that did then.
+        left(&mut views, "tool");
+        write("mine");
+        views.note_others(|_| None);
+        write("command");
+        views.leave_named("sed -i s/a/b/ logs/a.local", Some(root));
+        views.note_others(|_| Some(true));
+        assert_eq!(views.changed_after(), std::slice::from_ref(&path));
+        // One a tool removed that somebody made again.
+        views.begin_turn();
+        views.leave(&path, None);
+        views.note_others(|_| None);
+        assert_eq!(views.changed_after(), std::slice::from_ref(&path));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The start banner's tips and `/init`, through the real binary and a PTY.
+//! What a session starts with and `/init`, through the real binary and a PTY.
 
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::panic)]
@@ -54,8 +54,8 @@ fn a_picker_with_nothing_to_list_asks_for_a_model_id() {
 }
 
 #[test]
-fn each_start_shows_the_next_tip() {
-    scenario("tips");
+fn a_start_shows_the_folder_and_what_one_can_say() {
+    scenario("start");
 }
 
 #[test]

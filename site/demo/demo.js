@@ -59,7 +59,7 @@ export async function mount(root) {
   }
 
   const span = (text, className) => Object.assign(document.createElement('span'), { className, textContent: text });
-  const notice = (text, tone = '') => row('notice ' + tone, '[' + text + ']');
+  const notice = (text, tone = '') => row('notice ' + tone, '  ' + text);
   const gap = () => row('gap', ' ');
 
   let answer = null;
@@ -83,6 +83,31 @@ export async function mount(root) {
     }
   }
 
+  // What a step did, in the words the terminal uses: while it runs, and after.
+  const ACTS = {
+    read_file: ['reading', 'read'],
+    grep_files: ['searching', 'searched'],
+    glob_files: ['listing', 'listed'],
+    edit_file: ['editing', 'edited'],
+    write_file: ['writing', 'wrote'],
+    shell: ['running', 'ran'],
+    update_plan: ['planning', 'planned'],
+  };
+  const act = (name, over) => (ACTS[name] || ['using', 'used'])[over ? 1 : 0].padEnd(9);
+
+  // The one thing worth saying of a result, at the right of its row.
+  function outcome(name, headline) {
+    if (name === 'read_file') return (headline.match(/\d+ lines?/) || [''])[0];
+    if (name === 'edit_file' || name === 'write_file') return (headline.match(/\+\d+ -\d+/) || headline.match(/\d+ lines/) || [''])[0];
+    return '';
+  }
+
+  // The first line of what a step printed, where that says more than its row.
+  function printed(name, headline, failed) {
+    if (failed) return headline;
+    return name === 'grep_files' || name === 'shell' ? headline : '';
+  }
+
   // ---------- state ----------
 
   const state = {
@@ -98,19 +123,22 @@ export async function mount(root) {
 
   function drawStatus() {
     const pct = Math.min(99, Math.round((context.used / 32768) * 100));
-    status.textContent = `${state.model.label} | ${PERMISSION_MODE} | ctx ${pct}% | ~/tally`;
+    status.textContent = `${PERMISSION_MODE} · ${state.model.label} · ctx ${pct}%`;
     chip.textContent = state.model.label;
     hint.textContent = state.asking
-      ? 'y allow  n deny  arrows choose  enter confirm'
+      ? 'y run it   n do not   \u2191\u2193 choose   enter confirm'
       : state.running
-        ? 'enter steer  esc esc cancel'
-        : '/help commands  /model switch model';
+        ? 'esc esc stop   enter tell it now'
+        : '/help commands   /model another model';
   }
 
   function onEvent(event) {
     switch (event.kind) {
       case 'text':
-        if (!answer) answer = textBlock('answer');
+        if (!answer) {
+          if (screen.lastChild?.className.includes('tool') || screen.lastChild?.className === 'row answer') gap();
+          answer = textBlock('answer');
+        }
         answer.textContent += event.delta;
         scrollDown();
         break;
@@ -122,21 +150,27 @@ export async function mount(root) {
       case 'tool_started':
         answer = null;
         reasoning = null;
-        pendingTool = row('tool running', '  ', [event.label, 'dim'], ' ', [event.name, 'tool-name'], ' ', [summarize(event.name, event.arguments), 'faint']);
+        pendingTool = row('tool more running', [act(event.name, false), 'dim'], [summarize(event.name, event.arguments), 'tool-name']);
+        pendingTool.about = summarize(event.name, event.arguments);
         break;
       case 'tool_output': {
         const line = pendingTool || row('tool', '');
         pendingTool = null;
+        const failed = event.is_error;
         line.className = 'row tool';
-        line.replaceChildren('  ', span(event.name + ': ', 'tool-name'), span(event.headline, event.is_error ? 'warn' : 'dim'));
+        line.replaceChildren(
+          span(failed ? '\u2717 ' : '\u2713 ', failed ? 'bad' : 'ok'), span(act(event.name, true), 'dim'),
+          span(line.about || '', 'tool-name'), span(failed ? '' : outcome(event.name, event.headline), 'result dim'),
+        );
+        const more = printed(event.name, event.headline, failed);
+        if (more) row('tool more', [more, 'faint']);
         scrollDown();
         break;
       }
       case 'tool_denied':
         if (pendingTool) { pendingTool.remove(); pendingTool = null; }
         answer = null;
-        row('tool', '  ', ['refused ' + event.name + ' ' + summarize(event.name, event.arguments), 'warn']);
-        row('tool', '    ', [event.reason, 'faint']);
+        row('tool', ['- not done: ' + summarize(event.name, event.arguments) + '. ' + event.reason, 'dim']);
         break;
       case 'restarted':
         // A retry streams the answer again from the start.
@@ -144,6 +178,12 @@ export async function mount(root) {
         if (reasoning) reasoning.remove();
         answer = null;
         reasoning = null;
+        break;
+      case 'verification_requested':
+        answer = null;
+        gap();
+        notice('not tested yet; Rune asked for a test run', 'faint');
+        gap();
         break;
       case 'steering':
         answer = null;
@@ -169,7 +209,8 @@ export async function mount(root) {
   function onAsk(question) {
     return new Promise((resolve) => {
       answer = null;
-      const line = row('ask', '  allow ', [question.tool, 'tool-name'], ' ', [question.target === question.tool ? '' : question.target, 'strong'], '?  ');
+      const command = question.tool === 'shell';
+      const line = row('ask', [command ? 'Run this command?' : `Let it use ${question.tool}?`, 'title'], '\n\n  ', [question.target === question.tool ? '' : question.target, 'strong'], '\n\n');
       const buttons = document.createElement('span');
       buttons.className = 'choices';
       const choices = [];
@@ -181,13 +222,14 @@ export async function mount(root) {
       const settle = (allowed) => {
         if (state.asking?.settle !== settle) return;
         buttons.remove();
-        line.append(span(allowed ? 'allowed' : 'declined', allowed ? 'ok' : 'warn'));
+        line.className = 'row';
+        line.replaceChildren('  ', span(`${allowed ? 'allowed by you' : '- not run'}: ${question.target}`, 'dim'));
         state.asking = null;
         input.focus({ preventScroll: true });
         drawStatus();
         resolve(allowed);
       };
-      for (const [index, [label, allowed]] of [['y allow', true], ['n deny', false]].entries()) {
+      for (const [index, [label, allowed]] of [['y  run it once', true], ['n  do not run it', false]].entries()) {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = label;
@@ -259,8 +301,8 @@ export async function mount(root) {
     pinned = true;
     if (state.running) {
       const queued = state.harness.steer(trimmed);
-      row('user steer', ['> ', 'accent'], trimmed);
-      notice(queued ? 'queued for the next step' : 'the steering queue is full', queued ? 'faint' : 'warn');
+      row('user steer', trimmed);
+      notice(queued ? 'it hears this with its next step' : 'too many messages are waiting', queued ? 'faint' : 'warn');
       return;
     }
     state.history.push(trimmed);
@@ -269,7 +311,7 @@ export async function mount(root) {
       command(trimmed);
       return;
     }
-    row('user', ['> ', 'accent'], trimmed);
+    row('user', trimmed);
     answer = null;
     reasoning = null;
     state.running = true;
@@ -289,7 +331,7 @@ export async function mount(root) {
 
   function command(line) {
     const [name, ...args] = line.split(/\s+/);
-    row('user', ['> ', 'accent'], line);
+    row('dim', line);
     const files = state.harness.files();
     switch (name) {
       case '/help':

@@ -73,13 +73,12 @@ with tempfile.TemporaryDirectory(prefix="rune-bang-") as directory:
     try:
         wait_for("/ commands")
         os.write(master, b"!echo BANG-OUT\r")
-        seen = wait_for("shell echo BANG-OUT")
-        seen = wait_for("exit 0", seen)
+        seen = wait_for("ran      echo BANG-OUT")
+        # The row names other keys until the command has ended.
         wait_for("/ commands", seen)
         mark = len(transcript)
         os.write(master, b"!!echo LOCAL-ONLY\r")
-        seen = wait_for("shell echo LOCAL-ONLY", mark)
-        seen = wait_for("exit 0", seen)
+        seen = wait_for("ran      echo LOCAL-ONLY", mark)
         wait_for("/ commands", seen)
         print("ROW", flush=True)
         assert sys.stdin.readline().strip() == "go"
@@ -90,6 +89,7 @@ with tempfile.TemporaryDirectory(prefix="rune-bang-") as directory:
         mark = len(transcript)
         os.write(master, b"# always use tabs\r")
         wait_for("add to AGENTS.md? y/n", mark)
+        time.sleep(1.0)  # A question takes no key that was typed for something else.
         os.write(master, b"y")
         seen = wait_for("added to AGENTS.md", mark)
         wait_for("/ commands", seen)

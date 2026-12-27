@@ -27,7 +27,7 @@ fn a_turn_summary_counts_the_judge_rounds() {
         }),
     };
     let summary = turn_summary(&outcome, None, None, None, 120, true).expect("summary");
-    assert!(summary.contains("judge 2"), "{summary}");
+    assert!(summary.contains("goal checked 2 times"), "{summary}");
 }
 
 #[test]
@@ -167,26 +167,41 @@ fn retry_row_text_counts_down() {
         kind: "rate_limited",
     };
     assert_eq!(
-        retry_row(&retry, URL, now),
-        "rate limited, retrying in 3s (attempt 2 of 3)"
+        retry_row(&retry, "anthropic", URL, now),
+        "anthropic limits requests; again in 3s (2 of 3)"
     );
     assert_eq!(
-        retry_row(&retry, URL, now + std::time::Duration::from_millis(1600)),
-        "rate limited, retrying in 1s (attempt 2 of 3)"
+        retry_row(
+            &retry,
+            "anthropic",
+            URL,
+            now + std::time::Duration::from_millis(1600)
+        ),
+        "anthropic limits requests; again in 1s (2 of 3)"
     );
     assert_eq!(
-        retry_row(&retry, URL, now + std::time::Duration::from_secs(9)),
-        "rate limited, retrying in 0s (attempt 2 of 3)"
+        retry_row(
+            &retry,
+            "anthropic",
+            URL,
+            now + std::time::Duration::from_secs(9)
+        ),
+        "anthropic limits requests; again in 0s (2 of 3)"
     );
     retry.kind = "unavailable";
     assert_eq!(
-        retry_row(&retry, URL, now),
-        "provider error, retrying in 3s (attempt 2 of 3)"
+        retry_row(&retry, "anthropic", URL, now),
+        "anthropic is overloaded or down; again in 3s (2 of 3)"
+    );
+    retry.kind = "network";
+    assert_eq!(
+        retry_row(&retry, "anthropic", URL, now),
+        "the connection broke; again in 3s (2 of 3)"
     );
     retry.kind = "unreachable";
     assert_eq!(
-        retry_row(&retry, URL, now),
-        "cannot reach api.example.com, trying again in 3s; esc stops"
+        retry_row(&retry, "anthropic", URL, now),
+        "cannot reach api.example.com; again in 3s (2 of 3)"
     );
 }
 
@@ -368,7 +383,7 @@ fn the_summary_reports_the_last_test_run_and_the_run_count() {
     let outcome = summary_outcome(vec![test_run("3 passed, 1 failed")]);
     assert_eq!(
         turn_summary(&outcome, None, None, None, 120, false).as_deref(),
-        Some("tests 3/4 passed")
+        Some("1 of 4 tests failed")
     );
     let mut failing = test_run("10 passed, 2 failed");
     failing.output.is_error = true;
@@ -383,57 +398,37 @@ fn the_summary_reports_the_last_test_run_and_the_run_count() {
     ]);
     assert_eq!(
         turn_summary(&outcome, None, None, None, 120, false).as_deref(),
-        Some("tests 12/12 passed (2 runs)")
+        Some("12 tests passed (2 runs)")
     );
 }
 
 #[test]
-fn a_turns_proof_stands_in_its_colour_and_fits_the_width() {
+fn a_turns_proof_stands_in_its_colour_and_wraps() {
     let host = test_host();
     let width = usize::from(host.width());
-    let long = format!("not verified: `{}` failed", "x".repeat(300));
-    for (verdict, slot) in [
-        (turn::Verification::Verified, Slot::Dim),
-        (turn::Verification::Partial, Slot::Warning),
-        (turn::Verification::Unverified, Slot::Warning),
-        (turn::Verification::Failed, Slot::Error),
+    let long = format!("not verified: {}", "nothing checked it; ".repeat(12));
+    for (verdict, slot, sign) in [
+        (turn::Verification::Verified, Slot::Dim, ""),
+        (turn::Verification::Partial, Slot::Warning, "! "),
+        (turn::Verification::Unverified, Slot::Warning, "! "),
+        (turn::Verification::Failed, Slot::Error, "! "),
     ] {
-        let row = host.proof_row(&long, verdict);
+        let rows = host.proof_rows(&long, verdict);
+        let open = host.theme().sgr(slot, host.depth);
         assert!(
-            row.starts_with(&format!(
-                "{}  not verified",
-                host.theme().sgr(slot, host.depth)
-            )),
-            "{row:?}"
+            rows[0].starts_with(&format!("{open}  {sign}not verified")),
+            "{rows:?}"
         );
-        assert_eq!(rune_term::width::str_width(&row), width);
+        assert!(rows.len() > 2, "{rows:?}");
+        let mut words = Vec::new();
+        for row in &rows {
+            assert!(rune_term::width::str_width(row) <= width, "{row:?}");
+            let text = transcript::sanitize(row);
+            words.extend(text.split_whitespace().map(str::to_owned));
+        }
+        // Nothing of it is lost.
+        assert!(words.join(" ").ends_with(long.trim_end()), "{words:?}");
     }
-}
-
-#[test]
-fn the_summary_shows_saved_tokens_only_above_five_thousand() {
-    let cut = |bytes: usize| {
-        let mut output = ToolOutput::success("short");
-        output.full_text = Some(format!("short{}", "x".repeat(bytes)));
-        summary_call("read_file", &serde_json::json!({"path": "a"}), output)
-    };
-    let with_usage = |calls| turn::TurnOutcome {
-        usage: rune_net::stream::Usage {
-            output_tokens: Some(10),
-            ..rune_net::stream::Usage::default()
-        },
-        ..summary_outcome(calls)
-    };
-    let outcome = with_usage(vec![cut(4 * 4_999)]);
-    assert_eq!(
-        turn_summary(&outcome, None, None, None, 120, false).as_deref(),
-        Some("10 out")
-    );
-    let outcome = with_usage(vec![cut(4 * 3_000), cut(4 * 3_400)]);
-    assert_eq!(
-        turn_summary(&outcome, None, None, None, 120, false).as_deref(),
-        Some("10 out \u{b7} saved 6.4k")
-    );
 }
 
 #[test]
@@ -467,20 +462,18 @@ fn the_summary_drops_low_priority_segments_when_narrow() {
     };
     assert_eq!(
         row(120).as_deref(),
-        Some(
-            "1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} 18.2k in (84% cached) \u{b7} 1.1k out \u{b7} $0.0040 \u{b7} 42.0s \u{b7} plan 3/5"
-        )
+        Some("1 file +3 -1 \u{b7} 12 tests passed \u{b7} $0.0040 \u{b7} 42.0s \u{b7} plan 3/5")
     );
     assert_eq!(
-        row(60).as_deref(),
-        Some("1 file +3 -1 \u{b7} tests 12/12 passed \u{b7} $0.0040 \u{b7} 42.0s")
+        row(52).as_deref(),
+        Some("1 file +3 -1 \u{b7} 12 tests passed \u{b7} $0.0040 \u{b7} 42.0s")
     );
     assert_eq!(
-        row(40).as_deref(),
-        Some("1 file +3 -1 \u{b7} tests 12/12 passed")
+        row(34).as_deref(),
+        Some("1 file +3 -1 \u{b7} 12 tests passed")
     );
     assert_eq!(row(20).as_deref(), Some("1 file +3 -1"));
-    // With usage alone the row is tokens and time.
+    // With usage alone it is the time: what was read and written is in `/cost`.
     let usage_only = turn::TurnOutcome {
         calls: Vec::new(),
         verification: turn::Verification::NotApplicable,
@@ -496,7 +489,7 @@ fn the_summary_drops_low_priority_segments_when_narrow() {
             true,
         )
         .as_deref(),
-        Some("18.2k in (84% cached), 1.1k out, 3.4s")
+        Some("3.4s")
     );
 }
 
@@ -559,7 +552,7 @@ fn a_turn_summary_shows_plan_progress() {
     };
     assert_eq!(
         turn_summary(&outcome, None, None, Some((1, 3)), 120, true).expect("summary"),
-        "10 out, plan 1/3"
+        "plan 1/3"
     );
     assert_eq!(plan_progress(&History::new()), None);
 }
@@ -606,8 +599,5 @@ fn a_turn_summary_names_calls_changes_tokens_and_time() {
         true,
     )
     .expect("summary");
-    assert_eq!(
-        summary,
-        "1 file, 12.0k in (75% cached), 640 out, $0.0015, 9.4s"
-    );
+    assert_eq!(summary, "1 file, $0.0015, 9.4s");
 }

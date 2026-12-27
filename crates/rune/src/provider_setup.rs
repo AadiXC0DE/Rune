@@ -106,6 +106,21 @@ pub fn configured_endpoint(
         return traced(settings, anonymous.offline(settings.offline));
     }
     let provider = settings.provider.as_str();
+    // Both would be given the key of the other. No server can be connected under such a
+    // name now, but one may be from before.
+    if let Some(service) = crate::search_service::Service::named(provider) {
+        return Err(RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            format!(
+                "nothing was sent: {provider} is also the name of a search service, and its key \
+                 would go to this server"
+            ),
+        )
+        .with_hint(format!(
+            "give the server another name: `rune connect my-{} --url {base_url}`",
+            service.name()
+        )));
+    }
     let signs_in = crate::chatgpt::signs_in(provider);
     let credential = if signs_in {
         // Read for each request instead: it lasts an hour, a session longer.
@@ -318,6 +333,18 @@ fn ready_among(
 #[must_use]
 pub fn typed_address(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
+    // What a server prints that listens to everybody is no address to reach it at.
+    let (scheme, place) = typed.split_once("://").unwrap_or(("", typed));
+    if let Some(rest) = place.strip_prefix("0.0.0.0")
+        && (rest.is_empty() || rest.starts_with([':', '/']))
+    {
+        let here = format!("127.0.0.1{rest}");
+        return typed_address(&if scheme.is_empty() {
+            here
+        } else {
+            format!("{scheme}://{here}")
+        });
+    }
     if typed.contains("://") {
         return typed.to_owned();
     }
@@ -834,13 +861,18 @@ pub fn fetch_catalog_quickly(
     Ok(catalog)
 }
 
-/// Fills in sizes and prices from what is on this machine, never the network.
-pub fn enrich_from_cache(settings: &Settings, paths: &Paths, models: &mut [ModelMetadata]) {
-    if let Some(key) = rune_net::models_dev::catalog_key(settings.provider.as_str()) {
-        let cached = read_cached_limits(&paths.models_cache_file(), key);
-        fill_in(cached.as_ref(), key, models);
-        without_plan_prices(settings, models);
-    }
+/// Fills in sizes and prices from what is on this machine, never the network, and
+/// returns the published list they came from.
+pub fn enrich_from_cache(
+    settings: &Settings,
+    paths: &Paths,
+    models: &mut [ModelMetadata],
+) -> Option<rune_net::models_dev::ProviderLimits> {
+    let key = rune_net::models_dev::catalog_key(settings.provider.as_str())?;
+    let cached = read_cached_limits(&paths.models_cache_file(), key);
+    fill_in(cached.as_ref(), key, models);
+    without_plan_prices(settings, models);
+    cached.or_else(|| rune_net::models_dev::built_in(key))
 }
 
 /// Downloads the published catalog when none is cached, for no longer than
@@ -914,7 +946,28 @@ pub fn ask_for_models(
     target.plain_http = agreed;
     let target = traced(settings, target)?;
     Ok(match list_endpoint(&settings.provider, &target, timeout) {
-        Ok(catalog) => Answer::Listed(catalog),
+        Ok(catalog) => {
+            // A list that is open to anybody says nothing about the key.
+            let refused = providers::key_check(settings.provider.as_str())
+                .filter(|_| credential.is_some())
+                .and_then(|path| {
+                    let client = rune_net::transport::agent();
+                    let dialect = dialect_for(&settings.provider);
+                    rune_net::transport::check_key(
+                        &client,
+                        &target,
+                        dialect.as_ref(),
+                        path,
+                        timeout,
+                    )
+                    .err()
+                })
+                .filter(NetError::refuses_key);
+            match refused {
+                Some(err) => Answer::Refused(err.to_rune_error()),
+                None => Answer::Listed(catalog),
+            }
+        }
         Err(err)
             if matches!(err.status(), Some(407 | 502..=504))
                 || err.status().is_none()
@@ -1068,9 +1121,29 @@ fn fill_in(
         if model.max_output_tokens.is_none() {
             model.max_output_tokens = limit.output;
         }
-        if model.prices.is_none() {
-            model.prices = limit.prices;
-        }
+        model.prices = match (model.prices, limit.prices) {
+            (Some(listed), Some(published)) if model.prices_listed => {
+                Some(as_listed(listed, published))
+            }
+            (known, published) => published.or(known),
+        };
+    }
+}
+
+/// The prices an endpoint lists, with what a list of models leaves out and is published,
+/// such as the price of a long prompt. That holds only while both say the same of the
+/// rest: what is published can be older.
+fn as_listed(
+    listed: rune_net::models_dev::Prices,
+    published: rune_net::models_dev::Prices,
+) -> rune_net::models_dev::Prices {
+    if (listed.input, listed.output) != (published.input, published.output) {
+        return listed;
+    }
+    rune_net::models_dev::Prices {
+        cache_read: listed.cache_read.or(published.cache_read),
+        cache_write: listed.cache_write.or(published.cache_write),
+        ..published
     }
 }
 
@@ -1191,7 +1264,19 @@ pub fn prices_of(
             ..rune_net::models_dev::Prices::default()
         });
     }
-    published(settings, paths, model)?.0.prices
+    let published = published(settings, paths, model).and_then(|(limits, _)| limits.prices);
+    // A gateway lists its prices, also those of models newer than what is published, and
+    // what it lists is what it asks for.
+    let known = crate::connections::Connections::load(paths);
+    let name = rune_core::config::provider_key(&settings.provider);
+    let listed = (known.models(&name).iter())
+        .find(|listed| listed.id == model)
+        .and_then(|listed| Some((listed.prices?, listed.prices_listed)));
+    match (listed, published) {
+        (Some((listed, true)), Some(published)) => Some(as_listed(listed, published)),
+        (Some((listed, _)), None) => Some(listed),
+        (_, published) => published,
+    }
 }
 
 /// Returns whether the configured model takes images, without the network.
@@ -1508,6 +1593,10 @@ mod tests {
             ("host.example/v1", "https://host.example/v1"),
             ("192.168.1.20:11434", "http://192.168.1.20:11434/v1"),
             ("8.8.8.8", "https://8.8.8.8"),
+            // As a server prints it that listens to everybody.
+            ("0.0.0.0:8000", "http://127.0.0.1:8000/v1"),
+            ("http://0.0.0.0:8000/v1", "http://127.0.0.1:8000/v1"),
+            ("0.0.0.0.example.com", "https://0.0.0.0.example.com"),
             ("", ""),
             // What cannot be the name of a host stays as it is, and is refused.
             ("gateway", "gateway"),

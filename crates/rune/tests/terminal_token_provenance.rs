@@ -30,10 +30,10 @@ fn status_distinguishes_provider_usage_from_estimates() {
         let screen = grid.text();
         let footer = screen
             .lines()
-            .find(|row| row.contains("provenance-fixture | auto | ctx"))
+            .find(|row| row.contains("auto · provenance-fixture · ctx"))
             .expect("footer");
         // The row says how much, and `/status` how that is known.
-        let field = footer.split(" | ").find(|field| field.starts_with("ctx "));
+        let field = footer.split(" · ").find(|field| field.starts_with("ctx "));
         assert!(
             field.is_some_and(|field| field.trim_end().ends_with('%') && !field.contains('(')),
             "{stage}: {screen}"

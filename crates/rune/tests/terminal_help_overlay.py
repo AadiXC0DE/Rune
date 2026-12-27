@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="rune-help-overlay-") as directory:
         os.write(master, b"?")
         wait_for("\x1b[?1049h", start)
         # The page is drawn word by word.
-        wait_for("shift+enter/ctrl+j/alt+enter", start)
+        wait_for("shift-enter", start)
         settle()
         start = len(transcript)
         os.write(master, b"q")
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix="rune-help-overlay-") as directory:
         start = len(transcript)
         os.write(master, b"/help\r")
         wait_for("\x1b[?1049h", start)
-        wait_for("/model", start)
+        wait_for("First steps", start)
         start = len(transcript)
         os.write(master, b"q")
         wait_for("\x1b[?1049l", start)

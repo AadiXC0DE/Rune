@@ -230,6 +230,10 @@ pub trait Extras: Send + Sync {
     /// See [`LateWork::wait`](rune_agent::turn::LateWork::wait).
     fn late_wait(&self, turn: &TurnScope<'_>) -> bool;
 
+    /// Called with what a turn did, also one that was stopped, before
+    /// [`Self::turn_ended`].
+    fn turn_ran(&self, turn: &TurnScope<'_>, outcome: &TurnOutcome);
+
     /// Called when the turn is over, with what came of it.
     fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>);
 

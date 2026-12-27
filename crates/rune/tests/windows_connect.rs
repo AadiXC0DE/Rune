@@ -323,6 +323,7 @@ fn a_typed_address_gets_the_openai_key_only_after_a_yes() {
             ),
         );
         assert_eq!(service.keys(), Vec::<String>::new());
+        std::thread::sleep(Duration::from_millis(1_000));
         if yes {
             console.write(b"y").expect("yes");
         } else {
@@ -370,6 +371,8 @@ fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
 
     console.write(key.as_bytes()).expect("paste");
     expect(&mut console, "enter connects anthropic with it");
+    // An Enter that comes with the paste is no answer.
+    std::thread::sleep(Duration::from_millis(1_000));
     enter(&mut console);
     expect(&mut console, "this session uses claude-sonnet-5-6");
     submit(&mut console, "/quit");
@@ -465,9 +468,12 @@ fn a_host_that_cannot_be_reached_is_named_while_it_is_tried_again() {
     submit(&mut console, "hello there");
     let screen = expect(
         &mut console,
-        "cannot reach api.example.invalid, trying again in",
+        &format!(
+            "cannot reach the proxy {} (from HTTPS_PROXY); again in",
+            proxy.trim_start_matches("http://")
+        ),
     );
-    assert!(screen.contains("esc stops"), "{screen}");
+    assert!(screen.contains("esc stop"), "{screen}");
     assert!(!screen.contains("provider error"), "{screen}");
     console.write(b"\x1b").expect("escape");
     expect(&mut console, "interrupted");

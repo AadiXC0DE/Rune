@@ -62,6 +62,15 @@ pub fn age_of(summary: &Summary, now_ms: u64) -> String {
     age(now_ms, then)
 }
 
+/// The same in a sentence: `2h ago`.
+#[must_use]
+pub fn ago(summary: &Summary, now_ms: u64) -> String {
+    match age_of(summary, now_ms).as_str() {
+        "now" => "just now".to_owned(),
+        age => format!("{age} ago"),
+    }
+}
+
 /// Formats how long ago a moment was.
 fn age(now_ms: u64, then_ms: u64) -> String {
     let seconds = now_ms.saturating_sub(then_ms) / 1000;
@@ -220,7 +229,7 @@ pub fn waiting_elsewhere(paths: &Paths, workspace: &Utf8Path) -> usize {
                 log.parent.is_none()
                     && log
                         .workspace
-                        .is_some_and(|there| there.as_str() != here.as_str())
+                        .is_some_and(|there| !rune_policy::trust::is_folder(&there, &here))
             })
     };
     for_each_session(&all_dirs(paths), waits)

@@ -5,13 +5,13 @@ use std::io::Write as _;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::footer::UiState;
 use rune_term::input::KeyAction;
-use rune_term::theme::{ColorDepth, Theme};
-use rune_term::transcript;
 
+use super::answer::{Reply, Yes, wait_for_yes};
 use super::approval::COMMENT_HINT;
-use super::completing::menu_window;
+use super::completing::{MenuLook, menu_window};
 use super::composer::{draw_prompt, next_key, suspend_session};
 use super::screen::{LiveSink, LockedSink};
+use super::setup::{KEY_NOT_SENT, draft_rows, is_key};
 use super::viewer::view_transcript;
 use super::{SessionHost, lock_value};
 
@@ -76,24 +76,28 @@ pub(super) fn read_line_field(
 ) -> Option<String> {
     let previous = lock_value(&host.approvals.hint).replace(COMMENT_HINT);
     reader.set_context(rune_term::keys::Context::Editor);
+    let mut title = title.to_owned();
     let line = reader.with_temporary_line(|field| {
         loop {
             if host.cancellation.is_cancelled() {
                 return None;
             }
-            let (rows, caret) = transcript::render_draft_at(
-                rune_term::shell::prompt(),
+            let (rows, caret) = draft_rows(
+                &super::composer::open_marker(host),
                 field.line(),
                 field.column(),
                 usize::from(host.width()),
             );
-            if draw_field(host, title, &rows, caret).is_err() {
+            if draw_field(host, &title, &rows, caret).is_err() {
                 return None;
             }
             match field.poll_key(rune_term::shell::POLL_INTERVAL) {
                 Some(KeyAction::Submit) => {
                     let text = field.line().trim().to_owned();
-                    if !text.is_empty() {
+                    if is_key(&text) {
+                        field.forget();
+                        KEY_NOT_SENT.clone_into(&mut title);
+                    } else if !text.is_empty() {
                         return Some(text);
                     }
                 }
@@ -145,72 +149,38 @@ pub(super) fn draw_field(
     Ok(())
 }
 
-/// Asks a yes or no question under the input row.
+/// Asks a yes or no question under the input row, by the rules of [`super::answer`].
 ///
-/// `y` answers yes; `n`, Escape, Control-C and Control-D answer no; other
-/// keys are ignored. The draft is set aside while the question is open.
+/// `y` answers yes; `n`, Escape, Control-C and Control-D answer no; whatever else is
+/// typed goes to the draft.
 pub(super) fn confirm_choice(
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
     question: &str,
 ) -> Result<bool> {
-    if !reader.is_active() {
-        return Ok(false);
-    }
-    let hint = [String::from("y yes   n no")];
-    reader.with_temporary_line(|answer| {
-        loop {
-            {
-                let mut sink = out.lock().map_err(|_| {
-                    RuneError::new(ErrorCode::Internal, "the output lock was poisoned")
-                })?;
-                let (rows, caret) = transcript::render_draft_at(
-                    rune_term::shell::prompt(),
-                    "",
-                    0,
-                    usize::from(host.width()),
-                );
-                let painted =
-                    host.paint_with_menu(&[], Some(question), &rows, &[], &hint, caret, false)?;
-                if !painted.is_empty() {
-                    sink.write_all(&painted)?;
-                    sink.flush()?;
-                }
-            }
-            match answer.read_key() {
-                KeyAction::Suspend => suspend_session(host, out)?,
-                KeyAction::Ignored
-                | KeyAction::CycleReasoning
-                | KeyAction::ModeCycle
-                | KeyAction::TogglePlan
-                | KeyAction::EffortCycle
-                | KeyAction::ModelCycle
-                | KeyAction::Help
-                | KeyAction::PasteImage
-                | KeyAction::ExpandChip
-                | KeyAction::PullQueued
-                | KeyAction::Agents
-                | KeyAction::Queue => {
-                    let typed = answer.line().to_owned();
-                    answer.clear();
-                    match typed.as_str() {
-                        "y" | "Y" => return Ok(true),
-                        "n" | "N" => return Ok(false),
-                        _ => {}
-                    }
-                }
-                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => return Ok(false),
-                KeyAction::Submit
-                | KeyAction::Up
-                | KeyAction::Down
-                | KeyAction::Complete
-                | KeyAction::Transcript
-                | KeyAction::ExternalEditor
-                | KeyAction::HistorySearch => {}
-            }
+    let hint = [host.menu_look().dim("y yes   n no")];
+    let mut draw = |reader: &rune_term::input::KeyReader, _: bool, idle: bool| {
+        host.refresh_size();
+        let mut sink = out
+            .lock()
+            .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
+        let (rows, caret) = draft_rows(
+            &super::composer::open_marker(host),
+            reader.line(),
+            reader.column(),
+            usize::from(host.width()),
+        );
+        let painted = host.paint_with_menu(&[], Some(question), &rows, &[], &hint, caret, idle)?;
+        if !painted.is_empty() {
+            sink.write_all(&painted)?;
+            sink.flush()?;
         }
-    })
+        Ok(())
+    };
+    let mut suspend = || suspend_session(host, out);
+    let reply = wait_for_yes(host, reader, Yes::Letter, &mut draw, &mut suspend)?;
+    Ok(reply == Reply::Yes)
 }
 
 /// Runs an inline picker and returns the chosen entry.
@@ -227,23 +197,16 @@ pub(super) fn run_picker(
     host: &SessionHost,
     out: &LiveSink,
     mut picker: rune_term::picker::Picker,
-    catalog: &rune_net::catalog::Catalog,
 ) -> Result<Option<String>> {
-    let marker = rune_term::shell::prompt();
     // The draft is set aside whole, so a half-typed prompt is not lost to a
     // look at the list, nor are the pastes and images in it.
     reader.with_temporary_line(|reader| {
         loop {
             let room = host.menu_room();
-            let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-            let typed = if picker.selected().is_none() {
-                match catalog.choose(picker.query()) {
-                    rune_net::catalog::ModelChoice::One(id) => Some(id),
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let mut below = picker_menu(&mut picker, "enter use", &host.menu_look(), room);
+            let typed = (picker.selected().is_none()
+                && rune_net::catalog::looks_like_model_id(picker.query()))
+            .then(|| picker.query().to_owned());
             if let Some(id) = &typed
                 && let Some(row) = below.get_mut(usize::from(room >= 4))
             {
@@ -256,7 +219,17 @@ pub(super) fn run_picker(
             {
                 "  type a model id".clone_into(row);
             }
-            draw_prompt(reader, host, out, &below, marker, None)?;
+            // What is cut says so.
+            let width = usize::from(host.width()).saturating_sub(1).max(1);
+            let below = super::setup::fitted(below, width, host.ascii);
+            draw_prompt(
+                reader,
+                host,
+                out,
+                &below,
+                &super::composer::open_marker(host),
+                None,
+            )?;
 
             let Some(key) = next_key(reader, host) else {
                 continue;
@@ -305,8 +278,8 @@ pub(super) fn run_picker(
 /// Fits the model menu to the remaining rows before rendering its choices.
 pub(super) fn picker_menu(
     picker: &mut rune_term::picker::Picker,
-    theme: &Theme,
-    depth: ColorDepth,
+    enter: &str,
+    look: &MenuLook,
     max_rows: usize,
 ) -> Vec<String> {
     if max_rows == 0 {
@@ -320,11 +293,11 @@ pub(super) fn picker_menu(
         rune_term::picker::DEFAULT_WINDOW,
         room,
     ));
-    let mut rows = picker.rows(theme, depth);
+    let mut rows = picker.rows(&look.theme, look.depth);
     rows.truncate(room);
     if decorated {
         rows.insert(0, picker.title().to_owned());
-        rows.push(rune_term::picker::Picker::hint().to_owned());
+        rows.push(look.keys(enter, &["type to search"]));
     }
     rows
 }
@@ -335,15 +308,22 @@ pub(super) fn pick_index(
     host: &SessionHost,
     out: &LiveSink,
     title: &str,
+    enter: &str,
     items: &[String],
 ) -> Result<Option<usize>> {
     let mut picker =
         rune_term::picker::Picker::new(title, items.to_vec(), rune_term::picker::DEFAULT_WINDOW);
-    let marker = rune_term::shell::prompt();
     loop {
         let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-        draw_prompt(reader, host, out, &below, marker, None)?;
+        let below = picker_menu(&mut picker, enter, &host.menu_look(), room);
+        draw_prompt(
+            reader,
+            host,
+            out,
+            &below,
+            &super::composer::open_marker(host),
+            None,
+        )?;
         let Some(key) = next_key(reader, host) else {
             continue;
         };

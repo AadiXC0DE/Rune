@@ -520,6 +520,9 @@ impl Drop for Loan<'_> {
     }
 }
 
+/// Why a local server that ended by itself is not connected.
+pub const ENDED: &str = "it ended by itself; the next call starts it again";
+
 impl Client {
     /// Builds a client whose bounds come from a limit set.
     #[must_use]
@@ -589,6 +592,26 @@ impl Client {
         }
     }
 
+    /// Notices the local servers that ended by themselves since the last look, and
+    /// names them. Nothing is looked at while a server is being connected.
+    pub fn look_for_ended(&self) -> Vec<String> {
+        let Ok(mut state) = self.state.try_lock() else {
+            return Vec::new();
+        };
+        let mut ended = Vec::new();
+        for entry in &mut state.servers {
+            if entry.exited() {
+                entry.disconnect();
+                entry.record_failure(&RuneError::new(ErrorCode::TransportFailure, ENDED));
+                ended.push(entry.config.name.clone());
+            }
+        }
+        if !ended.is_empty() {
+            self.record_counts(&state);
+        }
+        ended
+    }
+
     /// Refuses every later call to one server's tools without contacting it.
     pub fn disable(&self, server: &str) {
         if let Ok(mut state) = self.state.lock() {
@@ -604,7 +627,25 @@ impl Client {
             .is_ok_and(|state| state.disabled.contains(server))
     }
 
+    /// Takes in one more server, which [`Client::reconnect`] or the first call connects.
+    pub fn add(&self, config: ServerConfig) -> Result<()> {
+        let mut state = self.lock()?;
+        if !state
+            .servers
+            .iter()
+            .any(|entry| entry.config.name == config.name)
+        {
+            let entry = state.entry(config);
+            state.servers.push(entry);
+        }
+        self.record_counts(&state);
+        Ok(())
+    }
+
     /// Stops one server's session and connects it again, keeping its tool names.
+    ///
+    /// The other servers go on meanwhile, and a call to this one waits for it, as it
+    /// does while one starts.
     pub fn reconnect(&self, server: &str) -> Result<()> {
         self.wait_started(Some(server), None, &|| false);
         let mut state = self.lock()?;
@@ -625,8 +666,11 @@ impl Client {
                 )
             })?;
         let config = state.servers.get(index).map(|entry| entry.config.clone());
-        let fresh = config.map(|config| state.entry(config));
-        let (Some(entry), Some(mut fresh)) = (state.servers.get_mut(index), fresh) else {
+        let fresh = config.map(|config| (state.entry(config.clone()), state.entry(config)));
+        let stop = Arc::clone(&state.stop);
+        let (Some(entry), Some((mut place, mut connecting))) =
+            (state.servers.get_mut(index), fresh)
+        else {
             return Err(RuneError::new(
                 ErrorCode::NotFound,
                 format!("no MCP server named `{server}`"),
@@ -638,15 +682,34 @@ impl Client {
                 format!("MCP server {server} is running a call; reconnect it when that has ended"),
             ));
         }
+        place.starting = true;
+        place.tools = Arc::clone(&entry.tools);
         entry.close();
         // A job of the session that ends here is not taken for one of the next.
-        fresh.sessions = entry.sessions;
-        *entry = fresh;
-        let result = Self::open_entry(&self.limits, &self.variables, entry);
+        connecting.sessions = entry.sessions;
+        connecting.stop = Some(stop);
+        *entry = place;
+        self.record_counts(&state);
+        drop(state);
+        let result = Self::open_entry(&self.limits, &self.variables, &mut connecting);
         if let Err(error) = &result {
-            entry.offer_cached(&self.limits, error);
+            connecting.offer_cached(&self.limits, error);
+        }
+        connecting.stop = None;
+        let mut state = self.lock()?;
+        if state.shutdown {
+            connecting.close();
+        }
+        if let Some(place) = state
+            .servers
+            .iter_mut()
+            .find(|place| place.starting && place.config.name == server)
+        {
+            *place = connecting;
         }
         self.record_counts(&state);
+        drop(state);
+        self.started.notify_all();
         result
     }
 

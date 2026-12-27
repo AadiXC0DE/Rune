@@ -546,6 +546,8 @@ fn a_run_waits_when_its_subagent_reaches_the_limit() {
         &["ask", "--json", "--wait-for-limit", "4h", "delegate it"],
     ));
     waiting(&home);
+    // It is listed as waiting a moment before the wait begins to count.
+    std::thread::sleep(Duration::from_millis(300));
     Clock::of(&home).pass(3 * HOUR + 60);
     let result = run.end_with_json();
     assert_eq!(result["output"], "WENT ON", "{result}");
@@ -707,12 +709,15 @@ mod console {
         let mut console = open(&home);
         console.submit("read it");
         console.see("when the limit of first resets?");
+        std::thread::sleep(Duration::from_millis(1_000));
         console.press("y");
         console.see("esc stops waiting");
         console.press("\u{1b}");
-        console.see("[interrupted]");
+        console.see("  interrupted");
         console.see("/ commands");
         assert_eq!(chats(&first).len(), 2);
+        // An Enter right after the prompt opened may be a held one.
+        std::thread::sleep(Duration::from_millis(500));
         console.press("\r");
         console.see("WENT ON");
         let sent = chats(&first);

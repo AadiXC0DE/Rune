@@ -252,10 +252,11 @@ pub(super) fn report_model_choice(
     host: &SessionHost,
     sink: &mut LockedSink,
     chosen: &str,
+    lasts: &str,
     unsaved: Option<&RuneError>,
 ) -> Result<()> {
     let line = match unsaved {
-        None => format!("model set to {chosen}"),
+        None => format!("model set to {chosen}{lasts}"),
         Some(err) => format!(
             "model set to {chosen} for this session; it could not be saved: {}",
             err.message()
@@ -498,7 +499,7 @@ mod tests {
         let mut sink = LockedSink {
             stream: Arc::clone(&out),
         };
-        report_model_choice(&host, &mut sink, "next-model", None).expect("reported");
+        report_model_choice(&host, &mut sink, "next-model", "", None).expect("reported");
         // The prompt the session draws next, as the loop does after the picker,
         // then the frame that commits the next prompt the user sends.
         draw(&host);
@@ -516,7 +517,7 @@ mod tests {
             1,
             "the report was not kept on screen:\n{screen}"
         );
-        for row in ["/ commands", "| auto |"] {
+        for row in ["/ commands", "auto \u{b7} "] {
             assert_eq!(
                 screen.matches(row).count(),
                 1,

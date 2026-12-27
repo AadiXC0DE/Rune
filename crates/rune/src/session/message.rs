@@ -4,7 +4,6 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use rune_agent::steering::Cancellation;
 use rune_agent::turn::{self, Event, Host, PLAN_MODE_NOTE, StopReason};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::theme::Slot;
@@ -24,15 +23,41 @@ use super::turn_report::{
     Recovery, report_failed_turn, report_turn, retain_partial_answer, summary_segments,
     summary_separator,
 };
-use super::turns::{TRANSCRIPT_HINT_CALLS, close_turn, run_turn_accessible, run_turn_steerable};
-use super::{SessionHost, go_on, lock_value};
+use super::turns::{
+    Queued, TRANSCRIPT_HINT_CALLS, close_turn, give_back, run_turn_accessible, run_turn_steerable,
+};
+use super::{SessionHost, go_on, hooks, lock_value};
 use crate::session_log;
+
+/// Said when the user did not wait for what the hooks say to a message.
+const STOPPED_HOOK: &str =
+    "the user_prompt hook was stopped, so nothing was sent; enter sends what is in the prompt";
+
+/// Gives back a message that cannot be sent and says why, and where it is when something
+/// else is being typed.
+fn not_sent(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    message: Queued,
+    err: &RuneError,
+) -> String {
+    let alone = reader.line().is_empty();
+    let mut said = error_note(err);
+    let place = give_back(host, reader, vec![message], alone);
+    if let Some(place) = place.filter(|_| !alone) {
+        said.push('\n');
+        said.push_str(&place);
+    }
+    said
+}
 
 /// A turn that has ended, whatever came of it.
 struct Ran {
     number: u64,
-    /// What it cost, where that is known.
-    cost: Option<u64>,
+    /// What it cost, as far as that is known.
+    cost: rune_net::cost::Cost,
+    /// Whether its message named a file without `@`.
+    names_a_file: bool,
     /// What a thread that failed left to say.
     diagnostic: Option<String>,
     /// What was typed meanwhile and never sent.
@@ -65,14 +90,17 @@ impl Conversation<'_> {
             return Ok(Step::MoveFirst { to, text });
         }
         if let Err(err) = lock_value(recorder).takes_more() {
-            keys.reader.replace(&text);
-            return report(host, sink, &error_note(&err));
+            let images = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
+            let message = Queued::with_files(text, &images);
+            let said = not_sent(host, keys.reader, message, &err);
+            return report(host, sink, &said);
         }
         // Enter on an empty draft after a resume continues the turn
         // that stopped; any message sent instead withdraws the offer.
         let offered = lock_value(&host.continue_offer).take();
         let continuing = offered.filter(|_| text.trim().is_empty());
         let retry_text = text.clone();
+        let names_a_file = names_a_file_without_a_mention(&text);
         // Images are read before anything is sent, so a bad file
         // keeps the draft and sends nothing.
         let image_files = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
@@ -86,8 +114,9 @@ impl Conversation<'_> {
             match crate::attachments::Attachments::read_from(&image_files, first) {
                 Ok(attached) => Some(attached),
                 Err(err) => {
-                    keys.reader.replace(&text);
-                    return report(host, sink, &error_note(&err));
+                    let message = Queued::with_files(text, &image_files);
+                    let said = not_sent(host, keys.reader, message, &err);
+                    return report(host, sink, &said);
                 }
             }
         };
@@ -98,7 +127,9 @@ impl Conversation<'_> {
         let _turn_model = pending.map(|model| TurnModel::apply(host, &model));
         if let Some(stop) = continuing {
             self.go_on(stop, sink)?;
-        } else if let Some(step) = self.compose(text, attached.as_ref(), sink)? {
+        } else if let Some(step) =
+            self.compose(text, attached.as_ref(), &image_files, sink, keys)?
+        {
             return Ok(step);
         }
         // The turn runs on its own thread so this one keeps reading
@@ -117,6 +148,8 @@ impl Conversation<'_> {
         };
         host.had_turn
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        host.absorb_helper_usage();
+        let before = host.spend();
         let totals = lock_value(&host.costs.totals).clone();
         lock_value(&host.costs.spending).turn_begins(turn_number, totals);
         if let Some(checkpoints) = &host.undo.checkpoints {
@@ -165,7 +198,8 @@ impl Conversation<'_> {
         }
         let ran = Ran {
             number: turn_number,
-            cost: host.settle_main_usage(),
+            cost: host.settle_turn(before),
+            names_a_file,
             diagnostic: steered.diagnostic,
             unsent: steered.unsent,
             stopped: steered.interrupted || steered.failed,
@@ -184,6 +218,10 @@ impl Conversation<'_> {
         match settled {
             Ok(outcome) => {
                 lock_value(&host.last_failed).take();
+                if let Some(model) = host.setup.proven(&host.model_name()) {
+                    // It was said when it was chosen that this follows.
+                    let _ = super::model_picker::keep_model(self.config, &model);
+                }
                 self.finished(&outcome, &ran, sink, keys)
             }
             // A cancelled or failed turn ends that exchange, not the
@@ -232,7 +270,9 @@ impl Conversation<'_> {
         &mut self,
         text: String,
         attached: Option<&crate::attachments::Attachments>,
+        image_files: &[std::path::PathBuf],
         sink: &mut LockedSink,
+        keys: &mut Keys<'_>,
     ) -> Result<Option<Step>> {
         let (host, config, recorder) = (self.host, self.config, self.recorder);
         // The submitted line is committed to the flow before the turn
@@ -253,9 +293,6 @@ impl Conversation<'_> {
         sink.flush()?;
         host.hint_shown
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        if names_a_file_without_a_mention(&text) {
-            host.offer_hint(crate::hints::Hint::Mention);
-        }
 
         // Recorded before the turn runs, so a prompt that is interrupted
         // or blocked is still recallable.
@@ -271,28 +308,32 @@ impl Conversation<'_> {
             let _ = history.record(entry);
         }
         let mut typed = text.clone();
-        // A fresh token: the last turn's may still be cancelled.
         let (text, hook_context) =
-            match host.with_event_hooks(&Cancellation::new(), |hooks| hooks.user_prompt(&text)) {
-                crate::hooks::PromptOutcome::Send(context) => (text, context),
-                crate::hooks::PromptOutcome::Rewritten {
+            match hooks::ask_about_prompt(host, keys.reader, &sink.stream, &text)? {
+                Some(crate::hooks::PromptOutcome::Send(context)) => (text, context),
+                Some(crate::hooks::PromptOutcome::Rewritten {
                     prompt,
                     by,
                     context,
-                } => {
+                }) => {
                     // The model is sent the hook's text, so the user is
                     // told it differs from what they typed.
                     host.checkpoint_notice(format!("hook {by} rewrote the prompt"));
                     typed = turn::words_left(&typed, &text, &prompt);
                     (prompt, context)
                 }
-                crate::hooks::PromptOutcome::Blocked { hook, reason } => {
-                    return report(
-                        host,
-                        sink,
-                        &format!("prompt blocked by hook {hook}: {reason}"),
-                    )
-                    .map(Some);
+                Some(crate::hooks::PromptOutcome::Blocked { hook, reason }) => {
+                    let mut said = format!("prompt blocked by hook {hook}: {reason}");
+                    if keys.reader.is_active() {
+                        said.push_str("\nup brings it back");
+                    }
+                    return report(host, sink, &said).map(Some);
+                }
+                // What waits behind it is not sent without it either.
+                None => {
+                    let message = Queued::with_files(command.unwrap_or(text), image_files);
+                    give_back(host, keys.reader, vec![message], true);
+                    return report(host, sink, STOPPED_HOOK).map(Some);
                 }
             };
         if *self.is_first_prompt {
@@ -313,6 +354,7 @@ impl Conversation<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .user_message(&text)?;
+        lock_value(&host.drafts.sending).take();
         if command.is_some() || typed != text {
             lock_value(recorder).typed(command.as_deref().unwrap_or(&typed))?;
         }
@@ -402,8 +444,9 @@ impl Conversation<'_> {
                 .failed_turn(&partial, &err)?;
             host.notify("turn_failed", &format!("turn failed: {}", err.message()));
         }
+        let mut missed = Vec::new();
         if let Some(checkpoints) = &host.undo.checkpoints {
-            checkpoints.turn_finished(ran.number, None);
+            missed = checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
         }
         let history_start = host
             .transcript_history_len
@@ -441,7 +484,12 @@ impl Conversation<'_> {
             if let Some(diagnostic) = &ran.diagnostic {
                 transcript.push(Entry::notice(diagnostic));
             }
-            transcript.push(Entry::notice(err.message()));
+            // In the words of the conversation.
+            transcript.push(Entry::notice(if err.code() == ErrorCode::Cancelled {
+                "interrupted"
+            } else {
+                err.message()
+            }));
         }
         if !keys.reader.is_active() && !host.accessible {
             return Err(err);
@@ -456,6 +504,9 @@ impl Conversation<'_> {
         host.notify_turn_end(keys.reader.focus(), host.turn_elapsed(), how);
         let mut lines =
             report_failed_turn(&err, host, ran.diagnostic.as_deref(), &self.provider_name);
+        if let Some(said) = crate::checkpoint::not_covered(&missed) {
+            lines.extend(host.entry_rows(&[Entry::warning(said)]));
+        }
         if stopped_waiting {
             let others = host.other_providers();
             lines.extend(host.entry_rows(&[Entry::notice(go_on::limit_row(
@@ -506,10 +557,11 @@ impl Conversation<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .turn(outcome)?;
         host.notify("turn_finished", "turn finished");
+        let mut missed = Vec::new();
         if let Some(checkpoints) = &host.undo.checkpoints {
-            let own = crate::checkpoint::own_changes(&host.context, &host.hooks, outcome);
-            checkpoints.turn_finished(ran.number, own);
+            missed = checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
         }
+        let not_covered = crate::checkpoint::not_covered(&missed);
         host.capture_history(self.history);
         host.record_context_usage(self.history, &outcome.last_request)?;
         let elapsed = host
@@ -539,16 +591,17 @@ impl Conversation<'_> {
         host.set_doing(Doing::Done);
         host.notify_turn_end(keys.reader.focus(), elapsed.unwrap_or_default(), "finished");
         let mut lines = report_turn(outcome, host, &reasoning)?;
+        // How far the plan is belongs to a turn that had to do with it.
+        let plan = outcome
+            .calls
+            .iter()
+            .any(|call| call.call.name == "update_plan" && !call.output.is_error)
+            .then(|| plan_progress(self.history))
+            .flatten();
         let proof = crate::proof::of_turn(outcome, host.context.workspace());
         if host.accessible
-            && let Some(segments) = summary_segments(
-                outcome,
-                elapsed,
-                ran.cost,
-                plan_progress(self.history),
-                usize::MAX,
-                true,
-            )
+            && let Some(segments) =
+                summary_segments(outcome, elapsed, ran.cost, plan, usize::MAX, true)
         {
             // Every segment, since nothing has to fit a width.
             let text = segments
@@ -557,8 +610,8 @@ impl Conversation<'_> {
                 .collect::<Vec<_>>()
                 .join(", ");
             lines.push(format!("Summary: {}", transcript::sanitize(&text)));
-            if let Some(proof) = &proof {
-                lines.push(format!("Summary: {}", transcript::sanitize(proof)));
+            for more in proof.iter().chain(&not_covered) {
+                lines.push(format!("Summary: {}", transcript::sanitize(more)));
             }
         }
         if !host.accessible
@@ -566,7 +619,7 @@ impl Conversation<'_> {
                 outcome,
                 elapsed,
                 ran.cost,
-                plan_progress(self.history),
+                plan,
                 usize::from(host.width()),
                 host.ascii,
             )
@@ -586,7 +639,10 @@ impl Conversation<'_> {
                 .join(summary_separator(host.ascii));
             let mut rows = vec![format!("{dim}  {summary}{reset}")];
             if let Some(proof) = &proof {
-                rows.push(host.proof_row(proof, outcome.verification));
+                rows.extend(host.proof_rows(proof, outcome.verification));
+            }
+            if let Some(said) = &not_covered {
+                rows.extend(host.proof_rows(said, turn::Verification::Unverified));
             }
             lines.extend(host.spaced(RowKind::Summary, &rows));
         }
@@ -616,6 +672,10 @@ impl Conversation<'_> {
         host.plan_block
             .finished
             .store(planned, std::sync::atomic::Ordering::Relaxed);
+        // After the work, never between a question and what comes of it.
+        if ran.names_a_file {
+            host.offer_hint(crate::hints::Hint::Mention);
+        }
         if tool_calls >= TRANSCRIPT_HINT_CALLS {
             host.offer_hint(crate::hints::Hint::Transcript);
         }

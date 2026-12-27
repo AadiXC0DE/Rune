@@ -143,6 +143,8 @@ pub struct Options {
     pub continue_turn: Option<SessionId>,
     /// A saved session the prompt is sent to as its next message.
     pub resume: Option<SessionId>,
+    /// Go on with it here although it belongs to another folder.
+    pub here: bool,
     /// The schema the final answer has to match.
     pub output_schema: Option<OutputSchema>,
     /// Where the final answer is written, besides standard output.
@@ -171,6 +173,8 @@ struct Resumed {
     choice: Option<Choice>,
     /// The commands that ended with it.
     left_running: Vec<crate::left_running::Left>,
+    /// The folder it was in before this run, when that is another.
+    moved: Option<crate::session_folder::Other>,
     /// Its name and those of the sessions it was branched from.
     counted: Vec<String>,
 }
@@ -198,9 +202,17 @@ impl SessionLimit {
 
 impl Resumed {
     /// Opens the session. With `unfinished` its last turn is what is continued,
-    /// and one that cannot be is refused.
-    fn open(paths: &Paths, id: &SessionId, unfinished: bool) -> Result<Self> {
+    /// and one that cannot be is refused. So is one of another folder, unless it is
+    /// gone or the session is wanted `here`.
+    fn open(paths: &Paths, id: &SessionId, unfinished: bool, here: bool) -> Result<Self> {
         let (store, state) = crate::session_log::open_to_go_on(paths, id)?;
+        let moved = crate::session_folder::Other::than(
+            &crate::current_workspace()?,
+            state.workspace.as_deref(),
+        );
+        if let Some(other) = moved.as_ref().filter(|other| !other.gone && !here) {
+            return Err(other.refusal(id.as_str()));
+        }
         let mut history = crate::session_log::history_from(&state);
         history.name_answers(&rune_session::origin::of_unnamed(store.dir()));
         history.freeze_pins();
@@ -246,6 +258,7 @@ impl Resumed {
         let stopped = unfinished.map_or(0, |unfinished| unfinished.turn);
         Ok(Self {
             left_running: crate::left_running::of(&state.events),
+            moved,
             counted: state.with_origins(),
             choice,
             id: *id,
@@ -340,7 +353,9 @@ fn still_running_note(running: &[rune_tools::BackgroundTask]) -> String {
         .collect();
     format!(
         concat!(
-            "<harness_check>Still running: {}. The run ends with your answer, and this is              stopped then, finished or not. If its result is needed, wait for it with the shell              tool; if not, stop it. Then say how it ended.",
+            "<harness_check>Still running: {}. The run ends with your answer, and this is ",
+            "stopped then, finished or not. If its result is needed, wait for it with the shell ",
+            "tool; if not, stop it. Then say how it ended.",
             rune_agent::after_an_answer!()
         ),
         running.join(", ")
@@ -1549,7 +1564,7 @@ impl AskHost<'_> {
             let first = !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst);
-            checkpoints.before_change(first, self.context.workspace(), change, |line| {
+            checkpoints.before_change(first, self.context.workspace(), change, &|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
@@ -1660,13 +1675,12 @@ impl AskHost<'_> {
                     .map(str::to_owned)
                     .or_else(|| self.target_of(call))
                     .unwrap_or_default();
-                crate::session::call_line(&call.name, &target, output, *elapsed)
+                crate::session::call_line(&call.name, &arguments, &target, output, *elapsed)
             }
             // Said in a pipe too: nobody can be asked, and the answer may not mention it.
             Event::ToolDenied { call, reason } => {
-                let target = self.target_of(call).unwrap_or_default();
-                let what = format!("{} {target}", call.name);
-                crate::session::refusal_line(what.trim_end(), reason)
+                let target = self.target_of(call);
+                crate::session::refusal_line(&call.name, target.as_deref(), reason)
             }
             _ => return,
         };
@@ -2761,7 +2775,7 @@ pub fn run(
         .continue_turn
         .as_ref()
         .or(options.resume.as_ref())
-        .map(|id| Resumed::open(paths, id, options.continue_turn.is_some()))
+        .map(|id| Resumed::open(paths, id, options.continue_turn.is_some(), options.here))
         .transpose()?;
     // Validate before touching the network so a missing credential or an
     // unselected model is reported immediately and names the remedy.
@@ -3041,6 +3055,8 @@ pub fn run(
         save_prefix |= updates.len() > told;
         let left = resumed.iter().flat_map(|resumed| &resumed.left_running);
         updates.extend(left.map(crate::left_running::Left::update));
+        let moved = resumed.iter().filter_map(|resumed| resumed.moved.as_ref());
+        updates.extend(moved.map(|other| other.update(&workspace)));
         if !updates.is_empty() {
             notes.push(turn::context_update(&updates));
         }
@@ -3466,8 +3482,16 @@ pub fn run(
             }
             if let Some(checkpoints) = host.checkpoints() {
                 let hooks = &host.settings.hooks;
-                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome);
-                checkpoints.turn_finished(turn_number, own);
+                let own = crate::checkpoint::own_changes(
+                    Some(checkpoints),
+                    &host.context,
+                    hooks,
+                    &outcome,
+                );
+                let missed = checkpoints.turn_finished(turn_number, Some(own));
+                if let Some(said) = crate::checkpoint::not_covered(&missed) {
+                    let _ = writeln!(std::io::stderr(), "{said}");
+                }
             }
             log.id.to_string()
         }
@@ -3764,15 +3788,16 @@ impl LiveLog {
     ) -> Result<Self> {
         let (store, id, turn) = (resumed.store, resumed.id, resumed.turn);
         let known = resumed.choice.as_ref() == Some(&choice);
-        let events = (!known).then_some(SessionEvent::ModelSet(choice));
-        Self::begin(
-            store,
-            id,
-            turn,
-            events.into_iter().collect(),
-            objective,
-            prompt,
-        )
+        let mut events: Vec<SessionEvent> = Vec::new();
+        if let Some(other) = &resumed.moved {
+            eprintln!("rune: {}", other.moved_line());
+            events.push(SessionEvent::WorkspaceSet {
+                workspace: rune_policy::trust::canonical_workspace(&crate::current_workspace()?)
+                    .to_string(),
+            });
+        }
+        events.extend((!known).then_some(SessionEvent::ModelSet(choice)));
+        Self::begin(store, id, turn, events, objective, prompt)
     }
 
     /// Writes what a turn starts from, after `events`. Of the message in `prompt`

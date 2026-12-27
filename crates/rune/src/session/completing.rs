@@ -8,7 +8,7 @@ use rune_term::theme::{ColorDepth, Slot, Theme};
 use rune_term::transcript;
 
 use super::models::accepted_efforts;
-use super::text::styled;
+use super::text::{shorten, styled};
 use super::theme::theme_names;
 use super::{SessionHost, lock_value};
 use crate::session_log;
@@ -36,7 +36,7 @@ pub(super) fn open_completion<'a>(
 /// A short window keeps the list from swallowing the screen: a bare slash
 /// matches every command, and drawing all of them would push the transcript
 /// away for a list a reader only ever takes the top few rows of.
-pub const COMPLETION_WINDOW: usize = 6;
+pub const COMPLETION_WINDOW: usize = 8;
 
 /// Returns the range of matches on screen for a selection.
 ///
@@ -71,12 +71,69 @@ pub(super) fn menu_window(count: usize, maximum: usize, room: usize) -> usize {
     window.min(room.saturating_sub(position_row))
 }
 
+/// How a menu is drawn.
+pub(super) struct MenuLook {
+    pub(super) theme: Theme,
+    pub(super) depth: ColorDepth,
+    /// Columns of the terminal.
+    pub(super) width: usize,
+    pub(super) ascii: bool,
+}
+
+impl SessionHost {
+    /// How menus are drawn in this session.
+    pub(super) fn menu_look(&self) -> MenuLook {
+        MenuLook {
+            theme: self.theme(),
+            depth: self.depth,
+            width: usize::from(self.width()),
+            ascii: self.ascii,
+        }
+    }
+}
+
+impl MenuLook {
+    /// 80 columns without colours.
+    #[cfg(test)]
+    pub(super) fn plain() -> Self {
+        Self {
+            theme: Theme::no_color(),
+            depth: ColorDepth::None,
+            width: 80,
+            ascii: false,
+        }
+    }
+
+    /// This text in the grey of keys and notes.
+    pub(super) fn dim(&self, text: &str) -> String {
+        styled(&self.theme.sgr(Slot::Dim, self.depth), text)
+    }
+
+    /// The row of keys under a list, dim.
+    pub(super) fn keys(&self, enter: &str, more: &[&str]) -> String {
+        let width = self.width.saturating_sub(1);
+        let keys = rune_term::footer::list_keys(enter, more, "esc back", width, self.ascii);
+        self.dim(&keys)
+    }
+}
+
+/// Rows a list needs before its keys get one of them.
+pub(super) const KEYS_FROM: usize = 4;
+
+/// Takes the row of the keys from the room of a list, where it is there.
+pub(super) fn room_for_list(max_rows: usize) -> usize {
+    max_rows.saturating_sub(usize::from(max_rows >= KEYS_FROM))
+}
+
 /// A borrowed view of a builtin or discovered command for the idle menu.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CommandCandidate<'a> {
     pub(super) name: &'a str,
     arguments: &'a str,
     summary: &'a str,
+    /// The command this is another name of. It is offered once more is typed than
+    /// both names begin with.
+    alias_of: Option<&'a str>,
 }
 
 /// Keeps builtin order and appends discovered commands in discovery order.
@@ -90,6 +147,7 @@ pub(super) fn command_candidates(
             name: command.name,
             arguments: command.arguments,
             summary: command.summary,
+            alias_of: None,
         })
         .chain(
             custom
@@ -99,6 +157,21 @@ pub(super) fn command_candidates(
                     name: &command.name,
                     arguments: command.argument_hint.as_deref().unwrap_or_default(),
                     summary: &command.description,
+                    alias_of: None,
+                }),
+        )
+        .chain(
+            rune_term::commands::ALIASES
+                .iter()
+                .filter(|(alias, _)| !custom.iter().any(|command| command.name == *alias))
+                .filter_map(|(alias, target)| {
+                    let command = rune_term::commands::find(target)?;
+                    Some(CommandCandidate {
+                        name: alias,
+                        arguments: command.arguments,
+                        summary: command.summary,
+                        alias_of: Some(target),
+                    })
                 }),
         )
         .collect()
@@ -117,6 +190,11 @@ fn matching_commands<'a>(
     rune_term::commands::fuzzy_rank(word, &names)
         .into_iter()
         .filter_map(|index| commands.get(index).copied())
+        .filter(|command| {
+            command
+                .alias_of
+                .is_none_or(|target| command.name.starts_with(word) && !target.starts_with(word))
+        })
         .collect()
 }
 
@@ -138,8 +216,7 @@ pub(super) fn completion_rows(
     commands: &[CommandCandidate<'_>],
     line: &str,
     selected: usize,
-    theme: &Theme,
-    depth: ColorDepth,
+    look: &MenuLook,
     max_rows: usize,
 ) -> Vec<String> {
     if max_rows == 0 {
@@ -149,22 +226,20 @@ pub(super) fn completion_rows(
     if matches.is_empty() {
         return Vec::new();
     }
+    let (all_rows, max_rows) = (max_rows, room_for_list(max_rows));
 
-    let accent = theme.sgr(Slot::Accent, depth);
-    let dim = theme.sgr(Slot::Dim, depth);
+    let accent = look.theme.sgr(Slot::Accent, look.depth);
+    let dim = look.theme.sgr(Slot::Dim, look.depth);
     // Wide enough for every match rather than only the visible ones, so the
     // descriptions do not shift sideways as the window scrolls.
+    let columns = rune_term::width::str_width;
     let width = matches
         .iter()
-        .map(|entry| {
-            entry
-                .name
-                .len()
-                .saturating_add(entry.arguments.len())
-                .saturating_add(if entry.arguments.is_empty() { 1 } else { 2 })
-        })
+        .map(|entry| columns(entry.name).saturating_add(1))
         .max()
         .unwrap_or(0);
+    // Beside the mark, the name and the space between the two columns.
+    let room = look.width.saturating_sub(width).saturating_sub(5);
 
     let window = completion_window(
         matches.len(),
@@ -176,17 +251,33 @@ pub(super) fn completion_rows(
         let Some(entry) = matches.get(index) else {
             continue;
         };
-        let left = if entry.arguments.is_empty() {
-            format!("/{}", entry.name)
+        let left = format!("/{}", entry.name);
+        let gap = " ".repeat(width.saturating_sub(columns(&left)));
+        let summary = if room < 8 {
+            String::new()
         } else {
-            format!("/{} {}", entry.name, entry.arguments)
+            shorten(entry.summary, room, look.ascii)
         };
-        let body = format!("{left:<width$}  {}", entry.summary);
         if index == selected {
-            rows.push(styled(&accent, &format!("> {body}")));
+            let row = format!("> {left}{gap}  {summary}");
+            rows.push(styled(&accent, row.trim_end()));
         } else {
-            rows.push(styled(&dim, &format!("  {body}")));
+            let row = format!("  {left}{gap}  {}", styled(&dim, &summary));
+            rows.push(row.trim_end().to_owned());
         }
+    }
+    // What can follow a name is worth knowing once the name stands there.
+    let whole = matches
+        .iter()
+        .find(|entry| Some(entry.name) == slash_word(line) && !entry.arguments.is_empty());
+    if let Some(entry) = whole
+        && rows.len() < max_rows
+    {
+        let usage = format!("    /{} {}", entry.name, entry.arguments);
+        rows.push(styled(
+            &dim,
+            &shorten(&usage, look.width.saturating_sub(1), look.ascii),
+        ));
     }
 
     // How far through the list this window is, so a reader can tell a list that
@@ -198,6 +289,11 @@ pub(super) fn completion_rows(
             &dim,
             &format!("  {first}-{last} of {}", matches.len()),
         ));
+    }
+    if all_rows >= KEYS_FROM {
+        // A whole name runs; Enter writes the rest of any other first.
+        let whole = matches.get(selected).map(|entry| entry.name) == slash_word(line);
+        rows.push(look.keys(if whole { "enter run" } else { "enter take" }, &[]));
     }
     rows
 }
@@ -366,15 +462,15 @@ pub(super) fn value_rows(
     matches: &[&CommandValue],
     current: Option<&str>,
     selected: usize,
-    theme: &Theme,
-    depth: ColorDepth,
+    look: &MenuLook,
     max_rows: usize,
 ) -> Vec<String> {
     if max_rows == 0 || matches.is_empty() {
         return Vec::new();
     }
-    let accent = theme.sgr(Slot::Accent, depth);
-    let dim = theme.sgr(Slot::Dim, depth);
+    let (all_rows, max_rows) = (max_rows, room_for_list(max_rows));
+    let accent = look.theme.sgr(Slot::Accent, look.depth);
+    let dim = look.theme.sgr(Slot::Dim, look.depth);
     let window = completion_window(
         matches.len(),
         selected,
@@ -390,11 +486,12 @@ pub(super) fn value_rows(
         } else {
             ""
         };
-        let body = format!("{}{mark}", transcript::sanitize(&entry.label));
+        let room = look.width.saturating_sub(mark.len()).saturating_sub(3);
+        let label = shorten(&transcript::sanitize(&entry.label), room, look.ascii);
         if index == selected {
-            rows.push(styled(&accent, &format!("> {body}")));
+            rows.push(styled(&accent, &format!("> {label}{mark}")));
         } else {
-            rows.push(styled(&dim, &format!("  {body}")));
+            rows.push(format!("  {label}{}", styled(&dim, mark)));
         }
     }
     if matches.len() > window.len() && rows.len() < max_rows {
@@ -407,6 +504,9 @@ pub(super) fn value_rows(
                 matches.len()
             ),
         ));
+    }
+    if all_rows >= KEYS_FROM {
+        rows.push(look.keys("enter take", &[]));
     }
     rows
 }

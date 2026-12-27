@@ -223,9 +223,9 @@ fn completed_tool_group_forks_and_both_sessions_resume_independently() {
     assert!(text.contains("prefix goal"), "{text}");
     assert!(!text.contains("original future"), "{text}");
     // Each call has the row it had while it ran.
-    assert!(text.contains("Tool: done read_file"), "{text}");
+    assert!(text.contains("Tool: read "), "{text}");
     assert!(
-        text.contains("Tool: failed read_file - second file absent"),
+        text.contains("Tool: failed: read - second file absent"),
         "{text}"
     );
     assert_eq!(fixture.files(&fixture.id), original_before_resume);

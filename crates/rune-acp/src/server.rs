@@ -2424,6 +2424,9 @@ fn run_one<W: Write + Send + 'static>(server: &Arc<Server<W>>, mut queued: Queue
         Some(extras) => extras.around_turn(&host.scope(), &host.setup, &mut run),
         None => run(),
     }
+    if let (Some(extras), Some(Ok(outcome))) = (&host.setup.extras, &outcome) {
+        extras.turn_ran(&host.scope(), outcome);
+    }
     let outcome = outcome
         .unwrap_or_else(|| Err(RuneError::new(ErrorCode::Internal, "the turn did not run")))
         .and_then(turn::TurnOutcome::into_strict);

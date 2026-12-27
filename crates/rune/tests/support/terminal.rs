@@ -142,6 +142,13 @@ impl Terminal {
         self.console.write(keys.as_bytes()).expect("typed");
     }
 
+    /// Answers a question once it takes keys for an answer: those that come right after it
+    /// opened were typed for something else.
+    pub fn answer(&mut self, key: &str) {
+        std::thread::sleep(Duration::from_millis(1_000));
+        self.press(key);
+    }
+
     /// Types a line and sends it once the keys no longer look like a paste.
     pub fn submit(&mut self, line: &str) {
         self.press(line);

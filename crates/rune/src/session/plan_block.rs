@@ -8,7 +8,7 @@ use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 
 use super::screen::RowKind;
-use super::text::shorten;
+use super::text::{shorten, styled};
 use super::{SessionHost, lock_value};
 
 /// The plan above the prompt.
@@ -34,12 +34,49 @@ impl PlanBlock {
 impl SessionHost {
     /// Shows a plan the model reported, and pins it.
     pub(super) fn plan_changed(&self, update: &rune_tools::PlanUpdate) {
-        *lock_value(&self.plan_block.update) = Some(update.clone());
-        self.commit_lines(&self.plan_lines(update));
+        let before = lock_value(&self.plan_block.update).replace(update.clone());
+        let lines = self.plan_lines(before.as_ref(), update);
+        if lines.is_empty() {
+            self.request_frame();
+        } else {
+            self.commit_lines(&lines);
+        }
     }
 
-    /// The rows that show a plan as it was changed.
-    pub(super) fn plan_lines(&self, update: &rune_tools::PlanUpdate) -> Vec<String> {
+    /// The rows that show what changed in a plan since `before`: all of a new one,
+    /// and of one that is there already a line for each step that was finished. The
+    /// rest of it stands above the prompt.
+    pub(super) fn plan_lines(
+        &self,
+        before: Option<&rune_tools::PlanUpdate>,
+        update: &rune_tools::PlanUpdate,
+    ) -> Vec<String> {
+        if let Some(finished) = before.and_then(|before| finished_steps(before, update)) {
+            let total = update.plan.len();
+            let said = finished.iter().map(|(number, step)| {
+                let words = step.split_whitespace().collect::<Vec<_>>().join(" ");
+                let words = transcript::sanitize(&words);
+                (format!("step {number} of {total}"), words)
+            });
+            if self.accessible {
+                let notices: Vec<Entry> = said
+                    .map(|(step, words)| Entry::notice(format!("{step} is done: {words}")))
+                    .collect();
+                return self.entry_rows(&notices);
+            }
+            let tick = styled(
+                &self.theme().sgr(Slot::Success, self.depth),
+                sign(rune_tools::update_plan::Status::Completed, self.ascii),
+            );
+            let room = usize::from(self.width()).saturating_sub(5);
+            let rows: Vec<String> = said
+                .map(|(step, words)| {
+                    let row = shorten(&format!("{step}: {words}"), room, self.ascii);
+                    format!("  {tick} {row}")
+                })
+                .collect();
+            return self.spaced(RowKind::Tool, &rows);
+        }
         if self.accessible {
             return self.entry_rows(&[Entry::notice(accessible_plan(update))]);
         }
@@ -85,6 +122,40 @@ impl SessionHost {
             .plan_block
             .visible
             .fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The steps that were finished since `before`, with their numbers. `None` where it
+/// is another plan, or a finished step was taken up again.
+fn finished_steps<'a>(
+    before: &rune_tools::PlanUpdate,
+    update: &'a rune_tools::PlanUpdate,
+) -> Option<Vec<(usize, &'a str)>> {
+    use rune_tools::update_plan::Status::Completed;
+    let steps = || before.plan.iter().zip(&update.plan);
+    let same = before.plan.len() == update.plan.len()
+        && steps().all(|(old, new)| {
+            old.step == new.step && (old.status != Completed || new.status == Completed)
+        });
+    same.then(|| {
+        steps()
+            .enumerate()
+            .filter(|(_, (old, new))| old.status != Completed && new.status == Completed)
+            .map(|(at, (_, new))| (at.saturating_add(1), new.step.as_str()))
+            .collect()
+    })
+}
+
+/// How the state of a step is marked.
+const fn sign(status: rune_tools::update_plan::Status, ascii: bool) -> &'static str {
+    use rune_tools::update_plan::Status;
+    match (status, ascii) {
+        (Status::Completed, false) => "\u{2713}",
+        (Status::InProgress, false) => "\u{25cf}",
+        (Status::Pending, false) => "\u{25cb}",
+        (Status::Completed, true) => "+",
+        (Status::InProgress, true) => "*",
+        (Status::Pending, true) => "o",
     }
 }
 
@@ -143,17 +214,18 @@ fn plan_rows(
             .unwrap_or(0);
         (anchor.min(steps.len().saturating_sub(window)), window)
     };
-    let room = width.saturating_sub(6);
+    let room = width.saturating_sub(4);
     let mut rows: Vec<String> = steps
         .iter()
         .skip(start)
         .take(shown)
         .map(|step| {
             let text = shorten(&transcript::sanitize(&step.step), room, ascii);
+            let sign = sign(step.status, ascii);
             match step.status {
-                Status::Completed => format!("{dim}  [x] {text}{reset}"),
-                Status::InProgress => format!("{accent}  [~] {text}{reset}"),
-                Status::Pending => format!("  [ ] {text}"),
+                Status::Completed => format!("{dim}  {sign} {text}{reset}"),
+                Status::InProgress => format!("{accent}  {sign} {text}{reset}"),
+                Status::Pending => format!("  {sign} {text}"),
             }
         })
         .collect();
@@ -205,10 +277,11 @@ fn pinned_plan_rows(
         .take(shown)
         .map(|step| {
             let text = shorten(&transcript::sanitize(&step.step), room, ascii);
+            let sign = sign(step.status, ascii);
             match step.status {
-                Status::Completed => format!("{dim}[x] {text}{reset}"),
-                Status::InProgress => format!("{accent}[~]{reset} {text}"),
-                Status::Pending => format!("[ ] {text}"),
+                Status::Completed => format!("{dim}  {sign} {text}{reset}"),
+                Status::InProgress => format!("  {accent}{sign}{reset} {text}"),
+                Status::Pending => format!("  {sign} {text}"),
             }
         })
         .collect();
@@ -219,7 +292,7 @@ fn pinned_plan_rows(
             .count();
         let more = steps.len().saturating_sub(shown);
         rows.push(format!(
-            "{dim}{done}/{} done, {more} more{reset}",
+            "{dim}  {done}/{} done, {more} more{reset}",
             steps.len()
         ));
     }
@@ -294,11 +367,11 @@ mod tests {
         assert_eq!(
             plain_rows(&pinned_plan_rows(&five, 80, "", "", false)),
             [
-                "[x] step 1",
-                "[~] step 2",
-                "[ ] step 3",
-                "[ ] step 4",
-                "[ ] step 5"
+                "  ✓ step 1",
+                "  ● step 2",
+                "  ○ step 3",
+                "  ○ step 4",
+                "  ○ step 5"
             ]
         );
         let seven = plan_of(&[
@@ -307,11 +380,11 @@ mod tests {
         assert_eq!(
             plain_rows(&pinned_plan_rows(&seven, 80, "", "", false)),
             [
-                "[x] step 3",
-                "[~] step 4",
-                "[ ] step 5",
-                "[ ] step 6",
-                "3/7 done, 3 more"
+                "  ✓ step 3",
+                "  ● step 4",
+                "  ○ step 5",
+                "  ○ step 6",
+                "  3/7 done, 3 more"
             ]
         );
         let near_end = plan_of(&[
@@ -320,11 +393,11 @@ mod tests {
         assert_eq!(
             plain_rows(&pinned_plan_rows(&near_end, 80, "", "", false)),
             [
-                "[x] step 3",
-                "[x] step 4",
-                "[x] step 5",
-                "[ ] step 6",
-                "5/6 done, 2 more"
+                "  ✓ step 3",
+                "  ✓ step 4",
+                "  ✓ step 5",
+                "  ○ step 6",
+                "  5/6 done, 2 more"
             ]
         );
         let mut long = plan_of(&[InProgress]);
@@ -352,13 +425,13 @@ mod tests {
         });
         assert_eq!(
             plain_rows(&host.pinned_plan(80)),
-            ["[~] step 1", "[ ] step 2"]
+            ["  ● step 1", "  ○ step 2"]
         );
         lock_value(&host.lanes.queued).push_back("later".to_owned().into());
         let rows = plain_rows(&host.status_rows(None));
         let plan = rows
             .iter()
-            .position(|row| row == "[~] step 1")
+            .position(|row| row == "  ● step 1")
             .expect("plan row");
         let lane = rows
             .iter()
@@ -392,7 +465,7 @@ mod tests {
         };
         assert_eq!(
             plain(plan_rows(&short, 80, "", "", false)),
-            ["  [x] step 0", "  [~] step 1", "  [ ] step 2"]
+            ["  ✓ step 0", "  ● step 1", "  ○ step 2"]
         );
         let mut statuses = vec![Status::Completed; 5];
         statuses.extend([Status::InProgress, Status::Pending, Status::Pending]);
@@ -400,10 +473,10 @@ mod tests {
         assert_eq!(
             plain(plan_rows(&long, 80, "", "", false)),
             [
-                "  [x] step 4",
-                "  [~] step 5",
-                "  [ ] step 6",
-                "  [ ] step 7",
+                "  ✓ step 4",
+                "  ● step 5",
+                "  ○ step 6",
+                "  ○ step 7",
                 "  \u{2026} 4 more steps",
             ]
         );
@@ -412,7 +485,7 @@ mod tests {
         statuses.extend([Status::Pending; 6]);
         let rows = plain(plan_rows(&plan(&statuses), 80, "", "", true));
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0], "  [ ] step 2");
+        assert_eq!(rows[0], "  o step 2");
         assert_eq!(rows[4], "  ... 4 more steps");
         // A step is cut to the width.
         let wide = rune_tools::PlanUpdate {
@@ -425,5 +498,34 @@ mod tests {
         };
         let rows = plan_rows(&wide, 30, "", "", false);
         assert_eq!(rune_term::width::str_width(&rows[0]), 30);
+    }
+
+    #[test]
+    fn a_plan_is_told_whole_once_and_then_by_the_steps_it_finished() {
+        use rune_tools::update_plan::Status::{Completed, InProgress, Pending};
+        let host = test_host();
+        let lines = |before: Option<&rune_tools::PlanUpdate>, update: &rune_tools::PlanUpdate| {
+            plain_rows(&host.plan_lines(before, update))
+        };
+        let first = plan_of(&[InProgress, Pending, Pending]);
+        assert_eq!(
+            lines(None, &first),
+            ["  ● step 1", "  ○ step 2", "  ○ step 3"]
+        );
+        let second = plan_of(&[Completed, InProgress, Pending]);
+        assert_eq!(lines(Some(&first), &second), ["  ✓ step 1 of 3: step 1"]);
+        let last = plan_of(&[Completed, Completed, Completed]);
+        assert_eq!(
+            lines(Some(&second), &last),
+            ["  ✓ step 2 of 3: step 2", "  ✓ step 3 of 3: step 3"]
+        );
+        // Which step it is at stands above the prompt.
+        let at_another = plan_of(&[InProgress, InProgress, Pending]);
+        assert!(lines(Some(&first), &at_another).is_empty());
+        // Another plan is told whole, and so is one that goes back.
+        assert_eq!(lines(Some(&last), &first).len(), 3);
+        let mut other = first.clone();
+        other.plan[1].step = "something else".to_owned();
+        assert_eq!(lines(Some(&first), &other).len(), 3);
     }
 }

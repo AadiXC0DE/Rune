@@ -4,11 +4,11 @@ use rune_agent::turn::Event;
 use super::*;
 use crate::session::approval::collect_approval;
 use crate::session::card::{Card, Shown};
-use crate::session::composer::draw_prompt;
+use crate::session::composer::{draw_prompt, draw_prompt_as};
 use crate::session::doing::Doing;
 use crate::session::questions::collect_questions;
 use crate::session::test_support::{
-    SharedSink, end_frame_interval, fixture_question, request, test_host,
+    SharedSink, capture_output, end_frame_interval, fixture_question, request, test_host,
 };
 use crate::session::turns::close_turn;
 
@@ -346,6 +346,22 @@ fn a_card(about: usize) -> Card {
 }
 
 #[test]
+fn a_prompt_nobody_types_at_writes_only_what_changed() {
+    let host = test_host();
+    let bytes = capture_output(&host);
+    let out = lock_value(&host.screen.live_out).clone().expect("output");
+    let mut reader = rune_term::input::KeyReader::new();
+    let written = || std::mem::take(&mut *bytes.lock().expect("bytes"));
+    let mut draw = |notice| {
+        draw_prompt_as(&mut reader, &host, &out, &[], "> ", notice, true).expect("drawn");
+        written()
+    };
+    assert!(!draw(None).is_empty());
+    assert!(draw(None).is_empty());
+    assert!(!draw(Some("a notice")).is_empty());
+}
+
+#[test]
 fn an_idle_card_redraw_that_changes_nothing_writes_nothing() {
     let (host, bytes) = card_host(80, 24);
     let written = || std::mem::take(&mut *bytes.lock().expect("bytes"));
@@ -383,8 +399,8 @@ fn a_card_stands_above_the_status_row_and_is_gone_when_answered() {
         assert!(row("said before") < row("said meanwhile"));
         assert!(row("said meanwhile") < row("Run this?"));
         assert!(row("line 2") < row("y   yes"));
-        assert!(row("n   no") < row("test | "), "{screen}");
-        assert!(row("test | ") < row("> a draft"), "{screen}");
+        assert!(row("n   no") < row("auto · "), "{screen}");
+        assert!(row("auto · ") < row("> a draft"), "{screen}");
         assert_eq!(screen.matches("/ commands").count(), 0, "{screen}");
     }
     host.draw_stream();
@@ -652,7 +668,7 @@ fn turns_are_separated_by_one_blank_row() {
     host.commit(&[Entry::user("second question")]);
     let mut grid = rune_term::Grid::new(80, 40).expect("grid");
     grid.feed(&bytes.lock().expect("bytes")).expect("replay");
-    let rows: Vec<String> = (0..12).map(|row| grid.row_text(row)).collect();
+    let rows: Vec<String> = (0..13).map(|row| grid.row_text(row)).collect();
     assert_eq!(
         rows,
         [
@@ -665,6 +681,7 @@ fn turns_are_separated_by_one_blank_row() {
             "  tool two",
             "",
             "the answer",
+            "",
             "  summary",
             "",
             "\u{258c} second question",

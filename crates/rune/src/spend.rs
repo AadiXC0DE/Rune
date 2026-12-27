@@ -26,8 +26,9 @@ pub struct PriceBook {
 
 #[derive(Default)]
 struct Known {
-    /// Time and size of the cached catalog the answers came from.
-    catalog: Option<(SystemTime, u64)>,
+    /// Time and size of the cached catalog the answers came from, and of what the
+    /// providers listed.
+    sources: [Option<(SystemTime, u64)>; 2],
     /// By provider and model.
     prices: SortedMap<(String, String), Option<Prices>>,
 }
@@ -45,13 +46,18 @@ impl PriceBook {
 
     /// Returns the prices of a model, when any source states them.
     pub fn prices(&self, provider: &str, model: &str) -> Option<Prices> {
-        let catalog = std::fs::metadata(self.paths.models_cache_file())
-            .ok()
-            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let sources = [
+            self.paths.models_cache_file(),
+            crate::connections::file(&self.paths),
+        ]
+        .map(|file| {
+            let meta = std::fs::metadata(file).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        });
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        if known.catalog != catalog {
+        if known.sources != sources {
             *known = Known {
-                catalog,
+                sources,
                 prices: SortedMap::new(),
             };
         }

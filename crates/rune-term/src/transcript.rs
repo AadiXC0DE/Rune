@@ -869,18 +869,10 @@ fn render_entry(entry: &Entry, display: Display, lanes: &Lanes, out: &mut String
         }
         Speaker::Notice => match entry.severity {
             Severity::Info => {
-                // The brackets hold a whole line, also one that takes two rows.
-                for line in text.lines() {
-                    let rows = wrap(line, width);
-                    let last = rows.len().saturating_sub(1);
-                    for (index, row) in rows.iter().enumerate() {
-                        let open = if index == 0 { "[" } else { " " };
-                        let close = if index == last { "]" } else { "" };
-                        push_row(
-                            out,
-                            &painted(&lanes.dim, &format!("{open}{row}{close}"), reset),
-                        );
-                    }
+                // Set in like everything Rune says, so that it is not taken for the answer.
+                let width = display.width.saturating_sub(2).max(MIN_WIDTH);
+                for row in text.lines().flat_map(|line| wrap(line, width)) {
+                    push_row(out, &painted(&lanes.dim, &format!("  {row}"), reset));
                 }
             }
             Severity::Page => {
@@ -890,7 +882,7 @@ fn render_entry(entry: &Entry, display: Display, lanes: &Lanes, out: &mut String
                     }
                 }
             }
-            Severity::Warning => labelled(out, "warning:", &lanes.warning, &text, display, reset),
+            Severity::Warning => labelled(out, "  !", &lanes.warning, &text, display, reset),
             Severity::Error => {
                 labelled(out, "error:", &lanes.error, &text, display, reset);
                 let hint = entry.hint.as_deref().map(sanitize).unwrap_or_default();
@@ -1648,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn the_brackets_of_a_note_hold_all_of_its_rows() {
+    fn a_note_is_set_in_and_so_are_its_other_rows() {
         let display = Display {
             width: 12,
             ..Display::default()
@@ -1660,7 +1652,7 @@ mod tests {
         );
         assert_eq!(
             shown.lines().collect::<Vec<_>>(),
-            ["[one two", " three]", "[four]"]
+            ["  one two", "  three", "  four"]
         );
     }
 
@@ -2376,9 +2368,9 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_is_bracketed() {
+    fn a_notice_is_set_in() {
         let rendered = render(&[Entry::notice("cancelled")], Display::default());
-        assert_eq!(rendered, "[cancelled]");
+        assert_eq!(rendered, "  cancelled");
     }
 
     #[test]
@@ -2734,11 +2726,11 @@ mod tests {
             &lanes,
         );
         let rows: Vec<&str> = warning.lines().collect();
-        assert_eq!(rows[0], "<warning>warning:<reset> the server did");
+        assert_eq!(rows[0], "<warning>  !<reset> the server did not");
         assert!(rows.len() > 1, "{warning}");
         for row in rows.iter().skip(1) {
-            assert!(row.starts_with(&" ".repeat(9)), "{warning}");
-            assert!(!row.starts_with(&" ".repeat(10)), "{warning}");
+            assert!(row.starts_with(&" ".repeat(4)), "{warning}");
+            assert!(!row.starts_with(&" ".repeat(5)), "{warning}");
         }
         let error = render_lanes(
             &[Entry::error("the turn failed: no route", None)],
@@ -2749,7 +2741,7 @@ mod tests {
         assert_eq!(rows[0], "<error>error:<reset> the turn failed:");
         assert_eq!(rows[1], "       no route");
         let info = render_lanes(&[Entry::notice("cancelled")], display, &lanes);
-        assert_eq!(info, "<dim>[cancelled]<reset>");
+        assert_eq!(info, "<dim>  cancelled<reset>");
         let plain = render(&[Entry::error("stopped", None)], Display::default());
         assert_eq!(
             plain, "error: stopped",
@@ -2757,7 +2749,7 @@ mod tests {
         );
         assert_eq!(
             render(&[Entry::warning("slow")], Display::default()),
-            "warning: slow"
+            "  ! slow"
         );
     }
 

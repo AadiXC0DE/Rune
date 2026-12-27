@@ -21,14 +21,17 @@ use rune_term::theme::Slot;
 use rune_term::transcript::{self, Entry};
 use rune_tools::contract::ToolOutput;
 
-use super::asked::{Act, Why, marked, not_done};
+use super::answer::{NEXT_LETTER, QUIET, QUIET_AFTER_TYPING, Reply, WRITING, Yes, wait_for_yes};
+use super::asked::{Act, RUN, Why, covered, marked, not_done};
 use super::calls::edit_hunks;
-use super::card::{Card, Look, Shown, line_room};
+use super::card::{Card, Guard, Look, PART, Shown};
 use super::doing::Doing;
 use super::permissions::lock_rules;
 use super::screen::{LockedSink, RowKind};
+use super::setup::{KEY_NOT_SENT, is_key};
 use super::text::{shorten_middle, show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
+use crate::agent_board::called;
 use crate::auto_review::{Left, OpenCall};
 
 /// The approval being asked for, and those given for the session.
@@ -65,6 +68,8 @@ pub(super) struct ApprovalRequest {
     /// The rule an "always allow in this project" answer saves, when one may be
     /// saved: never for an action that is not rememberable.
     pub(super) project_pattern: Option<String>,
+    /// What an answer that is remembered covers, as [`covered`] tells it.
+    pub(super) covers: String,
     /// What the call would change, drawn under the question, for an edit.
     pub(super) preview: Vec<String>,
     /// The subagent that asks, when it is not the main agent.
@@ -103,6 +108,17 @@ pub(super) struct ApprovalAnswer {
     pub(super) message: Option<String>,
     /// Whether the user asked for a saved rule.
     always: bool,
+}
+
+impl ApprovalAnswer {
+    /// A no with what the user said to it, which goes to the model, into the session
+    /// and on the screen, so a key in it is hidden as it is in a message.
+    fn no_and(said: &str) -> Self {
+        Self {
+            message: Some(rune_core::secrets::mask_typed(said).into_owned()),
+            ..ApprovalOutcome::Deny.into()
+        }
+    }
 }
 
 impl From<ApprovalOutcome> for ApprovalAnswer {
@@ -158,11 +174,14 @@ impl SessionHost {
             return (decision.outcome, decision.explain());
         }
         let mode = self.mode();
+        // A subagent has no target of its own, and a rule can tell those that may change
+        // files from those that only read.
+        let kind = (name == "subagent" && target.is_none()).then(|| covered(name, name, arguments));
         let (outcome, reason) = crate::mcp::decide_call(
             &lock_rules(&self.rules),
             mode,
             name,
-            target,
+            target.or(kind.as_deref()),
             self.context.workspace(),
         );
         if outcome != Outcome::Ask {
@@ -209,7 +228,7 @@ impl SessionHost {
             .approvals
             .grants
             .lock()
-            .is_ok_and(|grants| grants.allows(name, action));
+            .is_ok_and(|grants| grants.allows(name, &covered(name, action, arguments)));
         if granted {
             return self.request_approval(name, action, reason);
         }
@@ -240,11 +259,13 @@ impl SessionHost {
         target: &str,
         reason: String,
     ) -> (Outcome, String) {
+        let call = lock_value(&self.approvals.call).clone();
+        let covers = covered(tool, target, &call);
         if self
             .approvals
             .grants
             .lock()
-            .is_ok_and(|grants| grants.allows(tool, target))
+            .is_ok_and(|grants| grants.allows(tool, &covers))
         {
             return (
                 Outcome::Allow,
@@ -274,7 +295,10 @@ impl SessionHost {
         self.notify("approval_needed", &format!("approve {tool}: {target}"));
         let (answer, response) = channel::bounded(1);
         let rememberable = rememberable(tool, target);
-        let call = lock_value(&self.approvals.call).clone();
+        let act = self.act(tool, target, &call);
+        let pattern = rememberable
+            .then(|| saved_pattern(tool, target, &covers, act.is_told))
+            .flatten();
         // Without colours a diff needs no escapes to end them.
         let style = if self.accessible || self.look().ask.is_empty() {
             rune_term::diff::DiffStyle::plain()
@@ -284,19 +308,15 @@ impl SessionHost {
         let request = ApprovalRequest {
             tool: tool.to_owned(),
             target: target.to_owned(),
-            act: self.act(tool, target, &call),
+            act,
             why: self.why(tool, target, &reason),
             rememberable,
-            project_pattern: rememberable
-                .then(|| rune_policy::approval::project_pattern(tool, target))
-                .flatten()
-                // Hosts are listed in the configuration, not in a rule.
-                .filter(|_| tool != hosts::TOOL),
+            project_pattern: pattern.clone(),
+            covers: covers.clone(),
             preview: approval_preview(
                 tool,
                 &call,
                 &rune_agent::acting::workspace(self.context.workspace()),
-                line_room(usize::from(self.width())),
                 self.ascii,
                 &style,
             ),
@@ -326,7 +346,7 @@ impl SessionHost {
                 }
                 Ok(ApprovalOutcome::RememberForSession) if !self.cancellation.is_cancelled() => {
                     if let Ok(mut grants) = self.approvals.grants.lock() {
-                        grants.insert(SessionGrant::literal(tool, target));
+                        grants.insert(SessionGrant::literal(tool, covers));
                     }
                     return (
                         Outcome::Allow,
@@ -337,7 +357,7 @@ impl SessionHost {
                     if always && !self.cancellation.is_cancelled() =>
                 {
                     // A rule that cannot be saved still approves this call.
-                    let line = match self.save_project_rule(tool, target) {
+                    let line = match self.save_project_rule(tool, pattern.as_deref()) {
                         Ok(_) => None,
                         Err(err) => Some(err.hint().map_or_else(
                             || err.message().to_owned(),
@@ -412,11 +432,11 @@ impl SessionHost {
     ///
     /// Returns the rule as shown: `allow shell "cargo test *" in {workspace}`.
     /// The rule is never written into the repository.
-    fn save_project_rule(&self, tool: &str, target: &str) -> Result<String> {
-        let pattern = rune_policy::approval::project_pattern(tool, target).ok_or_else(|| {
+    fn save_project_rule(&self, tool: &str, pattern: Option<&str>) -> Result<String> {
+        let pattern = pattern.map(str::to_owned).ok_or_else(|| {
             RuneError::new(
                 ErrorCode::InvalidField,
-                format!("could not save the rule: no rule may be saved for `{target}`"),
+                format!("could not save the rule: none may be saved for this call of `{tool}`"),
             )
         })?;
         let workspace = self.rule_workspace();
@@ -479,19 +499,6 @@ pub(super) fn collect_approval(
     answer
 }
 
-/// How long nobody may have typed before an approval or a question takes an
-/// answer, so keys typed for something else cannot answer it.
-pub(super) const QUIET: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// The same while the user is writing, who also stops within a sentence.
-pub(super) const QUIET_AFTER_TYPING: std::time::Duration = std::time::Duration::from_millis(800);
-
-/// How soon before a question a key still means that the user is writing.
-pub(super) const WRITING: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// How soon after a letter that would answer another one makes both of them text.
-const NEXT_LETTER: std::time::Duration = std::time::Duration::from_millis(150);
-
 /// The hint row while what is typed goes to the draft.
 const TYPING_HINT: &str =
     "you were typing: that stays in your message; stop for a moment to answer";
@@ -545,6 +552,7 @@ pub(super) fn wait_for_quiet(
     if was_empty && reader.line().chars().count() == 1 {
         reader.replace("");
     }
+    host.keep_typed_now(&reader.expanded_line());
     Ok(quiet)
 }
 
@@ -572,19 +580,42 @@ impl ApprovalMenu {
             "yes, this once"
         };
         let mut rows = vec![("approve_once", once.to_owned(), ApprovalOutcome::RunOnce)];
+        // What it covers is said, since that is more than what stands on the card.
+        let (all, always) = match request.tool.as_str() {
+            "subagent" if request.covers.ends_with(":write") => (
+                "yes, and every subagent that may change files in this session",
+                "subagents that may change files",
+            ),
+            "subagent" if request.covers.ends_with(":message") => (
+                "yes, and every message to a subagent in this session",
+                "messages to subagents",
+            ),
+            "subagent" => (
+                "yes, and every subagent that only reads in this session",
+                "subagents that only read",
+            ),
+            "shell" => ("allow this command for this session", ""),
+            tool if FILE_TOOLS.contains(&tool) => (
+                "yes, and further changes to it in this session",
+                "changes to it",
+            ),
+            _ if request.act.is_told => (
+                "yes, whatever it is told, for the rest of this session",
+                "it, whatever it is told,",
+            ),
+            _ => ("yes, and for the rest of this session", "this"),
+        };
         if request.rememberable {
             let host = request.target.strip_prefix("domain:");
-            let text = match (request.tool.as_str(), host) {
-                ("shell", _) => "allow this command for this session".to_owned(),
-                (_, Some(host)) => {
+            let text = host.map_or_else(
+                || all.to_owned(),
+                |host| {
                     format!(
                         "yes, and every page of {} in this session",
                         show_hidden(host)
                     )
-                }
-                ("subagent", _) => "yes, and every subagent of this session".to_owned(),
-                _ => "yes, and for the rest of this session".to_owned(),
-            };
+                },
+            );
             rows.push(("approve_session", text, ApprovalOutcome::RememberForSession));
         }
         if let Some(pattern) = &request.project_pattern {
@@ -592,7 +623,7 @@ impl ApprovalMenu {
             let what = match host {
                 Some(host) => show_hidden(host),
                 None if runs => show_hidden(pattern),
-                None => "this".to_owned(),
+                None => always.to_owned(),
             };
             rows.push((
                 "approve_always",
@@ -631,6 +662,15 @@ impl ApprovalMenu {
             .map(|(_, _, outcome)| *outcome)
     }
 
+    /// Puts the answers on a card.
+    fn stand_on(&self, card: &mut Card, armed: bool, keymap: &rune_term::keys::Keymap) {
+        card.answers = self.answers(armed, keymap);
+        card.marked = if armed { Some(0) } else { self.highlight };
+        if let Some(guards) = &mut card.guards {
+            guards.refusals = self.deny_row()..self.rows.len();
+        }
+    }
+
     /// The answers of the card, each led by the first key bound to it. While
     /// `armed` only Enter is left to run it.
     fn answers(&self, armed: bool, keymap: &rune_term::keys::Keymap) -> Vec<(String, String)> {
@@ -659,28 +699,25 @@ impl ApprovalMenu {
 impl ApprovalRequest {
     /// The card of the request without its answers.
     pub(super) fn card(&self, look: &Look) -> Card {
-        let title = if self.tool == "shell" && !self.why.does.is_empty() {
-            "Run this?"
-        } else {
-            &self.act.title
+        // What it does is said right after. Typing into a program is no running of it.
+        let title = match self.act.title.as_str() {
+            RUN if !self.why.does.is_empty() => "Run this?",
+            title => title,
         };
         let mut notes: Vec<String> = Vec::new();
         notes.extend(
             self.who
                 .iter()
-                .map(|name| format!("Subagent {} asks", show_hidden(name))),
+                .map(|name| format!("Subagent {} asks", show_hidden(called(name)))),
         );
         notes.extend(self.why.notes.iter().cloned());
-        // Without colours the dangerous part cannot be marked, so it is named.
+        let (mut about, unmarked) = marked(&self.act.about, &self.why.parts, &look.strong);
+        // A dangerous part that is not marked in the command is named: without colours,
+        // and where its script writes it otherwise.
         let whole = show_hidden(self.target.trim());
-        if look.strong.is_empty() && self.why.parts.iter().all(|part| *part != whole) {
-            let parts = self.why.parts.iter();
-            notes.extend(parts.map(|part| format!("This part: {part}")));
+        if self.why.parts.iter().all(|part| *part != whole) {
+            notes.extend(unmarked.iter().map(|part| format!("{PART}{part}")));
         }
-        let lines = self.act.about.iter();
-        let mut about: Vec<String> = lines
-            .map(|line| marked(line, &self.why.parts, &look.strong))
-            .collect();
         about.extend(
             self.cwd
                 .iter()
@@ -692,11 +729,21 @@ impl ApprovalRequest {
             notes,
             about,
             prose: self.tool == "subagent",
+            guards: Some(Guard {
+                whole: if names_command(&self.tool) {
+                    "the whole command"
+                } else {
+                    "all of it"
+                },
+                parts: self.why.parts.clone(),
+                refusals: 0..0,
+            }),
             ..Card::default()
         }
     }
 
     /// The card with the answers of its menu.
+    #[cfg(test)]
     fn menu_card(
         &self,
         look: &Look,
@@ -704,11 +751,9 @@ impl ApprovalRequest {
         armed: bool,
         keymap: &rune_term::keys::Keymap,
     ) -> Card {
-        Card {
-            answers: menu.answers(armed, keymap),
-            marked: if armed { Some(0) } else { menu.highlight },
-            ..self.card(look)
-        }
+        let mut card = self.card(look);
+        menu.stand_on(&mut card, armed, keymap);
+        card
     }
 }
 
@@ -822,6 +867,10 @@ fn approval_comment(
     ]
     .map(|(key, text)| (key.to_owned(), text.to_owned()))
     .to_vec();
+    // None of them is a yes.
+    if let Some(guards) = &mut card.guards {
+        guards.refusals = 0..card.answers.len();
+    }
     // The field is edited like a draft, so the approval keys do not apply.
     reader.set_context(rune_term::keys::Context::Editor);
     let comment = reader.with_temporary_line(|field| {
@@ -836,7 +885,10 @@ fn approval_comment(
             match field.poll_key(rune_term::shell::POLL_INTERVAL) {
                 Some(KeyAction::Submit) => {
                     let text = field.line().trim().to_owned();
-                    if !text.is_empty() {
+                    if is_key(&text) {
+                        field.forget();
+                        said_of_a_key(&mut card);
+                    } else if !text.is_empty() {
                         return Comment::Sent(text);
                     }
                 }
@@ -849,6 +901,13 @@ fn approval_comment(
     });
     reader.set_context(rune_term::keys::Context::Approval);
     comment
+}
+
+/// Says on a card that a key was typed where words were expected.
+fn said_of_a_key(card: &mut Card) {
+    if card.notes.last().is_none_or(|note| note != KEY_NOT_SENT) {
+        card.notes.push(KEY_NOT_SENT.to_owned());
+    }
 }
 
 /// What the model is told an approval denial was about.
@@ -972,7 +1031,7 @@ impl SessionHost {
             ascii,
         );
         let said = match (&request.who, request.tool.as_str()) {
-            (Some(name), _) => format!("allowed for subagent {name}: {what}"),
+            (Some(name), _) => format!("allowed for subagent {}: {what}", called(name)),
             (None, hosts::TOOL) => format!("commands may reach {what}"),
             // Said by the notice that it is on.
             (None, "network") => return Vec::new(),
@@ -1020,37 +1079,34 @@ fn confirm_rule(
     shown: &mut Shown<'_>,
     rule: &str,
 ) -> bool {
-    use rune_term::input::ChoiceKey;
     let answers = [("y", "save it, and allow this"), ("n", "back")];
     let card = Card {
         title: "Save this rule to your user configuration?".to_owned(),
         about: vec![show_hidden(rule)],
+        guards: Some(Guard {
+            whole: "the whole rule",
+            parts: Vec::new(),
+            refusals: 1..2,
+        }),
         answers: answers
             .map(|(key, text)| (key.to_owned(), text.to_owned()))
             .to_vec(),
         ..Card::default()
     };
-    // A yes or no question, so the approval keys do not apply.
-    reader.set_context(rune_term::keys::Context::Menu);
-    let mut paced = false;
-    let saved = loop {
-        let line = (reader.line(), reader.column());
-        if host.cancellation.is_cancelled() || shown.draw(&card, line, paced).is_err() {
-            break false;
-        }
-        paced = true;
-        match reader.poll_choice_key(rune_term::shell::POLL_INTERVAL) {
-            Some(ChoiceKey::Char('y')) => break true,
-            Some(ChoiceKey::Char('n') | ChoiceKey::Action(KeyAction::Escape)) => break false,
-            Some(ChoiceKey::Action(KeyAction::Cancel | KeyAction::Interrupt)) => {
-                host.interrupt();
-                break false;
-            }
-            _ => {}
-        }
+    let mut draw = |reader: &rune_term::input::KeyReader, _: bool, idle: bool| {
+        host.cancellation.check()?;
+        shown.draw(&card, (reader.line(), reader.column()), idle)
     };
+    let mut suspend = || {
+        rune_term::modes::suspend();
+        Ok(())
+    };
+    let reply = wait_for_yes(host, reader, Yes::Letter, &mut draw, &mut suspend);
     reader.set_context(rune_term::keys::Context::Approval);
-    saved
+    if matches!(reply, Ok(Reply::Stopped)) {
+        host.interrupt();
+    }
+    matches!(reply, Ok(Reply::Yes)) && shown.takes_yes
 }
 
 /// Shows the request on a card, then waits for a one-key answer.
@@ -1078,11 +1134,12 @@ fn collect_approval_inner(
     let mut settled = false;
     let mut typed = None;
     let mut idle = false;
+    let mut card = request.card(&look);
     loop {
         if host.cancellation.is_cancelled() {
             return ApprovalOutcome::Deny.into();
         }
-        let card = request.menu_card(&look, &menu, armed, reader.keymap());
+        menu.stand_on(&mut card, armed, reader.keymap());
         // Also refreshes dimensions when no input arrives.
         let line = (reader.line(), reader.column());
         if shown.draw(&card, line, idle).is_err() {
@@ -1120,8 +1177,15 @@ fn collect_approval_inner(
         } else {
             approval_key(key, &mut menu)
         };
+        // Nobody can say yes to what has no room on the screen.
+        if armed && !shown.takes_yes {
+            armed = false;
+            continue;
+        }
         match step {
             ApprovalStep::Stay => {}
+            ApprovalStep::Answer(outcome)
+                if outcome != ApprovalOutcome::Deny && !shown.takes_yes => {}
             ApprovalStep::Answer(ApprovalOutcome::AlwaysForProject) => {
                 if let Some(pattern) = &request.project_pattern {
                     let rule = project_rule_text(&request.tool, pattern, &host.rule_workspace());
@@ -1136,20 +1200,16 @@ fn collect_approval_inner(
                 return ApprovalOutcome::Deny.into();
             }
             ApprovalStep::Suspend => rune_term::modes::suspend(),
-            ApprovalStep::Comment => match approval_comment(host, reader, &mut shown, card) {
-                Comment::Sent(message) => {
-                    return ApprovalAnswer {
-                        outcome: ApprovalOutcome::Deny,
-                        message: Some(message),
-                        always: false,
-                    };
+            ApprovalStep::Comment => {
+                match approval_comment(host, reader, &mut shown, request.card(&look)) {
+                    Comment::Sent(message) => return ApprovalAnswer::no_and(&message),
+                    Comment::Back => {}
+                    Comment::Interrupt => {
+                        host.interrupt();
+                        return ApprovalOutcome::Deny.into();
+                    }
                 }
-                Comment::Back => {}
-                Comment::Interrupt => {
-                    host.interrupt();
-                    return ApprovalOutcome::Deny.into();
-                }
-            },
+            }
         }
     }
 }
@@ -1200,6 +1260,21 @@ pub(super) fn rememberable(tool: &str, target: &str) -> bool {
     tool != "shell" || crate::auto_review::needs_a_person(target).is_none()
 }
 
+/// The rule that may be saved for a call whose remembered answer `covers` this, when a
+/// rule can say it.
+fn saved_pattern(tool: &str, target: &str, covers: &str, is_told: bool) -> Option<String> {
+    match tool {
+        // Hosts are listed in the configuration, not in a rule.
+        hosts::TOOL => None,
+        "subagent" => Some(covers.to_owned()),
+        // A rule names one file, and no folder a command runs in.
+        "apply_patch" | "rename_file" if covers != target => None,
+        // It has no target, so the rule is about the tool.
+        _ if tool == target => is_told.then(|| "*".to_owned()),
+        _ => rune_policy::approval::project_pattern(tool, target),
+    }
+}
+
 /// Tools whose target is a path they would change.
 const FILE_TOOLS: &[&str] = &[
     "write_file",
@@ -1220,7 +1295,11 @@ pub(super) fn names_command(tool: &str) -> bool {
 
 /// The request as plain lines, for a session of lines.
 pub(super) fn approval_lines(request: &ApprovalRequest) -> Vec<String> {
-    request.card(&Look::default()).lines()
+    let mut lines = request.card(&Look::default()).lines();
+    if request.rememberable && request.act.is_told {
+        lines.push("An answer for the session holds whatever it is told".to_owned());
+    }
+    lines
 }
 
 /// Uses the session renderer and reports if the choice cannot be displayed.
@@ -1246,7 +1325,7 @@ pub(super) fn draw_choice(
         .and_then(|slot| slot.clone())
         .ok_or_else(|| RuneError::new(ErrorCode::InputRequired, "choice output is unavailable"))?;
     let painted = host.paint_in(
-        Some(UiState::Approval),
+        Some(UiState::Card),
         settled,
         Some(title),
         &[],
@@ -1264,25 +1343,22 @@ pub(super) fn draw_choice(
     Ok(())
 }
 
-/// Rows an approval prompt shows for a change.
-const APPROVAL_PREVIEW_LINES: usize = 20;
-
 /// The largest file an approval diffs against what a write would leave.
 const APPROVAL_PREVIEW_BYTES: usize = 256 * 1024;
 
 /// What an approval shows a call would change, in plain text: the diff of an
-/// edit, a patch or a write over an existing file, or the head of a new
-/// file. A command shows nothing here, since its layout already has it all.
+/// edit, a patch or a write over an existing file, or a new file. All of it, to
+/// the end of each line, since the card wraps and moves what is too much. A command
+/// shows nothing here, since its layout already has it all.
 pub(super) fn approval_preview(
     name: &str,
     arguments: &serde_json::Value,
     workspace: &Utf8Path,
-    width: usize,
     ascii: bool,
     style: &rune_term::diff::DiffStyle,
 ) -> Vec<String> {
     let render = |hunks: &[rune_term::diff::Hunk<'_>]| {
-        rune_term::diff::render(hunks, style, Some(APPROVAL_PREVIEW_LINES), width, ascii)
+        rune_term::diff::render(hunks, style, None, usize::MAX, ascii)
     };
     match name {
         "edit_file" => render(&edit_hunks(
@@ -1305,8 +1381,7 @@ pub(super) fn approval_preview(
     }
 }
 
-/// A `write_file` preview: the diff against the file it replaces, or the head
-/// of a new one.
+/// A `write_file` preview: the diff against the file it replaces, or the new one.
 fn write_preview(
     arguments: &serde_json::Value,
     workspace: &Utf8Path,
@@ -1346,10 +1421,9 @@ fn write_preview(
             let noun = if count == 1 { "line" } else { "lines" };
             std::iter::once(format!("new file, {count} {noun}"))
                 .chain(
-                    content
-                        .lines()
-                        .take(APPROVAL_PREVIEW_LINES)
-                        .map(|line| format!("+ {}", transcript::sanitize(line))),
+                    content.lines().map(|line| {
+                        format!("+ {}", show_hidden(&rune_term::width::expand_tabs(line)))
+                    }),
                 )
                 .collect()
         }

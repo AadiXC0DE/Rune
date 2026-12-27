@@ -45,6 +45,21 @@ const BURST_IDLE: Duration = Duration::from_millis(8);
 /// How long a paste may pause, on a busy machine, and still go on where it was.
 const BURST_PAUSE: Duration = Duration::from_secs(1);
 
+/// How long nobody looks for keys before those that waited say nothing about how
+/// fast they came: somebody may have typed them one by one.
+const AWAY: Duration = Duration::from_millis(50);
+
+/// How an event came, which is how typed keys are told from pasted ones.
+#[derive(Clone, Copy, Debug, Default)]
+struct Arrival {
+    /// It was already waiting when the read began.
+    queued: bool,
+    /// Nobody had looked for it for longer than [`AWAY`].
+    away: bool,
+    /// Nothing but more Enters came behind it.
+    last: bool,
+}
+
 /// How long a paste that arrives as keystrokes is read before it is drawn. To
 /// draw after each key makes a long one take half a minute.
 const BURST_DRAWN: Duration = Duration::from_millis(100);
@@ -68,6 +83,9 @@ struct Burst {
     doubtful: bool,
     /// Whether the last key was an Enter, which a line feed right behind it completes.
     returned: bool,
+    /// Whether the keys of the current run waited while nobody looked, and are one line
+    /// so far: they may be typed as well as pasted.
+    waited: bool,
 }
 
 impl Burst {
@@ -170,135 +188,8 @@ fn without_url_slash(path: &str) -> &str {
     }
 }
 
-/// Describes the bindings used by this reader and the session's input modes.
-/// Line input leaves editing to the terminal instead of the Rune composer.
-/// The rebindable keys come from the action table and the keymap in use.
-#[must_use]
-pub fn render_bindings_help(active: bool, keymap: &Keymap) -> String {
-    if !active {
-        return "Input: terminal line mode\nEnter submits one line; end of input leaves the session.\nComposer shortcuts, menus, and live steering require interactive key input."
-            .to_owned();
-    }
-    let rows = |contexts: &[Context]| {
-        ACTIONS
-            .iter()
-            .filter(|info| contexts.contains(&info.context))
-            .map(|info| {
-                let keys: Vec<String> = keymap
-                    .keys(info.id)
-                    .iter()
-                    .map(|name| key_label(name))
-                    .collect();
-                let keys = if keys.is_empty() {
-                    "(none)".to_owned()
-                } else {
-                    keys.join(" / ")
-                };
-                format!("  {keys:<32} {}  ({})", info.summary, info.id)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "Keyboard bindings (interactive key input)
-Actions are rebound by id in keys.toml; `rune keys` lists them.
-
-Composer:
-{}
-  Left / Right  move by one grapheme, including across newlines
-  Up / Down     move between rows of a long or multiline draft
-  Backspace     delete the grapheme before the caret
-  Delete        delete the grapheme at the caret
-  Ctrl-D        delete at the caret; empty idle draft leaves the session
-  Alt-T         cycle how reasoning is shown
-
-While a turn runs (composer keys also apply):
-{}
-
-Idle prompt and menus:
-  Up / Down     recall prompts from the first / last draft row;
-                select a menu row when a menu is open
-  Enter         accept an incomplete command; run a complete command
-  Tab / Enter   accept a path, model, or history selection
-                Ctrl-R again in history search switches to all workspaces
-  Esc / Ctrl-C / Ctrl-D  cancel model/history menus (Ctrl-D: empty query)
-                cancelling preserves the draft and caret
-  Esc           close a path menu first; otherwise clear the idle draft
-
-Permission and question menus:
-{}
-  Up / Down     select an option without editing the draft
-  Enter         confirm the selected option
-  Esc           cancel the turn at a question; at a permission it denies
-  Ctrl-C / Ctrl-D  cancel the turn, preserving the draft and caret
-
-Interrupting:
-  Esc           with an empty draft, stop the running turn now;
-                with text, press twice within {} ms
-  Ctrl-C        clear the draft (Up brings it back); with an empty
-                draft, stop the turn, or press twice to leave when idle
-
-Transcript:
-{}
-  Up / Down / k / j  scroll one row
-  PageUp / PageDown  scroll one page
-  Home / End    jump to the beginning / end; the end follows new output
-  g / G         the same as Home / End
-  Enter         run a search while one is typed
-  Tab / Shift-Tab  select the next / previous entry
-  Space         collapse or expand the selected entry
-  Ctrl-C        close and restore the draft and caret
-
-Paste:
-  Bracketed paste inserts at the caret without submitting or completing.
-  Newlines and tabs stay in the draft; CR/CRLF become LF; other controls
-  are removed. Terminals without bracketed paste send ordinary keys.{}",
-        rows(&[Context::Editor]),
-        rows(&[Context::Turn]),
-        rows(&[Context::Approval]),
-        crate::shell::ESCAPE_CANCEL_WINDOW.as_millis(),
-        rows(&[Context::Viewer]),
-        WINDOWS_QUIRKS,
-    )
-}
-
-/// What Windows Terminal does with keys Rune also uses.
-#[cfg(windows)]
-const WINDOWS_QUIRKS: &str = "
-
-Windows Terminal:
-  alt-enter  Windows Terminal uses it for full screen; unbind it there or use ctrl-g
-  ctrl-v     Windows Terminal pastes with it; alt-v attaches a clipboard image";
-
-#[cfg(not(windows))]
-const WINDOWS_QUIRKS: &str = "";
-
-/// Spells a key file name the way help writes keys: `ctrl+r` is `Ctrl-R`.
-fn key_label(name: &str) -> String {
-    let parts: Vec<&str> = name.split('+').collect();
-    let parts = if name.ends_with("++") || name == "+" {
-        let mut parts: Vec<&str> = name.trim_end_matches('+').split('+').collect();
-        parts.retain(|part| !part.is_empty());
-        parts.push("+");
-        parts
-    } else {
-        parts
-    };
-    parts
-        .iter()
-        .map(|part| match *part {
-            "pageup" => "PageUp".to_owned(),
-            "pagedown" => "PageDown".to_owned(),
-            part => {
-                let mut chars = part.chars();
-                chars.next().map_or_else(String::new, |first| {
-                    first.to_uppercase().chain(chars).collect()
-                })
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("-")
-}
+/// What there is of keys where whole lines are read: editing is left to the terminal.
+pub const LINE_INPUT_HELP: &str = "Input: terminal line mode\nEnter submits one line; end of input leaves the session.\nComposer shortcuts, menus, and live steering require interactive key input.";
 
 /// What a key asks the session to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -532,8 +423,10 @@ pub struct KeyReader {
     answered_with: Option<char>,
     /// The last text pasted into a search or a comment, as one line.
     pasted: String,
-    /// An event read to see what follows another one.
-    ahead: Option<Event>,
+    /// Events read to see what follows another one.
+    ahead: std::collections::VecDeque<Event>,
+    /// When it was last looked for keys.
+    looked: Option<Instant>,
 }
 
 /// A plain left or right arrow, for a menu that gives them a meaning.
@@ -599,7 +492,8 @@ impl KeyReader {
             owed: None,
             answered_with: None,
             pasted: String::new(),
-            ahead: None,
+            ahead: std::collections::VecDeque::new(),
+            looked: None,
         }
     }
 
@@ -627,7 +521,8 @@ impl KeyReader {
             owed: None,
             answered_with: None,
             pasted: String::new(),
-            ahead: None,
+            ahead: std::collections::VecDeque::new(),
+            looked: None,
         }
     }
 
@@ -682,7 +577,8 @@ impl KeyReader {
     }
 
     /// Whether the last key was an Enter that a person may have pressed, and that was
-    /// taken for the end of a line of the paste before it.
+    /// taken for the end of a line of the paste before it. Whoever pressed it has to be
+    /// told, since nothing was sent.
     #[must_use]
     pub const fn took_enter_for_paste(&self) -> bool {
         self.burst.doubtful
@@ -785,9 +681,27 @@ impl KeyReader {
         self.composer.insert(text);
     }
 
+    /// Takes what was typed before the reader started. One line that ends with an
+    /// Enter was meant to be sent, so the next read reports it. More than one, or a
+    /// paste, stays in the draft, and whoever pressed Enter is told.
+    pub fn take_early(&mut self, text: &str, pasted: bool) {
+        let line = text.trim_end_matches('\n');
+        self.type_ahead(line);
+        if line.is_empty() || line.len() == text.len() || pasted {
+            return;
+        }
+        self.burst.doubtful = line.contains('\n');
+        self.owed = Some(if self.burst.doubtful {
+            KeyAction::Ignored
+        } else {
+            KeyAction::Submit
+        });
+    }
+
     /// Empties the line.
     pub fn clear(&mut self) {
         self.composer.clear();
+        self.burst.doubtful = false;
     }
 
     /// Clears a line that must not be seen again, not by undoing either.
@@ -883,53 +797,64 @@ impl KeyReader {
     /// [`KeyAction::Ignored`] immediately, and the caller falls back to reading
     /// whole lines.
     pub fn read_key(&mut self) -> KeyAction {
+        self.read_key_within(None).unwrap_or(KeyAction::Ignored)
+    }
+
+    /// The same for at most `limit`, where there is one: `None` when no key came.
+    pub fn read_key_within(&mut self, limit: Option<Duration>) -> Option<KeyAction> {
+        let begun = Instant::now();
         if !self.active {
-            return KeyAction::Ignored;
+            return Some(KeyAction::Ignored);
         }
         if std::mem::take(&mut self.escape_owed) {
-            return self.apply(KeyCode::Esc.into());
+            return Some(self.apply(KeyCode::Esc.into()));
         }
         if let Some(owed) = self.owed.take() {
-            return owed;
+            return Some(owed);
         }
         // Polled rather than blocking, so a resumed process redraws without
         // waiting for a key.
         loop {
-            let queued = self.queued();
+            let came = self.arrival();
             let pair = loop {
                 if crate::modes::redraw_pending() {
-                    return KeyAction::Ignored;
+                    return Some(KeyAction::Ignored);
                 }
+                let left = limit.map(|limit| limit.saturating_sub(begun.elapsed()));
                 let wait = if self.burst.is_open() {
                     BURST_IDLE
                 } else {
-                    REDRAW_POLL
+                    left.map_or(REDRAW_POLL, |left| left.min(REDRAW_POLL))
                 };
-                match poll_event(wait) {
+                match self.poll_event(wait) {
                     Ok(Polled::Nothing) => {}
                     Ok(Polled::Event { two_bytes }) => break two_bytes,
                     Err(_) => break false,
                 }
                 if self.burst.is_open() {
                     self.end_burst();
-                    return KeyAction::Ignored;
+                    self.burst.waited = false;
+                    return Some(KeyAction::Ignored);
+                }
+                if left.is_some_and(|left| left <= wait) {
+                    self.looked = Some(Instant::now());
+                    return None;
                 }
             };
-            let Ok(event) = read_event() else {
-                return KeyAction::Ignored;
+            self.note_wait(came);
+            let Ok(event) = self.next_event() else {
+                return Some(KeyAction::Ignored);
             };
             // Letting go of a key, which a Windows console reports, is none.
             if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Release) {
                 continue;
             }
             let event = self.split_escapes(event, pair);
-            let action = self
-                .handle_at(event, Instant::now(), queued)
-                .unwrap_or(KeyAction::Ignored);
+            let action = self.take_event(event, came).unwrap_or(KeyAction::Ignored);
             if action == KeyAction::Ignored {
                 self.read_burst();
             }
-            return action;
+            return Some(action);
         }
     }
 
@@ -940,14 +865,18 @@ impl KeyReader {
         while self.burst.active()
             && self.owed.is_none()
             && begun.elapsed() < BURST_DRAWN
-            && crate::events::poll(BURST_GAP).unwrap_or(false)
+            && self.is_waiting(BURST_GAP)
         {
-            let Ok(event) = read_event() else {
+            let Ok(event) = self.next_event() else {
                 return;
             };
             let event = self.split_escapes(event, false);
+            let came = Arrival {
+                queued: true,
+                ..Arrival::default()
+            };
             self.owed = self
-                .handle_at(event, Instant::now(), true)
+                .take_event(event, came)
                 .filter(|action| *action != KeyAction::Ignored);
         }
     }
@@ -967,28 +896,31 @@ impl KeyReader {
         if let Some(owed) = self.owed.take() {
             return Some(owed);
         }
-        let queued = self.queued();
+        let came = self.arrival();
         let wait = if self.burst.is_open() {
             timeout.min(BURST_IDLE)
         } else {
             timeout
         };
-        let Ok(Polled::Event { two_bytes }) = poll_event(wait) else {
+        let Ok(Polled::Event { two_bytes }) = self.poll_event(wait) else {
+            self.looked = Some(Instant::now());
             let idle = self
                 .burst
                 .last
                 .is_none_or(|last| last.elapsed() >= BURST_IDLE);
             if self.burst.is_open() && idle {
                 self.end_burst();
+                self.burst.waited = false;
                 return Some(KeyAction::Ignored);
             }
             return None;
         };
-        let Ok(event) = read_event() else {
+        self.note_wait(came);
+        let Ok(event) = self.next_event() else {
             return None;
         };
         let event = self.split_escapes(event, two_bytes);
-        let action = self.handle_at(event, Instant::now(), queued);
+        let action = self.take_event(event, came);
         if action == Some(KeyAction::Ignored) {
             self.read_burst();
         }
@@ -1007,11 +939,91 @@ impl KeyReader {
         if self.escape_owed { one } else { event }
     }
 
-    /// Returns whether an event is already waiting, which means it arrived
-    /// while the last one was being handled: as part of a paste, when the
-    /// burst check is on.
-    fn queued(&self) -> bool {
-        self.burst_enabled && crate::events::poll(Duration::ZERO).unwrap_or(false)
+    /// Says how the next event came. One that already waits arrived while the last
+    /// one was being handled: as part of a paste, unless that took so long that it
+    /// may as well have been typed.
+    fn arrival(&self) -> Arrival {
+        let queued = self.burst_enabled && self.is_waiting(Duration::ZERO);
+        Arrival {
+            queued,
+            away: queued && self.looked.is_none_or(|looked| looked.elapsed() > AWAY),
+            last: false,
+        }
+    }
+
+    /// Whether an event comes within `timeout`.
+    fn is_waiting(&self, timeout: Duration) -> bool {
+        !self.ahead.is_empty() || crate::events::poll(timeout).unwrap_or(false)
+    }
+
+    /// Waits up to `timeout` for an event, unless one was read ahead.
+    fn poll_event(&self, timeout: Duration) -> std::io::Result<Polled> {
+        if self.ahead.is_empty() {
+            poll_event(timeout)
+        } else {
+            Ok(Polled::Event { two_bytes: false })
+        }
+    }
+
+    /// Notes that an event was waited for, unless it was there already.
+    fn note_wait(&mut self, came: Arrival) {
+        if !came.queued {
+            self.looked = Some(Instant::now());
+        }
+    }
+
+    /// The next event: one read ahead, or one of the terminal.
+    fn next_event(&mut self) -> std::io::Result<Event> {
+        let event = self.ahead.pop_front().map_or_else(read_event, Ok);
+        // The last key let go of may come first of what waited, and is not all of it.
+        if event.as_ref().is_ok_and(is_pressed) || !self.is_waiting(Duration::ZERO) {
+            self.looked = Some(Instant::now());
+        }
+        event
+    }
+
+    /// Applies an event read just now.
+    fn take_event(&mut self, event: Event, mut came: Arrival) -> Option<KeyAction> {
+        let now = Instant::now();
+        // The end of a line that waited: what follows says whether it is of a paste.
+        if (came.away || self.burst.waited)
+            && self.burst.run.saturating_add(1) >= BURST_MIN
+            && matches!(&event, Event::Key(key) if key.modifiers.is_empty()
+                && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
+        {
+            came.last = self.nothing_follows(&event, now);
+        }
+        self.handle_at(event, now, came)
+    }
+
+    /// Whether nothing comes behind the Enter or Tab read at `now`. Somebody who sees
+    /// nothing happen presses Enter again, so more of them are the same one.
+    fn nothing_follows(&mut self, event: &Event, now: Instant) -> bool {
+        let mut read = std::collections::VecDeque::new();
+        let last = loop {
+            let left = BURST_ENTER_GRACE.saturating_sub(now.elapsed());
+            if !self.is_waiting(left) {
+                break true;
+            }
+            let Ok(next) = self.next_event() else {
+                break true;
+            };
+            if matches!(&next, Event::Key(key) if key.kind == KeyEventKind::Release) {
+                continue;
+            }
+            let again = next == *event && *event == Event::Key(KeyCode::Enter.into());
+            let pressed = is_pressed(&next);
+            read.push_back(next);
+            if !again {
+                break !pressed;
+            }
+        };
+        if last {
+            read.retain(|event| !is_pressed(event));
+        }
+        read.append(&mut self.ahead);
+        self.ahead = read;
+        last
     }
 
     /// Polls a choice without changing the draft, caret, or editing history.
@@ -1029,10 +1041,14 @@ impl KeyReader {
     /// is reported as itself, anything else as the action it maps to. Pastes
     /// are ignored, so pasted text never answers.
     pub fn poll_choice_key(&mut self, timeout: Duration) -> Option<ChoiceKey> {
-        if !self.active || !crate::events::poll(timeout).unwrap_or(false) {
+        if !self.active {
             return None;
         }
-        let event = read_event().ok()?;
+        if !self.is_waiting(timeout) {
+            self.looked = Some(Instant::now());
+            return None;
+        }
+        let event = self.next_event().ok()?;
         self.choice_event(event)
     }
 
@@ -1100,10 +1116,10 @@ impl KeyReader {
             let left = until.map_or(Duration::ZERO, |until| {
                 until.saturating_duration_since(Instant::now())
             });
-            if !crate::events::poll(left).unwrap_or(false) {
+            if !self.is_waiting(left) {
                 return false;
             }
-            let Ok(event) = read_event() else {
+            let Ok(event) = self.next_event() else {
                 return false;
             };
             if let Some(typing) = self.typing_after(first, event) {
@@ -1148,8 +1164,8 @@ impl KeyReader {
             return;
         }
         self.escape_owed = false;
-        while crate::events::poll(Duration::ZERO).unwrap_or(false) {
-            match read_event() {
+        while self.is_waiting(Duration::ZERO) {
+            match self.next_event() {
                 Ok(event) => self.note_focus(&event),
                 Err(_) => break,
             }
@@ -1159,13 +1175,10 @@ impl KeyReader {
     /// Polls viewer navigation, leaving the complete composer untouched.
     /// While `typing` a search, characters arrive as text.
     pub fn poll_transcript(&mut self, timeout: Duration, typing: bool) -> Option<TranscriptAction> {
-        let event = match self.ahead.take() {
-            Some(event) => event,
-            None if !self.active || !crate::events::poll(timeout).unwrap_or(false) => {
-                return None;
-            }
-            None => read_event().ok()?,
-        };
+        if self.ahead.is_empty() && !self.active || !self.is_waiting(timeout) {
+            return None;
+        }
+        let event = self.next_event().ok()?;
         self.note_focus(&event);
         if !typing {
             return Some(transcript_event(&self.keymap, &event));
@@ -1178,10 +1191,12 @@ impl KeyReader {
         // not end in the middle of it: what followed would be read as commands.
         if cfg!(windows)
             && action == TranscriptAction::Enter
-            && crate::events::poll(Duration::ZERO).unwrap_or(false)
+            && self.is_waiting(Duration::ZERO)
+            && let Ok(next) = self.next_event()
         {
-            self.ahead = read_event().ok();
-            if self.ahead.as_ref().is_some_and(is_pressed) {
+            let pressed = is_pressed(&next);
+            self.ahead.push_front(next);
+            if pressed {
                 return Some(TranscriptAction::Char(' '));
             }
         }
@@ -1207,21 +1222,21 @@ impl KeyReader {
     /// Shared by both ways of reading, so a paste means the same thing whether
     /// it arrives at the prompt or while a turn runs.
     pub fn handle(&mut self, event: Event) -> Option<KeyAction> {
-        self.handle_at(event, Instant::now(), false)
+        self.handle_at(event, Instant::now(), Arrival::default())
     }
 
-    /// Applies one event that arrived at `now`; `queued` says it was
-    /// already waiting when the read began.
-    fn handle_at(&mut self, event: Event, now: Instant, queued: bool) -> Option<KeyAction> {
+    /// Applies one event that arrived at `now`, as `came` says.
+    fn handle_at(&mut self, event: Event, now: Instant, came: Arrival) -> Option<KeyAction> {
         match event {
             // A release also arrives on some terminals, and acting on it would
             // insert every character twice.
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.typed_at = Some(now);
-                Some(self.apply_burst(key, now, queued))
+                Some(self.apply_burst(key, now, came))
             }
             Event::Paste(text) => {
                 self.typed_at = Some(now);
+                self.burst.doubtful = false;
                 self.paste(&text);
                 Some(KeyAction::Ignored)
             }
@@ -1261,16 +1276,17 @@ impl KeyReader {
     /// Applies one key as though it arrived at `now`, so a test can control
     /// the time that paste burst detection sees.
     pub fn apply_at(&mut self, key: KeyEvent, now: Instant) -> KeyAction {
-        self.apply_burst(key, now, false)
+        self.apply_burst(key, now, Arrival::default())
     }
 
     /// Applies a key, first taking Enter and Tab as text inside a burst of
     /// keys that arrive faster than anyone types.
-    fn apply_burst(&mut self, key: KeyEvent, now: Instant, queued: bool) -> KeyAction {
+    fn apply_burst(&mut self, key: KeyEvent, now: Instant, came: Arrival) -> KeyAction {
         if !self.burst_enabled {
+            self.burst.doubtful = false;
             return self.apply(key);
         }
-        let close = queued
+        let close = came.queued
             || self
                 .burst
                 .last
@@ -1295,15 +1311,21 @@ impl KeyReader {
             KeyCode::Enter | KeyCode::Tab => key.modifiers.is_empty(),
             _ => false,
         };
+        // What waited goes on with a paste that was being read, and is else anything.
+        if came.away && !self.is_in_paste(now) {
+            self.burst.waited = true;
+        }
         if !counted {
             self.end_burst();
             self.burst.last = None;
+            self.burst.doubtful = false;
             return self.apply(key);
         }
         if close && self.burst.run > 0 {
             self.burst.run = self.burst.run.saturating_add(1);
         } else {
             self.end_burst();
+            self.burst.waited &= close;
             self.burst.run = 1;
             let here = self.composer.cursor();
             self.burst.start_char = match self.burst.ended {
@@ -1318,11 +1340,27 @@ impl KeyReader {
         self.burst.last = Some(now);
         self.burst.doubtful = false;
         if self.burst.active() {
-            self.burst.active_until = now.checked_add(BURST_ENTER_GRACE);
+            if self.burst.waited && matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
+                if came.last {
+                    // One line, and its end came last: that is how a message is sent.
+                    self.end_burst();
+                    self.burst.waited = false;
+                    self.burst.doubtful = false;
+                    return self.apply(key);
+                }
+                // More lines than one are a paste.
+                self.burst.waited = key.code == KeyCode::Tab;
+            }
+            // A key right behind one line that waited is pressed by the same hand.
+            self.burst.active_until = now
+                .checked_add(BURST_ENTER_GRACE)
+                .filter(|_| !self.burst.waited);
         }
         // After a pause as well, right behind another key of it.
         let went_on = self.burst.run > 1 && self.burst.goes_on();
-        let pasting = went_on || self.burst.active_until.is_some_and(|until| now <= until);
+        let pasting = went_on
+            || self.burst.active()
+            || self.burst.active_until.is_some_and(|until| now <= until);
         match key.code {
             KeyCode::Enter if pasting => {
                 self.burst.doubtful = !close;
@@ -1333,7 +1371,14 @@ impl KeyReader {
                 self.composer.insert("\t");
                 KeyAction::Ignored
             }
-            _ => self.apply(key),
+            _ => {
+                let action = self.apply(key);
+                if action != KeyAction::Ignored {
+                    // The draft is sent or something else is done: no paste goes on.
+                    self.burst.ended = None;
+                }
+                action
+            }
         }
     }
 
@@ -1347,6 +1392,14 @@ impl KeyReader {
             && (close
                 || !matches!(self.context, Context::Menu | Context::Approval)
                     && !self.keymap.names(self.context, key))
+    }
+
+    /// Whether a paste was being read a moment before `now`.
+    fn is_in_paste(&self, now: Instant) -> bool {
+        self.burst.is_open()
+            || self.burst.ended.is_some_and(|(_, end, at)| {
+                end == self.composer.cursor() && now.saturating_duration_since(at) <= BURST_PAUSE
+            })
     }
 
     /// Ends a burst of pasted keys, which is then what a bracketed paste of the
@@ -1366,8 +1419,10 @@ impl KeyReader {
         self.burst.ended = self
             .burst
             .last
-            .filter(|_| pasted)
+            .filter(|_| pasted && !self.burst.waited)
             .map(|at| (start, self.composer.cursor(), at));
+        // Its last key may have been pressed by somebody who waits for an answer now.
+        self.burst.doubtful = pasted && self.burst.returned;
         self.burst.run = 0;
     }
 
@@ -1975,14 +2030,6 @@ mod tests {
         assert_eq!(reader.line(), "ab");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_help_names_the_terminal_quirks() {
-        let help = render_bindings_help(true, &Keymap::default());
-        assert!(help.contains("alt-enter  Windows Terminal uses it for full screen"));
-        assert!(help.contains("ctrl-v     Windows Terminal pastes with it"));
-    }
-
     #[test]
     fn focus_events_update_focus_and_are_not_keys() {
         let mut reader = reader();
@@ -2245,7 +2292,8 @@ mod tests {
             owed: None,
             answered_with: None,
             pasted: String::new(),
-            ahead: None,
+            ahead: std::collections::VecDeque::new(),
+            looked: None,
         }
     }
 
@@ -2968,10 +3016,6 @@ mod tests {
         let action = reader.apply(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
         assert_eq!(action, KeyAction::CycleReasoning);
         assert_eq!(reader.line(), "draft");
-        assert!(
-            render_bindings_help(true, &Keymap::defaults())
-                .contains("Alt-T         cycle how reasoning is shown")
-        );
     }
 
     #[test]
@@ -3014,22 +3058,6 @@ mod tests {
         assert_eq!(reader.apply(control('n')), KeyAction::Escape);
         assert_eq!(reader.apply(control('l')), KeyAction::Ignored);
         assert_eq!(reader.line(), "");
-    }
-
-    #[test]
-    fn the_bindings_help_shows_the_keys_in_use() {
-        let help = render_bindings_help(true, &Keymap::defaults());
-        assert!(help.contains("Shift-Tab"), "{help}");
-        assert!(help.contains("Home / Ctrl-A"), "{help}");
-        assert!(help.contains("(mode_cycle)"), "{help}");
-        let mut file = rune_core::SortedMap::new();
-        file.insert("transcript".to_owned(), vec!["ctrl+s".to_owned()]);
-        let help = render_bindings_help(true, &Keymap::with_overrides(&file).expect("valid"));
-        let row = help
-            .lines()
-            .find(|line| line.ends_with("(transcript)"))
-            .expect("a transcript row");
-        assert!(row.contains("Ctrl-S") && !row.contains("Ctrl-O"), "{row}");
     }
 
     #[test]
@@ -3369,6 +3397,116 @@ mod tests {
         assert!(reader.took_enter_for_paste());
         reader.apply_at(key(KeyCode::Char('f')), at(500));
         assert!(!reader.took_enter_for_paste());
+    }
+
+    /// What a read makes of a key that waited while the program was busy.
+    fn waited(reader: &mut KeyReader, code: KeyCode, first: bool, last: bool) -> KeyAction {
+        let came = Arrival {
+            queued: true,
+            away: first,
+            last,
+        };
+        reader
+            .handle_at(Event::Key(key(code)), Instant::now(), came)
+            .expect("a key")
+    }
+
+    /// Types `text` all at once, as it arrives after the program was busy, with a
+    /// line break for Enter. Returns what the last key asked for.
+    fn all_waited(reader: &mut KeyReader, text: &str) -> KeyAction {
+        let last = text.chars().count().saturating_sub(1);
+        let mut asked = KeyAction::Ignored;
+        for (at, ch) in text.chars().enumerate() {
+            assert_eq!(asked, KeyAction::Ignored, "before the end of {text:?}");
+            let code = match ch {
+                '\n' => KeyCode::Enter,
+                '\u{8}' => KeyCode::Backspace,
+                ch => KeyCode::Char(ch),
+            };
+            asked = waited(reader, code, at == 0, at == last);
+        }
+        asked
+    }
+
+    #[test]
+    fn a_line_that_waited_is_sent_by_the_enter_at_its_end() {
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        assert_eq!(all_waited(&mut reader, "fix it\n"), KeyAction::Submit);
+        assert_eq!(reader.line(), "fix it");
+        assert!(!reader.took_enter_for_paste());
+        // Put right on the way.
+        reader.clear();
+        let typed = "fix itt\u{8} now\n";
+        assert_eq!(all_waited(&mut reader, typed), KeyAction::Submit);
+        assert_eq!(reader.line(), "fix it now");
+        // Also when what was sent before it had come all at once.
+        reader.clear();
+        let start = Instant::now();
+        for (ms, ch) in (0..).zip("first".chars()) {
+            reader.apply_at(key(KeyCode::Char(ch)), start + Duration::from_millis(ms));
+        }
+        reader.end_burst();
+        let later = start + Duration::from_millis(300);
+        let sent = reader.apply_at(key(KeyCode::Enter), later);
+        assert_eq!(sent, KeyAction::Submit);
+        reader.clear();
+        assert_eq!(all_waited(&mut reader, "fix it\n"), KeyAction::Submit);
+        // The Enter that comes a moment after what waited, at the pace of typing.
+        reader.clear();
+        assert_eq!(all_waited(&mut reader, "fix it"), KeyAction::Ignored);
+        let soon = Instant::now() + Duration::from_millis(30);
+        assert_eq!(
+            reader.apply_at(key(KeyCode::Enter), soon),
+            KeyAction::Submit
+        );
+    }
+
+    #[test]
+    fn more_lines_that_waited_are_a_paste_and_that_is_said() {
+        let mut reader = reader();
+        reader.burst_enabled = true;
+        let pasted = "first line\nsecond line\n";
+        assert_eq!(all_waited(&mut reader, pasted), KeyAction::Ignored);
+        assert_eq!(reader.line(), pasted);
+        reader.end_burst();
+        assert!(reader.took_enter_for_paste());
+        // The next key takes the notice away.
+        reader.apply(key(KeyCode::Char('x')));
+        waited(&mut reader, KeyCode::Char('y'), true, true);
+        assert!(!reader.took_enter_for_paste());
+        // What waits behind the first part of a paste goes on with it.
+        reader.clear();
+        reader.burst = Burst::default();
+        let start = Instant::now();
+        for (ms, ch) in (0..).zip("some text".chars()) {
+            reader.apply_at(key(KeyCode::Char(ch)), start + Duration::from_millis(ms));
+        }
+        assert_eq!(all_waited(&mut reader, " more\n"), KeyAction::Ignored);
+        assert_eq!(reader.line(), "some text more\n");
+    }
+
+    #[test]
+    fn what_was_typed_before_the_start_is_sent_when_it_was_sent() {
+        let mut reader = reader();
+        reader.take_early("fix it\n", false);
+        assert_eq!(reader.line(), "fix it");
+        assert_eq!(reader.owed.take(), Some(KeyAction::Submit));
+        for (text, pasted, kept, told) in [
+            ("fix", false, "fix", false),
+            ("\n", false, "", false),
+            ("a\nb\n", false, "a\nb", true),
+            ("a line\n", true, "a line", false),
+        ] {
+            let mut reader = self::reader();
+            reader.take_early(text, pasted);
+            assert_eq!(reader.line(), kept, "{text:?}");
+            assert_ne!(reader.owed.take(), Some(KeyAction::Submit), "{text:?}");
+            assert_eq!(reader.took_enter_for_paste(), told, "{text:?}");
+            // It is said until the next key.
+            reader.apply_at(key(KeyCode::Char('x')), Instant::now());
+            assert!(!reader.took_enter_for_paste(), "{text:?}");
+        }
     }
 
     #[test]

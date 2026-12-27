@@ -4,7 +4,6 @@
 use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::config::PermissionMode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_term::footer::UiState;
@@ -14,6 +13,7 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 use rune_tools::contract::ExecutionContext;
 
+use super::answer::{QUIET, Quiet};
 use super::completing::{
     CommandCandidate, CommandValues, command_values, completion_matches, completion_rows,
     matching_values, open_completion, value_key, value_query, value_rows,
@@ -28,9 +28,10 @@ use super::permissions::cycle_mode;
 use super::plan_ready::{PlanCard, PlanKey};
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
-use super::text::styled;
+use super::setup::draft_rows;
+use super::text::{shorten, styled};
 use super::turn_report::{Recovery, retry_on_enter};
-use super::turns::Queued;
+use super::turns::{Queued, leaves};
 use super::viewer::{TranscriptScreen, view_transcript};
 use super::{SessionHost, lock_value, setup};
 
@@ -39,13 +40,20 @@ use super::{SessionHost, lock_value, setup};
 pub(super) struct Drafts {
     /// Drafts cleared by Escape or Control-C, newest last, for Up to recall.
     cleared: Mutex<std::collections::VecDeque<String>>,
+    /// How many messages an earlier session left unsent, which are among them.
+    left: std::sync::atomic::AtomicUsize,
+    /// The message handed over last, while it is not in the session's log yet.
+    pub(super) sending: Mutex<Option<String>>,
     /// When a first Escape over a typed draft armed the interrupt.
     escape_armed: Mutex<Option<std::time::Instant>>,
+    /// Whether the last key pressed during a turn was an Enter that became a line break
+    /// of the draft.
+    line_broken: std::sync::atomic::AtomicBool,
     /// Whether the idle caret touches a paste chip, which Ctrl-O expands.
     pub(super) on_chip: std::sync::atomic::AtomicBool,
     /// What the next submitted prompt is echoed as, when not its own text.
     pub(super) echo_as: Mutex<Option<String>>,
-    /// Saves the idle draft while it is typed, when keys are read.
+    /// Saves what is typed and not sent, when keys are read.
     pub(super) autosave: Mutex<Option<crate::draft::Autosave>>,
     /// The image files of the prompt just submitted.
     pub(super) pending_images: Mutex<Vec<std::path::PathBuf>>,
@@ -62,13 +70,54 @@ impl SessionHost {
         }
         let mut cleared = lock_value(&self.drafts.cleared);
         cleared.push_back(text.to_owned());
-        while cleared.len() > CLEARED_DRAFTS {
+        let left = self.drafts.left.load(std::sync::atomic::Ordering::Relaxed);
+        while cleared.len() > left.saturating_add(CLEARED_DRAFTS) {
             cleared.pop_front();
         }
     }
 
+    /// Puts what an earlier session left unsent where Up finds it, and says so. It is
+    /// never put in the prompt: somebody may be typing there already, who would send
+    /// both as one message.
+    pub(super) fn take_up_left(&self, left: Vec<String>) -> Option<String> {
+        /// Columns of the message that are shown.
+        const SHOWN: usize = 50;
+        // The card of a session without a provider has that key.
+        let how = if self.setup.is_connected() {
+            "up"
+        } else {
+            "esc, then up"
+        };
+        let said = match left.as_slice() {
+            [] => return None,
+            [one] => {
+                let line = one.split_whitespace().collect::<Vec<_>>().join(" ");
+                let line = shorten(&transcript::sanitize(&line), SHOWN, self.ascii);
+                format!("not sent last time: \"{line}\"; {how} brings it back")
+            }
+            more => format!(
+                "{} messages were not sent last time; {how} brings them back, the last one first",
+                more.len()
+            ),
+        };
+        self.keep_for_up(left);
+        Some(said)
+    }
+
+    /// Puts messages that were not sent, oldest first, where Up finds them. However many
+    /// they are, all stay, and they outlast a session that is ended.
+    pub(super) fn keep_for_up(&self, messages: Vec<String>) {
+        self.drafts
+            .left
+            .fetch_add(messages.len(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(autosave) = lock_value(&self.drafts.autosave).as_mut() {
+            autosave.keep(&messages);
+        }
+        lock_value(&self.drafts.cleared).extend(messages);
+    }
+
     /// The prompts Up walks: the recorded ones, then the cleared drafts.
-    fn recall_list(&self, prompts: &[String]) -> Vec<String> {
+    pub(super) fn recall_list(&self, prompts: &[String]) -> Vec<String> {
         let mut list = prompts.to_vec();
         for text in lock_value(&self.drafts.cleared).iter() {
             if list.last() != Some(text) {
@@ -83,11 +132,26 @@ impl SessionHost {
         *lock_value(&self.drafts.escape_armed) = armed.then(std::time::Instant::now);
     }
 
-    /// The hint row's text while a first Escape waits for its second.
-    pub(super) fn escape_hint(&self) -> Option<&'static str> {
-        lock_value(&self.drafts.escape_armed)
-            .is_some_and(|armed| armed.elapsed() <= rune_term::shell::ESCAPE_CANCEL_WINDOW)
-            .then_some("esc again to interrupt")
+    /// Says until the next key of a turn that an Enter did not send, when it did not.
+    pub(super) fn note_line_break(&self, kept: bool) {
+        self.drafts
+            .line_broken
+            .store(kept, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The hint row's text while a first Escape waits for its second, or after an
+    /// Enter that did not send.
+    pub(super) fn gesture_hint(&self) -> Option<&'static str> {
+        let armed = lock_value(&self.drafts.escape_armed)
+            .is_some_and(|at| at.elapsed() <= rune_term::shell::ESCAPE_CANCEL_WINDOW);
+        if armed {
+            Some("esc again stops")
+        } else {
+            self.drafts
+                .line_broken
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then_some(ENTER_WAS_PASTE)
+        }
     }
 
     /// Shows a one-time hint as a dim committed row, at most one per turn.
@@ -114,14 +178,65 @@ impl SessionHost {
             return;
         }
         let dim = self.theme().sgr(Slot::Dim, self.depth);
-        self.commit_lines(&[styled(&dim, &format!("hint: {text}"))]);
+        let room = usize::from(self.width()).saturating_sub(3).max(1);
+        let lines = rune_term::width::wrap(&format!("tip: {text}"), room);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| styled(&dim, &format!("  {line}")))
+            .collect();
+        self.commit_lines(&rows);
     }
 
-    /// Forgets the saved draft: it was sent, or the session is ending.
-    pub(super) fn clear_draft(&self) {
-        if let Some(autosave) = lock_value(&self.drafts.autosave).as_mut() {
-            autosave.clear();
+    /// Keeps on disk what was typed and is not sent: `draft`, and what waits for its
+    /// turn. Returns how long until it is written, where that is not at once.
+    pub(super) fn keep_typed(&self, draft: &str) -> Option<std::time::Duration> {
+        self.with_waiting(|autosave, waiting| autosave.observe(waiting, draft))
+            .flatten()
+    }
+
+    /// The same without waiting for its time.
+    pub(super) fn keep_typed_now(&self, draft: &str) {
+        self.with_waiting(|autosave, waiting| autosave.flush(waiting, draft));
+    }
+
+    /// The same before a `key` that may open something the prompt waits behind.
+    pub(super) fn keep_typed_at(&self, key: KeyAction, reader: &rune_term::input::KeyReader) {
+        use KeyAction::{Ignored, Queue, Submit};
+        if !matches!(key, Ignored | Queue | Submit) {
+            self.keep_typed_now(&reader.expanded_line());
         }
+    }
+
+    /// Leaves what was not sent to the next session, and says so.
+    pub(super) fn leave_unsent(&self, draft: &str) -> Option<&'static str> {
+        self.with_waiting(|autosave, waiting| {
+            autosave.close(waiting, draft);
+            !(waiting.is_empty() && draft.trim().is_empty())
+        })?
+        .then_some("what was not sent is kept: up brings it back next time")
+    }
+
+    fn with_waiting<T>(
+        &self,
+        body: impl FnOnce(&mut crate::draft::Autosave, &[&str]) -> T,
+    ) -> Option<T> {
+        let mut autosave = lock_value(&self.drafts.autosave);
+        let autosave = autosave.as_mut()?;
+        let sending = lock_value(&self.drafts.sending).clone();
+        let steered = lock_value(&self.lanes.steered).clone();
+        let queued = lock_value(&self.lanes.queued);
+        let waiting: Vec<&str> = sending
+            .iter()
+            .chain(&steered)
+            .map(String::as_str)
+            .chain(
+                queued
+                    .iter()
+                    .filter(|one| !leaves(one))
+                    .map(|one| one.text.as_str()),
+            )
+            .collect();
+        Some(body(autosave, &waiting))
     }
 
     /// Records that a hinted feature was used, so its hint stops.
@@ -180,7 +295,7 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (prompt, caret) = transcript::render_draft_at(
+        let (prompt, caret) = draft_rows(
             &prompt_marker(host),
             reader.line(),
             reader.column(),
@@ -202,8 +317,10 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
 /// `recall` supplies earlier prompts for the up and down arrows. Passing an
 /// empty slice leaves those keys doing nothing, which is what a session with no
 /// recorded history wants.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn await_submission(
     commands: &[CommandCandidate<'_>],
+    discovered: &rune_context::commands::Discovery,
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
@@ -231,6 +348,13 @@ pub(super) fn await_submission(
     let mut values: Option<(String, CommandValues)> = None;
     // The card of a plan that waits for its answer.
     let mut plan: Option<PlanCard> = None;
+    // An Enter held since before the prompt opened sends nothing again.
+    let mut quiet = Quiet::begins(QUIET);
+    // When it was last looked at what goes on beside the prompt.
+    let mut looked: Option<std::time::Instant> = None;
+    // Whether the last wait brought no key. A terminal nobody types at is written to
+    // only when something changed, since some programs mark one that is.
+    let mut idle = false;
 
     loop {
         let typed = value_query(reader.line())
@@ -250,8 +374,7 @@ pub(super) fn await_submission(
                     &matching_values(found, partial),
                     found.1.as_deref(),
                     selected,
-                    &host.theme(),
-                    host.depth(),
+                    &host.menu_look(),
                     host.menu_room(),
                 )
             });
@@ -264,21 +387,9 @@ pub(super) fn await_submission(
             None
         };
         let rows = if let Some(paths) = &paths {
-            path_completion_rows(
-                paths,
-                selected,
-                &host.theme(),
-                host.depth(),
-                host.menu_room(),
-            )
+            path_completion_rows(paths, selected, &host.menu_look(), host.menu_room())
         } else if let Some(menu) = &mention {
-            mention_rows(
-                menu,
-                selected,
-                &host.theme(),
-                host.depth(),
-                host.menu_room(),
-            )
+            mention_rows(menu, selected, &host.menu_look(), host.menu_room())
         } else if let Some(rows) = value_menu.clone() {
             rows
         } else {
@@ -286,12 +397,15 @@ pub(super) fn await_submission(
                 commands,
                 reader.line(),
                 selected,
-                &host.theme(),
-                host.depth(),
+                &host.menu_look(),
                 host.menu_room(),
             )
         };
         host.show_asides();
+        if looked.is_none_or(|at: std::time::Instant| at.elapsed() >= LOOK_AROUND) {
+            host.look_around();
+            looked = Some(std::time::Instant::now());
+        }
         let typed = (reader.line(), reader.typed_at());
         PlanCard::follow(&mut plan, host, typed, !rows.is_empty());
         // The setup card takes the place under the prompt that no menu needs.
@@ -301,47 +415,43 @@ pub(super) fn await_submission(
             Vec::new()
         };
         let below = if rows.is_empty() { &card } else { &rows };
-        let notice = flash.as_ref().map(|(line, _)| line.as_str());
+        let notice = flash
+            .as_ref()
+            .map(|(line, _)| line.as_str())
+            .or_else(|| line_break_notice(reader));
         host.drafts
             .on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
-        draw_prompt(reader, host, out, below, &prompt_marker(host), notice)?;
+        let marker = prompt_marker(host);
+        draw_prompt_as(reader, host, out, below, &marker, notice, idle)?;
 
         let draft = reader.line().to_owned();
         let caret = reader.cursor_byte();
         reader.set_menu_open(!below.is_empty());
         reader.set_images_allowed(host.image_refusal().is_none());
         // A size that has not settled yet is drawn once it has, so the wait
-        // for a key ends then.
-        let mut wait = host.resize_wait();
+        // for a key ends then. What goes on beside the prompt is looked at all the
+        // same, since nobody may press a key for hours.
+        let mut wait = host.resize_wait().unwrap_or(LOOK_AROUND).min(LOOK_AROUND);
         if let Some((_, until)) = &flash {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            wait = Some(wait.map_or(left, |wait| wait.min(left)));
+            wait = wait.min(until.saturating_duration_since(std::time::Instant::now()));
         }
         if let Some(due) = host.setup.wait() {
-            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+            wait = wait.min(due);
         }
-        // An index build the menu waits for is drawn when it lands, without a key.
-        if mention.as_ref().is_some_and(Mentions::waits) {
-            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
-        }
-        // An answer on the side is printed when it lands.
-        if host.asides.pending() {
-            wait = Some(wait.map_or(INDEX_POLL, |wait| wait.min(INDEX_POLL)));
+        // An index build the menu waits for is drawn when it lands, without a key,
+        // and an answer on the side is printed then.
+        if mention.as_ref().is_some_and(Mentions::waits) || host.asides.pending() {
+            wait = wait.min(INDEX_POLL);
         }
         // A draft change not yet saved is saved once its interval has passed,
         // even when no further key arrives.
-        if let Some(due) = lock_value(&host.drafts.autosave)
-            .as_mut()
-            .and_then(|autosave| autosave.due_in(&reader.expanded_line()))
-        {
-            wait = Some(wait.map_or(due, |wait| wait.min(due)));
+        if let Some(due) = host.keep_typed(&reader.expanded_line()) {
+            wait = wait.min(due);
         }
         reader.set_context(rune_term::keys::Context::Editor);
-        let key = match wait {
-            Some(wait) => reader.poll_key(wait),
-            None => Some(reader.read_key()),
-        };
+        let key = reader.read_key_within(Some(wait));
+        idle = key.is_none();
         reader.set_context(rune_term::keys::Context::Menu);
         reader.set_menu_open(false);
         let Some(key) = key else {
@@ -351,17 +461,19 @@ pub(super) fn await_submission(
             {
                 flash = None;
             }
-            if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
-                autosave.observe(&reader.expanded_line());
-            }
             continue;
         };
+        host.keep_typed_at(key, reader);
         if key == KeyAction::TogglePlan {
             host.toggle_plan();
             continue;
         }
+        if key == KeyAction::PullQueued {
+            host.pull_queued(reader);
+            continue;
+        }
         if key == KeyAction::Help {
-            show_keys(reader, host)?;
+            super::commands::show_help(reader, host, discovered, true)?;
             continue;
         }
         if key == KeyAction::PasteImage {
@@ -398,11 +510,6 @@ pub(super) fn await_submission(
                 .checked_add(std::time::Duration::from_secs(2))
                 .map(|until| (line, until));
             continue;
-        }
-        if reader.took_enter_for_paste() {
-            flash = std::time::Instant::now()
-                .checked_add(std::time::Duration::from_secs(3))
-                .map(|until| (ENTER_WAS_PASTE.to_owned(), until));
         }
         match setup::card_key(host, reader, key, !rows.is_empty()) {
             setup::CardKey::Unused => {}
@@ -461,10 +568,6 @@ pub(super) fn await_submission(
             continue;
         }
         if key == KeyAction::Suspend {
-            // A stopped session is often killed; its draft is kept first.
-            if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
-                autosave.flush(&reader.expanded_line());
-            }
             suspend_session(host, out)?;
             continue;
         }
@@ -485,9 +588,13 @@ pub(super) fn await_submission(
                 }
             }
         }
+        let empty = reader.line().trim().is_empty();
+        if key == KeyAction::Submit && empty && !quiet.is_over() {
+            continue;
+        }
         // After a resume that found the last turn unfinished, Enter on an
         // empty draft continues it and Escape dismisses the offer.
-        if reader.line().trim().is_empty() && lock_value(&host.continue_offer).is_some() {
+        if empty && lock_value(&host.continue_offer).is_some() {
             if key == KeyAction::Submit {
                 return Ok(Some(Input::Prompt(String::new())));
             }
@@ -523,9 +630,7 @@ pub(super) fn await_submission(
             lock_value(&host.last_failed).take();
             continue;
         }
-        if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
-            autosave.observe(&reader.expanded_line());
-        }
+        let typed = reader.expanded_line();
         let had_draft = !reader.line().is_empty();
         let images = draft_images(reader);
         let step = idle_key(
@@ -562,12 +667,15 @@ pub(super) fn await_submission(
                 host.drafts
                     .on_chip
                     .store(false, std::sync::atomic::Ordering::Relaxed);
-                host.clear_draft();
                 return Ok(None);
             }
             Idle::Submit(input) => {
                 lock_value(&host.screen.card).clear();
+                if let Some(autosave) = lock_value(&host.drafts.autosave).as_mut() {
+                    autosave.sent(&typed);
+                }
                 take_submission(host, &input, images);
+                host.keep_typed_now("");
                 return Ok(Some(input));
             }
         }
@@ -583,38 +691,47 @@ pub(super) fn draft_images(reader: &rune_term::input::KeyReader) -> Vec<std::pat
         .collect()
 }
 
-/// Records what an input taken out of the draft brings along: its images, the
-/// files it mentions, and that it no longer has to be kept.
+/// Records what an input taken out of the draft brings along: its images and the
+/// files it mentions. A message is kept until it is in the session's log.
 pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std::path::PathBuf>) {
     host.drafts
         .on_chip
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    host.clear_draft();
     *lock_value(&host.drafts.pending_images) = images;
     let Input::Prompt(text) = input else {
         return;
     };
+    *lock_value(&host.drafts.sending) = Some(text.clone());
     for mention in mentions(text) {
-        let (path, range) = split_line_range(&mention);
-        host.touch(path);
+        host.touch(split_line_range(&mention).0);
         host.hint_used(crate::hints::Hint::Mention);
-        if let Some(range) = range
-            && let Some(block) = line_range_block(host.context.workspace(), path, range)
-        {
-            lock_value(&host.user_shell).push(block);
-        }
+        lock_value(&host.user_shell).extend(named_lines(host, &mention));
     }
 }
 
-/// Said where Enter came so soon after a paste that it became a line of it.
-const ENTER_WAS_PASTE: &str = "that enter came with the paste; enter again sends";
-
-/// Opens the list of keys in the viewer, where all of it can be reached and searched.
-fn show_keys(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {
-    let text = rune_term::keys::help_text(reader.keymap());
-    let page = transcript::Entry::page(format!("every key; /help has the commands\n\n{text}"));
-    super::viewer::view_text(reader, host, vec![page])
+/// The lines of a file a mention like `@app.py#1-2` names, for the model.
+fn named_lines(host: &SessionHost, mention: &str) -> Option<String> {
+    let (path, range) = split_line_range(mention);
+    line_range_block(host.context.workspace(), path, range?)
 }
+
+/// Whether a message brings lines of a file along.
+pub(super) fn names_lines(host: &SessionHost, text: &str) -> bool {
+    mentions(text)
+        .iter()
+        .any(|mention| named_lines(host, mention).is_some())
+}
+
+/// Said where Enter came with a paste, or so soon after it that it became a line of it.
+const ENTER_WAS_PASTE: &str = "that enter became a line break; enter again sends";
+
+/// The same until the next key, which may be long after: nobody has to look at once.
+pub(super) fn line_break_notice(reader: &rune_term::input::KeyReader) -> Option<&'static str> {
+    reader.took_enter_for_paste().then_some(ENTER_WAS_PASTE)
+}
+
+/// How often it is looked at what goes on beside a prompt nobody types at.
+const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What a key pressed at the idle prompt leads to.
 pub(super) enum Idle {
@@ -776,6 +893,18 @@ pub(super) fn idle_key(
     }
 }
 
+/// What stands in the prompt of a conversation nothing was said in yet.
+const FIRST_WORDS: &str = "say what to change, or ask about this project";
+
+impl SessionHost {
+    /// Whether nothing was said in this conversation.
+    fn is_untouched(&self) -> bool {
+        !self.had_turn.load(std::sync::atomic::Ordering::Relaxed)
+            && lock_value(&self.transcript).is_empty()
+            && !self.accessible
+    }
+}
+
 /// Draws the prompt row, with any rows that belong below it.
 ///
 /// The visible draft scrolls with the caret so the terminal's cursor is where
@@ -788,34 +917,55 @@ pub(super) fn draw_prompt(
     marker: &str,
     notice: Option<&str>,
 ) -> Result<()> {
+    draw_prompt_as(reader, host, out, menu, marker, notice, false)
+}
+
+/// The same, and with `if_changed` only when that changes the screen.
+pub(super) fn draw_prompt_as(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    out: &LiveSink,
+    menu: &[String],
+    marker: &str,
+    notice: Option<&str>,
+    if_changed: bool,
+) -> Result<()> {
     // A size that settled is applied before the draft is wrapped for it.
     host.refresh_size();
     sync_layout(reader, host, marker);
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (rows, caret) = transcript::render_draft_at(
+    let (mut rows, caret) = draft_rows(
         marker,
         reader.line(),
         reader.column(),
         usize::from(host.width()),
     );
-    let ui = menu.last().map(|last| {
-        // One that ends with its keys needs no second line of them above it.
-        let own = [
-            ", esc ",
-            "   esc ",
-            "esc stops ",
-            "esc forget",
-            "up/down choose",
-        ];
-        if own.iter().any(|keys| last.contains(keys)) {
-            UiState::Card
-        } else {
+    // What one can do here, until something was said or is being typed.
+    if reader.line().is_empty()
+        && menu.is_empty()
+        && host.is_untouched()
+        && let Some(row) = rows.first_mut()
+    {
+        let room = usize::from(host.width())
+            .saturating_sub(rune_term::width::str_width(marker))
+            .saturating_sub(1);
+        let dim = host.theme().sgr(Slot::Dim, host.depth);
+        *row = format!(
+            "{marker}{}",
+            styled(&dim, &shorten(FIRST_WORDS, room, host.ascii))
+        );
+    }
+    // Whatever stands under the prompt says its keys itself, where there is room.
+    let ui = (!menu.is_empty()).then(|| {
+        if host.menu_room() < super::completing::KEYS_FROM {
             UiState::Menu
+        } else {
+            UiState::Card
         }
     });
-    let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, false)?;
+    let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
         sink.flush()?;
@@ -853,26 +1003,23 @@ pub(super) fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> 
     Ok(())
 }
 
-/// Returns the prompt marker, coloured for the mode and naming plan mode in
-/// words so colour is not the only signal.
+/// Returns the prompt marker. The mode is told by its word in the status row, and
+/// plan mode here as well, since it changes what a message does.
 pub(super) fn prompt_marker(host: &SessionHost) -> String {
     let planning = host.planning.load(std::sync::atomic::Ordering::Relaxed);
-    let slot = if planning {
-        Slot::Warning
-    } else {
-        match host.mode() {
-            PermissionMode::Ask => Slot::Fg,
-            PermissionMode::Auto => Slot::Success,
-            PermissionMode::FullAccess => Slot::Error,
-        }
-    };
-    let open = host.theme().sgr(slot, host.depth());
-    let marker = rune_term::shell::prompt();
+    let marker = open_marker(host);
     if planning {
-        format!("{} {}", styled(&open, "plan"), styled(&open, marker))
+        let open = host.theme().sgr(Slot::Accent, host.depth());
+        format!("{} {marker}", styled(&open, "plan"))
     } else {
-        styled(&open, marker)
+        marker
     }
+}
+
+/// The sign in front of whatever one types, also where it narrows a list.
+pub(super) fn open_marker(host: &SessionHost) -> String {
+    let open = host.theme().sgr(Slot::Accent, host.depth());
+    styled(&open, rune_term::shell::prompt())
 }
 
 /// Runs `/image <path>`: puts the file in the draft as an image chip.
@@ -930,7 +1077,6 @@ mod tests {
         *lock_value(&host.hints) = crate::hints::Hints::load(&root);
         let bytes = capture_output(&host);
         host.offer_hint(crate::hints::Hint::Transcript);
-        host.offer_hint(crate::hints::Hint::Queue);
         host.offer_hint(crate::hints::Hint::Mention);
         let written = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
         assert_eq!(written, "Hint: @ mentions a file\n");
@@ -950,7 +1096,7 @@ mod tests {
         };
         assert!(
             wide.contains(&format!(
-                "/ commands   @ files   shift-tab mode   {newline}"
+                "/ commands   @ files   shift-tab mode   ? keys   {newline}"
             )),
             "{wide:?}"
         );
@@ -1189,6 +1335,7 @@ mod tests {
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
         reader.paste("one\ntwo\nthree\nfour");
+        host.cancellation.cancel();
         close_turn(
             &host,
             &mut locked,

@@ -7,13 +7,14 @@ use camino::Utf8Path;
 use rune_agent::turn;
 use rune_term::input::KeyAction;
 use rune_term::shell::Input;
-use rune_term::theme::{ColorDepth, Slot, Theme};
+use rune_term::theme::Slot;
 use rune_tools::contract::ExecutionContext;
 
 use super::completing::{
-    COMPLETION_WINDOW, CommandCandidate, completion_matches, completion_window, menu_window,
+    COMPLETION_WINDOW, CommandCandidate, KEYS_FROM, MenuLook, completion_matches,
+    completion_window, menu_window, room_for_list,
 };
-use super::text::styled;
+use super::text::{shorten_middle, styled};
 use super::{SessionHost, lock_value};
 
 impl SessionHost {
@@ -143,10 +144,11 @@ pub(super) fn path_key(
 pub(super) fn path_completion_rows(
     paths: &crate::path_completion::Paths,
     selected: usize,
-    theme: &Theme,
-    depth: ColorDepth,
+    look: &MenuLook,
     room: usize,
 ) -> Vec<String> {
+    let (theme, depth) = (&look.theme, look.depth);
+    let (all_rows, room) = (room, room_for_list(room));
     let count = paths.matches.len();
     let window = completion_window(count, selected, menu_window(count, COMPLETION_WINDOW, room));
     let accent = theme.sgr(Slot::Accent, depth);
@@ -155,10 +157,11 @@ pub(super) fn path_completion_rows(
         .clone()
         .filter_map(|index| {
             paths.matches.get(index).map(|path| {
+                let path = shorten_middle(path, look.width.saturating_sub(3), look.ascii);
                 if index == selected {
                     styled(&accent, &format!("> {path}"))
                 } else {
-                    styled(&dim, &format!("  {path}"))
+                    format!("  {path}")
                 }
             })
         })
@@ -172,6 +175,9 @@ pub(super) fn path_completion_rows(
                 window.end
             ),
         ));
+    }
+    if all_rows >= KEYS_FROM {
+        rows.push(look.keys("enter take", &[]));
     }
     rows
 }
@@ -215,6 +221,8 @@ pub(super) struct Mentions {
     looking: bool,
     /// It was read once more for this menu.
     looked: bool,
+    /// The folder is being read again, which may change what matches.
+    reading: bool,
 }
 
 impl Mentions {
@@ -224,8 +232,8 @@ impl Mentions {
     }
 
     /// The menu for the `@` token at the caret, `before` being the one drawn
-    /// last. The index is read again, never waited for, when the menu opens on
-    /// an old one, and once for each menu when nothing in it matches: the file
+    /// last. The index is read again, never waited for, when the menu opens, unless
+    /// that takes long and it is not old, and once for each menu when nothing in it matches: the file
     /// may have been made a moment ago.
     pub(super) fn follow(
         before: Option<Self>,
@@ -263,6 +271,7 @@ impl Mentions {
             paths,
             looking: walks || (empty && building),
             looked: looked || empty,
+            reading: building,
             matches,
             truncated: host.files.truncated(),
         })
@@ -270,20 +279,18 @@ impl Mentions {
 
     /// Whether what is shown may change without a key.
     pub(super) const fn waits(&self) -> bool {
-        self.matches.is_none() || self.looking
+        self.matches.is_none() || self.looking || self.reading
     }
 }
 
 pub(super) fn mention_rows(
     menu: &Mentions,
     selected: usize,
-    theme: &Theme,
-    depth: ColorDepth,
+    look: &MenuLook,
     room: usize,
 ) -> Vec<String> {
-    let dim = theme.sgr(Slot::Dim, depth);
     let Some(matches) = &menu.matches else {
-        return vec![styled(&dim, "  indexing files...")];
+        return vec![look.dim("  indexing files...")];
     };
     if matches.is_empty() {
         let text = if menu.looking {
@@ -298,18 +305,18 @@ pub(super) fn mention_rows(
         } else {
             format!("  no file matches @{}", menu.query)
         };
-        return vec![styled(&dim, &text)];
+        return vec![look.dim(&text)];
     }
     let paths = crate::path_completion::Paths {
         range: menu.range.clone(),
         matches: matches.clone(),
     };
-    let mut rows = path_completion_rows(&paths, selected, theme, depth, room);
+    let mut rows = path_completion_rows(&paths, selected, look, room);
     if menu.truncated && rows.len() < room {
-        rows.push(styled(
-            &dim,
-            &format!("  index stopped at {} files", crate::file_index::INDEX_CAP),
-        ));
+        // Above the keys, where there is a row of them.
+        let at = rows.len().saturating_sub(usize::from(room >= KEYS_FROM));
+        let note = format!("  index stopped at {} files", crate::file_index::INDEX_CAP);
+        rows.insert(at, look.dim(&note));
     }
     rows
 }
@@ -523,7 +530,7 @@ mod tests {
         host.offer_hint(crate::hints::Hint::Transcript);
         let written = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
         // One hint per turn.
-        assert!(written.contains("hint: @ mentions a file"), "{written}");
+        assert!(written.contains("tip: @ mentions a file"), "{written}");
         assert!(!written.contains("ctrl-o opens"), "{written}");
     }
 
@@ -537,13 +544,7 @@ mod tests {
         };
         for selected in 0..paths.matches.len() {
             for room in 1..=8 {
-                let rows = path_completion_rows(
-                    &paths,
-                    selected,
-                    &Theme::no_color(),
-                    ColorDepth::Ansi256,
-                    room,
-                );
+                let rows = path_completion_rows(&paths, selected, &MenuLook::plain(), room);
                 assert!(rows.len() <= room);
                 assert!(
                     rows.contains(&format!("> {}", paths.matches[selected])),
@@ -552,9 +553,7 @@ mod tests {
                 assert!(rows.iter().all(|row| !row.contains('\u{1b}')));
             }
         }
-        assert!(
-            path_completion_rows(&paths, 0, &Theme::no_color(), ColorDepth::Ansi256, 0).is_empty()
-        );
+        assert!(path_completion_rows(&paths, 0, &MenuLook::plain(), 0).is_empty());
     }
 
     #[test]
@@ -671,9 +670,8 @@ mod tests {
 
         reader.replace("look at @zz");
         let menu = Mentions::at(&host, reader.line(), reader.cursor_byte()).expect("menu");
-        let theme = Theme::no_color();
         assert_eq!(
-            mention_rows(&menu, 0, &theme, ColorDepth::Ansi256, 8),
+            mention_rows(&menu, 0, &MenuLook::plain(), 8),
             ["  no file matches @zz"]
         );
         assert!(!mention_key(
@@ -697,7 +695,7 @@ mod tests {
         let menu = Mentions::at(&host, "@a", 2).expect("menu");
         assert!(menu.waits());
         assert_eq!(
-            mention_rows(&menu, 0, &theme, ColorDepth::Ansi256, 8),
+            mention_rows(&menu, 0, &MenuLook::plain(), 8),
             ["  indexing files..."]
         );
     }
@@ -710,14 +708,17 @@ mod tests {
         let mut host = test_host();
         host.files = crate::file_index::SharedIndex::start(root.clone());
         host.files.wait();
-        std::fs::write(root.join("later.txt"), "").expect("file");
 
-        let rows =
-            |menu: &Mentions| mention_rows(menu, 0, &Theme::no_color(), ColorDepth::Ansi256, 8);
+        // Without the row of its keys.
+        let rows = |menu: &Mentions| mention_rows(menu, 0, &MenuLook::plain(), KEYS_FROM - 1);
         let follow = |before, line: &str| Mentions::follow(before, &host, line, line.len());
-        // A name that is there needs no walk.
+        // A name that is there is shown at once. The folder is read beside it, for
+        // others that match.
         let menu = follow(None, "@app").expect("menu");
-        assert!(!menu.waits() && !menu.looked);
+        assert!(!menu.looked);
+        assert_eq!(rows(&menu), ["> app.py"]);
+        host.files.wait();
+        std::fs::write(root.join("later.txt"), "").expect("file");
         let menu = follow(Some(menu), "@lat").expect("menu");
         assert!(menu.waits() && menu.looked, "{menu:?}");
         assert_eq!(rows(&menu), ["  looking for new files that match @lat..."]);

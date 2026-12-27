@@ -978,6 +978,12 @@ pub fn list_scoped(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
     list_matching(paths, scope, None, Wanted::Newest(LIST_LIMIT))
 }
 
+/// The same without a limit, for a search among all of them. With thousands of
+/// sessions it takes a while the first time.
+pub fn list_every(paths: &Paths, scope: Option<&Utf8Path>) -> Vec<Summary> {
+    list_matching(paths, scope, None, Wanted::Newest(usize::MAX))
+}
+
 /// Every stored session, those nothing was said in too, for what removes them.
 pub fn list_all(paths: &Paths) -> Vec<Summary> {
     list_matching(paths, None, None, Wanted::Every)
@@ -1009,9 +1015,10 @@ fn list_matching(
     // run it without the authority its parent had.
     let belongs = |log: &Metadata| {
         log.parent.is_none()
-            && wanted
-                .as_ref()
-                .is_none_or(|wanted| log.workspace.as_deref() == Some(wanted.as_str()))
+            && wanted.as_ref().is_none_or(|wanted| {
+                let there = log.workspace.as_deref();
+                there.is_some_and(|there| rune_policy::trust::is_folder(there, wanted))
+            })
     };
 
     let dirs = crate::overview::all_dirs(paths);
@@ -1374,6 +1381,15 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
         })
 }
 
+/// The newest session of a workspace, where the user said something in it. Only that
+/// one is read, so it can be asked for while a session starts.
+pub fn newest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
+    list_matching(paths, Some(workspace), None, Wanted::Newest(1))
+        .into_iter()
+        .next()
+        .filter(|row| row.first_prompt.is_some() && !row.is_damaged())
+}
+
 /// Opens a session that is to go on, with what its log holds. The log is read
 /// once, and whoever needs something from it takes it from there.
 ///
@@ -1609,6 +1625,12 @@ pub fn timestamp(millis: u64) -> Option<String> {
     rune_core::time::second(millis)
 }
 
+/// Returns the folder a stored session worked in last.
+#[must_use]
+pub fn folder_of(paths: &Paths, id: &SessionId) -> Option<String> {
+    look(&paths.session_dir(id)).ok()?.0.workspace
+}
+
 /// Returns the session identifier a resume target names.
 pub fn resolve_target(
     target: &crate::cli::ResumeTarget,
@@ -1621,8 +1643,11 @@ pub fn resolve_target(
         crate::cli::ResumeTarget::Latest | crate::cli::ResumeTarget::Picker => {
             latest_in(paths, workspace)
                 .ok_or_else(|| {
-                    RuneError::new(ErrorCode::NotFound, NONE_HERE)
-                        .with_hint("`rune sessions --all` lists those of every folder")
+                    let hint =
+                        crate::session_folder::before_hint(paths, workspace).unwrap_or_else(|| {
+                            "`rune sessions --all` lists those of every folder".to_owned()
+                        });
+                    RuneError::new(ErrorCode::NotFound, NONE_HERE).with_hint(hint)
                 })
                 .and_then(|row| {
                     // Going on with an older one would be another conversation.

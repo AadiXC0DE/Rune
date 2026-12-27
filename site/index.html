@@ -264,22 +264,24 @@
   .screen { height: clamp(22rem, 56vh, 32rem); overflow-y: auto; padding: 1.2rem 1.35rem .6rem; scrollbar-width: thin; scrollbar-color: var(--term-edge) transparent; }
   .row { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.65em; animation: arrive .25s var(--out); }
   @keyframes arrive { from { opacity: 0; transform: translateY(4px); } }
-  .row.gap { min-height: .8em; } .row.user { font-weight: 500; }
+  .row.gap { min-height: .8em; }
+  .row.user { margin: .35rem 0 .9rem; padding-left: 1.1rem; box-shadow: inset .3rem 0 0 #b794f6; font-weight: 500; }
+  .row.tool { display: flex; padding-left: 2ch; } .row.tool.more { padding-left: 4ch; } .row .result { margin-left: auto; padding-left: 1.5rem; white-space: nowrap; } .bad { color: #ef7d7d; }
+  .row.tool.running { display: block; }
   .reasoning { color: var(--term-faint); padding-left: 2ch; }
   .accent { color: var(--term-mark); } .dim, .notice, .code { color: var(--term-dim); } .faint, .row.faint { color: var(--term-faint); }
   .warn, .row.warn { color: var(--term-warn); } .ok { color: var(--term-ok); } .strong, .tool-name { color: var(--term-text); }
-  .row.ask { margin: .5rem 0; padding: .55rem 1rem; background: #21140d; }
+  .row.ask { margin: .9rem 0; padding: .1rem 1.1rem; box-shadow: inset .3rem 0 0 var(--term-warn); } .row.ask .title { color: var(--term-warn); font-weight: 500; }
   .running::after { content: ""; display: inline-block; width: .55em; height: .55em; margin-left: .7em; background: var(--term-mark); animation: blink .8s steps(1) infinite; }
-  .choices { display: inline-flex; gap: .5rem; margin-left: .4rem; }
-  .choices button { background: none; border: 1px solid var(--term-edge); color: var(--term-text); font: inherit; padding: .1rem .7rem; cursor: pointer; transition: transform .16s var(--out); }
-  .choices button:active { transform: scale(.96); }
-  .choices button.selected { border-color: var(--term-mark); background: var(--term-mark); color: #180700; }
+  .choices { display: grid; justify-items: start; }
+  .choices button { background: none; border: 0; color: var(--term-text); font: inherit; white-space: pre; padding: .1rem .9rem .1rem 0; cursor: pointer; }
+  .choices button::before { content: "  "; } .choices button.selected { color: var(--term-mark); } .choices button.selected::before { content: "> "; }
   .term-foot { border-top: 1px solid var(--term-line); padding: .75rem 1.35rem .85rem; }
   .input-row { display: flex; align-items: center; gap: .7rem; }
   .input-row .prompt { color: var(--term-mark); font-weight: 500; }
   .input-row input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; caret-color: var(--term-mark); padding: .35rem 0; font-size: max(1em, 16px); }
   .input-row input::placeholder { color: var(--term-faint); opacity: 1; }
-  .term-foot .hint, .status { font-size: .78rem; color: var(--term-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .term-foot .hint, .status { font-size: .78rem; color: var(--term-faint); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
   .term-panel { position: absolute; z-index: 2; top: 3.2rem; right: 0; width: min(32rem, 100%); max-height: calc(100% - 3.2rem); overflow-y: auto; background: #171716; border: 1px solid var(--term-edge); font-size: .82rem; animation: arrive .2s var(--out); }
   .opt { display: grid; grid-template-columns: 1fr auto; gap: .5rem 1rem; align-items: start; padding: 1rem 1.1rem; border-bottom: 1px solid var(--term-line); }
   .opt b { display: block; font-weight: 500; } .opt span { color: var(--term-dim); }
@@ -463,7 +465,7 @@
       <p>This is what each agent puts on your disk. We installed Rune and three other popular coding agents on the same Linux machine and measured them.</p>
       <dl class="sizes" data-play>
 <!-- start sizes -->
-<div class="size own"><dt><b>7.9 MB</b>Rune</dt><dd class="grid" data-dots="8"></dd></div>
+<div class="size own"><dt><b>8.0 MB</b>Rune</dt><dd class="grid" data-dots="8"></dd></div>
 <div class="size"><dt><b>125 MB</b>Agent A</dt><dd class="grid" data-dots="125"></dd></div>
 <div class="size"><dt><b>271 MB</b>Agent B</dt><dd class="grid" data-dots="271"></dd></div>
 <div class="size"><dt><b>326 MB</b>Agent C</dt><dd class="grid" data-dots="326"></dd></div>
@@ -476,10 +478,10 @@
           <p>Time from pressing Enter to a prompt you can type in.</p>
           <dl class="bars" data-race>
 <!-- start times -->
-<div class="own" data-ms="77.6"><dt>Rune</dt><dd>78 ms</dd><span class="bar"><i style="--w:11.5%"></i></span></div>
-<div class="" data-ms="419.2"><dt>Agent A</dt><dd>419 ms</dd><span class="bar"><i style="--w:62.0%"></i></span></div>
-<div class="" data-ms="549.5"><dt>Agent B</dt><dd>550 ms</dd><span class="bar"><i style="--w:81.3%"></i></span></div>
-<div class="" data-ms="675.9"><dt>Agent C</dt><dd>676 ms</dd><span class="bar"><i style="--w:100.0%"></i></span></div>
+<div class="own" data-ms="51.2"><dt>Rune</dt><dd>51 ms</dd><span class="bar"><i style="--w:8.4%"></i></span></div>
+<div class="" data-ms="228.6"><dt>Agent A</dt><dd>229 ms</dd><span class="bar"><i style="--w:37.7%"></i></span></div>
+<div class="" data-ms="290.0"><dt>Agent B</dt><dd>290 ms</dd><span class="bar"><i style="--w:47.8%"></i></span></div>
+<div class="" data-ms="606.1"><dt>Agent C</dt><dd>606 ms</dd><span class="bar"><i style="--w:100.0%"></i></span></div>
 <!-- /start times -->
           </dl>
           <button class="again" type="button" data-again hidden>Run it again</button>
@@ -489,15 +491,15 @@
           <p>RAM used by an open session that is waiting for you.</p>
           <dl class="bars">
 <!-- start memory -->
-<div class="own"><dt>Rune</dt><dd>8 MiB</dd><span class="bar"><i style="--w:1.9%"></i></span></div>
-<div class=""><dt>Agent A</dt><dd>116 MiB</dd><span class="bar"><i style="--w:30.2%"></i></span></div>
-<div class=""><dt>Agent B</dt><dd>385 MiB</dd><span class="bar"><i style="--w:100.0%"></i></span></div>
-<div class=""><dt>Agent C</dt><dd>117 MiB</dd><span class="bar"><i style="--w:30.4%"></i></span></div>
+<div class="own"><dt>Rune</dt><dd>8 MiB</dd><span class="bar"><i style="--w:2.0%"></i></span></div>
+<div class=""><dt>Agent A</dt><dd>116 MiB</dd><span class="bar"><i style="--w:30.0%"></i></span></div>
+<div class=""><dt>Agent B</dt><dd>386 MiB</dd><span class="bar"><i style="--w:100.0%"></i></span></div>
+<div class=""><dt>Agent C</dt><dd>117 MiB</dd><span class="bar"><i style="--w:30.3%"></i></span></div>
 <!-- /start memory -->
           </dl>
         </div>
       </div>
-      <p class="note"><!-- start note -->Measured on 26 December 2026 on Ubuntu 24.04 under WSL 2, x86-64, 32 threads. Medians of 10 starts, nobody signed in.<!-- /start note --> The names, the versions and the script are on the <a href="benchmarks.html#start">benchmarks page</a>.</p>
+      <p class="note"><!-- start note -->Measured on 27 December 2026 on Ubuntu 24.04 under WSL 2, x86-64, 32 threads. Medians of 10 starts, nobody signed in.<!-- /start note --> The names, the versions and the script are on the <a href="benchmarks.html#start">benchmarks page</a>.</p>
     </div>
   </section>
 
@@ -550,7 +552,7 @@
             <input data-input type="text" aria-label="Message rune" placeholder="ask for a change, or /help" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
           </label>
           <div class="hint" data-hint>/help commands</div>
-          <div class="status" data-status>scripted | ask | ctx 0% | ~/tally</div>
+          <div class="status" data-status>ask · scripted · ctx 0%</div>
         </div>
       </div>
       <p class="note">The first task uses scripted replies. Pick a real model from the menu in the corner. A browser tab cannot start programs, so commands run in a small built-in shell here.</p>

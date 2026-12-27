@@ -267,10 +267,10 @@ class Screen:
         """Whether a turn began after the first `titles` titles.
 
         A short one is over before anybody looks: then only the titles in between tell of
-        it, or, when it fitted between two frames, the line with its tokens.
+        it, or, when it fitted between two frames, the time under it.
         """
         began = any(not title.endswith("idle") for title in self.titles[titles:])
-        return began or re.search(r"\d\S* in\b.* \d\S* out\b", self.text()) is not None
+        return began or re.search(r"\d(ms|s)$", self.text(), re.M) is not None
 
     def frame(self):
         caret = (self.row, min(self.column, self.columns - 1)) if self.caret else None

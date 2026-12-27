@@ -256,7 +256,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
             terminal.wait_for("Assistant: TOOL_REPLY", start)
             assert (root / "approved.txt").exists() == allowed
         assert (root / "approved.txt").read_text() == "ACCESSIBLE_SHELL_OK"
-        assert b"Tool: done shell" in terminal.output
+        assert b"Tool: ran " in terminal.output
 
         start = len(terminal.output)
         terminal.send("question")
@@ -299,7 +299,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r070-") as directory:
         terminal.wait_for("Input: enter a prompt")
         assert terminal.output.count(b"Assistant: FIRST-REPLY") == 1
         assert b"User: " + LONG_PROMPT.encode() in terminal.output
-        assert b"Tool: done shell" in terminal.output
+        assert b"Tool: ran " in terminal.output
         terminal.finish()
     finally:
         terminal.close()

@@ -412,7 +412,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
             capture("compact-answer", b"\r", "COMPACT-REPLY\r\n")
             assert prompts == ["narrow height"], prompts
         elif scenario == "menu-resize":
-            capture("model-open", b"/model\r", "type to narrow")
+            capture("model-open", b"/model\r", "tab only here")
             capture("model-shrunk", expected="> replay-model-01 (current)", size=(32, 8))
             capture("model-down", b"\x1b[B", "> replay-model-02")
             capture("model-closed", b"\x1b")
@@ -543,7 +543,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r034-") as directory:
                     repaint=b"\x1b[?25l\r\x1b[3G\x1b[?25h")
             time.sleep(0.4)
             cancelled_at = len(transcript)
-            capture("approval-cancelled", b"\x03", "[interrupted]")
+            capture("approval-cancelled", b"\x03", "  interrupted")
             # The interrupted turn ends before the next prompt is typed.
             wait_for("/ commands", cancelled_at)
             capture("approval-write", b"write\r", "say what to do instead",

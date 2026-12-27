@@ -40,6 +40,7 @@ mod draft;
 mod editor;
 mod file_index;
 mod goes_on;
+mod gone;
 mod headless_command;
 mod help;
 mod helper_usage;
@@ -76,6 +77,7 @@ mod sandbox;
 mod search_service;
 mod served_window;
 mod session;
+mod session_folder;
 mod session_log;
 mod session_prefix;
 mod shutdown;
@@ -413,7 +415,14 @@ fn settings_for(
 /// Runs a command that needs the resolved environment.
 fn run(launch: &Launch) -> Result<ExitCode> {
     let paths = Paths::from_process().require_absolute()?;
-    let workspace = current_workspace()?;
+    let mut workspace = current_workspace()?;
+    let mut launch = launch.clone();
+    match session_folder::settle(&mut launch, &paths, &workspace)? {
+        session_folder::Settled::Here => {}
+        session_folder::Settled::There(folder) => workspace = folder,
+        session_folder::Settled::Leave => return Ok(ExitCode::from(EXIT_OK)),
+    }
+    let launch = &launch;
 
     // A command declares whether it needs configuration. Consulting the
     // specification here is what keeps commands that only need paths from
@@ -715,6 +724,17 @@ fn current_workspace() -> Result<Utf8PathBuf> {
     })
 }
 
+/// Starts a named thread. One function for all kinds of work: a generic one is compiled
+/// anew for each.
+fn on_thread(
+    name: &str,
+    work: Box<dyn FnOnce() + Send>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(work)
+}
+
 /// Says once why a proxy variable or `SSL_CERT_FILE` is being ignored.
 ///
 /// The agents fall back silently, so this is the only place the user hears of it.
@@ -956,6 +976,7 @@ fn run_ask(
         no_save: launch.has_flag("--no-save"),
         continue_turn,
         resume,
+        here: launch.here,
         goal,
         judge,
         context_report,
@@ -1279,15 +1300,18 @@ fn run_interactive(
     let resume = match &launch.resume {
         // Going on where nothing was begun yet is to begin.
         Some(ResumeTarget::Latest) if session_log::latest_in(paths, workspace).is_none() => {
-            let above = subfolder::sessions_line(paths, workspace);
-            note = Some(match above {
-                Some(above) => format!("{}; {above}", session_log::NONE_HERE),
+            // One that may be it is asked about before, where somebody can answer.
+            let other = subfolder::sessions_line(paths, workspace).or_else(|| {
+                session_folder::before_hint(paths, workspace).filter(|_| !picker_terminal())
+            });
+            note = Some(match other {
+                Some(other) => format!("{}; {other}", session_log::NONE_HERE),
                 None => format!("{}; this is a new one", session_log::NONE_HERE),
             });
             None
         }
         Some(ResumeTarget::Picker) if picker_terminal() && !launch.accessible => {
-            match pick_session(paths, workspace)? {
+            match pick_session(paths, workspace, settings.ascii)? {
                 Some(id) => Some(id.parse()?),
                 None => return Ok(ExitCode::from(EXIT_OK)),
             }
@@ -1412,7 +1436,7 @@ fn write_crash(
 ///
 /// The key reader and the renderer are dropped before returning, so the
 /// session that follows starts on a restored terminal.
-fn pick_session(paths: &Paths, workspace: &Utf8Path) -> Result<Option<String>> {
+fn pick_session(paths: &Paths, workspace: &Utf8Path, ascii: bool) -> Result<Option<String>> {
     use std::io::Write as _;
 
     let mut reader = rune_term::input::KeyReader::new();
@@ -1435,7 +1459,7 @@ fn pick_session(paths: &Paths, workspace: &Utf8Path) -> Result<Option<String>> {
             out.flush()?;
             Ok(())
         };
-        resume_picker::pick(&mut reader, &mut draw, paths, workspace)
+        resume_picker::pick(&mut reader, &mut draw, paths, workspace, ascii)
     };
     let cleared = inline.clear();
     let _ = out.write_all(&cleared);
@@ -1521,7 +1545,7 @@ fn sign_out(
     use chatgpt::account::SignedOut;
 
     let done = chatgpt::account::sign_out(paths, name, settings.offline)?;
-    let unconfirmed = "OpenAI could not be told, so the sign-in may work until it expires; to end it now, disconnect Rune in ChatGPT's settings";
+    let unconfirmed = chatgpt::UNCONFIRMED;
     if output.json {
         let mut value = serde_json::json!({
             "provider": name,
@@ -1571,22 +1595,28 @@ fn run_connect(
     if let Some(service) = launch
         .args
         .first()
-        .filter(|_| launch.flag("--as").is_none())
+        .filter(|_| launch.flag("--as").is_none() && launch.flag("--url").is_none())
         .and_then(|name| search_service::Service::named(name))
     {
         search_service::connect(settings, paths, service, output.json)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     let answers = &mut connect_flow::StandardInput;
-    let mut named = launch.args.first().map(|value| {
+    let mut named = match launch.args.first() {
         // A server the user gave this name keeps it.
-        let known = connections::Connections::load(paths);
-        if known.address(value).is_some() {
-            value.clone()
-        } else {
-            connect_flow::connection_name(value)
+        Some(value)
+            if connections::Connections::load(paths)
+                .address(value)
+                .is_some() =>
+        {
+            Some(value.clone())
         }
-    });
+        Some(value) if launch.flag("--url").is_some() => {
+            Some(connect_flow::name_at_address(value)?)
+        }
+        Some(value) => Some(connect_flow::connection_name(value)),
+        None => None,
+    };
     if let Some(account) = launch.flag("--as") {
         let provider = named.ok_or_else(|| {
             RuneError::missing_field("provider")
@@ -1674,6 +1704,9 @@ fn run_connect(
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
+    if let Some(url) = launch.flag("--url") {
+        connect_flow::refuse_key_in_address(url)?;
+    }
     let given = launch.flag("--url").map(provider_setup::typed_address);
     let configured = given.clone().or_else(|| {
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
@@ -1683,7 +1716,9 @@ fn run_connect(
     } else {
         configured
     };
-    let mut typed = given.is_some_and(|url| !connect_flow::is_known(paths, settings, &name, &url));
+    let mut address = given.map_or(connect_flow::Address::Known, |url| {
+        connect_flow::Address::given(paths, settings, &name, &url)
+    });
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
@@ -1698,7 +1733,7 @@ fn run_connect(
         Err(err) if output.json => return Err(err),
         Err(_) => {
             let url = connect_flow::ask_endpoint(&name, answers)?;
-            typed = !connect_flow::is_known(paths, settings, &name, &url);
+            address = connect_flow::Address::given(paths, settings, &name, &url);
             url
         }
     };
@@ -1723,7 +1758,7 @@ fn run_connect(
         &name,
         connect_flow::Place {
             base_url,
-            typed,
+            address,
             key_env: launch.flag("--key-env"),
             adds: false,
         },
@@ -1988,9 +2023,8 @@ fn run_session_migrate(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
     let state = session_log::inspect(paths, &id)?;
 
     let current = rune_session::event::SCHEMA_VERSION;
-    let mut seen: Vec<u32> = state.events.iter().map(|frame| frame.schema).collect();
-    seen.sort_unstable();
-    seen.dedup();
+    let seen = state.events.iter().map(|frame| frame.schema);
+    let seen: rune_core::SortedSet<u32> = seen.collect();
 
     let behind: Vec<u32> = seen.iter().copied().filter(|v| *v < current).collect();
     let ahead: Vec<u32> = seen.iter().copied().filter(|v| *v > current).collect();
@@ -2189,6 +2223,12 @@ fn run_session(
             eprintln!("warning: omitted incomplete session tail at byte {offset}");
         }
         if output.json {
+            // Read back from its line, which spares a second way to write each event.
+            let matches = matches.iter().map(|frame| {
+                let line = frame.encode()?;
+                Ok(serde_json::from_str::<serde_json::Value>(&line)?)
+            });
+            let matches = matches.collect::<Result<Vec<_>>>()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2311,7 +2351,7 @@ fn run_session_restore(
         _ => None,
     });
     if let Some(recorded) = &recorded
-        && recorded.as_str() != here.as_str()
+        && !trust::is_folder(recorded, &here)
     {
         return Err(RuneError::new(
             ErrorCode::InvalidState,
@@ -2328,10 +2368,6 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
-    if shadow.cut_off_restore(id.as_str()).is_some() {
-        return Err(RuneError::new(ErrorCode::InvalidState, checkpoint::CUT_OFF)
-            .with_hint(format!("open the session with `rune resume {id}`")));
-    }
     let (request, place) = match asked {
         Ok(turn) => {
             let start = timeline.before_turn(turn).ok_or_else(|| {
@@ -2345,6 +2381,7 @@ fn run_session_restore(
                 target: start.tree,
                 direction: RestoreDirection::Turn,
                 by_id: false,
+                rest: false,
             };
             (request, format!("before turn {turn}"))
         }
@@ -2355,6 +2392,7 @@ fn run_session_restore(
                 target: tree,
                 direction: RestoreDirection::Turn,
                 by_id: true,
+                rest: false,
             };
             (request, format!("checkpoint {checkpoint}"))
         }
@@ -2379,10 +2417,14 @@ fn run_session_restore(
             None => Ok(()),
         })
     };
+    // Should one have been cut off, what it left is done with this.
+    let mut beside = checkpoint::beside_of(&paths.session_dir(&id), &here);
+    let store = shadow.git_dir();
+    checkpoint::take_up_cut_off(store, id.as_str(), &mut timeline, &mut beside, &record)?;
     let stores = checkpoint::Stores {
         shadow: &shadow,
         session: id.as_str(),
-        beside: &mut checkpoint::beside_of(&shadow, id.as_str()),
+        beside: &mut beside,
         record: &record,
     };
     let report = checkpoint::restore_to(stores, &mut timeline, &request, force, dry_run)?;
@@ -2391,7 +2433,7 @@ fn run_session_restore(
         RestoreReport::OutsideChanges(changes) => (
             checkpoint::Restored {
                 changes,
-                missed: Vec::new(),
+                ..checkpoint::Restored::default()
             },
             true,
         ),
@@ -2405,7 +2447,7 @@ fn run_session_restore(
                 let action = match change.kind {
                     ChangeKind::Added => "delete",
                     ChangeKind::Modified | ChangeKind::Deleted => "restore",
-                    ChangeKind::Kept | ChangeKind::Repository => "keep",
+                    ChangeKind::Kept | ChangeKind::Repository | ChangeKind::Link => "keep",
                 };
                 let mut listed = serde_json::json!({
                     "path": change.path,
@@ -2415,6 +2457,7 @@ fn run_session_restore(
                         ChangeKind::Deleted => "deleted",
                         ChangeKind::Kept => "ignored",
                         ChangeKind::Repository => "repository",
+                        ChangeKind::Link => "link",
                     },
                     "added": change.added,
                     "removed": change.removed,
@@ -2432,6 +2475,9 @@ fn run_session_restore(
         });
         if refused {
             value["outside_changes"] = serde_json::Value::Bool(true);
+        }
+        if restored.unclear {
+            value["ignored_files"] = "not known".into();
         }
         if !restored.missed.is_empty() {
             let missed = restored.missed.iter();
@@ -3444,7 +3490,11 @@ fn run_prune(paths: &Paths, launch: &Launch, output: &OutputFlags) -> Result<Exi
             .map_or(0, |elapsed| elapsed.as_millis()),
     )
     .unwrap_or(u64::MAX);
-    let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
+    // Every session is older than nothing, also one from before the clock was set back.
+    let cutoff = match days {
+        0 => u64::MAX,
+        days => now.saturating_sub(days.saturating_mul(86_400_000)),
+    };
     let mut removed = Vec::new();
     let mut bytes = 0_u64;
     let mut lines = Vec::new();

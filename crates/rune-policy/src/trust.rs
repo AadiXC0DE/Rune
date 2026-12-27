@@ -456,6 +456,15 @@ pub fn canonical_workspace(workspace: &Utf8Path) -> Utf8PathBuf {
         .unwrap_or_else(|_| workspace.to_owned())
 }
 
+/// Whether a folder, as a record names it, is the one at the canonical path `here`. That
+/// is so too when nothing but the case of its name has changed since.
+#[must_use]
+pub fn is_folder(recorded: &str, here: &Utf8Path) -> bool {
+    recorded == here.as_str()
+        || recorded.eq_ignore_ascii_case(here.as_str())
+            && canonical_workspace(Utf8Path::new(recorded)) == here
+}
+
 /// Returns the error for acting on an unapproved project.
 pub fn unapproved_error(workspace: &Utf8Path, decision: &TrustDecision) -> RuneError {
     let blocked = decision.blocked_actions();

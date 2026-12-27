@@ -136,13 +136,13 @@ with tempfile.TemporaryDirectory(prefix="rune-r075-") as directory:
     try:
         wait_for("/ commands")
         os.write(master, b"retry please\r")
-        capture("rate limited, retrying in 1s (attempt 2 of 3)", "attempt 2 of 3)")
+        capture("limits requests; again in 1s (2 of 3)", "(2 of 3)")
         assert len(requests) == 1, requests
-        capture("provider retry 2/3 |")
+        capture("provider retry 2/3 ·")
         release_second.set()
-        capture("provider error, retrying in 2s (attempt 3 of 3)", "attempt 3 of 3)")
+        capture("your own server is overloaded or down; again in 2s (3 of 3)", "(3 of 3)")
         assert len(requests) == 2, requests
-        capture("provider retry 3/3 |")
+        capture("provider retry 3/3 ·")
         release_third.set()
         wait_for("RETRY-RECOVERED", offset)
         # Drain through the worker poll and completed exchange's final frame.

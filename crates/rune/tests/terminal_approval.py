@@ -181,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         return start
 
     try:
-        wait_for("session ")
+        wait_for("/ commands")
         start = permission()
         assert not side_effect.exists(), "shell ran before approval"
         confirmed_at = len(transcript)
@@ -230,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         for cancel in [b"\x03", b"\x04"]:
             start = permission()
             send(cancel)
-            settled_reply("[interrupted]", start)
+            settled_reply("  interrupted", start)
             assert side_effect.read_bytes() == b"x", "cancelled shell ran"
             start = len(transcript)
             send(b"after-cancel\r")
@@ -285,11 +285,13 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         assert "git status" not in config_file.read_text(), "rule saved before yes"
         # No goes back to the menu and saves nothing.
         back = len(transcript)
+        time.sleep(0.5)
         send(b"n")
         wait_for("run it once", back)
         assert "git status" not in config_file.read_text(), "rule saved after no"
         send(b"p")
         wait_for("Save this rule to your user configuration?", back)
+        time.sleep(0.5)
         send(b"y")
         settled_reply("FIXTURE_REPLY_7", start)
         saved = config_file.read_text()

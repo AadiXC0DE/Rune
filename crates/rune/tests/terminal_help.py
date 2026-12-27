@@ -155,6 +155,9 @@ with tempfile.TemporaryDirectory(prefix="rune-r073-") as directory:
 
     def draft(label, data, text, column):
         keys(data)
+        # An empty prompt says what it is for until something was said.
+        if not text and not prompts:
+            text = "say what to change, or ask about this project"
         captures.append([label, list(transcript), "> " + text, column])
 
     def submit(text):
@@ -172,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r073-") as directory:
             wait_for("accessible mode:")
             keys(b"/help\n")
             wait_for("Input: terminal line mode")
-            assert b"Keyboard bindings (interactive key input)" not in transcript
+            assert b"Keys when Rune asks you" not in transcript
             assert b"Enter submits one line; end of input leaves the session." in transcript
             keys(b"/quit\n")
             assert drain_wait(child, master, 10, transcript) == 0
@@ -186,20 +189,21 @@ with tempfile.TemporaryDirectory(prefix="rune-r073-") as directory:
         wait_for("\x1b[?1049h", start)
         wait_for("/model", start)
         keys(b"v")
-        wait_for("Terminals without bracketed paste send ordinary keys.", start)
+        # The last row of the last group that every system has.
+        wait_for("Keys in every list", start)
+        wait_for("go back", start)
         # Verify the complete help through the pager's copy of it.
         help_output = transcript[start:].decode(errors="replace")
-        for binding in ["Enter", "Alt-Enter", "Left / Right", "Home / Ctrl-A",
-                        "End / Ctrl-E", "Ctrl-B / Alt-Left", "Ctrl-F / Alt-Right",
-                        "Backspace", "Delete", "Ctrl-D", "Ctrl-W", "Ctrl-U",
-                        "Ctrl-K", "Ctrl-Y", "Ctrl-_", "Ctrl-7", "Alt-R", "Ctrl-G",
-                        "Up / Down", "Tab", "Ctrl-R", "Esc / Ctrl-C", "Ctrl-O",
-                        "Permission and question menus:",
-                        "PageUp / PageDown", "Home / End", "Bracketed paste"]:
-            assert binding in help_output, binding
-        assert "within 1000 ms" in help_output
-        assert "clear the draft (Up brings it back)" in help_output
-        assert "Interrupting:" in help_output
+        for row in ["enter  ", "(also ctrl-j, alt-enter)", "(also ctrl-b, alt-left)",
+                    "(also ctrl-f, alt-right)", "(also ctrl-a)", "(also ctrl-e)",
+                    "ctrl-w  ", "ctrl-u  ", "ctrl-k  ", "ctrl-y  ", "ctrl-_  ",
+                    "(also ctrl-7)", "alt-r  ", "ctrl-g  ", "up, down  ", "tab  ",
+                    "ctrl-r  ", "ctrl-c  ", "ctrl-d  ", "ctrl-o  ",
+                    "Keys when Rune asks you", "(also esc, ctrl-o, ctrl-d)",
+                    "pageup and pagedown a page, home and end all the way"]:
+            assert row in help_output, row
+        assert "stop the running turn; with text, press twice" in help_output
+        assert "clear the draft; up brings it back" in help_output
         keys(b"q")
         wait_for("\x1b[?1049l", start)
 
@@ -298,16 +302,16 @@ with tempfile.TemporaryDirectory(prefix="rune-r073-") as directory:
         wait_for("HELP_TURN_RUNNING")
         draft("running-ctrl-c-clear", b"correction\x03", "", 2)
         keys(b"\x04")  # Empty Ctrl-D must not stop or leave a running turn.
-        assert b"[interrupted]" not in transcript and child.poll() is None
+        assert b"  interrupted" not in transcript and child.poll() is None
         keys(b"\x0f")  # Transcript also opens while the turn runs.
         wait_for("pager", len(transcript) - 1000)
         keys(b"\x03")  # Close takes precedence over cancellation.
-        assert b"[interrupted]" not in transcript
+        assert b"  interrupted" not in transcript
         start = len(transcript)
         keys(b"steer\r")
         wait_for("steering queued for the next boundary", start)
         keys(b"\x03")
-        wait_for("[interrupted]", start)
+        wait_for("  interrupted", start)
         releases["slow-c"].set()
         keys(b"\x15")  # Cancellation restores unsent steering as a draft.
         start = len(transcript)
@@ -315,12 +319,12 @@ with tempfile.TemporaryDirectory(prefix="rune-r073-") as directory:
         wait_for("HELP_TURN_RUNNING", start)
         # Escape over typed text keeps it and waits for a second press.
         draft("running-esc-keep", b"correction\x1b", "correction", 12)
-        assert b"[interrupted]" not in transcript[start:]
+        assert b"  interrupted" not in transcript[start:]
         keys(b"X")  # An intervening edit disarms the first Escape.
         keys(b"\x1b")
-        assert b"[interrupted]" not in transcript[start:]
+        assert b"  interrupted" not in transcript[start:]
         keys(b"\x1b")
-        wait_for("[interrupted]", start)
+        wait_for("  interrupted", start)
         releases["slow-esc"].set()
 
         # Idle Escape stays, idle Ctrl-D leaves. A second process proves Ctrl-C.

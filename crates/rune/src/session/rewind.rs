@@ -175,7 +175,7 @@ impl Conversation<'_> {
             let original = host.session_id_name();
             let forked = forked
                 .unwrap_or_else(|| fork(index))
-                .and_then(|id| open_saved(&config.paths, id.as_str()));
+                .and_then(|id| open_saved(&config.paths, id.as_str(), &config.workspace));
             match forked {
                 Err(err) => note(format!("could not rewind: {err}")),
                 Ok((key, loaded, resumed, state)) => {
@@ -193,7 +193,7 @@ impl Conversation<'_> {
                     )?;
                     *self.is_first_prompt = false;
                     if let Some(notice) = results {
-                        note(format!("{notice}\n"));
+                        note(notice);
                     }
                     match action {
                         RewindAction::Edit => keys.reader.replace(&text),
@@ -205,10 +205,10 @@ impl Conversation<'_> {
                         ""
                     };
                     note(format!(
-                        "forked into session {key} before that message; /resume {original} returns{files}"
+                        "forked into session {key} before that message; /resume {original} goes back{files}"
                     ));
                     if !keys.reader.is_active() {
-                        note(format!("\nthat message was:\n{text}"));
+                        note(format!("that message was:\n{text}"));
                     }
                 }
             }
@@ -358,7 +358,7 @@ fn choose_rewind(
     let rows = rewind_rows(host, messages);
     loop {
         reader.clear();
-        let chosen = pick_index(reader, host, out, REWIND_TITLE, &rows)?;
+        let chosen = pick_index(reader, host, out, REWIND_TITLE, "enter open", &rows)?;
         reader.clear();
         let Some(message) = chosen.and_then(|chosen| messages.iter().rev().nth(chosen)) else {
             return Ok(None);
@@ -371,6 +371,7 @@ fn choose_rewind(
                 host,
                 out,
                 &title,
+                "enter do it",
                 &REWIND_FILE_ACTIONS.map(str::to_owned),
             )?,
             Err(why) => {
@@ -381,6 +382,7 @@ fn choose_rewind(
                     host,
                     out,
                     &title,
+                    "enter do it",
                     &REWIND_ACTIONS.map(str::to_owned),
                 )?
                 .map(|picked| picked.saturating_mul(2))

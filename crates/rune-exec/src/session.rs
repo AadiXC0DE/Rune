@@ -434,6 +434,8 @@ struct Inner {
     stdin: Mutex<Stdin>,
     /// Set by the waiter once the child has been reaped.
     exit: Mutex<Option<Exit>>,
+    /// When that was.
+    ended: std::sync::OnceLock<Instant>,
     /// Threads reading standard output and standard error.
     pumps: Mutex<Vec<JoinHandle<()>>>,
     /// Standard output captured while the child ran.
@@ -620,6 +622,7 @@ impl Process {
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(stdin),
             exit: Mutex::new(None),
+            ended: std::sync::OnceLock::new(),
             pumps: Mutex::new(Vec::new()),
             stdout: Buffer::new(capture_bytes),
             stderr: Buffer::new(capture_bytes),
@@ -713,6 +716,12 @@ impl Process {
     #[must_use]
     pub fn exit(&self) -> Option<Exit> {
         *lock(&self.inner.exit)
+    }
+
+    /// Returns when the process ended, once it has been reaped.
+    #[must_use]
+    pub fn ended(&self) -> Option<Instant> {
+        self.inner.ended.get().copied()
     }
 
     /// Keeps a gate open until this process is dropped.
@@ -1228,6 +1237,7 @@ fn spawn_waiter(inner: Arc<Inner>) -> io::Result<()> {
                 force_group(&inner);
             }
             drop(child);
+            let _ = inner.ended.set(Instant::now());
             *lock(&inner.exit) = Some(exit);
         })?;
     Ok(())

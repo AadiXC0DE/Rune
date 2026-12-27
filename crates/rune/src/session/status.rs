@@ -61,10 +61,12 @@ impl SessionHost {
     /// Returns the footer rows, with `ui` naming an open menu or picker; absent,
     /// the hints follow whether a turn is running.
     pub(super) fn status_line_in(&self, width: usize, ui: Option<UiState>) -> String {
-        let running = self
-            .turn_started
-            .lock()
-            .is_ok_and(|started| started.is_some());
+        let other = lock_value(&self.lanes.other).is_some();
+        let running = other
+            || self
+                .turn_started
+                .lock()
+                .is_ok_and(|started| started.is_some());
         let (_, effort) = self.effective_effort();
         // Read once: a guard taken inside the literal below would last the
         // whole statement.
@@ -74,6 +76,7 @@ impl SessionHost {
         let offline = lock_value(&self.endpoint).offline;
         let agents = self.footer_agents();
         let state = FooterState {
+            ascii: self.ascii,
             provider_retry,
             model: self.shown_model(),
             permission_mode: self.mode(),
@@ -113,7 +116,12 @@ impl SessionHost {
                 let mut hints = if self.accessible {
                     vec![self.caps.newline_hint()]
                 } else {
-                    vec!["@ files", "shift-tab mode", self.caps.newline_hint()]
+                    vec![
+                        "@ files",
+                        "shift-tab mode",
+                        "? keys",
+                        self.caps.newline_hint(),
+                    ]
                 };
                 if self
                     .drafts
@@ -122,35 +130,43 @@ impl SessionHost {
                 {
                     hints.insert(0, "ctrl-o expands the paste");
                 }
+                if self.lanes_pending() {
+                    hints.insert(0, "alt-up edit queued");
+                }
                 hints
             },
             running_hints: {
                 let mut hints = Vec::new();
-                if retry_waiting {
-                    let limit = provider_retry.is_some_and(|retry| retry.kind == footer::LIMIT);
-                    hints.push(if limit {
-                        "esc stops waiting"
-                    } else {
-                        "esc cancels"
-                    });
+                if !other {
+                    hints.push("tab send later");
                 }
-                hints.push("tab queue");
                 if agents > 0 {
-                    hints.push("ctrl-x agents");
+                    hints.push("ctrl-x subagents");
                 }
                 if self.lanes_pending() {
                     hints.push("alt-up edit queued");
                 }
                 hints
             },
+            stop_hint: (retry_waiting
+                && provider_retry.is_some_and(|retry| retry.kind == footer::LIMIT))
+            .then_some("esc stops waiting"),
+            enter_hint: other.then_some("enter send after this"),
             gesture_hint: if running && ui.is_none_or(|ui| ui == UiState::Running) {
-                self.escape_hint()
-            } else if matches!(ui, Some(UiState::Approval | UiState::Card)) {
+                self.gesture_hint()
+            } else if matches!(ui, Some(UiState::Approval | UiState::Card | UiState::Menu)) {
                 approval_hint
             } else {
                 None
             },
-            fields: Some(lock_value(&self.statusline).clone()),
+            // Without a model there is no window to fill.
+            fields: Some(
+                lock_value(&self.statusline)
+                    .iter()
+                    .copied()
+                    .filter(|field| *field != StatusField::Context || self.setup.is_connected())
+                    .collect(),
+            ),
             branch: lock_value(&self.branch).clone(),
             effort: (effort != Effort::Auto).then(|| effort.to_string()),
             queued: lock_value(&self.lanes.queued).len(),
@@ -269,17 +285,22 @@ pub(super) fn set_statusline(host: &SessionHost, requested: Option<&str>) -> Str
                 order
             })
             .into_iter()
-            .map(|field| {
-                let state = if shown.contains(&field) { "on" } else { "off" };
-                format!("{} {state}", field.name())
-            })
-            .collect::<Vec<_>>();
+            .map(|field| (shown.contains(&field), field.name()));
         // Accessible output is one line per event, so the list is one line.
-        return if host.accessible {
-            format!("status line: {}", fields.join(", "))
-        } else {
+        if host.accessible {
+            let fields: Vec<String> = fields
+                .map(|(on, name)| format!("{name} {}", if on { "on" } else { "off" }))
+                .collect();
+            return format!("status line: {}", fields.join(", "));
+        }
+        let tick = if host.ascii { "+" } else { "\u{2713}" };
+        let fields: Vec<String> = fields
+            .map(|(on, name)| format!("{} {name}", if on { tick } else { " " }))
+            .collect();
+        return format!(
+            "{}\n/statusline <field> turns one on or off",
             fields.join("\n")
-        };
+        );
     };
     let Some(field) = StatusField::from_name(name) else {
         let names: Vec<&str> = StatusField::ALL.iter().map(|field| field.name()).collect();
@@ -469,7 +490,7 @@ mod tests {
             assert_eq!(
                 screen
                     .matches(&format!(
-                        "rate limited, retrying in 0s (attempt {attempt} of 3)"
+                        "unconfigured limits requests; again in 0s ({attempt} of 3)"
                     ))
                     .count(),
                 1,
@@ -479,7 +500,7 @@ mod tests {
             host.emit(Event::StepRestarted { step: 1 });
             let screen = replay(&mut grid);
             assert!(
-                screen.contains(&format!("provider retry {attempt}/3 |")),
+                screen.contains(&format!("provider retry {attempt}/3 ·")),
                 "{screen}"
             );
             assert!(!screen.contains("ms"), "{screen}");
@@ -585,7 +606,7 @@ mod tests {
         assert!(!host.status_line(120).contains("sandbox"));
         assert!(!render_status(&host.info("p", "e")).contains("sandbox"));
         host.unsandboxed = true;
-        assert!(host.status_line(120).contains("| no sandbox |"));
+        assert!(host.status_line(120).contains("· no sandbox"));
         let rendered = render_status(&host.info("p", "e"));
         assert!(
             rendered.contains("\nsandbox        none: commands run as you, "),
@@ -695,11 +716,18 @@ mod tests {
     fn statusline_command_toggles_a_field() {
         let host = test_host();
         let listed = set_statusline(&host, None);
-        assert_eq!(listed.lines().count(), StatusField::ALL.len(), "{listed}");
-        assert!(listed.starts_with("model on\nmode on\n"), "{listed}");
+        assert_eq!(
+            listed.lines().count(),
+            StatusField::ALL.len() + 1,
+            "{listed}"
+        );
+        assert!(
+            listed.starts_with("\u{2713} mode\n\u{2713} queued\n"),
+            "{listed}"
+        );
         assert!(host.status_line(200).contains("auto"));
         assert_eq!(set_statusline(&host, Some("mode")), "mode off");
-        assert!(set_statusline(&host, None).contains("mode off"));
+        assert!(set_statusline(&host, None).starts_with("  mode\n"));
         assert!(!host.status_line(200).contains("auto"), "mode hidden");
         assert_eq!(set_statusline(&host, Some("Mode")), "mode on");
         assert_eq!(
@@ -710,8 +738,8 @@ mod tests {
         assert!(host.status_line(200).contains("auto"));
         assert_eq!(
             set_statusline(&host, Some("retry")),
-            "unknown status field `retry`; fields: model, mode, unsandboxed, context, queued, \
-             agents, effort, net, branch, mcp, cost, tasks, workspace, session"
+            "unknown status field `retry`; fields: mode, queued, agents, model, effort, branch, \
+             context, cost, unsandboxed, net, mcp, tasks, workspace, session"
         );
     }
 }

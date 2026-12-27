@@ -28,13 +28,18 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
     for (status, bytes) in captures {
         grid.feed(&bytes).expect("replay");
         let screen = grid.text();
-        let hints = screen.matches("/ commands").count() + screen.matches("enter steer").count();
+        let hints =
+            screen.matches("/ commands").count() + screen.matches("enter tell it now").count();
         assert_eq!(hints, 1, "{screen}");
-        assert_eq!(screen.matches("| auto |").count(), 1, "{screen}");
+        assert_eq!(
+            screen.matches("auto · retry-fixture").count(),
+            1,
+            "{screen}"
+        );
         if status == "completed" {
             assert!(!screen.contains("provider retry"), "{screen}");
             assert!(screen.contains("RETRY-RECOVERED"), "{screen}");
-        } else if status.contains("retrying in") {
+        } else if status.contains("again in") {
             // A waiting retry is counted down on the activity row, not the
             // status row.
             assert!(!screen.contains("provider retry"), "{screen}");
@@ -42,10 +47,10 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
             let attempt = status.split_once(" (").map_or("", |(_, rest)| rest);
             let row = screen
                 .lines()
-                .find(|row| row.contains(", retrying in ") && row.contains(attempt))
+                .find(|row| row.contains("again in ") && row.contains(attempt))
                 .unwrap_or_else(|| panic!("activity row: {screen}"));
-            assert!(!row.contains("| auto |"), "{screen}");
-            assert!(screen.contains("esc cancels"), "{screen}");
+            assert!(!row.contains("auto ·"), "{screen}");
+            assert!(screen.contains("esc stop"), "{screen}");
         } else {
             assert_eq!(screen.matches("provider retry").count(), 1, "{screen}");
             assert!(screen.contains(&status), "{screen}");
@@ -54,7 +59,7 @@ fn two_provider_failures_count_down_then_show_the_active_retry() {
                 .find(|row| row.contains("provider retry"))
                 .expect("retry row");
             assert!(
-                row.contains("| auto |"),
+                row.contains("· auto ·"),
                 "retry escaped the status row: {screen}"
             );
         }

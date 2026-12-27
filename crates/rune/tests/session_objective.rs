@@ -86,7 +86,7 @@ fn an_explicit_goal_is_identical_after_process_restart_and_queries_do_not_write(
     let fixture = Fixture::new();
     let objective = "Fix café parsing with \"quoted\" inputs and 日本語";
     let first = fixture.run(&format!("/goal {objective}\n/quit\n"));
-    let expected = format!("Notice: active objective: {objective}");
+    let expected = format!("Notice: goal: {objective}");
     assert!(first.lines().any(|line| line == expected), "{first}");
     let state =
         rune_session::load_read_only(&fixture.paths.session_dir(&fixture.id)).expect("state");
@@ -109,35 +109,35 @@ fn an_explicit_goal_is_identical_after_process_restart_and_queries_do_not_write(
     assert_eq!(fixture.log(), before, "inspection must not append events");
 
     let fresh = fixture.run("/new\n/goal\n/quit\n");
-    assert!(fresh.contains("Notice: no active objective"), "{fresh}");
+    assert!(fresh.contains("Notice: no goal is set"), "{fresh}");
 }
 
 #[test]
 fn the_judge_follows_the_goal_command_and_is_not_saved() {
     let fixture = Fixture::new();
-    let usage = "usage: /goal --judge [--budget <positive tokens>] <objective>";
+    let usage = "usage: /goal --judge [--budget <tokens>] <text>";
     let none = fixture.run("/goal --judge\n/quit\n");
     assert!(none.contains(usage), "{none}");
-    assert!(!none.contains("no active objective"), "{none}");
+    assert!(!none.contains("no goal is set"), "{none}");
     assert!(!none.contains("judge: on"), "{none}");
 
     let set = fixture.run("/goal --judge First\n/goal\n/goal Second\n/goal\n/quit\n");
     assert_eq!(set.matches("judge: on").count(), 2, "{set}");
-    assert_eq!(set.matches("active objective: Second").count(), 2, "{set}");
+    assert_eq!(set.matches("goal: Second").count(), 2, "{set}");
 
     let restarted = fixture.run("/goal\n/quit\n");
     assert!(!restarted.contains("judge: on"), "{restarted}");
 
     let enabled = fixture.run("/goal --judge\n/goal\n/quit\n");
     assert_eq!(enabled.matches("judge: on").count(), 2, "{enabled}");
-    assert!(enabled.contains("active objective: Second"), "{enabled}");
+    assert!(enabled.contains("goal: Second"), "{enabled}");
 }
 
 #[test]
 fn an_ordinary_prompt_creates_no_objective_even_when_it_mentions_a_goal() {
     let fixture = Fixture::new();
     let output = fixture.run("Please set a goal to fix this parser\n/goal\n/quit\n");
-    assert!(output.contains("Notice: no active objective"), "{output}");
+    assert!(output.contains("Notice: no goal is set"), "{output}");
     let state =
         rune_session::load_read_only(&fixture.paths.session_dir(&fixture.id)).expect("state");
     assert!(state.events.iter().any(|frame| matches!(&frame.event,
@@ -150,10 +150,7 @@ fn an_ordinary_prompt_creates_no_objective_even_when_it_mentions_a_goal() {
     );
     let before = fixture.log();
     let restarted = fixture.run("/goal\n/quit\n");
-    assert!(
-        restarted.contains("Notice: no active objective"),
-        "{restarted}"
-    );
+    assert!(restarted.contains("Notice: no goal is set"), "{restarted}");
     assert_eq!(fixture.log(), before);
 }
 
@@ -162,7 +159,7 @@ fn an_explicit_budget_is_persisted_displayed_and_enforced_by_the_cli() {
     let fixture = Fixture::new();
     let first = fixture.run("/goal --budget 30 Fix café parsing\n/quit\n");
     assert!(
-        first.contains("Notice: objective tokens: 0/30; 30 remaining"),
+        first.contains("Notice: tokens for it: 0 of 30 used, 30 left"),
         "{first}"
     );
     let state =
@@ -177,7 +174,7 @@ fn an_explicit_budget_is_persisted_displayed_and_enforced_by_the_cli() {
     let before = fixture.log();
     let invalid = fixture.run("/goal --budget 0 work\n/goal --budget 30\n/quit\n");
     assert!(
-        invalid.contains("usage: /goal --budget <positive tokens> <objective>"),
+        invalid.contains("usage: /goal --budget <tokens> <text>"),
         "{invalid}"
     );
     assert_eq!(
@@ -195,7 +192,7 @@ fn an_explicit_budget_is_persisted_displayed_and_enforced_by_the_cli() {
         let restarted = fixture.run("/goal\n/quit\n");
         assert!(
             restarted.contains(&format!(
-                "Notice: objective tokens: {used}/30; {} remaining",
+                "Notice: tokens for it: {used} of 30 used, {} left",
                 30 - used
             )),
             "{restarted}"
@@ -204,7 +201,7 @@ fn an_explicit_budget_is_persisted_displayed_and_enforced_by_the_cli() {
     }
     let stopped = fixture.run("continue\n/quit\n");
     assert!(
-        stopped.contains("exhausted the objective token budget"),
+        stopped.contains("the tokens set for this goal are used up"),
         "{stopped}"
     );
     let state =
@@ -218,7 +215,7 @@ fn an_explicit_budget_is_persisted_displayed_and_enforced_by_the_cli() {
     );
     let replaced = fixture.run("/goal --budget 20 New objective\n/quit\n");
     assert!(
-        replaced.contains("Notice: objective tokens: 0/20; 20 remaining"),
+        replaced.contains("Notice: tokens for it: 0 of 20 used, 20 left"),
         "{replaced}"
     );
 }
@@ -233,10 +230,7 @@ fn a_turn_short_of_its_goal_says_so_in_the_words_of_a_run() {
         "/goal --budget 90000 --judge make it start\ngo on\n/quit\n",
     );
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        shown.contains("active objective: make it start\n"),
-        "{shown}"
-    );
+    assert!(shown.contains("goal: make it start\n"), "{shown}");
     assert!(shown.contains("judge: on"), "{shown}");
     let words = "the goal cannot be reached: the server is not reachable.";
     assert!(shown.contains(&format!("Warning: {words}\n")), "{shown}");
@@ -263,7 +257,7 @@ fn a_goal_without_a_judge_names_it_once() {
     // Right under what it is about.
     let mut after = shown
         .lines()
-        .skip_while(|line| !line.contains("active objective: make it start"));
+        .skip_while(|line| !line.contains("goal: make it start"));
     assert!(
         after.nth(1).is_some_and(|line| line.starts_with("Hint: ")),
         "{shown}"

@@ -694,6 +694,151 @@ pub fn write_private_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Adds a line or more to the end of a private file, which is made when it is not there.
+pub fn append_private(path: &Utf8Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    set_open_mode(&mut options, FILE_MODE);
+    Ok(options.open(path)?.write_all(text.as_bytes())?)
+}
+
+/// What a file holds, and nothing for one that is not there. Any other failure is an
+/// error: a file nobody can read just now is not one that is gone.
+pub fn content_of(path: &Utf8Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if is_absent(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether an error says that there is no such file, also where one of the folders on the
+/// way to it is a file.
+#[must_use]
+pub fn is_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
+}
+
+/// Makes a file of the user's hold `bytes`, with the folders it needs.
+///
+/// They are written beside it and moved into its place, so that a full disk or a crash
+/// leaves what it held or all of the new, never a part. It keeps the permissions it has;
+/// one that is gone gets those of `mode`, as [`mode_bits`] tells them, or what a new file
+/// gets. With `at_once` it is on the disk when this returns, which can take as long as a
+/// hundred files without.
+pub fn put_in_place(
+    path: &Utf8Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    at_once: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    /// Characters of the name that the file beside it carries: a name may be as long as
+    /// a file system allows.
+    const NAME: usize = 40;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name: String = path
+        .file_name()
+        .unwrap_or("file")
+        .chars()
+        .take(NAME)
+        .collect();
+    let beside = path.with_file_name(format!(".{name}.rune-restore"));
+    // Left by a run that was killed.
+    let _ = std::fs::remove_file(&beside);
+    let there = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file);
+    let there = there.map(|meta| meta.permissions());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if there.is_some() || mode.is_some() {
+        // Nobody else can read it before it has the permissions it is to have.
+        set_open_mode(&mut options, FILE_MODE);
+    }
+    let written = options.open(&beside).and_then(|mut file| {
+        file.write_all(bytes)?;
+        if at_once {
+            file.sync_all()?;
+        }
+        let as_new = file.metadata()?.permissions();
+        if let Some(permissions) = there.or_else(|| Some(with_mode(as_new, mode?))) {
+            file.set_permissions(permissions)?;
+        }
+        drop(file);
+        move_into_place(&beside, path)
+    });
+    written.inspect_err(|_| {
+        let _ = std::fs::remove_file(&beside);
+    })
+}
+
+/// Moves a file into the place of another, also of one that may not be written, which
+/// Windows refuses.
+pub fn move_into_place(from: &Utf8Path, to: &Utf8Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(to)
+        && meta.permissions().readonly()
+    {
+        let closed = meta.permissions();
+        std::fs::set_permissions(to, with_mode(closed.clone(), 0o644))?;
+        return std::fs::rename(from, to).inspect_err(|_| {
+            let _ = std::fs::set_permissions(to, closed);
+        });
+    }
+    std::fs::rename(from, to)
+}
+
+/// Who may read and change a file, by the bits Unix has for that. Elsewhere they tell
+/// only whether it may be changed.
+#[must_use]
+pub fn mode_bits(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+    #[cfg(not(unix))]
+    return if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    };
+}
+
+/// Permissions with these bits.
+fn with_mode(mut permissions: std::fs::Permissions, mode: u32) -> std::fs::Permissions {
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, mode);
+    #[cfg(not(unix))]
+    permissions.set_readonly(mode & 0o200 == 0);
+    permissions
+}
+
+/// Why a file could not be read, written or removed, in words for a person.
+#[must_use]
+pub fn plain_reason(error: &std::io::Error) -> String {
+    use std::io::ErrorKind::{PermissionDenied, StorageFull};
+    match (error.kind(), error.raw_os_error()) {
+        (StorageFull, _) => "the disk is full".to_owned(),
+        (_, Some(32 | 33)) if cfg!(windows) => "another program has it open".to_owned(),
+        (PermissionDenied, _) if cfg!(windows) => {
+            "another program has it open, or it may not be changed".to_owned()
+        }
+        (PermissionDenied, _) => "its permissions do not allow it".to_owned(),
+        _ => {
+            let words = error.to_string();
+            words
+                .split(" (os error")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        }
+    }
+}
+
 /// Acquires an exclusive OS lock on a private, regular, single-linked file.
 ///
 /// Keep the returned handle alive for the entire read/modify/write operation.
@@ -974,6 +1119,57 @@ fn set_open_mode(_options: &mut std::fs::OpenOptions, _mode: u32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_replaced_whole_and_keeps_who_may_read_and_change_it() {
+        let root = tempfile::tempdir().expect("folder");
+        let root = Utf8Path::from_path(root.path()).expect("utf8");
+        let path = root.join("deep/er/notes.txt");
+        put_in_place(&path, b"one", None, true).expect("written with its folders");
+        let mut closed = std::fs::metadata(&path).expect("there").permissions();
+        closed.set_readonly(true);
+        std::fs::set_permissions(&path, closed.clone()).expect("closed");
+        put_in_place(&path, b"two", None, false).expect("replaced");
+        assert_eq!(
+            content_of(&path).expect("read").as_deref(),
+            Some(&b"two"[..])
+        );
+        let now = || std::fs::metadata(&path).expect("there").permissions();
+        assert_eq!(now(), closed);
+        let left = || std::fs::read_dir(path.parent().expect("folder")).expect("list");
+        assert_eq!(left().count(), 1);
+        let mode = mode_bits(&std::fs::metadata(&path).expect("there"));
+        assert_eq!(mode & 0o222, 0);
+        std::fs::remove_file(&path).expect("removed");
+        put_in_place(&path, b"three", Some(mode), true).expect("made again");
+        assert_eq!(now(), closed);
+
+        // Where it cannot be moved into its place, nothing is left beside it.
+        let folder = root.join("folder/file");
+        std::fs::create_dir_all(folder.join("in the way")).expect("folder");
+        put_in_place(&folder, b"x", None, true).expect_err("a folder is there");
+        let left = std::fs::read_dir(root.join("folder")).expect("list");
+        assert_eq!(left.count(), 1);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_one_that_is_gone() {
+        let root = tempfile::tempdir().expect("folder");
+        let root = Utf8Path::from_path(root.path()).expect("utf8");
+        std::fs::write(root.join("file"), "x").expect("file");
+        assert_eq!(content_of(&root.join("none")).expect("absent"), None);
+        assert_eq!(content_of(&root.join("file/below")).expect("absent"), None);
+        // A folder can be read on no system, and is there.
+        assert!(content_of(root).is_err());
+        let reason = |code| plain_reason(&std::io::Error::from_raw_os_error(code));
+        if cfg!(windows) {
+            assert_eq!(reason(32), "another program has it open");
+            assert_eq!(reason(112), "the disk is full");
+        } else {
+            assert_eq!(reason(13), "its permissions do not allow it");
+            assert_eq!(reason(28), "the disk is full");
+        }
+    }
 
     #[test]
     fn a_displayed_path_drops_the_verbatim_prefix_only_when_safe() {

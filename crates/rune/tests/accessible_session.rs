@@ -73,7 +73,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
     let lines: Vec<&str> = stdout.lines().collect();
     for expected in [
         "Notice: plan 1/3: [x] read the notes; [~] fix the typo; [ ] run the tests",
-        "Tool: failed read_file missing.txt - `missing.txt` does not exist",
+        "Tool: failed: read missing.txt - it does not exist",
         "Tool: - helo",
         "Tool: + hello",
         "Summary: not verified: nothing checked notes.dat after it changed",
@@ -86,7 +86,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("Tool: done read_file notes.dat")),
+            .any(|line| line.starts_with("Tool: read notes.dat")),
         "{stdout}"
     );
     assert!(
@@ -98,7 +98,7 @@ fn an_accessible_turn_prints_plan_diff_and_summary_as_plain_lines() {
     assert!(
         lines
             .iter()
-            .any(|line| line.starts_with("Notice: status line: model on, ")),
+            .any(|line| line.starts_with("Notice: status line: mode on, ")),
         "{stdout}"
     );
     // Key hints describe gestures line input does not have.
@@ -443,7 +443,7 @@ fn a_change_to_a_readme_takes_one_answer_and_no_verdict() {
         assert_eq!(place.provider.request_count(), requests, "{path}: {shown}");
         let checked = path == "app.py";
         assert_eq!(
-            shown.contains("Rune asked the model for one"),
+            shown.contains("Rune asked for a test run"),
             checked,
             "{shown}"
         );

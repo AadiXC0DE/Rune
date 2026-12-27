@@ -91,7 +91,9 @@ with tempfile.TemporaryDirectory(prefix="rune-draft-kill-") as directory:
             child.kill()
     child, master, transcript = start()
     try:
-        wait_for(child, master, transcript, "restored the unsent draft")
+        wait_for(child, master, transcript, 'not sent last time: "abc"; up brings it back')
+        assert b"> abc" not in transcript, transcript.decode(errors="replace")
+        os.write(master, b"\x1b[A")
         wait_for(child, master, transcript, "> abc")
         # Sent, then killed: nothing to restore.
         os.write(master, b"\x15/status\r")
@@ -107,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix="rune-draft-kill-") as directory:
         time.sleep(0.5)
         while select.select([master], [], [], 0.1)[0]:
             transcript.extend(os.read(master, 65536))
-        assert b"restored the unsent draft" not in transcript, transcript.decode(errors="replace")
+        assert b"not sent last time" not in transcript, transcript.decode(errors="replace")
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
         os.close(master)

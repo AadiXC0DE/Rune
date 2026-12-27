@@ -266,7 +266,7 @@ fn going_over_to_a_session_takes_up_what_it_was_left_on() {
     let resume = format!("/resume {id}");
     let shown = home.session(&[], &["two", &resume, "/permissions", "three"]);
     assert!(
-        shown.contains("it goes on with m-small, effort low, ask"),
+        shown.contains("resumed \"one\" with m-small, effort low, ask"),
         "{shown}"
     );
     assert!(shown.contains("permission mode: ask"), "{shown}");

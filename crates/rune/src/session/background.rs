@@ -18,6 +18,7 @@ use super::screen::LiveSink;
 use super::text::{shorten, styled};
 use super::viewer::view_agent;
 use super::{SessionHost, lock_value};
+use crate::agent_board::called;
 
 impl SessionHost {
     /// The subagents of the current turn, when the session can start any.
@@ -53,6 +54,34 @@ impl SessionHost {
             .get("shell")
             .map(rune_tools::Tool::background)
             .unwrap_or_default()
+    }
+
+    /// Says what happened beside the prompt since the last look: a command or a
+    /// server that ended, one that did not start, another branch.
+    pub(super) fn look_around(&self) {
+        self.show_checkpoint_notices();
+        self.show_hook_notices();
+        self.refresh_branch();
+        let ended = self
+            .registry
+            .get("shell")
+            .map(|shell| shell.ended(TASK_TAIL_LINES))
+            .unwrap_or_default();
+        for task in ended {
+            self.checkpoint_notice(ended_line(&task));
+            let mut kept = lock_value(&self.ended);
+            if kept.len() >= ENDED_KEPT {
+                kept.remove(0);
+            }
+            kept.push(task);
+        }
+        let servers = lock_value(&self.mcp_panel).client();
+        for name in servers.iter().flat_map(|client| client.look_for_ended()) {
+            self.checkpoint_notice(format!(
+                "MCP server {name}: {}",
+                rune_context::mcp::client::ENDED
+            ));
+        }
     }
 
     /// Stops one background command through the same policy and tool as the
@@ -95,9 +124,6 @@ const NO_AGENTS: &str = "no subagents have run in this turn";
 /// The subagent menu's title.
 const AGENTS_TITLE: &str = "subagents";
 
-/// The subagent menu's keys, shown in the hint row.
-const AGENTS_HINT: &str = "enter view   k stop   s steer   esc close";
-
 /// The subagent menu over a running turn: each child's name, state, time,
 /// tokens and task, kept current while it is open. Enter shows the chosen
 /// child's transcript, `k` stops it and `s` sends it one line of steering.
@@ -138,7 +164,6 @@ pub(super) fn choose_agent(
             break;
         };
         let menu = agent_menu(host, &rows, cursor, said.as_deref());
-        *lock_value(&host.approvals.hint) = Some(AGENTS_HINT);
         if draw_choice(host, AGENTS_TITLE, &menu, &[], paced).is_err() {
             break;
         }
@@ -158,25 +183,29 @@ pub(super) fn choose_agent(
             }
             ChoiceKey::Char('k') => {
                 said = Some(if board.stop(chosen.seq) {
-                    format!("stopping {}", chosen.name)
+                    format!("stopping subagent {}", called(&chosen.name))
                 } else {
-                    format!("{} already ended", chosen.name)
+                    format!("subagent {} has ended", called(&chosen.name))
                 });
             }
             ChoiceKey::Char('s') if chosen.state.is_live() => {
                 let title = format!(
-                    "steer {}: one line, enter sends, esc goes back",
-                    chosen.name
+                    "tell subagent {} something: one line, enter sends, esc goes back",
+                    called(&chosen.name)
                 );
                 said = read_line_field(host, reader, &title).map(|text| {
                     match board.steer(chosen.seq, &text) {
-                        Ok(()) => format!("steering queued for {}", chosen.name),
+                        Ok(()) => {
+                            format!("subagent {} is told at its next step", called(&chosen.name))
+                        }
                         Err(err) => err.message().to_owned(),
                     }
                 });
                 reader.set_context(rune_term::keys::Context::Menu);
             }
-            ChoiceKey::Char('s') => said = Some(format!("{} already ended", chosen.name)),
+            ChoiceKey::Char('s') => {
+                said = Some(format!("subagent {} has ended", called(&chosen.name)));
+            }
             ChoiceKey::Char('q')
             | ChoiceKey::Action(
                 KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt | KeyAction::Agents,
@@ -185,7 +214,6 @@ pub(super) fn choose_agent(
             ChoiceKey::Char(_) | ChoiceKey::Bound(_) | ChoiceKey::Action(_) => {}
         }
     }
-    lock_value(&host.approvals.hint).take();
     drop(hold);
 }
 
@@ -201,7 +229,7 @@ fn agent_menu(
     let items: Vec<String> = rows.iter().map(|row| row.text(width)).collect();
     let mut picker =
         rune_term::picker::Picker::new(AGENTS_TITLE, items, rune_term::picker::DEFAULT_WINDOW);
-    let room = host.menu_room().saturating_sub(1).max(1);
+    let room = host.menu_room().saturating_sub(2).max(1);
     picker.set_window(menu_window(
         rows.len(),
         rune_term::picker::DEFAULT_WINDOW,
@@ -214,6 +242,8 @@ fn agent_menu(
         let dim = host.theme().sgr(Slot::Dim, host.depth);
         menu.push(styled(&dim, &transcript::sanitize(said)));
     }
+    let more = ["s tell it something", "k stop"];
+    menu.push(host.menu_look().keys("enter read", &more));
     menu
 }
 
@@ -235,23 +265,82 @@ fn task_age(elapsed: std::time::Duration) -> String {
     }
 }
 
+/// Commands that ended which `/tasks` can still show.
+const ENDED_KEPT: usize = 20;
+
+/// Characters of a command in a line about it.
+const COMMAND_SHOWN: usize = 40;
+
+/// Text as part of one line.
+fn flat(text: &str) -> String {
+    transcript::sanitize(text)
+        .chars()
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+        .collect()
+}
+
+/// What is said when a command left running has ended.
+fn ended_line(task: &rune_tools::EndedTask) -> String {
+    let mut line = format!(
+        "`{}` {} after {}",
+        shorten(&flat(&task.command), COMMAND_SHOWN, true),
+        task.how,
+        task_age(task.ran)
+    );
+    if let Some(last) = task.tail.last() {
+        line.push_str(": ");
+        line.push_str(flat(last).trim());
+    }
+    line
+}
+
+/// The commands that ended since `/tasks` was last asked, each with what it printed
+/// last. They are shown once.
+fn ended_rows(host: &SessionHost) -> Vec<String> {
+    let dim = host.theme().sgr(Slot::Dim, host.depth);
+    std::mem::take(&mut *lock_value(&host.ended))
+        .iter()
+        .flat_map(|task| {
+            /// Columns a command has at least, however narrow the terminal is.
+            const LEAST: usize = 12;
+            let head = format!("{}  {} after {}  ", task.id, task.how, task_age(task.ran));
+            let room = usize::from(host.width()).saturating_sub(rune_term::width::str_width(&head));
+            let room = room.clamp(LEAST, COMMAND_SHOWN);
+            let head = format!("{head}{}", shorten(&flat(&task.command), room, host.ascii));
+            let tail = task.tail.iter().map(|line| {
+                let line = format!("  {}", transcript::sanitize(line));
+                if host.accessible {
+                    line
+                } else {
+                    styled(&dim, &line)
+                }
+            });
+            std::iter::once(head).chain(tail).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// What `/tasks` says of commands when none runs: those that ended, if any.
+fn none_running(host: &SessionHost) -> Vec<String> {
+    let mut lines = vec![NO_TASKS.to_owned()];
+    let ended = ended_rows(host);
+    if !ended.is_empty() {
+        lines.push("ended since you last looked:".to_owned());
+        lines.extend(ended);
+    }
+    lines
+}
+
 /// Returns one row per running command: its id, age, command and last line.
 fn task_rows(tasks: &[rune_tools::BackgroundTask], width: usize, ascii: bool) -> Vec<String> {
-    const COMMAND: usize = 40;
     tasks
         .iter()
         .map(|task| {
-            let flat = |text: &str| -> String {
-                transcript::sanitize(text)
-                    .chars()
-                    .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
-                    .collect()
-            };
             let head = format!(
                 "{}  {}  {}",
                 task.id,
                 task_age(task.started.elapsed()),
-                shorten(&flat(&task.command), COMMAND, ascii)
+                shorten(&flat(&task.command), COMMAND_SHOWN, ascii)
             );
             let line = flat(task.last_line.trim());
             let room = width
@@ -270,10 +359,11 @@ fn task_rows(tasks: &[rune_tools::BackgroundTask], width: usize, ascii: bool) ->
 pub(super) fn task_list(host: &SessionHost) -> Vec<String> {
     let tasks = host.background_tasks();
     if tasks.is_empty() {
-        return vec![NO_TASKS.to_owned()];
+        return none_running(host);
     }
     let mut lines = vec![String::from("running commands")];
     lines.extend(task_rows(&tasks, usize::from(host.width()), host.ascii));
+    lines.extend(ended_rows(host));
     lines
 }
 
@@ -286,19 +376,30 @@ pub(super) fn choose_task(
 ) -> Result<Vec<String>> {
     let tasks = host.background_tasks();
     if tasks.is_empty() {
-        return Ok(vec![NO_TASKS.to_owned()]);
+        return Ok(none_running(host));
+    }
+    let ended = ended_rows(host);
+    if !ended.is_empty() {
+        host.commit_lines(&ended);
     }
     let draft = reader.line().to_owned();
     reader.clear();
     let rows = task_rows(&tasks, usize::from(host.width()), host.ascii);
-    let chosen = pick_index(reader, host, out, "running commands", &rows)?;
+    let chosen = pick_index(reader, host, out, "running commands", "enter open", &rows)?;
     let Some(task) = chosen.and_then(|index| tasks.get(index)) else {
         reader.replace(&draft);
         return Ok(Vec::new());
     };
     reader.clear();
     let actions = [String::from("show output"), String::from("stop")];
-    let action = pick_index(reader, host, out, &task.id, &actions)?;
+    let action = pick_index(
+        reader,
+        host,
+        out,
+        &super::saved::named(&task.command),
+        "enter do it",
+        &actions,
+    )?;
     reader.replace(&draft);
     match action {
         Some(0) => {
@@ -743,13 +844,13 @@ mod tests {
         let written = String::from_utf8_lossy(&bytes.lock().expect("lock")).into_owned();
         let lines: Vec<&str> = written.lines().collect();
         assert!(
-            lines.contains(&"Notice: agent child-1 started: find the parser"),
+            lines.contains(&"Notice: subagent 1 started: find the parser"),
             "{written}"
         );
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with("Notice: agent child-1 finished (")
+                .any(|line| line.starts_with("Notice: subagent 1 finished (")
                     && line.ends_with(" tokens)")),
             "{written}"
         );

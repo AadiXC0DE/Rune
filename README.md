@@ -17,10 +17,10 @@ inside other programs.
 
 <!-- five numbers -->
 
-| Measured on Rune 0.2.0 | Linux x86-64 | Windows 11 |
+| Measured on Rune 0.2.1 | Linux x86-64 | Windows 11 |
 | --- | --- | --- |
-| Installed size | 7.5 MiB | 7.6 MiB |
-| Memory of an open, idle session of an editor | 7.3 MiB | 9.7 MiB |
+| Installed size | 7.6 MiB | 7.7 MiB |
+| Memory of an open, idle session of an editor | 7.3 MiB | 9.9 MiB |
 | First request to the model, before your own files | 9,550 bytes | 9,616 bytes |
 | Requests that repeat the last one unchanged, so a provider can cache it | 10 of 10 | 10 of 10 |
 | Times 1,000 files a command changed were restored exactly | 5 of 5 | 5 of 5 |

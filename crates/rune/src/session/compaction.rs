@@ -10,7 +10,7 @@ use rune_term::shell::InputSource;
 use super::commands::{Step, report};
 use super::screen::{LockedSink, flush_lines};
 use super::text::{error_note, output_lines};
-use super::turns::{close_turn, run_accessible, run_steerable};
+use super::turns::{Runs, close_turn, run_accessible, run_steerable};
 use super::{SessionHost, lock_value};
 use crate::session_log::Recorder;
 
@@ -74,10 +74,8 @@ pub(super) fn compact_history(
     let steered = if let Some(input) = line_input {
         run_accessible(history, host, input, work)
     } else {
-        if reader.is_active() {
-            host.draw_notice("compacting the conversation; esc stops it");
-        }
-        run_steerable(history, host, reader, gesture, None, work)
+        let runs = Runs::Other("shortening the conversation");
+        run_steerable(history, host, reader, gesture, &runs, work)
     };
     host.clear_events();
     let said = match steered.outcome {
@@ -648,7 +646,7 @@ mod tests {
                     .expect_err("the shared summarizer must reject a truncated summary")
             };
             assert_eq!(error.code(), ErrorCode::InvalidState);
-            assert!(error.message().contains("incomplete summary"), "{error}");
+            assert!(error.message().contains("was not shortened"), "{error}");
             assert!(error.message().contains("token limit"), "{error}");
             assert!(error.message().contains("nothing was changed"), "{error}");
             assert_eq!(history.turns(), before.turns());

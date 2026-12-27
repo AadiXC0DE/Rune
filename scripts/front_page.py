@@ -116,6 +116,19 @@ def configuration_names(root):
 # --- the program that is asked -----------------------------------------------
 
 
+def listed_in_help(text):
+    """The session commands `/help` lists, by name, with their usage.
+
+    They are set in by two columns; up to 0.2.1 they stood at the edge, the first behind
+    an erased screen. The latest release may be one of those.
+    """
+    listed = {}
+    for name, usage in re.findall(r"(?:^|\x1b\[J)(?: {2})?/([a-z-]+)(.*?)(?: {2,}|$)", text, re.M):
+        # The first steps name some commands once more, without what can follow them.
+        listed[name] = usage or listed.get(name, "")
+    return listed
+
+
 class Program:
     """A rune binary, run in an empty home folder."""
 
@@ -148,10 +161,10 @@ class Program:
         # An endpoint nobody listens at: the session opens and is asked for nothing else.
         ran = self.run(typed="/help\n/quit\n", RUNE_PROVIDER="chat_completions", RUNE_MODEL="none",
                        RUNE_BASE_URL="http://127.0.0.1:9/v1", RUNE_API_KEY_ENV="RUNE_PAGE_KEY", RUNE_PAGE_KEY="none")
-        rows = re.findall(r"(?:^|\x1b\[J)/([a-z-]+)(.*?)(?:   |$)", ran.stdout, re.M)
-        if not rows:
+        listed = listed_in_help(ran.stdout)
+        if not listed:
             raise SystemExit(f"front_page: /help listed nothing:\n{ran.stdout}{ran.stderr}")
-        return {name: usage for name, usage in rows}
+        return listed
 
     def takes_a_prompt(self):
         """Whether text alone starts a session: without a provider that is what is missing."""
