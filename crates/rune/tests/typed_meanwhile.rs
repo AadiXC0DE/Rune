@@ -792,3 +792,36 @@ fn shortening_the_conversation_says_so_while_it_lasts() {
     assert!(screen.contains("shortening the conversation"), "{screen}");
     session.see("the conversation was not shortened: the model wrote no summary");
 }
+
+/// The message that waited and the words being typed became one, and Enter sent both.
+#[test]
+fn a_turn_that_fails_leaves_what_is_being_typed_alone() {
+    let call = serde_json::json!({ "action": "run", "command": sleep(4, "SLOW") }).to_string();
+    let place = Place::new(vec![
+        Turn::call("s1", "shell", &call),
+        Turn::http_error(400, r#"{"error":{"message":"no such thing"}}"#),
+        Turn::text("ANSWERED"),
+    ]);
+    let mut session = place.start(&["--permission-mode", "full-access"], 110, 40);
+    session.see("/ commands");
+    session.submit("run it");
+    session.see("running  sleep 4");
+    session.press("waits here");
+    session.see("> waits here");
+    std::thread::sleep(Duration::from_millis(300));
+    session.press("\t");
+    session.see("queued 1: waits here");
+    session.press("half");
+    session.see("1 unsent message(s) kept: up brings back the last one");
+    session.until("the words alone", |screen| prompts(screen, "> half"));
+    session.press("\r");
+    session.see("ANSWERED");
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert!(
+        asked[2].contains("half") && !asked[2].contains("waits here"),
+        "{asked:?}"
+    );
+    session.press("\u{1b}[A");
+    session.see("> waits here");
+}

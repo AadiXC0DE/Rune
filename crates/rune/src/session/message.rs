@@ -33,6 +33,24 @@ use crate::session_log;
 const STOPPED_HOOK: &str =
     "the user_prompt hook was stopped, so nothing was sent; enter sends what is in the prompt";
 
+/// Gives back a message that cannot be sent and says why, and where it is when something
+/// else is being typed.
+fn not_sent(
+    host: &SessionHost,
+    reader: &mut rune_term::input::KeyReader,
+    message: Queued,
+    err: &RuneError,
+) -> String {
+    let alone = reader.line().is_empty();
+    let mut said = error_note(err);
+    let place = give_back(host, reader, vec![message], alone);
+    if let Some(place) = place.filter(|_| !alone) {
+        said.push('\n');
+        said.push_str(&place);
+    }
+    said
+}
+
 /// A turn that has ended, whatever came of it.
 struct Ran {
     number: u64,
@@ -74,8 +92,8 @@ impl Conversation<'_> {
         if let Err(err) = lock_value(recorder).takes_more() {
             let images = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
             let message = Queued::with_files(text, &images);
-            give_back(host, keys.reader, vec![message], true);
-            return report(host, sink, &error_note(&err));
+            let said = not_sent(host, keys.reader, message, &err);
+            return report(host, sink, &said);
         }
         // Enter on an empty draft after a resume continues the turn
         // that stopped; any message sent instead withdraws the offer.
@@ -97,8 +115,8 @@ impl Conversation<'_> {
                 Ok(attached) => Some(attached),
                 Err(err) => {
                     let message = Queued::with_files(text, &image_files);
-                    give_back(host, keys.reader, vec![message], true);
-                    return report(host, sink, &error_note(&err));
+                    let said = not_sent(host, keys.reader, message, &err);
+                    return report(host, sink, &said);
                 }
             }
         };

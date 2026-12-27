@@ -162,7 +162,16 @@ impl Autosave {
         }
     }
 
-    /// Lets go of a message an earlier session left: it is sent now.
+    /// Keeps messages that were given back, until they are sent or the session ends.
+    pub fn keep(&mut self, messages: &[String]) {
+        for message in messages {
+            if !self.before.contains(message) {
+                self.before.push(message.clone());
+            }
+        }
+    }
+
+    /// Lets go of a message that was left or given back: it is sent now.
     pub fn sent(&mut self, message: &str) {
         self.before.retain(|left| left.trim() != message.trim());
     }

@@ -30,7 +30,9 @@ pub(super) use asking::{Keys, decide, key_rows};
 use linked::{Act, Linked};
 
 use super::completing::menu_window;
-use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
+use super::composer::{
+    draft_images, draw_prompt, line_break_notice, prompt_marker, suspend_session, take_submission,
+};
 use super::line::typed_line;
 use super::local_models::with_room;
 use super::pickers::{confirm_choice, run_picker};
@@ -1119,7 +1121,8 @@ pub(super) fn wait_beside(
                 .chain(["esc stops waiting"])
                 .flat_map(|line| rune_term::width::wrap(line, width))
                 .collect();
-            draw_prompt(reader, host, out, &menu, &prompt_marker(host), None)?;
+            let notice = line_break_notice(reader);
+            draw_prompt(reader, host, out, &menu, &prompt_marker(host), notice)?;
         }
         reader.set_context(rune_term::keys::Context::Editor);
         let key = reader.poll_key(POLL).map(|key| whole_key(reader, key));

@@ -44,8 +44,9 @@ pub(super) struct Drafts {
     pub(super) sending: Mutex<Option<String>>,
     /// When a first Escape over a typed draft armed the interrupt.
     escape_armed: Mutex<Option<std::time::Instant>>,
-    /// When an Enter pressed during a turn became a line break of the draft.
-    line_broken: Mutex<Option<std::time::Instant>>,
+    /// Whether the last key pressed during a turn was an Enter that became a line break
+    /// of the draft.
+    line_broken: std::sync::atomic::AtomicBool,
     /// Whether the idle caret touches a paste chip, which Ctrl-O expands.
     pub(super) on_chip: std::sync::atomic::AtomicBool,
     /// What the next submitted prompt is echoed as, when not its own text.
@@ -97,15 +98,24 @@ impl SessionHost {
                 more.len()
             ),
         };
-        self.drafts
-            .left
-            .store(left.len(), std::sync::atomic::Ordering::Relaxed);
-        lock_value(&self.drafts.cleared).extend(left);
+        self.keep_for_up(left);
         Some(said)
     }
 
+    /// Puts messages that were not sent, oldest first, where Up finds them. However many
+    /// they are, all stay, and they outlast a session that is ended.
+    pub(super) fn keep_for_up(&self, messages: Vec<String>) {
+        self.drafts
+            .left
+            .fetch_add(messages.len(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(autosave) = lock_value(&self.drafts.autosave).as_mut() {
+            autosave.keep(&messages);
+        }
+        lock_value(&self.drafts.cleared).extend(messages);
+    }
+
     /// The prompts Up walks: the recorded ones, then the cleared drafts.
-    fn recall_list(&self, prompts: &[String]) -> Vec<String> {
+    pub(super) fn recall_list(&self, prompts: &[String]) -> Vec<String> {
         let mut list = prompts.to_vec();
         for text in lock_value(&self.drafts.cleared).iter() {
             if list.last() != Some(text) {
@@ -120,24 +130,25 @@ impl SessionHost {
         *lock_value(&self.drafts.escape_armed) = armed.then(std::time::Instant::now);
     }
 
-    /// Says for a moment during a turn that an Enter did not send, when it did not.
+    /// Says until the next key of a turn that an Enter did not send, when it did not.
     pub(super) fn note_line_break(&self, kept: bool) {
-        *lock_value(&self.drafts.line_broken) = kept.then(std::time::Instant::now);
+        self.drafts
+            .line_broken
+            .store(kept, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The hint row's text while a first Escape waits for its second, or after an
     /// Enter that did not send.
     pub(super) fn gesture_hint(&self) -> Option<&'static str> {
-        let within = |since: &Mutex<Option<std::time::Instant>>, long| {
-            lock_value(since).is_some_and(|at: std::time::Instant| at.elapsed() <= long)
-        };
-        if within(
-            &self.drafts.escape_armed,
-            rune_term::shell::ESCAPE_CANCEL_WINDOW,
-        ) {
+        let armed = lock_value(&self.drafts.escape_armed)
+            .is_some_and(|at| at.elapsed() <= rune_term::shell::ESCAPE_CANCEL_WINDOW);
+        if armed {
             Some("esc again stops")
         } else {
-            within(&self.drafts.line_broken, LINE_BREAK_NOTICE).then_some(ENTER_WAS_PASTE)
+            self.drafts
+                .line_broken
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then_some(ENTER_WAS_PASTE)
         }
     }
 
@@ -400,7 +411,10 @@ pub(super) fn await_submission(
             Vec::new()
         };
         let below = if rows.is_empty() { &card } else { &rows };
-        let notice = flash.as_ref().map(|(line, _)| line.as_str());
+        let notice = flash
+            .as_ref()
+            .map(|(line, _)| line.as_str())
+            .or_else(|| line_break_notice(reader));
         host.drafts
             .on_chip
             .store(reader.caret_on_chip(), std::sync::atomic::Ordering::Relaxed);
@@ -492,11 +506,6 @@ pub(super) fn await_submission(
                 .checked_add(std::time::Duration::from_secs(2))
                 .map(|until| (line, until));
             continue;
-        }
-        if reader.took_enter_for_paste() {
-            flash = std::time::Instant::now()
-                .checked_add(LINE_BREAK_NOTICE)
-                .map(|until| (ENTER_WAS_PASTE.to_owned(), until));
         }
         match setup::card_key(host, reader, key, !rows.is_empty()) {
             setup::CardKey::Unused => {}
@@ -708,11 +717,13 @@ pub(super) fn names_lines(host: &SessionHost, text: &str) -> bool {
 /// Said where Enter came with a paste, or so soon after it that it became a line of it.
 const ENTER_WAS_PASTE: &str = "that enter became a line break; enter again sends";
 
+/// The same until the next key, which may be long after: nobody has to look at once.
+pub(super) fn line_break_notice(reader: &rune_term::input::KeyReader) -> Option<&'static str> {
+    reader.took_enter_for_paste().then_some(ENTER_WAS_PASTE)
+}
+
 /// How often it is looked at what goes on beside a prompt nobody types at.
 const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// How long that is said.
-const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// What a key pressed at the idle prompt leads to.
 pub(super) enum Idle {
@@ -1316,6 +1327,7 @@ mod tests {
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
         reader.paste("one\ntwo\nthree\nfour");
+        host.cancellation.cancel();
         close_turn(
             &host,
             &mut locked,

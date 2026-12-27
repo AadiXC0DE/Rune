@@ -984,17 +984,21 @@ fn pull(reader: &mut rune_term::input::KeyReader, message: Queued) {
     put_in_draft(reader, &[typed, message]);
 }
 
-/// Puts messages that were not sent back into the draft, before what is being typed,
-/// with every one that waits behind them when nothing is to start by itself. Leaving
-/// happens all the same. Returns how many there were.
+/// Gives back messages that were not sent, with every one that waits behind them, so
+/// that nothing starts by itself. Leaving happens all the same. Returns the line that
+/// says where they are, if there were any.
+///
+/// They go into the prompt, before what stands there, when the user `asked` for it or
+/// nobody is typing. Somebody who is would send them with the rest, unseen: they are
+/// under Up then.
 pub(super) fn give_back(
     host: &SessionHost,
     reader: &mut rune_term::input::KeyReader,
     mut unsent: Vec<Queued>,
-    with_the_rest: bool,
-) -> usize {
-    if with_the_rest {
-        let leaving = host.is_leaving();
+    asked: bool,
+) -> Option<String> {
+    let leaving = host.is_leaving();
+    {
         let mut queued = lock_value(&host.lanes.queued);
         unsent.extend(queued.drain(..).filter(|message| !leaves(message)));
         if leaving {
@@ -1002,21 +1006,34 @@ pub(super) fn give_back(
         }
     }
     let count = unsent.len();
-    if count > 0 {
-        unsent.push(Queued::of(reader, reader.expanded_line()));
-        put_in_draft(reader, &unsent);
+    if count == 0 {
+        return None;
     }
-    count
+    let typing = !reader.line().is_empty()
+        || reader
+            .typed_at()
+            .is_some_and(|at| at.elapsed() < super::approval::WRITING);
+    // An image is only ever in the prompt, and what is left at the end is taken from there.
+    let images = unsent.iter().any(|message| !message.images.is_empty());
+    if typing && !asked && !leaving && !images {
+        host.keep_for_up(unsent.into_iter().map(|message| message.text).collect());
+        return Some(format!(
+            "{count} unsent message(s) kept: up brings back the last one"
+        ));
+    }
+    unsent.push(Queued::of(reader, reader.expanded_line()));
+    put_in_draft(reader, &unsent);
+    Some(format!("{count} unsent message(s) returned to the draft"))
 }
 
 /// Draws the frame that closes a turn: its settled lines, then the input row.
 ///
 /// The input row shows whatever the reader holds, because a user who typed
 /// during the turn is still typing. A correction the turn ended before taking
-/// is put back on the line rather than dropped, where one more Enter sends it.
-/// Work that was interrupted or failed also returns every queued message, so
-/// nothing starts by itself after a turn the user stopped. Only leaving, once asked for,
-/// happens all the same, and what was not sent is then the draft of the next session.
+/// was sent all the same, so it is the next message. Work that was interrupted or
+/// failed returns it with every queued message, so nothing starts by itself after a turn
+/// the user stopped. Only leaving, once asked for, happens all the same, and what was
+/// not sent is kept for the next session then.
 pub(super) fn close_turn(
     host: &SessionHost,
     sink: &mut LockedSink,
@@ -1029,21 +1046,22 @@ pub(super) fn close_turn(
     host.refresh_branch();
     // Read again in the background, so `@` finds what the turn made.
     host.files.refresh_if_changed(&lock_value(&host.touched));
-    let mut notice = activity.map(str::to_owned);
-    let returned = unsent.iter().cloned().map(Queued::from).collect();
-    let leaving = host.is_leaving();
-    let count = give_back(host, reader, returned, ended_early);
-    if count > 0 {
-        notice = Some(if ended_early {
-            format!("{count} unsent message(s) returned to the draft")
-        } else {
-            String::from("the turn ended before this was sent; press Enter to send it")
-        });
-    }
     let mut lines = std::borrow::Cow::Borrowed(lines);
-    if leaving {
-        // What was not sent is kept, and that is said once it ends.
-        notice = None;
+    let returned: Vec<Queued> = unsent.iter().cloned().map(Queued::from).collect();
+    if ended_early {
+        // Of one that leaves it is said once it ends.
+        let leaving = host.is_leaving();
+        let said = give_back(host, reader, returned, host.cancellation.is_cancelled());
+        if let Some(said) = said.filter(|_| !leaving) {
+            lines
+                .to_mut()
+                .extend(host.entry_rows(&[Entry::notice(said)]));
+        }
+    } else {
+        let mut queued = lock_value(&host.lanes.queued);
+        for message in returned.into_iter().rev() {
+            queued.push_front(message);
+        }
     }
     let marker = &prompt_marker(host);
     sync_layout(reader, host, marker);
@@ -1069,7 +1087,7 @@ pub(super) fn close_turn(
             .push(entry.clone());
         lines.to_mut().extend(host.entry_rows(&[entry]));
     }
-    let painted = host.paint(&lines, notice.as_deref(), &prompt_rows, &[], caret)?;
+    let painted = host.paint(&lines, activity, &prompt_rows, &[], caret)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
         sink.flush()?;
@@ -1399,6 +1417,7 @@ mod tests {
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
         reader.replace("typing");
+        host.cancellation.cancel();
         close_turn(
             &host,
             &mut sink,
@@ -1474,7 +1493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_turn_keeps_the_queue_and_restores_steering_with_blank_lines() {
+    fn a_correction_that_came_too_late_is_the_next_message() {
         let host = test_host();
         lock_value(&host.lanes.queued).push_back("next".to_owned().into());
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -1482,6 +1501,8 @@ mod tests {
             stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
         };
         let mut reader = rune_term::input::KeyReader::line_mode();
+        // In the prompt it would grow together with what is being typed there.
+        reader.replace("typing");
         close_turn(
             &host,
             &mut sink,
@@ -1492,8 +1513,31 @@ mod tests {
             false,
         )
         .expect("closed");
-        assert_eq!(reader.line(), "one\n\ntwo");
-        assert_eq!(lock_value(&host.lanes.queued).len(), 1);
+        assert_eq!(reader.line(), "typing");
+        let queued = lock_value(&host.lanes.queued);
+        let texts: Vec<&str> = queued.iter().map(|message| message.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two", "next"]);
+    }
+
+    /// A turn that fails by itself ends in the middle of a sentence.
+    #[test]
+    fn a_failed_turn_leaves_what_is_being_typed_alone() {
+        let host = test_host();
+        lock_value(&host.lanes.queued).push_back("next".to_owned().into());
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = LockedSink {
+            stream: Arc::new(Mutex::new(SharedSink(Arc::clone(&bytes)))),
+        };
+        let mut reader = rune_term::input::KeyReader::line_mode();
+        reader.replace("typing");
+        let unsent = ["late".to_owned()];
+        close_turn(&host, &mut sink, &mut reader, &[], None, &unsent, true).expect("closed");
+        assert_eq!(reader.line(), "typing");
+        assert!(lock_value(&host.lanes.queued).is_empty());
+        let shown = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
+        let said = "2 unsent message(s) kept: up brings back the last one";
+        assert!(shown.contains(said), "{shown:?}");
+        assert_eq!(host.recall_list(&[]), ["late", "next"]);
     }
 
     #[test]

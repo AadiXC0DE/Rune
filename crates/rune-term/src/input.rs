@@ -701,6 +701,7 @@ impl KeyReader {
     /// Empties the line.
     pub fn clear(&mut self) {
         self.composer.clear();
+        self.burst.doubtful = false;
     }
 
     /// Clears a line that must not be seen again, not by undoing either.
@@ -1235,6 +1236,7 @@ impl KeyReader {
             }
             Event::Paste(text) => {
                 self.typed_at = Some(now);
+                self.burst.doubtful = false;
                 self.paste(&text);
                 Some(KeyAction::Ignored)
             }
@@ -1281,6 +1283,7 @@ impl KeyReader {
     /// keys that arrive faster than anyone types.
     fn apply_burst(&mut self, key: KeyEvent, now: Instant, came: Arrival) -> KeyAction {
         if !self.burst_enabled {
+            self.burst.doubtful = false;
             return self.apply(key);
         }
         let close = came.queued
@@ -3500,6 +3503,9 @@ mod tests {
             assert_eq!(reader.line(), kept, "{text:?}");
             assert_ne!(reader.owed.take(), Some(KeyAction::Submit), "{text:?}");
             assert_eq!(reader.took_enter_for_paste(), told, "{text:?}");
+            // It is said until the next key.
+            reader.apply_at(key(KeyCode::Char('x')), Instant::now());
+            assert!(!reader.took_enter_for_paste(), "{text:?}");
         }
     }
 
