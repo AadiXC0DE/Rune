@@ -7,7 +7,7 @@
 //! letter can be taken for it.
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rune_core::config::PermissionMode;
 use rune_term::input::KeyAction;
@@ -15,7 +15,7 @@ use rune_term::shell::InputSource;
 use rune_term::transcript::{self, Entry};
 
 use super::SessionHost;
-use super::approval::{QUIET, QUIET_AFTER_TYPING, WRITING};
+use super::approval::{QUIET, QUIET_AFTER_TYPING, Quiet, WRITING};
 use super::card::Card;
 use super::permissions::set_permissions;
 use super::turns::set_typed_aside;
@@ -30,12 +30,7 @@ const YES: [&str; 3] = ["y", "yes", "go"];
 const CARRY_OUT: &str = "Carry out the plan.";
 
 /// The card of a finished plan while it is on the screen.
-pub(super) struct PlanCard {
-    /// No Enter before this moment is an answer.
-    not_before: Instant,
-    /// How long nothing may have been pressed before one is.
-    quiet: Duration,
-}
+pub(super) struct PlanCard(Quiet);
 
 /// What a key does to the card.
 pub(super) enum PlanKey {
@@ -47,7 +42,8 @@ pub(super) enum PlanKey {
     Send(String),
 }
 
-fn is_yes(line: &str) -> bool {
+/// Whether a line is a plain yes.
+pub(super) fn is_yes(line: &str) -> bool {
     YES.iter().any(|yes| line.trim().eq_ignore_ascii_case(yes))
 }
 
@@ -154,15 +150,9 @@ impl PlanCard {
         if !waits {
             *card = None;
         } else if card.is_none() {
-            let now = Instant::now();
-            let writing = typed
-                .1
-                .is_some_and(|at| now.saturating_duration_since(at) < WRITING);
-            let quiet = if writing { QUIET_AFTER_TYPING } else { QUIET };
-            *card = Some(Self {
-                not_before: now.checked_add(quiet).unwrap_or(now),
-                quiet,
-            });
+            let writing = typed.1.is_some_and(|at| at.elapsed() < WRITING);
+            let time = if writing { QUIET_AFTER_TYPING } else { QUIET };
+            *card = Some(Self(Quiet::begins(time)));
         }
         let rows = if waits && !menu {
             let (mut rows, answers) = host
@@ -181,13 +171,11 @@ impl PlanCard {
         let ask = typed.trim() == ASK && host.mode() != PermissionMode::Ask;
         match key {
             KeyAction::Submit if ask || typed.trim().is_empty() || is_yes(typed) => {
-                let now = Instant::now();
-                if now < self.not_before {
-                    // A key that is held down never becomes an answer.
-                    self.not_before = now.checked_add(self.quiet).unwrap_or(now);
-                    return PlanKey::Used;
+                if self.0.is_over() {
+                    PlanKey::Send(host.carry_out(ask))
+                } else {
+                    PlanKey::Used
                 }
-                PlanKey::Send(host.carry_out(ask))
             }
             KeyAction::Escape if typed.is_empty() => {
                 host.plan_block.finished.store(false, Ordering::Relaxed);
@@ -202,6 +190,8 @@ impl PlanCard {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::session::test_support::test_host;
 
@@ -214,7 +204,7 @@ mod tests {
         let mut card = None;
         PlanCard::follow(&mut card, &host, ("", None), false);
         let mut card = card.expect("a card");
-        card.not_before = card.not_before.checked_sub(ago).expect("a moment");
+        card.0.passes(ago);
         (host, card)
     }
 
@@ -255,11 +245,16 @@ mod tests {
         }
         assert!(host.planning.load(Ordering::Relaxed));
         // Each of them starts the wait again.
-        assert!(card.not_before > Instant::now());
+        card.0.passes(QUIET / 2);
+        assert!(!card.0.is_over());
+        card.0.passes(QUIET);
+        assert!(card.0.is_over());
         // Somebody who was writing is given longer.
         let mut again = None;
         PlanCard::follow(&mut again, &host, ("", Some(Instant::now())), false);
-        assert_eq!(again.map(|card| card.quiet), Some(QUIET_AFTER_TYPING));
+        let mut again = again.expect("a card");
+        again.0.passes(QUIET);
+        assert!(!again.0.is_over());
     }
 
     #[test]

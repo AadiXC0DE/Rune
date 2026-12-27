@@ -296,7 +296,10 @@ without one and shows a list of providers under the prompt:
 - The same holds in a session that has a provider, also while a turn runs, for every key
   whose shape is known. Enter then uses it for the provider in use, in place of the key that
   is there, or connects the provider it belongs to. While a turn runs the question waits for
-  its end.
+  its end. Where a saved key would be deleted for it, `y` and Enter does, and nothing else.
+- An Enter is an answer only after a moment without one, so the one pressed by habit after
+  pasting sends the key nowhere. A key that many services could have issued is offered with
+  the host it would go to.
 - The name of a provider, typed and entered, marks its row.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.

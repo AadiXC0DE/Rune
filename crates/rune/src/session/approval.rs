@@ -502,6 +502,42 @@ pub(super) const QUIET_AFTER_TYPING: std::time::Duration = std::time::Duration::
 /// How soon before a question a key still means that the user is writing.
 pub(super) const WRITING: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long an Enter is no answer after a question has opened, and after an Enter that
+/// came too soon. One pressed by habit answers nothing, and one that is held down never
+/// does.
+pub(super) struct Quiet {
+    until: std::time::Instant,
+    time: std::time::Duration,
+}
+
+impl Quiet {
+    /// Begins with a question that opens now.
+    pub(super) fn begins(time: std::time::Duration) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            until: now.checked_add(time).unwrap_or(now),
+            time,
+        }
+    }
+
+    /// Whether an Enter that came now is an answer. One that is not begins the time again.
+    pub(super) fn is_over(&mut self) -> bool {
+        let over = std::time::Instant::now() >= self.until;
+        if !over {
+            *self = Self::begins(self.time);
+        }
+        over
+    }
+}
+
+#[cfg(test)]
+impl Quiet {
+    /// Lets this much time pass.
+    pub(super) fn passes(&mut self, time: std::time::Duration) {
+        self.until = self.until.checked_sub(time).unwrap_or(self.until);
+    }
+}
+
 /// How soon after a letter that would answer another one makes both of them text.
 const NEXT_LETTER: std::time::Duration = std::time::Duration::from_millis(150);
 

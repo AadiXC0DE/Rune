@@ -370,6 +370,8 @@ fn a_key_given_as_a_message_is_offered_to_its_provider_and_nowhere_else() {
 
     console.write(key.as_bytes()).expect("paste");
     expect(&mut console, "enter connects anthropic with it");
+    // An Enter that comes with the paste is no answer.
+    std::thread::sleep(Duration::from_millis(1_000));
     enter(&mut console);
     expect(&mut console, "this session uses claude-sonnet-5-6");
     submit(&mut console, "/quit");

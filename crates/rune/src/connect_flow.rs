@@ -441,6 +441,15 @@ pub fn known_address(paths: &Paths, settings: &Settings, name: &str) -> Option<S
         })
 }
 
+/// Where a provider would be reached: where it is, or else where everybody finds it.
+#[must_use]
+pub fn address_of(paths: &Paths, settings: &Settings, entry: &KnownProvider) -> Option<String> {
+    let known = crate::connections::Connections::load(paths);
+    provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), entry.name)
+        .or_else(|| known.address(entry.name).map(str::to_owned))
+        .or_else(|| Some(provider_setup::own_address(entry.name, entry.base_url?)))
+}
+
 /// Returns the entry the account the user calls `account` at a provider is
 /// connected with.
 ///
@@ -1536,7 +1545,16 @@ fn store(target: &Settings, paths: &Paths, key: Option<&Key>) -> Result<Vec<Stri
         said.push(read_from(paths, name, variable)?);
     } else if let Some(key) = key.filter(|key| key.from == KeyFrom::Given) {
         let variables = in_place_of(paths, target);
+        let before = has_saved_key(paths, name)
+            && rune_net::auth::resolve(paths, name, None)?
+                .is_some_and(|before| before.expose() != key.value);
         provider_setup::connect_instead_of(paths, name, &key.value, &variables)?;
+        if before {
+            said.push(format!(
+                "the key saved for {} before is deleted",
+                spoken(name)
+            ));
+        }
         let instead = variables
             .iter()
             .find(|name| rune_net::auth::from_env(name).is_some())

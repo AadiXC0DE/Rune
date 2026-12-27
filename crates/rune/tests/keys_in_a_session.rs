@@ -209,6 +209,12 @@ fn enter(terminal: &mut Terminal) {
     terminal.press("\r");
 }
 
+/// Presses Enter once a card with a key to give away takes it for an answer.
+fn agree(terminal: &mut Terminal) {
+    std::thread::sleep(Duration::from_millis(1_200));
+    terminal.press("\r");
+}
+
 /// A fault nobody sees until the key is replaced: the old one was good when the
 /// session began.
 #[test]
@@ -226,13 +232,17 @@ fn a_key_pasted_as_a_message_replaces_the_refused_one_and_is_no_message() {
     );
 
     terminal.press(&new);
-    let screen = terminal.see("enter use it for groq, in place of the one there");
+    let screen = terminal.see(", in place of the one there");
     assert!(
         screen.contains("that is an API key, so it was not sent or kept"),
         "{screen}"
     );
+    assert!(
+        screen.contains("enter use it for groq (127.0.0.1:"),
+        "{screen}"
+    );
     assert_eq!(home.holding(part(&new)), Vec::<String>::new());
-    enter(&mut terminal);
+    agree(&mut terminal);
     // The message that failed goes out again without a question.
     let screen = terminal.see("HOUSE-ANSWER");
     assert!(!screen.contains("retry the failed message"), "{screen}");
@@ -291,7 +301,7 @@ fn a_key_pasted_while_a_turn_runs_waits_for_a_decision_and_is_no_correction() {
     terminal.see("that is an API key, so it was not sent or kept");
     service.held.store(false, Ordering::Release);
     terminal.see("HOUSE-ANSWER");
-    terminal.see("enter use it for groq, in place of the one there");
+    terminal.see(", in place of the one there");
     terminal.press("\x1b");
     let screen = terminal.until("no offer", |screen| !screen.contains("esc forget it"));
     assert!(!screen.contains(part(&key)), "it was drawn: {screen}");
@@ -458,7 +468,8 @@ fn a_key_is_taken_out_of_the_line_it_was_copied_from() {
     let mut terminal = home.start(&[]);
     terminal.see("GROQ_API_KEY is not set here");
     terminal.submit("groq");
-    terminal.see("> groq ");
+    // Its row is marked from the start, so the empty prompt is what says that it was read.
+    terminal.see(">\n");
     enter(&mut terminal);
     terminal.see("API key for groq");
     let line = format!("export GROQ_API_KEY=\"{key}\"");
@@ -532,7 +543,7 @@ fn a_key_of_another_provider_is_not_sent_and_connects_that_one() {
     terminal.see(&format!("(hidden, {} characters)", key.len()));
     enter(&mut terminal);
     terminal.see("enter connect anthropic with it");
-    enter(&mut terminal);
+    agree(&mut terminal);
     terminal.see("saved anthropic without checking it");
     terminal.submit("/quit");
     assert_eq!(terminal.ended(), Some(0));
@@ -1487,4 +1498,74 @@ fn a_server_cannot_be_called_like_a_search_service() {
     assert!(said.contains("`rune connect my-tavily --url"), "{said}");
     let keys = service.keys();
     assert!(!keys.iter().any(|key| key.contains("tvly")), "{keys:?}");
+}
+
+/// Many services give keys that look alike, and people press Enter after pasting. Neither
+/// may send a key to the wrong one or delete the one that works.
+#[test]
+fn an_enter_by_habit_after_a_pasted_key_sends_it_nowhere() {
+    let service = Service::serving("", "house-model");
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    give_address(&mut terminal, &service.url());
+    terminal.see("API key for your own server");
+    terminal.press("corp-fixture-key");
+    terminal.see("(hidden, 16 characters)");
+    enter(&mut terminal);
+    terminal.see("> local");
+    enter(&mut terminal);
+    terminal.see("connected local; this session uses house-model");
+
+    // One of another service, which has no shape of its own.
+    let foreign = format!("sk-{}", "k3Vx9Qm2Tz7Lp4Wb".repeat(2));
+    terminal.press(&foreign);
+    let screen = terminal.see("esc forget it");
+    let place = service.url();
+    let place = place.trim_start_matches("http://").trim_end_matches("/v1");
+    assert!(
+        screen.contains(&format!(
+            "y then enter send it to local ({place}) and delete the key saved for it"
+        )),
+        "{screen}"
+    );
+    // Neither the Enter pressed by habit nor one that is held, nor a patient one.
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(400));
+        terminal.press("\r");
+    }
+    agree(&mut terminal);
+    terminal.submit("/help");
+    terminal.see("/model");
+    assert!(!service.keys().contains(&foreign), "{:?}", service.keys());
+    assert_eq!(home.holding(part(&foreign)), Vec::<String>::new());
+    assert_eq!(home.holding("corp-fixture-key"), ["credentials.json"]);
+    terminal.press("\x1b");
+
+    // Said in a word it is sent, and what is gone is named.
+    terminal.press(&foreign);
+    terminal.see("y then enter send it to local");
+    std::thread::sleep(Duration::from_millis(1_000));
+    terminal.press("y");
+    agree(&mut terminal);
+    terminal.see("the key saved for local before is deleted");
+    assert!(service.keys().contains(&foreign), "{:?}", service.keys());
+    assert_eq!(home.holding(part(&foreign)), ["credentials.json"]);
+}
+
+/// Before a session has a provider the list opens over a pasted key. Its first row is no
+/// choice until somebody has seen it.
+#[test]
+fn an_enter_by_habit_gives_a_key_to_no_first_row() {
+    let home = Home::new("");
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    let key = format!("sk-{}", "k3Vx9Qm2Tz7Lp4Wb".repeat(2));
+    terminal.press(&key);
+    terminal.see("choose whose it is");
+    enter(&mut terminal);
+    std::thread::sleep(Duration::from_millis(600));
+    let screen = terminal.screen();
+    assert!(screen.contains("choose whose it is"), "{screen}");
+    assert!(!screen.contains("cannot reach"), "{screen}");
 }

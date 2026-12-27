@@ -30,11 +30,13 @@ use asking::{Address, Field, Wanted, ask, ask_address, ask_key, ask_name};
 pub(super) use asking::{Keys, decide, key_rows};
 use linked::{Act, Linked};
 
+use super::approval::{QUIET_AFTER_TYPING, Quiet};
 use super::completing::menu_window;
 use super::composer::{draft_images, draw_prompt, prompt_marker, suspend_session, take_submission};
 use super::line::typed_line;
 use super::local_models::with_room;
 use super::pickers::{confirm_choice, run_picker};
+use super::plan_ready::is_yes;
 use super::reconnect::{After, move_to};
 use super::screen::LiveSink;
 use super::text::{RESET, error_note, styled};
@@ -233,10 +235,10 @@ impl Setup {
 
     /// Asks one thing of a session that has a connection: whether this provider
     /// gets the key that was given as a message.
-    fn ask_about(&self, entry: &'static KnownProvider, words: String) {
+    fn ask_about(&self, offer: Offer, words: String) {
         *lock_value(&self.looking) = None;
         *lock_value(&self.card) = Some(Card {
-            offer: Some(entry),
+            offer: Some(offer),
             ..Card::new(Vec::new(), Vec::new(), Some(words))
         });
     }
@@ -342,13 +344,25 @@ struct Card {
     rows: Vec<Row>,
     picker: Picker,
     problem: Option<String>,
-    /// The one provider this is about, in place of the list: it is offered the key
-    /// that was given as a message.
-    offer: Option<&'static KnownProvider>,
+    /// The one provider this is about, in place of the list.
+    offer: Option<Offer>,
+    /// Since when it has been on the screen with a key to give away: the Enter that
+    /// people press after pasting is no answer.
+    quiet: Option<Quiet>,
     /// The row that was tried and failed.
     again: Option<usize>,
     /// Whether the rows are the ways to a model without a bill.
     free: bool,
+}
+
+/// A key that was given as a message, offered to one provider.
+struct Offer {
+    entry: &'static KnownProvider,
+    /// Where that provider is, unless the key could only be meant for it and it is where
+    /// everybody finds it.
+    host: Option<String>,
+    /// Whether a saved key that works is deleted for it, which takes more than an Enter.
+    replaces: bool,
 }
 
 /// How the row for people with none of it is called.
@@ -365,6 +379,7 @@ impl Card {
             picker,
             problem,
             offer: None,
+            quiet: None,
             again: None,
             free: false,
         }
@@ -431,6 +446,11 @@ impl Card {
         rows.push(Row::Nothing);
         let picker = Picker::new("", items, rune_term::picker::DEFAULT_WINDOW);
         (rows, picker)
+    }
+
+    /// Whether a yes deletes a key that works, so that it has to be said in a word.
+    fn replaces(&self) -> bool {
+        self.offer.as_ref().is_some_and(|offer| offer.replaces)
     }
 
     /// Highlights the provider a typed line names, and says whether it names one.
@@ -549,8 +569,8 @@ impl Card {
     /// Takes the highlighted row: what it asks for, or `None` after it opened another
     /// list.
     fn choose(&mut self) -> Option<Chosen> {
-        if let Some(entry) = self.offer {
-            return Some(Chosen::Provider(entry));
+        if let Some(offer) = &self.offer {
+            return Some(Chosen::Provider(offer.entry));
         }
         match self.rows.get(self.picker.cursor()).copied()? {
             Row::Provider(entry) => Some(Chosen::Provider(entry)),
@@ -617,6 +637,10 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     let Some(card) = card.as_mut() else {
         return Vec::new();
     };
+    // It begins when the card is seen, which can be after a turn.
+    if card.quiet.is_none() && lock_value(&host.setup.key).is_some() {
+        card.quiet = Some(Quiet::begins(QUIET_AFTER_TYPING));
+    }
     let warning = theme.sgr(Slot::Warning, host.depth);
     let problem: Vec<String> = card
         .problem
@@ -625,9 +649,14 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         .take(5)
         .map(|line| styled(&warning, &line))
         .collect();
-    if let Some(entry) = card.offer {
-        let name = connect_flow::spoken(entry.name);
-        let used = if host.setup.is_connected() && is_in_use(host, entry) {
+    if let Some(offer) = &card.offer {
+        let mut name = connect_flow::spoken(offer.entry.name).to_owned();
+        if let Some(place) = &offer.host {
+            name = format!("{name} ({place})");
+        }
+        let used = if offer.replaces {
+            format!("y then enter send it to {name} and delete the key saved for it")
+        } else if host.setup.is_connected() && is_in_use(host, offer.entry) {
             format!("enter use it for {name}, in place of the one there")
         } else {
             format!("enter connect {name} with it")
@@ -859,7 +888,10 @@ fn offer_key(host: &SessionHost, found: Pasted<'_>) -> String {
         .or_else(|| kind.and_then(providers::issuer));
     *lock_value(&host.setup.key) = Some((receiver, key.to_owned()));
     match receiver {
-        Some(entry) if connected => host.setup.ask_about(entry, what.to_owned()),
+        Some(entry) if connected => {
+            let offer = offer_to(host, entry, kind);
+            host.setup.ask_about(offer, what.to_owned());
+        }
         Some(entry) => host.open_card(Some(format!(
             "{what}; enter connects {} with it",
             entry.name
@@ -869,6 +901,23 @@ fn offer_key(host: &SessionHost, found: Pasted<'_>) -> String {
         ))),
     }
     what.to_owned()
+}
+
+/// What there is to say before a provider gets a key.
+fn offer_to(host: &SessionHost, entry: &'static KnownProvider, kind: Option<&str>) -> Offer {
+    let paths = host.usage_paths.clone().unwrap_or_else(Paths::from_process);
+    let url = connect_flow::address_of(&paths, &host.permission_settings, entry);
+    let usual = url.as_deref() == entry.base_url;
+    // Many services give keys that look alike, so it may be one of another.
+    let unmistakable = kind.is_some_and(|kind| kind != providers::PLAIN_KEY);
+    Offer {
+        entry,
+        host: url
+            .filter(|_| !usual || !unmistakable)
+            .map(|url| rune_net::transport::authority(&url).to_owned()),
+        replaces: connect_flow::has_saved_key(&paths, entry.name)
+            && !host.wanted_key_of(&entry.provider()),
+    }
 }
 
 /// The provider a key is for in a session that has one: the one whose key was
@@ -949,12 +998,14 @@ pub(super) fn card_key(
     let chosen = {
         let mut card = lock_value(&host.setup.card);
         match (key, card.as_mut()) {
-            (KeyAction::Up, Some(card)) => {
-                card.picker.up();
-                return CardKey::Used;
-            }
-            (KeyAction::Down, Some(card)) => {
-                card.picker.down();
+            (KeyAction::Up | KeyAction::Down, Some(card)) => {
+                if key == KeyAction::Up {
+                    card.picker.up();
+                } else {
+                    card.picker.down();
+                }
+                // Whoever chooses has read it.
+                card.quiet = Some(Quiet::begins(std::time::Duration::ZERO));
                 return CardKey::Used;
             }
             (KeyAction::Escape, Some(shown)) if shown.free || shown.about.is_some() => {
@@ -971,8 +1022,19 @@ pub(super) fn card_key(
             }
             // With a message typed and not sent yet, Enter is about that.
             (KeyAction::Submit, Some(card))
-                if reader.line().trim().is_empty() || host.setup.holds(reader.line()) =>
+                if reader.line().trim().is_empty()
+                    || host.setup.holds(reader.line())
+                    || card.replaces() && is_yes(reader.line()) =>
             {
+                let said = card.replaces() && is_yes(reader.line());
+                if card.quiet.as_mut().is_some_and(|quiet| !quiet.is_over())
+                    || card.replaces() && !said
+                {
+                    return CardKey::Used;
+                }
+                if said {
+                    reader.clear();
+                }
                 Some(card.choose())
             }
             (KeyAction::Submit, _) if !host.can_send() => {

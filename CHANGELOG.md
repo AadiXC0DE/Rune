@@ -141,6 +141,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A server of your own can no longer be called `tavily`, `brave` or `default`. The key of the
   server went to the search service of that name with the next web search, and the key of the
   service to the server.
+- Enter pressed by habit after pasting a key no longer sends it to the provider in use or to the
+  first one of the list, and no longer deletes the key that worked. The question names the host,
+  waits a moment before it takes an answer, and wants `y` and Enter where a saved key is deleted.
 
 ## 0.2.1
 
