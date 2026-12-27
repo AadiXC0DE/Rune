@@ -191,6 +191,7 @@ Notable changes, newest first. Each entry describes what a user can observe.
   another window was given meanwhile is used before Rune asks for one. A key in a message is
   hidden in the history of the arrow up as well. Removing a server of your own removes its
   headers.
+- An Enter that is still held after a message failed does not send it again and again.
 
 ## 0.2.1
 

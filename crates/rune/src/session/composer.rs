@@ -13,6 +13,7 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 use rune_tools::contract::ExecutionContext;
 
+use super::answer::{QUIET, Quiet};
 use super::completing::{
     CommandCandidate, CommandValues, command_values, completion_matches, completion_rows,
     matching_values, open_completion, value_key, value_query, value_rows,
@@ -255,6 +256,8 @@ pub(super) fn await_submission(
     let mut values: Option<(String, CommandValues)> = None;
     // The card of a plan that waits for its answer.
     let mut plan: Option<PlanCard> = None;
+    // An Enter held since before the prompt opened sends nothing again.
+    let mut quiet = Quiet::begins(QUIET);
     // When it was last looked at what goes on beside the prompt.
     let mut looked: Option<std::time::Instant> = None;
     // Whether the last wait brought no key. A terminal nobody types at is written to
@@ -500,9 +503,13 @@ pub(super) fn await_submission(
                 }
             }
         }
+        let empty = reader.line().trim().is_empty();
+        if key == KeyAction::Submit && empty && !quiet.is_over() {
+            continue;
+        }
         // After a resume that found the last turn unfinished, Enter on an
         // empty draft continues it and Escape dismisses the offer.
-        if reader.line().trim().is_empty() && lock_value(&host.continue_offer).is_some() {
+        if empty && lock_value(&host.continue_offer).is_some() {
             if key == KeyAction::Submit {
                 return Ok(Some(Input::Prompt(String::new())));
             }

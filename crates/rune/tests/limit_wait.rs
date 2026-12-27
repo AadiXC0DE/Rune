@@ -714,6 +714,8 @@ mod console {
         console.see("  interrupted");
         console.see("/ commands");
         assert_eq!(chats(&first).len(), 2);
+        // An Enter right after the prompt opened may be a held one.
+        std::thread::sleep(Duration::from_millis(500));
         console.press("\r");
         console.see("WENT ON");
         let sent = chats(&first);

@@ -1853,3 +1853,36 @@ fn what_is_silent_is_named_and_what_is_removed_is_gone() {
         home.config()
     );
 }
+
+/// Every request costs, so the Enter that sent a message does not send it again while it
+/// is still down.
+#[test]
+fn a_held_enter_does_not_send_a_failed_message_again() {
+    let server = RouteServer::start(|asked: &Asked| {
+        if asked.method == "GET" {
+            return Reply::json(&json!({"data": [{"id": "house-model"}]}));
+        }
+        Reply::error(500, &json!({"error": {"message": "house is down"}}))
+    });
+    let home = Home::new(&format!(
+        "provider = \"groq\"\nbase_url = \"{}/v1\"\n[models]\ngroq = \"house-model\"\n\
+         [limits]\nprovider_max_attempts = 1\n",
+        server.address()
+    ));
+    let mut terminal = home.start(&[("GROQ_API_KEY", "fixture-key")]);
+    terminal.see("/ commands");
+    terminal.submit("hello");
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(30));
+        terminal.press("\r");
+    }
+    let sent = || {
+        let asked = server.asked();
+        asked.iter().filter(|one| one.method == "POST").count()
+    };
+    terminal.see("enter retries");
+    assert_eq!(sent(), 1, "{}", terminal.screen());
+    // One that is meant does.
+    agree(&mut terminal);
+    terminal.until("another request", |_| sent() == 2);
+}

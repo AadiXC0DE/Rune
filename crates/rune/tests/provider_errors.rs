@@ -231,6 +231,8 @@ fn an_answer_without_a_word_is_asked_for_again_and_then_said() {
     session.submit("what is this?");
     session.see("error: the model answered nothing");
     session.see("enter retries");
+    // An Enter held since the message was sent is none for this.
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let output = place.run(&["--accessible"], "what is this?\n");
     let shown = [&output.stdout, &output.stderr]
         .map(|part| String::from_utf8_lossy(part).into_owned())
