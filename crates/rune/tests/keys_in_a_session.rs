@@ -1448,3 +1448,43 @@ fn a_key_of_a_server_does_not_follow_it_to_another_address() {
     assert!(again.status.success(), "{again:?}");
     assert_eq!(first.keys().last().expect("asked"), "corp-fixture-key");
 }
+
+/// Keys are found by a name, so a server cannot have the one of a search service.
+#[test]
+fn a_server_cannot_be_called_like_a_search_service() {
+    let service = Service::serving("", "house-model");
+    let url = service.url();
+    let home = Home::new("");
+    let exported: &[(&'static str, &str)] = &[("TAVILY_API_KEY", "tvly-fixture-key")];
+    for (name, why) in [
+        ("tavily", "tavily is the name of a search service"),
+        ("Brave", "brave is the name of a search service"),
+        ("default", "default means every provider"),
+    ] {
+        let output = home.run(&["connect", name, "--url", &url, "--json"], exported);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(said.contains(why), "{said}");
+    }
+    let mut terminal = home.start(&[]);
+    terminal.see("connect a model to start");
+    give_address(&mut terminal, &url);
+    terminal.see("enter alone if the server needs none");
+    enter(&mut terminal);
+    terminal.see("> local");
+    terminal.press("\x15tavily");
+    terminal.see("> tavily");
+    enter(&mut terminal);
+    terminal.see("tavily is the name of a search service; choose another");
+
+    // One from before gets no key of the service.
+    let home = Home::new(&format!(
+        "provider = \"tavily\"\nbase_url = \"{url}\"\n[models]\ntavily = \"house-model\"\n"
+    ));
+    let asked = home.run(&["ask", "hi"], exported);
+    assert_ne!(asked.status.code(), Some(0), "{asked:?}");
+    let said = String::from_utf8_lossy(&asked.stderr).into_owned();
+    assert!(said.contains("`rune connect my-tavily --url"), "{said}");
+    let keys = service.keys();
+    assert!(!keys.iter().any(|key| key.contains("tvly")), "{keys:?}");
+}

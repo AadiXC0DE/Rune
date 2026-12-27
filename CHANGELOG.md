@@ -138,6 +138,9 @@ Notable changes, newest first. Each entry describes what a user can observe.
   `ANTHROPIC_API_KEY` to that address, and so did `rune connect claude --url ADDRESS`, which now
   adds a server called `claude`. Rune asks first and names the key and the host; a script names
   the variable with `--key-env`. A saved key no longer follows a server to another address either.
+- A server of your own can no longer be called `tavily`, `brave` or `default`. The key of the
+  server went to the search service of that name with the next web search, and the key of the
+  service to the server.
 
 ## 0.2.1
 

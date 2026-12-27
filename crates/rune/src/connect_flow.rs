@@ -1923,6 +1923,7 @@ mod tests {
             ("http://127.0.0.1:1234/v1", "local"),
             // The names of the table find what is in it.
             ("https://proxy.openai.example", "openai-2"),
+            ("https://llm.brave.example/v1", "brave-2"),
         ] {
             assert_eq!(propose_name(url, &|_| false), name, "{url}");
         }
@@ -1931,7 +1932,7 @@ mod tests {
             "corp-2"
         );
         assert_eq!(own_name(" Lab_2 ").as_deref(), Ok("lab_2"));
-        for wrong in ["", "a b", "me@work", "ollama", "x/y"] {
+        for wrong in ["", "a b", "me@work", "ollama", "x/y", "Tavily", "default"] {
             assert!(own_name(wrong).is_err(), "{wrong}");
         }
     }

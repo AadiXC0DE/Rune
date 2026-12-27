@@ -246,9 +246,12 @@ pub fn address(host: &str, path: &str) -> String {
 #[must_use]
 pub fn configured(paths: &Paths) -> Option<(Service, Credential)> {
     let stored = auth::stored_providers(paths).unwrap_or_default();
+    let known = crate::connections::Connections::load(paths);
     let found = Service::ALL
         .into_iter()
         .filter(|service| stored.iter().any(|name| name == service.name()))
+        // The key of a server that somebody gave this name is none of the service's.
+        .filter(|service| known.address(service.name()).is_none())
         .find_map(|service| {
             let key = auth::resolve(paths, service.name(), None).ok()??;
             Some((service, key))

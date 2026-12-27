@@ -321,7 +321,8 @@ restart is needed.
 
 A server of your own gets a name, which is proposed from its address: `corp` for
 `llm.corp.example`. It stands in `/model` and in the settings, and each server keeps its
-address, its key and its model. The same address again replaces its key. In a shell,
+address, its key and its model. The names of providers and of search services are taken, and
+so is `default`. The same address again replaces its key. In a shell,
 `rune connect NAME --url ADDRESS` gives the name. Such a server may need no key: leave the
 question empty, and with `--json` the server is asked without one.
 

@@ -106,6 +106,21 @@ pub fn configured_endpoint(
         return traced(settings, anonymous.offline(settings.offline));
     }
     let provider = settings.provider.as_str();
+    // Both would be given the key of the other. No server can be connected under such a
+    // name now, but one may be from before.
+    if let Some(service) = crate::search_service::Service::named(provider) {
+        return Err(RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            format!(
+                "nothing was sent: {provider} is also the name of a search service, and its key \
+                 would go to this server"
+            ),
+        )
+        .with_hint(format!(
+            "give the server another name: `rune connect my-{} --url {base_url}`",
+            service.name()
+        )));
+    }
     let signs_in = crate::chatgpt::signs_in(provider);
     let credential = if signs_in {
         // Read for each request instead: it lasts an hour, a session longer.
