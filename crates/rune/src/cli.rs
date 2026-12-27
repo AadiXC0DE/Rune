@@ -593,6 +593,13 @@ fn apply_global(launch: &mut Launch, tokens: &[String], index: &mut usize) -> Re
         }
         None => take_value(tokens, index, canonical)?,
     };
+    // It would be sent as the name of a model.
+    if matches!(canonical, "--model" | "--child-model") && rune_core::secrets::holds_key(&value) {
+        return Err(
+            RuneError::invalid_field(canonical, crate::connect_flow::KEY_AS_MODEL)
+                .with_hint(crate::connect_flow::KEY_IN_HISTORY),
+        );
+    }
     match canonical {
         "--model" => launch.model = Some(value),
         "--provider" => launch.provider = Some(value),

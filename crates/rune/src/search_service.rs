@@ -307,6 +307,9 @@ pub fn credential_named(
             {
                 return Ok(known);
             }
+            if rune_core::secrets::holds_key(name) {
+                return Err(crate::connect_flow::unknown_provider(name));
+            }
             Err(RuneError::invalid_field(
                 "name",
                 format!("`{name}` is neither a provider nor a search service"),

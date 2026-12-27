@@ -139,7 +139,7 @@ pub enum Picked {
 pub const KEY_TOO_EARLY: &str = "That looks like an API key, so it was not kept or sent. Choose its provider first; the key is asked for after that.";
 
 /// Said to a key that was typed as a part of a command.
-const KEY_IN_HISTORY: &str = "if you typed it as a command, it is in the history of your shell now: \
+pub const KEY_IN_HISTORY: &str = "if you typed it as a command, it is in the history of your shell now: \
                               delete it there, or make a new one";
 
 /// The longest name of a provider that an error repeats.
@@ -325,7 +325,7 @@ pub fn own_name(typed: &str) -> std::result::Result<String, String> {
 /// The key of a search service is found by its name, and what is chosen for `default`
 /// holds for every provider.
 fn meant_otherwise(name: &str) -> Option<String> {
-    if key_among(name).is_some() {
+    if holds_key(name) {
         Some("that looks like an API key, not a name".to_owned())
     } else if let Some(service) = crate::search_service::Service::named(name) {
         Some(format!(
@@ -482,7 +482,7 @@ pub fn named_account(provider: &str, account: &str) -> Result<&'static KnownProv
         .filter(|_| !is_account(provider))
         .ok_or_else(|| invalid(format!("`{provider}` is not a provider this build knows")))?;
     let name = format!("{}{ACCOUNT_SEPARATOR}{}", known.name, account.trim());
-    if let Some(entry) = providers::account(&name) {
+    if let Some(entry) = providers::account(&name).filter(|_| !holds_key(account)) {
         return Ok(entry);
     }
     Err(
@@ -490,6 +490,9 @@ pub fn named_account(provider: &str, account: &str) -> Result<&'static KnownProv
             invalid(format!("{} has no accounts to tell apart", known.name)).with_hint(
                 "give another server a name of its own: `rune connect <name> --url <address>`",
             )
+        } else if holds_key(account) {
+            invalid("that looks like an API key, not the name of an account".to_owned())
+                .with_hint(KEY_IN_HISTORY)
         } else {
             invalid(format!("`{account}` cannot be the name of an account")).with_hint(format!(
             "use letters, digits, `-`, `_` and `.`, at most {} of them, as in `rune connect {} --as work`",
@@ -1329,7 +1332,17 @@ pub fn establish(
         adds,
     } = place;
     let mut target = target_settings(settings, name, &base_url);
+    if explicit.is_some_and(holds_key) {
+        return Err(RuneError::invalid_field("--model", KEY_AS_MODEL).with_hint(KEY_IN_HISTORY));
+    }
     if let Some(variable) = key_env {
+        if holds_key(variable) {
+            return Err(RuneError::invalid_field(
+                "--key-env",
+                "that looks like an API key, and the name of the variable with it is wanted",
+            )
+            .with_hint(KEY_IN_HISTORY));
+        }
         if rune_net::auth::from_env(variable).is_none() {
             return Err(
                 RuneError::invalid_field("--key-env", format!("{variable} is not set"))

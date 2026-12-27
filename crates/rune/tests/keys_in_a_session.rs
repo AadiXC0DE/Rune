@@ -1753,6 +1753,23 @@ fn a_key_given_to_a_command_is_not_repeated() {
             &["connect", "corp", "--url", &address],
             "there is an API key in that address",
         ),
+        (
+            &[
+                "connect",
+                "corp",
+                "--url",
+                "http://127.0.0.1:9/v1",
+                "--key-env",
+                &key,
+            ],
+            "the name of the variable",
+        ),
+        (
+            &["connect", "anthropic", "--as", &key],
+            "not the name of an account",
+        ),
+        (&["auth", "logout", &key], "looks like an API key"),
+        (&["ask", "hi", "--model", &key], "not the id of a model"),
     ] {
         let said = said(&home.run(args, &[]));
         assert!(said.contains(why), "{said}");
