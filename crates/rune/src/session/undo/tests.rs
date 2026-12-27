@@ -45,6 +45,29 @@ fn undo_preview_arguments_dispatch_without_applying_undo() {
     }
 }
 
+/// `/undo previw` went back at once.
+#[test]
+fn a_word_that_undo_does_not_know_goes_back_nowhere() {
+    for (name, arguments, expected) in [
+        ("undo", "previw", "usage: /undo [preview|confirm]"),
+        ("undo", "3 turns please", "usage: /undo [preview|confirm]"),
+        ("redo", "conf", "usage: /redo [confirm]"),
+    ] {
+        let mut output = Vec::new();
+        let handled = handle_command(
+            name,
+            arguments,
+            &empty_commands(),
+            None,
+            Utf8Path::new("/w"),
+            &test_info(),
+            &mut output,
+        );
+        assert_eq!(handled.expect("handled"), Handled::Continue);
+        assert_eq!(String::from_utf8_lossy(&output).trim(), expected);
+    }
+}
+
 #[test]
 fn undo_preview_shows_file_diffs_and_preserves_bytes_and_journals() {
     for accessible in [false, true] {

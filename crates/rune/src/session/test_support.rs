@@ -478,3 +478,48 @@ impl Drop for Unreadable {
         let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
     }
 }
+
+/// A file in a folder of its own that can be read and not replaced for as long as this is
+/// held, as one that is open in another program.
+pub(crate) struct Stuck {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    folder: Utf8PathBuf,
+}
+
+impl Stuck {
+    /// `None` where that cannot be had: some users can write anywhere.
+    pub(crate) fn new(path: &Utf8Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path);
+            Some(Self {
+                _open: open.expect("the file"),
+            })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let folder = path.parent().expect("a folder").to_owned();
+            let closed = std::fs::Permissions::from_mode(0o555);
+            std::fs::set_permissions(&folder, closed).expect("permissions");
+            let stuck = Self { folder };
+            let tried = std::fs::write(stuck.folder.join("tried"), "");
+            tried.is_err().then_some(stuck)
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_file(self.folder.join("tried"));
+    }
+}

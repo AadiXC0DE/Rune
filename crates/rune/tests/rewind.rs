@@ -905,7 +905,7 @@ fn undo_covers_a_file_git_ignores_and_names_one_it_cannot_put_back() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("not restored: .env.local (git ignores it)"),
+        stdout.contains("not restored: .env.local (it may hold a secret"),
         "{stdout}"
     );
 }

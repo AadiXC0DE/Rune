@@ -1402,7 +1402,8 @@ terminal asks whether to go there or to go on here; without a terminal it is ref
 `--here` is given. When its folder is gone, because the project was renamed or moved, it goes
 on here and belongs to this folder from then on, and `rune -c` in a folder without a session
 offers the last one of a folder that is gone and had the same name or stood in the same place.
-You and the model are told of the new folder. `/undo` takes back only what was done in it.
+You and the model are told of the new folder. `/undo` takes back only what was done in it; what
+was done in the one before can be taken back there.
 
 The folder Rune is started in is the project. In a subfolder of a repository it has sessions
 of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
@@ -2591,14 +2592,24 @@ data/repo/ (it is a repository of its own)`. A file that cannot be put
 back is listed as `not restored`, with the reason, the first line then counts the files
 (`restored 1 of 2 files to before turn 3`), and the model is told which ones. `--json` has them
 under `not_restored`. A nested repository itself is never put back to another commit, which is
-said too. Rune cannot know what a command does to files git ignores that it does not name,
-such as build output.
+said too. Once what kept a file from going back is solved, another program having it open for
+one, the next `/undo` puts back that file and nothing else, also after a restart, and `/redo`
+does the same the other way; `/undo confirm` goes on without it. A file that is still not back
+is named again with each `/undo`. An undo that was cut off is finished the same way.
+
+Rune cannot know what a script or a program does to files git ignores that its command line
+does not name. After one `/undo` says `restored all Rune knows of` in place of `restored the
+workspace`. Checks and builds do not count, since what they write can be made again.
 
 A session starts its first checkpoint as it opens. What git tracks is taken over from
 the project's own repository, which is only read: the objects the checkpoint needs are
 copied into Rune's store, so a later `git gc` takes nothing from it. Files git does not
 track are read and stored once, which takes longer the more there are. A home folder or
 a whole drive gets no checkpoints, since that would copy everything in it.
+
+Commands such as `/new` and `/resume` do not wait for that first one. `/undo`, `/redo` and
+`/rewind` do where there is something to take back, and say so; what you type meanwhile is
+kept, and Escape stops waiting.
 
 A turn waits up to 15 seconds for its checkpoint before it changes anything, and then goes
 on. Until it is there, Rune keeps what the files hold that file tools change, so the turn
@@ -2610,7 +2621,9 @@ endings, encodings or filters. A checkpoint an earlier version took holds what g
 of some of them. Going back to one gives a file the line endings or the encoding it has
 now, or those git gives it on a checkout when the file is gone. A file that cannot be
 read, because another program holds it, and a repository in the project that has no
-commit yet are left out of a checkpoint, and undo leaves them as they are.
+commit yet are left out of a checkpoint, and undo leaves them as they are. When git cannot
+take the checkpoint at the end of a turn, `/undo` asks before it takes that turn back, since
+nothing says any more which changes were its own.
 
 ### When a provider refuses or a limit is reached
 

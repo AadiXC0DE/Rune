@@ -245,7 +245,13 @@ fn a_change_before_the_first_checkpoint_is_not_denied() {
 
 /// Rune was killed when one of two files had gone back.
 #[test]
-fn a_step_back_that_was_cut_off_can_be_taken_forward_whole() {
+fn a_step_back_that_was_cut_off_can_be_finished_or_taken_forward_whole() {
+    for next in ["/redo", "/undo"] {
+        cut_off_and_then(next);
+    }
+}
+
+fn cut_off_and_then(next: &str) {
     let home = Home::new();
     let server = maker(&[("c", "one.txt"), ("d", "two.txt")]);
     home.session(&server, &[], &["go"]);
@@ -269,13 +275,20 @@ fn a_step_back_that_was_cut_off_can_be_taken_forward_whole() {
     let note = store.join(format!("rune-restoring-{}", id.to_string_lossy()));
     std::fs::write(&note, restored["event"].to_string()).expect("note");
 
-    let shown = home.session(&server, &["-c"], &["/redo"]);
+    let shown = home.session(&server, &["-c"], &[next]);
     assert!(shown.contains("the last step back was cut off"), "{shown}");
-    assert!(home.file("one.txt").exists() && home.file("two.txt").exists());
+    let there = next == "/redo";
+    let both = |there: bool, shown: &str| {
+        let is = ["one.txt", "two.txt"].map(|name| home.file(name).exists());
+        assert_eq!(is, [there, there], "{shown}");
+    };
+    both(there, &shown);
     assert!(!note.exists());
-    let shown = home.session(&server, &["-c"], &["/undo"]);
+    // Nothing is left of it, and the way to the other side is open.
+    let back = if there { "/undo" } else { "/redo" };
+    let shown = home.session(&server, &["-c"], &[back]);
     assert!(!shown.contains("cut off"), "{shown}");
-    assert!(!home.file("one.txt").exists() && !home.file("two.txt").exists());
+    both(!there, &shown);
 }
 
 /// What a long turn spent is in the ledger before it ends, should it never do so.

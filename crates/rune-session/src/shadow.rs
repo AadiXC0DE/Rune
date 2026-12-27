@@ -176,6 +176,9 @@ pub struct Snapshot {
 }
 
 impl Shadow {
+    /// What the error of a restore names that left some files as they became.
+    pub const HALF: &str = "restored_whole";
+
     /// The store's git directory, as git is given it.
     #[must_use]
     pub fn git_dir(&self) -> &Utf8Path {
@@ -232,12 +235,32 @@ impl Shadow {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 paths.ensure_roots()?;
-                paths::create_dir_private(&paths.state_root.join(CHECKPOINTS_DIR))?;
-                shadow.create()?;
+                let stores = paths.state_root.join(CHECKPOINTS_DIR);
+                paths::create_dir_private(&stores)?;
+                if !shadow.take_over(&stores) {
+                    shadow.create()?;
+                }
             }
             Err(error) => return Err(error.into()),
         }
         Ok(Some(shadow))
+    }
+
+    /// Takes over the store of this folder from before the case of its name was changed.
+    fn take_over(&self, stores: &Utf8Path) -> bool {
+        let stores = stores.read_dir_utf8().into_iter().flatten().flatten();
+        for store in stores {
+            let marker = store.path().join(WORKSPACE_FILE);
+            let Ok(recorded) = std::fs::read_to_string(&marker) else {
+                continue;
+            };
+            if rune_policy::trust::is_folder(recorded.trim_end(), &self.workspace) {
+                let name = format!("{}\n", self.workspace);
+                return std::fs::rename(store.path(), &self.git_dir).is_ok()
+                    && paths::write_private(&self.git_dir.join(WORKSPACE_FILE), &name).is_ok();
+            }
+        }
+        false
     }
 
     /// The shadow of a canonical workspace path, whether or not it exists yet.
@@ -717,17 +740,26 @@ impl Shadow {
         } else {
             format!("already changed and not put back: {}", stuck.join(", "))
         };
-        RuneError::new(error.code(), format!("{}; {left}", error.message()))
-            .with_hint("close the programs that use it, see that it can be written, and try again")
+        let whole = stuck.is_empty();
+        let error = RuneError::new(error.code(), format!("{}; {left}", error.message()))
+            .with_hint("close the programs that use it, see that it can be written, and try again");
+        if whole {
+            error
+        } else {
+            error.with_invariant(Self::HALF)
+        }
     }
 
     /// Why a file could not be put back or removed.
     fn stuck(&self, path: &str, error: &RuneError) -> RuneError {
         let folder = std::fs::symlink_metadata(self.workspace.join(path));
+        let source = std::error::Error::source(error);
         let why = if folder.is_ok_and(|meta| meta.is_dir()) {
-            "there is a folder in its place that has other files"
+            "there is a folder in its place that has other files".to_owned()
+        } else if let Some(error) = source.and_then(|error| error.downcast_ref()) {
+            paths::plain_reason(error)
         } else {
-            error.message()
+            error.message().to_owned()
         };
         RuneError::new(error.code(), format!("{path} could not be put back: {why}"))
     }
@@ -737,23 +769,25 @@ impl Shadow {
     pub fn begin_restore(&self, session: &str, event: &SessionEvent) -> Result<()> {
         let event = serde_json::to_string(event)
             .map_err(|error| RuneError::new(ErrorCode::Internal, error.to_string()))?;
-        paths::write_private(&self.restore_note(session), &event)
+        paths::write_private_atomic(&restore_note(&self.git_dir, session), &event)
     }
 
     /// Takes the note back, the files being as the log says or as they were.
     pub fn end_restore(&self, session: &str) {
-        let _ = std::fs::remove_file(self.restore_note(session));
+        let _ = std::fs::remove_file(restore_note(&self.git_dir, session));
     }
 
     /// What a session was about when it was killed while it put files back.
     #[must_use]
     pub fn cut_off_restore(&self, session: &str) -> Option<SessionEvent> {
-        let event = std::fs::read_to_string(self.restore_note(session)).ok()?;
-        serde_json::from_str(&event).ok()
+        Self::noted(&self.git_dir, session)
     }
 
-    fn restore_note(&self, session: &str) -> Utf8PathBuf {
-        self.git_dir.join(format!("rune-restoring-{session}"))
+    /// The same for the store in this folder, also while somebody works with it.
+    #[must_use]
+    pub fn noted(git_dir: &Utf8Path, session: &str) -> Option<SessionEvent> {
+        let event = std::fs::read_to_string(restore_note(git_dir, session)).ok()?;
+        serde_json::from_str(&event).ok()
     }
 
     /// The tree a commit or tree id names.
@@ -1395,6 +1429,10 @@ pub fn store_size(paths: &Paths, workspace: &Utf8Path) -> Option<u64> {
         .join(WORKSPACE_FILE)
         .is_file()
         .then(|| shadow.size())
+}
+
+fn restore_note(git_dir: &Utf8Path, session: &str) -> Utf8PathBuf {
+    git_dir.join(format!("rune-restoring-{session}"))
 }
 
 /// The shadow directory of a canonical workspace path.

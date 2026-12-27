@@ -305,6 +305,28 @@ impl SessionHost {
         Some(lines)
     }
 
+    /// Waits for the snapshots that a step to another session, or `back` in this one, needs,
+    /// beside a prompt that stays alive. Returns false when the user did not wait.
+    pub(super) fn wait_for_snapshots(
+        &self,
+        back: bool,
+        reader: &mut rune_term::input::KeyReader,
+        out: &super::LiveSink,
+    ) -> Result<bool> {
+        let checkpoints = self.undo.checkpoints.as_ref();
+        let Some(thread) = checkpoints.and_then(|checkpoints| checkpoints.still_writing(back))
+        else {
+            return Ok(true);
+        };
+        let doing = "saving the project for undo, which takes a moment the first time".to_owned();
+        if reader.is_active() && !self.accessible {
+            return super::setup::wait_beside(self, reader, out, &[doing], &thread);
+        }
+        self.checkpoint_notice(doing);
+        let _ = thread.join();
+        Ok(true)
+    }
+
     /// Waits until the checkpoints asked for are recorded, before another
     /// session's log takes the place of this one's.
     pub(super) fn settle_checkpoints(&self) {
@@ -337,6 +359,7 @@ impl SessionHost {
                     target: start.tree,
                     direction: rune_session::event::RestoreDirection::Turn,
                     by_id: false,
+                    rest: false,
                 }))
             },
             force,
@@ -429,6 +452,10 @@ impl SessionHost {
             // Nobody can say what would be lost with it.
             if let Err(error) = content_of(&self.at(path)) {
                 report.push(failed("read", &error));
+                continue;
+            }
+            if self.at(path).is_symlink() {
+                report.push(format!("`{path}` is a link by now, so it stays as it is"));
                 continue;
             }
             if let Some(Some(bytes)) = theirs.get(path) {
@@ -889,7 +916,7 @@ fn append_record(dir: &Utf8Path, record: &PreimageRecord) -> Result<()> {
     let mut text = std::fs::read_to_string(&index).unwrap_or_default();
     text.push_str(&line);
     text.push('\n');
-    rune_core::paths::write_private(&index, &text)
+    rune_core::paths::write_private_atomic(&index, &text)
 }
 
 /// Reads the pre-images a session saved; the first record per path wins, and the last

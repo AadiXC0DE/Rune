@@ -103,7 +103,7 @@ impl Shadow {
         self.with_files(tree, &entries)
     }
 
-    /// `tree` with what is below these paths as `now` has it.
+    /// `tree` with these paths, and what is below them, as `now` has it.
     pub fn leaving(&self, tree: &str, now: &str, paths: &[String]) -> Result<String> {
         if paths.is_empty() || tree == now {
             return Ok(tree.to_owned());
@@ -113,7 +113,7 @@ impl Shadow {
             paths
                 .iter()
                 .filter_map(below)
-                .any(|rest| rest.starts_with('/'))
+                .any(|rest| rest.is_empty() || rest.starts_with('/'))
         };
         let changed = self.touched(&[(now.to_owned(), tree.to_owned())])?;
         let left = changed.iter().flatten().filter(|file| below(&file.path));

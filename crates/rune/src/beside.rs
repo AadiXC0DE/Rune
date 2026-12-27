@@ -36,12 +36,17 @@ const FEW: usize = 20;
 const COUNTED: usize = 1024 * 1024;
 /// What is there and is no file, such as a folder.
 const NOT_A_FILE: &str = "other";
-/// What nobody could look at, which is not to say that nothing was there.
-const UNKNOWN: &str = "unknown";
+/// What nobody looked at, which is not to say that nothing was there. As it has a space,
+/// it is compared with the size and time of a file alone.
+const UNKNOWN: &str = "not known";
 /// Before where a link leads, which is all it holds.
 const LINK: &str = "link ";
 /// Before how many names a folder has, of which nothing else is known.
 const FOLDER_OF: &str = "folder ";
+/// Before the name of a file of which only the case of that name is told.
+const NAMED: &str = "named ";
+/// Why nothing was kept of a file that was not there before.
+pub const NEW_AND_LARGE: &str = "it is new and over 2 MiB";
 /// Why a file is gone that was not written down.
 const SECRET: &str = "it may hold a secret, so it was kept only until Rune was closed";
 
@@ -60,6 +65,8 @@ struct Content {
     copy: Option<String>,
     /// What is held in memory alone.
     bytes: Option<Vec<u8>>,
+    /// Why it could not be read just now, for a file that could not.
+    unread: Option<String>,
 }
 
 impl Content {
@@ -90,7 +97,10 @@ impl Content {
             return state(size_and_time(&meta));
         }
         std::fs::read(path).map_or_else(
-            |_| state(size_and_time(&meta)),
+            |error| Self {
+                unread: Some(plain_reason(&error)),
+                ..state(size_and_time(&meta))
+            },
             |bytes| {
                 let state = state(hash(&bytes));
                 Self {
@@ -105,6 +115,9 @@ impl Content {
     /// time. A name that ends with a slash is a folder.
     fn state_of(workspace: &Utf8Path, file: &str, state: &str) -> String {
         let path = place(workspace, file);
+        if state.starts_with(NAMED) {
+            return format!("{NAMED}{}", spelled(&path).file_name().unwrap_or_default());
+        }
         if file.ends_with('/') {
             return match std::fs::read_dir(&path) {
                 Ok(names) => format!("{FOLDER_OF}{}", names.count()),
@@ -154,6 +167,8 @@ struct Kept {
     after: Option<Content>,
     /// Whether somebody else changed it after the turn had.
     mixed: bool,
+    /// Whether an undo was to put it back and could not.
+    stuck: bool,
     /// Why no checkpoint holds it or, where nothing was kept of it either, why not.
     why: String,
 }
@@ -178,7 +193,7 @@ impl Content {
             size: value["size"].as_u64().unwrap_or_default(),
             mode: value["mode"].as_u64().and_then(|mode| mode.try_into().ok()),
             copy: text_of(&value["copy"]),
-            bytes: None,
+            ..Self::default()
         })
     }
 }
@@ -232,6 +247,7 @@ impl Kept {
             "left": self.left,
             "after": self.after.as_ref().map(Content::to_json),
             "mixed": self.mixed,
+            "stuck": self.stuck,
             "why": self.why,
         })
     }
@@ -243,6 +259,7 @@ impl Kept {
             left: text_of(&value["left"]),
             after: Content::from_json(&value["after"]),
             mixed: value["mixed"] == true,
+            stuck: value["stuck"] == true,
             why: text_of(&value["why"]).unwrap_or_default(),
         })
     }
@@ -279,6 +296,26 @@ struct Move {
     why: String,
     /// The turn that keeps what is replaced.
     newest: u64,
+    /// Whether it is only left over from an earlier try.
+    rest: bool,
+}
+
+/// A turn whose files are to go back or forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Of {
+    pub turn: u64,
+    /// Whether that was done before, but for files that could not be written.
+    pub rest: bool,
+}
+
+impl Of {
+    pub const fn all(turn: u64) -> Self {
+        Self { turn, rest: false }
+    }
+
+    const fn rest(turn: u64) -> Self {
+        Self { turn, rest: true }
+    }
 }
 
 /// Which way the files go.
@@ -306,8 +343,10 @@ pub struct Beside {
     turn: u64,
     /// Whether it still does. What changes until the next one is not the session's.
     runs: bool,
-    /// The files its first snapshot left out, each with its size and time.
+    /// The files its first snapshot left out, each with its size and time, and whether
+    /// there was one that told.
     large: Vec<(String, String)>,
+    looked: bool,
 }
 
 impl Beside {
@@ -333,6 +372,12 @@ impl Beside {
         }
     }
 
+    /// Leaves out the turns that were in another folder: the names of their files are not
+    /// those of files here.
+    pub fn leave_out(&mut self, elsewhere: impl Fn(u64) -> bool) {
+        self.turns.retain(|turn, _| !elsewhere(*turn));
+    }
+
     /// The turns that changed such files, or may have.
     pub fn turns(&self) -> impl Iterator<Item = u64> {
         self.turns.keys().copied()
@@ -344,12 +389,14 @@ impl Beside {
             self.turn = turn;
             self.runs = true;
             self.large.clear();
+            self.looked = false;
         }
     }
 
     /// Notes the files a snapshot at the start of the turn left out for their size, to
     /// tell later whether a command changed one.
     pub fn note_large(&mut self, files: &[String]) {
+        self.looked = true;
         self.large = files
             .iter()
             .filter_map(|file| {
@@ -414,7 +461,7 @@ impl Beside {
             }
         }
         if files.len() <= FEW {
-            write_down(&folder, &self.workspace, kept, |kept| {
+            write_down(&folder, &self.workspace, &mut kept[before..], |kept| {
                 Some(&mut kept.before)
             });
         }
@@ -425,14 +472,17 @@ impl Beside {
         }
     }
 
-    /// Notes what the turn left its files as, once it has ended. Returns those of which
-    /// nothing is kept here that could bring them back.
-    pub fn leave(&mut self, turn: u64) -> Vec<Missed> {
+    /// Notes what the turn left its files as, once it has ended. `more` are files that were
+    /// found changed and of which nothing was kept. Returns those of which nothing is kept
+    /// here that could bring them back.
+    pub fn leave(&mut self, turn: u64, more: Vec<Missed>) -> Vec<Missed> {
         self.runs = false;
+        self.add(turn, more);
         for kept in self.turns.get_mut(&turn).into_iter().flatten() {
             let left = Content::state_of(&self.workspace, &kept.file, &kept.before.state);
             kept.left = Some(left);
         }
+        self.note_names(turn);
         self.save(turn);
         let kept = self.turns.get(&turn).into_iter().flatten();
         kept.filter(|kept| kept.is_changed() && self.is_lost(turn, &kept.before))
@@ -440,17 +490,95 @@ impl Beside {
             .collect()
     }
 
-    /// Adds the files a command changed that were left out for their size. Nothing is
-    /// kept of them, so undo can only name them.
-    pub fn add_large(&mut self, turn: u64) {
+    /// Adds the files whose names differ from before in the case of their letters alone.
+    /// Where those are one name, no checkpoint and no comparison tells.
+    fn note_names(&mut self, turn: u64) {
+        let Some(kept) = self
+            .turns
+            .get_mut(&turn)
+            .filter(|_| cfg!(any(windows, target_os = "macos")))
+        else {
+            return;
+        };
+        let mut renamed = Vec::new();
+        for kept in kept.iter() {
+            let gone = kept.left.as_ref().is_none_or(String::is_empty);
+            if gone || kept.before.is_absent() || kept.file.ends_with('/') {
+                continue;
+            }
+            let path = place(&self.workspace, &kept.file);
+            let now = spelled(&path);
+            if let (Some(was), Some(is)) = (path.file_name(), now.file_name())
+                && was != is
+                && was.to_lowercase() == is.to_lowercase()
+            {
+                let named = |name: &str| format!("{NAMED}{name}");
+                renamed.push(Kept {
+                    file: kept.file.strip_suffix(was).unwrap_or_default().to_owned() + is,
+                    before: Content {
+                        state: named(was),
+                        ..Content::default()
+                    },
+                    left: Some(named(is)),
+                    ..Kept::default()
+                });
+            }
+        }
+        kept.extend(renamed);
+    }
+
+    /// Adds files of which it is only known that the turn changed them, and why nothing
+    /// was kept.
+    fn add(&mut self, turn: u64, files: Vec<Missed>) {
+        if files.is_empty() {
+            return;
+        }
+        let kept = self.turns.entry(turn).or_default();
+        for Missed { path, why } in files {
+            if !kept.iter().any(|kept| kept.file == path) {
+                kept.push(Kept {
+                    left: Some(Content::state_of(&self.workspace, &path, UNKNOWN)),
+                    file: path,
+                    before: Content {
+                        state: UNKNOWN.to_owned(),
+                        ..Content::default()
+                    },
+                    why,
+                    ..Kept::default()
+                });
+            }
+        }
+    }
+
+    /// Adds the files a command changed that were left out for their size, and those of
+    /// `left_out` at the end of the turn that were not at its start, unless they are
+    /// `theirs`. Nothing is kept of them, so undo can only name them.
+    pub fn add_large(&mut self, turn: u64, left_out: &[String], theirs: impl Fn(&str) -> bool) {
         if turn != self.turn {
             return;
         }
-        for (file, was) in std::mem::take(&mut self.large) {
+        let large = std::mem::take(&mut self.large);
+        if std::mem::take(&mut self.looked) {
+            let known: HashSet<&str> = large.iter().map(|(file, _)| file.as_str()).collect();
+            let new = left_out
+                .iter()
+                .filter(|file| !known.contains(file.as_str()));
+            let new = new.filter(|file| {
+                let meta = std::fs::metadata(place(&self.workspace, file));
+                meta.is_ok_and(|meta| meta.len() > rune_session::shadow::LARGE_FILE_BYTES)
+                    && !theirs(file)
+            });
+            let new = new.map(|file| Missed {
+                path: file.clone(),
+                why: NEW_AND_LARGE.to_owned(),
+            });
+            self.add(turn, new.collect());
+        }
+        for (file, was) in large {
             let is = std::fs::metadata(place(&self.workspace, &file));
             let is = is.map_or_else(|_| String::new(), |meta| size_and_time(&meta));
             let kept = self.turns.entry(turn).or_default();
-            if is != was && !kept.iter().any(|kept| kept.file == file) {
+            if is != was && !kept.iter().any(|kept| kept.file == file) && !theirs(&file) {
                 kept.push(Kept {
                     file,
                     before: Content {
@@ -563,15 +691,13 @@ impl Beside {
     }
 
     /// The files somebody else changed since these turns, of those that would go back.
-    pub fn changed_since(&self, turns: &[u64], way: Way) -> Vec<FileChange> {
+    pub fn changed_since(&self, turns: &[Of], way: Way) -> Vec<FileChange> {
         let mut found = Vec::new();
         for step in self.moves(turns, way) {
             let path = place(&self.workspace, &step.file);
             let now = Content::of(&path, u64::MAX);
-            let as_left = !step.mixed
-                && step.expected.as_ref().is_some_and(|expected| {
-                    Content::state_of(&self.workspace, &step.file, expected) == *expected
-                });
+            let as_left =
+                step.rest || !step.mixed && self.is_as(&step.file, step.expected.as_deref());
             if now.state != step.target.state && !as_left && !self.is_lost(step.from, &step.target)
             {
                 found.push(FileChange {
@@ -591,7 +717,7 @@ impl Beside {
 
     /// Puts the files of these turns back, or forward again, or says with `dry_run` what
     /// that would do. What cannot be is told with the reason.
-    pub fn restore(&mut self, turns: &[u64], way: Way, dry_run: bool) -> Moved {
+    pub fn restore(&mut self, turns: &[Of], way: Way, dry_run: bool) -> Moved {
         let mut moved = Moved::default();
         let mut ready = Vec::new();
         let mut bytes = 0_u64;
@@ -612,18 +738,28 @@ impl Beside {
             if Content::state_of(&self.workspace, &step.file, state) == *state {
                 continue;
             }
-            let now = Content::of(&path, u64::MAX);
+            let name = state.starts_with(NAMED);
+            let now = if name {
+                Content {
+                    state: Content::state_of(&self.workspace, &step.file, state),
+                    ..Content::default()
+                }
+            } else {
+                Content::of(&path, u64::MAX)
+            };
             let as_left = step.expected.as_ref() == Some(&now.state);
             let refused = if self.is_lost(step.from, &step.target) {
                 step.why.as_str()
-            } else if now.link().is_some() && as_left {
+            } else if name || now.link().is_some() && as_left {
                 ""
-            } else if spelled(&path) != path || now.link().is_some() || now.state == NOT_A_FILE {
+            } else if !is_there(&path) || now.link().is_some() || now.state == NOT_A_FILE {
                 // A folder on the way that is a link by now leads somewhere else.
                 "something else is in its place"
+            } else if let Some(why) = &now.unread {
+                why
             } else if now.bytes.is_none() && !now.is_absent() {
                 // Nothing is replaced that could not be had back.
-                "it cannot be kept for /redo as it is now, for its size or since it cannot be read"
+                "it is too large now to be kept for /redo"
             } else {
                 ""
             };
@@ -648,6 +784,21 @@ impl Beside {
             }
         }
         self.put(ready, way, &mut moved);
+        if !dry_run && way == Way::Back {
+            // Also what was found to be back already.
+            let missed: HashSet<&str> = moved.missed.iter().map(|missed| &*missed.path).collect();
+            for turn in turns {
+                let mut changed = false;
+                for kept in self.turns.get_mut(&turn.turn).into_iter().flatten() {
+                    let stuck = missed.contains(display_path(&kept.file).as_str());
+                    changed |= stuck != kept.stuck;
+                    kept.stuck = stuck;
+                }
+                if changed {
+                    self.save(turn.turn);
+                }
+            }
+        }
         moved
     }
 
@@ -672,7 +823,8 @@ impl Beside {
         let at_once = ready.len() <= FEW;
         for (step, _, change) in ready {
             let path = place(&self.workspace, &step.file);
-            let target = if step.target.link().is_some() {
+            let bare = step.target.link().is_some() || step.target.state.starts_with(NAMED);
+            let target = if bare {
                 Ok(None)
             } else {
                 self.read(step.from, &step.target)
@@ -724,6 +876,11 @@ impl Beside {
         }
     }
 
+    fn kept(&self, step: &Move) -> Option<&Kept> {
+        let mut kept = self.turns.get(&step.newest)?.iter();
+        kept.find(|kept| kept.file == step.file)
+    }
+
     /// The record a step ends with.
     fn kept_mut(&mut self, step: &Move) -> Option<&mut Kept> {
         let mut kept = self.turns.get_mut(&step.newest)?.iter_mut();
@@ -744,10 +901,14 @@ impl Beside {
 
     /// What has to be done for these turns, oldest first: a file goes back to before the
     /// first of them that changed it, or forward to after the last.
-    fn moves(&self, turns: &[u64], way: Way) -> Vec<Move> {
+    ///
+    /// Of a turn that is only to be finished, the files count that an earlier try left as
+    /// they were, and that nobody has changed since.
+    fn moves(&self, turns: &[Of], way: Way) -> Vec<Move> {
         let mut moves: SortedMap<&str, Move> = SortedMap::new();
-        for turn in turns {
-            for kept in self.turns.get(turn).into_iter().flatten() {
+        for Of { turn, rest } in turns {
+            let kept = self.turns.get(turn).into_iter().flatten();
+            for kept in kept.filter(|kept| !rest || way == Way::Forward || kept.stuck) {
                 let found = moves.entry(&kept.file).or_insert_with(|| Move {
                     file: kept.file.clone(),
                     target: kept.before.clone(),
@@ -760,8 +921,10 @@ impl Beside {
                         kept.why.clone()
                     },
                     newest: *turn,
+                    rest: true,
                 });
                 found.newest = *turn;
+                found.rest &= rest;
                 match way {
                     Way::Back => {
                         found.expected.clone_from(&kept.left);
@@ -778,14 +941,75 @@ impl Beside {
                 }
             }
         }
-        if way == Way::Forward {
-            moves.retain(|file, step| {
-                let last = self.turns.get(&step.newest).into_iter().flatten();
-                last.filter(|kept| kept.file == **file)
-                    .any(|kept| kept.after.is_some())
-            });
-        }
+        moves.retain(|_, step| {
+            let last = self.kept(step);
+            let after = last.and_then(|kept| kept.after.as_ref());
+            (way == Way::Back || after.is_some())
+                && (!step.rest
+                    || self.is_as(&step.file, step.expected.as_deref())
+                    || way == Way::Back
+                        && self.is_as(&step.file, after.map(|after| after.state.as_str())))
+        });
         moves.into_values().collect()
+    }
+
+    /// Whether a file is in this state, as far as anybody can tell: one that cannot be read
+    /// just now is said to be so, and not to have changed.
+    fn is_as(&self, file: &str, state: Option<&str>) -> bool {
+        let unread = || {
+            let now = Content::of(&place(&self.workspace, file), u64::MAX);
+            now.unread.is_some()
+        };
+        state.is_some_and(|state| {
+            Content::state_of(&self.workspace, file, state) == state || unread()
+        })
+    }
+
+    /// Of the turns that `undone` says are taken back, those with a file that is not.
+    pub fn stuck(&self, undone: impl Fn(u64) -> bool) -> Vec<Of> {
+        let turns = self.turns.iter().filter(|(turn, _)| undone(**turn));
+        let turns = turns.filter(|(_, kept)| kept.iter().any(|kept| kept.stuck));
+        turns.map(|(turn, _)| Of::rest(*turn)).collect()
+    }
+
+    /// Of the turns that are not `undone`, those with a file that was not brought forward.
+    pub fn waiting(&self, undone: impl Fn(u64) -> bool) -> Vec<Of> {
+        let turns = self.turns.iter().filter(|(turn, _)| !undone(**turn));
+        let turns = turns.filter(|(_, kept)| kept.iter().any(|kept| kept.after.is_some()));
+        turns.map(|(turn, _)| Of::rest(*turn)).collect()
+    }
+
+    /// Takes all files of these turns as not taken back so far: a run was killed while it
+    /// was at that.
+    pub fn stick(&mut self, turns: &[u64]) {
+        for turn in turns {
+            for kept in self.turns.get_mut(turn).into_iter().flatten() {
+                kept.stuck = true;
+            }
+            self.save(*turn);
+        }
+    }
+
+    /// Whether one of these files could be moved now.
+    pub fn can_go_on(&self, turns: &[Of], way: Way) -> bool {
+        let moves = self.moves(turns, way);
+        moves
+            .iter()
+            .any(|step| !self.is_lost(step.from, &step.target))
+    }
+
+    /// The files of these turns that are still not back, with the reason.
+    pub fn still_missed(&self, turns: &[Of]) -> Vec<Missed> {
+        let moves = self.moves(turns, Way::Back).into_iter();
+        let missed = moves.map(|step| Missed {
+            path: display_path(&step.file),
+            why: if self.is_lost(step.from, &step.target) {
+                step.why
+            } else {
+                "it could not be written when it was to go back".to_owned()
+            },
+        });
+        missed.collect()
     }
 
     /// What was kept of a file: nothing for one that was not there.
@@ -813,8 +1037,8 @@ impl Beside {
     }
 
     /// The links these turns removed that are not there and cannot be made again.
-    pub fn links(&self, turns: &[u64]) -> Vec<String> {
-        let kept = |turn: &u64| self.turns.get(turn).into_iter().flatten();
+    pub fn links(&self, turns: &[Of]) -> Vec<String> {
+        let kept = |turn: &Of| self.turns.get(&turn.turn).into_iter().flatten();
         let lost = |kept: &&Kept| {
             let gone = || std::fs::symlink_metadata(place(&self.workspace, &kept.file)).is_err();
             cfg!(windows) && kept.before.link().is_some() && gone()
@@ -828,6 +1052,9 @@ impl Beside {
         if content.link().is_some() {
             // Windows lets only some users make one.
             return cfg!(windows);
+        }
+        if content.state.starts_with(NAMED) {
+            return false;
         }
         let copy = content
             .copy
@@ -876,11 +1103,12 @@ impl Beside {
     fn save(&self, turn: u64) {
         if let Some(kept) = self.turns.get(&turn) {
             let index: Value = kept.iter().map(Kept::to_json).collect();
-            let _ = write_into(
-                &self.folder_of(turn),
-                "index.json",
-                index.to_string().as_bytes(),
-            );
+            let folder = self.folder_of(turn);
+            // Whole or not at all: it is all that says which copy is of which file.
+            let _ = private_folder(&folder).and_then(|()| {
+                let index = index.to_string();
+                rune_core::paths::write_private_atomic(&folder.join("index.json"), &index)
+            });
         }
     }
 }
@@ -898,11 +1126,15 @@ type Before = std::result::Result<Option<Vec<u8>>, Lost>;
 /// Writes a file into the folder of a turn. That folder and the one around it are made so
 /// that nobody else can look into them.
 fn write_into(folder: &Utf8Path, name: &str, bytes: &[u8]) -> Result<()> {
+    private_folder(folder)?;
+    rune_core::paths::write_private_bytes(&folder.join(name), bytes)
+}
+
+fn private_folder(folder: &Utf8Path) -> Result<()> {
     if let Some(around) = folder.parent() {
         rune_core::paths::create_dir_private(around)?;
     }
-    rune_core::paths::create_dir_private(folder)?;
-    rune_core::paths::write_private_bytes(&folder.join(name), bytes)
+    rune_core::paths::create_dir_private(folder)
 }
 
 /// Moves what files held, what `which` picks of each, out of memory into `folder`, unless
@@ -1003,6 +1235,15 @@ fn place(workspace: &Utf8Path, file: &str) -> Utf8PathBuf {
     path
 }
 
+/// Whether nothing on the way to a file has become a link that leads somewhere else. The
+/// case of its own name may have changed.
+fn is_there(path: &Utf8Path) -> bool {
+    let real = spelled(path);
+    real == path
+        || cfg!(any(windows, target_os = "macos"))
+            && real.as_str().to_lowercase() == path.as_str().to_lowercase()
+}
+
 /// Makes a file what `target` says, with these bytes, or removes it.
 fn write(
     path: &Utf8Path,
@@ -1016,6 +1257,9 @@ fn write(
             std::fs::create_dir_all(folder)?;
         }
         return std::os::unix::fs::symlink(to, path);
+    }
+    if let Some(name) = target.state.strip_prefix(NAMED) {
+        return std::fs::rename(spelled(path), path.with_file_name(name));
     }
     match bytes {
         Some(bytes) => put_in_place(path, bytes, target.mode, at_once),
@@ -1074,7 +1318,7 @@ mod tests {
     }
 
     fn settled(beside: &mut Beside, turn: u64) -> usize {
-        beside.leave(turn);
+        beside.leave(turn, Vec::new());
         let nothing_held = |_: &str, _, _| false;
         let why = |_: &str, _| "a reason".to_owned();
         beside.settle(turn, nothing_held, why, |_| false).len()
@@ -1094,7 +1338,7 @@ mod tests {
             std::fs::write(work.join(name), "after, which is longer").expect("file");
         }
         assert_eq!(settled(&mut beside, 1), 2);
-        let moved = beside.restore(&[1], Way::Back, false);
+        let moved = beside.restore(&[Of::all(1)], Way::Back, false);
         assert_eq!(moved.changes.len(), 1);
         assert_eq!(moved.missed.len(), 1);
         assert_eq!(moved.missed[0].path, names[MOST_FILES + 1]);
@@ -1119,7 +1363,7 @@ mod tests {
         beside.begin(0);
         beside.remember(&file, &[]);
         beside.begin(1);
-        beside.leave(1);
+        beside.leave(1, Vec::new());
         beside.remember(&file, &[]);
         assert_eq!(beside.turns().count(), 0);
         beside.begin(2);

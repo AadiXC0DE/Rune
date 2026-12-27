@@ -18,7 +18,7 @@ pub use rune_session::shadow::{
     remove_session, store_size,
 };
 
-use crate::beside::{Beside, Missed, Way};
+use crate::beside::{Beside, Missed, Of, Way};
 
 /// Largest a workspace's checkpoint store may grow before old sessions are removed.
 pub const STORE_CAP: u64 = 1_073_741_824;
@@ -99,13 +99,22 @@ pub struct Timeline {
     /// checkpoint so far.
     running: u64,
     unsaved: SortedSet<u64>,
+    /// Turns with a command that may have changed files its words do not name. Of those
+    /// that git ignores nothing is known then.
+    unclear: SortedSet<u64>,
     undone: SortedSet<u64>,
     /// The folder the session works in, as it was recorded last.
     folder: Option<String>,
-    /// The folder it was in before with the last turn that changed files there.
-    left_behind: Option<(String, u64)>,
+    /// What it did in the folders it was in before. Their checkpoints are in other
+    /// stores, and it can come back to them.
+    away: SortedMap<String, Self>,
+    /// All turns begun in this folder.
+    begun: SortedSet<u64>,
     /// Each step back not yet redone, oldest first.
     redo: Vec<Undone>,
+    /// The commit from before the last step in either direction, which tells it from
+    /// others.
+    saved: Option<String>,
     /// Turns that changed files no checkpoint holds, as far as the copies of them tell.
     /// One that was cut off has nothing else to say so.
     beside: SortedSet<u64>,
@@ -136,13 +145,20 @@ impl Timeline {
             // What was kept of the folder before is in another store, and no undo of a
             // turn there belongs here.
             SessionEvent::WorkspaceSet { workspace } => {
-                if let Some(before) = self.folder.take().filter(|before| before != workspace) {
-                    let changed = self.changed.last().map(|turn| (before, *turn));
-                    let left_behind = changed.or(self.left_behind.take());
-                    *self = Self {
-                        left_behind,
-                        ..Self::default()
-                    };
+                let is_same = |folder: &String| {
+                    // Windows and most Macs do not tell names apart by their case.
+                    folder == workspace
+                        || cfg!(any(windows, target_os = "macos"))
+                            && folder.to_lowercase() == workspace.to_lowercase()
+                };
+                if let Some(before) = self.folder.take().filter(|before| !is_same(before)) {
+                    let mut away = std::mem::take(&mut self.away);
+                    away.insert(before, std::mem::take(self));
+                    let known = away.keys().find(|folder| is_same(folder)).cloned();
+                    *self = known
+                        .and_then(|folder| away.remove(&folder))
+                        .unwrap_or_default();
+                    self.away = away;
                 }
                 self.folder = Some(workspace.clone());
             }
@@ -155,6 +171,9 @@ impl Timeline {
                         .ok()
                         .and_then(|arguments| {
                             let command = arguments.get("command")?.as_str()?;
+                            if crate::gone::is_unclear(command) {
+                                self.unclear.insert(self.running);
+                            }
                             Some(!rune_policy::checks::reads_only(command))
                         })
                         .unwrap_or_default(),
@@ -194,6 +213,7 @@ impl Timeline {
             }
             SessionEvent::TurnStarted { turn } => {
                 self.open.insert(*turn);
+                self.begun.insert(*turn);
                 self.running = *turn;
             }
             SessionEvent::TurnFinished { turn }
@@ -212,6 +232,15 @@ impl Timeline {
                 ..
             } => {
                 self.note_outside(*turn, tree, outside, *mixed);
+                if *boundary == Boundary::End && !complete {
+                    // It could not be taken, so nothing says how the turn left the files.
+                    self.open.insert(*turn);
+                    self.starts.entry(*turn).or_insert_with(|| TurnStart {
+                        tree: tree.clone(),
+                        complete: true,
+                    });
+                    return;
+                }
                 match boundary {
                     Boundary::Start => {
                         self.starts.insert(
@@ -261,6 +290,7 @@ impl Timeline {
                 saved,
                 left,
             } => {
+                self.saved = Some(saved.clone());
                 let left = left.as_ref().unwrap_or(target);
                 match direction {
                     RestoreDirection::Undo => {
@@ -475,9 +505,50 @@ impl Timeline {
             .collect()
     }
 
+    /// Whether one of the turns of this request may have changed files nobody knows of.
+    fn is_unclear(&self, request: &RestoreRequest) -> bool {
+        let of_step = request.rest || request.direction == RestoreDirection::Redo;
+        let redone = self.redo.last().filter(|_| of_step);
+        redone.map_or_else(
+            || {
+                let mut turns = self.unclear.iter();
+                turns.any(|turn| *turn >= request.turn && !self.undone.contains(turn))
+            },
+            |step| step.turns.iter().any(|turn| self.unclear.contains(turn)),
+        )
+    }
+
+    /// What to say when no turn is left to take back.
+    fn nothing_left(&self) -> String {
+        let known = if self.changed.is_empty() {
+            "no turn in this session changed files"
+        } else {
+            "each turn that changed files is taken back"
+        };
+        if self.unclear.is_empty() {
+            return format!("nothing to undo: {known}");
+        }
+        format!(
+            "nothing to undo that Rune knows of: {known}, but a command may have changed files \
+             that git ignores"
+        )
+    }
+
     /// Notes which turns have copies of files that no checkpoint holds.
-    pub fn know_beside(&mut self, beside: &Beside) {
+    fn know_beside(&mut self, beside: &mut Beside) {
+        beside.leave_out(|turn| self.away.values().any(|away| away.begun.contains(&turn)));
         self.beside = beside.turns().collect();
+    }
+
+    /// The folder the session was in before with the last turn that changed files there
+    /// and is not taken back.
+    fn left_behind(&self) -> Option<(String, u64)> {
+        let changed = |(folder, away): (&String, &Self)| {
+            let turn = away.not_undone(0).last()?;
+            Some((folder.clone(), turn))
+        };
+        let changed = self.away.iter().filter_map(changed);
+        changed.max_by_key(|(_, turn)| *turn)
     }
 
     /// The tree `turn` is known to have started from, while it runs and after.
@@ -576,6 +647,8 @@ pub struct RestoreRequest {
     /// Set when `target` is a checkpoint asked for by its id and not the state
     /// before the turn, which may be the one thing that is not known.
     pub by_id: bool,
+    /// Set to do what an earlier try left, and no more.
+    pub rest: bool,
 }
 
 /// What a restore did.
@@ -594,6 +667,8 @@ pub struct Restored {
     pub changes: Vec<FileChange>,
     /// Files no checkpoint holds, and of which no copy was kept.
     pub missed: Vec<Missed>,
+    /// Whether a command may have changed files that nobody knows of.
+    pub unclear: bool,
 }
 
 impl Restored {
@@ -614,6 +689,9 @@ impl Restored {
     /// workspace only when nothing had to be left out.
     pub fn heading(&self, to: &str) -> String {
         let left = self.left().len();
+        if left == 0 && self.unclear {
+            return format!("restored all Rune knows of to {to}");
+        }
         if left == 0 {
             return format!("restored the workspace to {to}");
         }
@@ -642,6 +720,9 @@ impl Restored {
         let missed = self.missed.iter().map(|missed| missed.line(done));
         let others = self.missed.len().saturating_sub(LISTED);
         let others = (others > 0).then(|| format!("and {others} more that stay as they are"));
+        let unclear = self.unclear.then(|| {
+            "a command may have changed files that git ignores; those are not looked at".to_owned()
+        });
         back.into_iter()
             .take(LISTED)
             .map(line)
@@ -649,6 +730,7 @@ impl Restored {
             .chain(left.into_iter().map(line))
             .chain(missed.take(LISTED))
             .chain(others)
+            .chain(unclear)
             .collect()
     }
 
@@ -657,8 +739,13 @@ impl Restored {
         /// Most files named.
         const NAMED: usize = 20;
         let left = self.left();
+        let unclear = if self.unclear {
+            " What a command did to files that git ignores is not known and still stands."
+        } else {
+            ""
+        };
         if left.is_empty() {
-            return format!("Files were restored to their state {to}.");
+            return format!("Files were restored to their state {to}.{unclear}");
         }
         let mut names: Vec<String> = left
             .iter()
@@ -670,7 +757,7 @@ impl Restored {
         }
         format!(
             "Files were restored to their state {to}, but not all of them. Not restored, and \
-             still as they were: {}. Read them before you rely on what they hold.",
+             still as they were: {}. Read them before you rely on what they hold.{unclear}",
             names.join(", ")
         )
     }
@@ -753,22 +840,51 @@ pub fn restore_to(
     {
         return Err(incomplete(request.turn));
     }
-    let (before, skipped) = shadow.stage()?;
-    let mut back = shadow.step_back(&before, &timeline.steps(request))?;
     timeline.know_beside(beside);
-    let turns = timeline.beside_steps(request);
-    // What a link led to is where it was. Its files are not put in the place of the link.
-    back.tree = shadow.leaving(&back.tree, &before, &beside.links(&turns))?;
+    let (before, skipped) = shadow.stage()?;
     let way = if request.direction == RestoreDirection::Redo {
         Way::Forward
     } else {
         Way::Back
     };
+    let half = shadow.cut_off_restore(session).as_ref().and_then(halfway);
+    let half = half.filter(|(of, _)| *of == way).map(|(_, step)| step);
+    let undone = |turn| timeline.undone.contains(&turn);
+    let left_over = match way {
+        Way::Back => beside.stuck(undone),
+        Way::Forward => beside.waiting(undone),
+    };
+    let (mut steps, mut turns) = (Vec::new(), left_over);
+    if request.rest {
+        steps.extend(half);
+    } else if way == Way::Back {
+        steps.extend(half.into_iter().chain(timeline.steps(request)));
+    } else {
+        steps = timeline.steps(request);
+        turns.clear();
+    }
+    let mut back = shadow.step_back(&before, &steps)?;
+    if !request.rest {
+        turns.extend(timeline.beside_steps(request).into_iter().map(Of::all));
+        rune_core::sort::by_key(&mut turns, |of| of.turn);
+    }
+    // What a link led to is where it was. Its files are not put in the place of the link.
+    let mut stay = beside.links(&turns);
+    if request.rest {
+        // What was changed since the try has found its owner.
+        stay.extend(back.both.drain(..).map(|change| change.path));
+    }
+    back.tree = shadow.leaving(&back.tree, &before, &stay)?;
     if !force {
         // Nothing of another repository is written, so nothing there can be lost.
         back.both
             .retain(|change| change.kind != ChangeKind::Repository);
-        back.both.extend(beside.changed_since(&turns, way));
+        // After a crash nothing says yet which of the two has a file.
+        for change in beside.changed_since(&turns, way) {
+            if !back.both.iter().any(|both| both.path == change.path) {
+                back.both.push(change);
+            }
+        }
         if !back.both.is_empty() {
             return Ok(RestoreReport::OutsideChanges(back.both));
         }
@@ -781,7 +897,8 @@ pub fn restore_to(
             changes.iter().map(FileChange::reversed).collect()
         }
     };
-    let part = way == Way::Back && !turns.contains(&request.turn);
+    let part = way == Way::Back && !request.rest && !turns.contains(&Of::all(request.turn));
+    let unclear = timeline.is_unclear(request);
     let finish = |changes: Vec<FileChange>, beside: &mut Beside| {
         let moved = beside.restore(&turns, way, dry_run);
         let mut missed = moved.missed;
@@ -799,10 +916,20 @@ pub fn restore_to(
             change.kind != ChangeKind::Kept || !known()
         });
         changes.extend(as_turn(moved.changes));
-        RestoreReport::Done(Restored { changes, missed })
+        RestoreReport::Done(Restored {
+            changes,
+            missed,
+            unclear,
+        })
     };
     if dry_run {
         let changes = shadow.restoring(&before, &back.tree)?;
+        return Ok(finish(changes, beside));
+    }
+    if request.rest {
+        // The log has it already.
+        let changes = shadow.restore(&before, &back.tree)?;
+        shadow.end_restore(session);
         return Ok(finish(changes, beside));
     }
     let saved = shadow.commit(session, "before restore", before.clone(), skipped)?;
@@ -821,33 +948,85 @@ pub fn restore_to(
     };
     // Whoever is killed in the middle still finds the way back.
     shadow.begin_restore(session, &event)?;
-    let restored = shadow.restore(&before, &back.tree);
-    let restored = restored.map(|changes| finish(changes, beside));
-    let recorded = restored.and_then(|report| record(event.clone()).map(|()| report));
+    let changes = match shadow.restore(&before, &back.tree) {
+        Ok(changes) => changes,
+        Err(error) => {
+            // Where some files could not even be put back, the note stays with them.
+            if error.detail().invariant.as_deref() != Some(Shadow::HALF) {
+                shadow.end_restore(session);
+            }
+            return Err(error);
+        }
+    };
+    let report = finish(changes, beside);
+    // Should the disk be full, the note tells the next try what was done.
+    record(event.clone())?;
     shadow.end_restore(session);
-    let report = recorded?;
     timeline.apply(&event);
     Ok(report)
 }
 
-/// What to say of a step back that was cut off, once it is in the log.
-pub const CUT_OFF: &str = "the last step back was cut off, so some files did not go back; /redo brings all of them to where they were before it, and then you can go back again";
+/// What a restore that was cut off has left to do, and which way.
+fn halfway(event: &SessionEvent) -> Option<(Way, Step)> {
+    let SessionEvent::Restored {
+        direction,
+        target,
+        saved,
+        left,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let way = if *direction == RestoreDirection::Redo {
+        Way::Forward
+    } else {
+        Way::Back
+    };
+    let step = Step {
+        from: Some(saved.clone()),
+        to: left.as_ref().unwrap_or(target).clone(),
+        outside: Vec::new(),
+        unsure: false,
+    };
+    Some((way, step))
+}
 
-/// Writes a step back that was cut off into the log, as if it were done: what it had
-/// saved before is what `/redo` then goes to. Says whether there was one.
+/// Writes a step that was cut off into the log, as if it were done: what it had saved
+/// before is what the way back then goes to. The note of it stays until the rest is done.
+/// Returns what the user is told, if there was one.
 pub fn take_up_cut_off(
-    shadow: &Shadow,
+    store: &Utf8Path,
     session: &str,
     timeline: &mut Timeline,
+    beside: &mut Beside,
     record: &Record,
-) -> Result<bool> {
-    let Some(event) = shadow.cut_off_restore(session) else {
-        return Ok(false);
+) -> Result<Option<&'static str>> {
+    let Some(event) = Shadow::noted(store, session) else {
+        return Ok(None);
     };
-    record(event.clone())?;
-    shadow.end_restore(session);
-    timeline.apply(&event);
-    Ok(true)
+    let SessionEvent::Restored {
+        saved, direction, ..
+    } = &event
+    else {
+        return Ok(None);
+    };
+    if timeline.saved.as_ref() != Some(saved) {
+        timeline.apply(&event);
+        if *direction != RestoreDirection::Redo
+            && let Some(step) = timeline.redo.last()
+        {
+            beside.stick(&step.turns);
+        }
+        record(event.clone())?;
+    }
+    Ok(Some(if *direction == RestoreDirection::Redo {
+        "the last step forward was cut off, so some files are still as before it; /redo does the \
+         rest"
+    } else {
+        "the last step back was cut off, so some files did not go back; /undo does the rest, and \
+         /redo brings all of them to where they were before it"
+    }))
 }
 
 /// Which restore a command asks for.
@@ -867,8 +1046,39 @@ pub fn undo_or_redo(
     ask: RestoreAsk,
     dry_run: bool,
 ) -> (Vec<String>, Option<String>) {
-    let mut update = None;
     let redo = matches!(ask, RestoreAsk::Redo | RestoreAsk::RedoConfirm);
+    let mut confirmed = matches!(ask, RestoreAsk::UndoConfirm | RestoreAsk::RedoConfirm);
+    let said = |request: &RestoreRequest, restored: &Restored| {
+        let side = if redo { "after" } else { "before" };
+        let to = format!("{side} turn {}", request.turn);
+        let heading = if dry_run {
+            format!("undo preview: going back to {to} would")
+        } else {
+            restored.heading(&to)
+        };
+        let lines = std::iter::once(heading).chain(restored.lines(redo, !dry_run));
+        (lines.collect::<Vec<_>>(), restored.told(&to))
+    };
+    match checkpoints.do_the_rest(redo, dry_run) {
+        Ok(None) => {}
+        Ok(Some((request, restored, cut_off))) => {
+            let (mut lines, told) = said(&request, &restored);
+            if cut_off || !restored.changes.is_empty() {
+                return (lines, (!dry_run).then_some(told));
+            }
+            if !confirmed {
+                let command = if redo { "/redo" } else { "/undo" };
+                lines.push(format!(
+                    "{command} tries again; {command} confirm goes on without it"
+                ));
+                return (lines, None);
+            }
+            // That was what it was for.
+            confirmed = false;
+        }
+        Err(error) => return (error_lines(&error), None),
+    }
+    let mut update = None;
     let outcome = checkpoints.restore(
         |timeline| {
             let found = if redo {
@@ -896,40 +1106,42 @@ pub fn undo_or_redo(
                     RestoreDirection::Undo
                 },
                 by_id: false,
+                rest: false,
             }))
         },
-        matches!(ask, RestoreAsk::UndoConfirm | RestoreAsk::RedoConfirm),
+        confirmed,
         dry_run,
     );
     let lines = match outcome {
         Ok(None) if redo => vec!["nothing to redo".to_owned()],
         Ok(None) if let Some(turn) = checkpoints.unsaved() => error_lines(&never_saved(turn)),
-        Ok(None) => vec![match checkpoints.timeline().left_behind {
+        Ok(None) => std::iter::once(match checkpoints.timeline().left_behind() {
             Some((folder, turn)) => format!(
                 "nothing to undo here: turn {turn} was in {}, and its checkpoints are kept for \
                  that folder",
                 rune_core::paths::display_path(&folder)
             ),
-            None => "nothing to undo: no turn in this session changed files".to_owned(),
-        }],
+            None => checkpoints.timeline().nothing_left(),
+        })
+        .chain(
+            checkpoints
+                .still_missed()
+                .iter()
+                .map(|missed| missed.line(true)),
+        )
+        .collect(),
         Ok(Some((_, RestoreReport::OutsideChanges(changes)))) => {
             outside_change_lines(&changes, redo)
         }
         Ok(Some((request, RestoreReport::Done(restored)))) => {
-            let to = format!(
-                "{} turn {}",
-                if redo { "after" } else { "before" },
-                request.turn
-            );
-            let heading = if dry_run {
-                format!("undo preview: going back to {to} would")
-            } else {
-                update = Some(restored.told(&to));
-                restored.heading(&to)
-            };
-            std::iter::once(heading)
-                .chain(restored.lines(redo, !dry_run))
-                .collect()
+            let (mut lines, told) = said(&request, &restored);
+            if !dry_run {
+                update = Some(told);
+                if !redo && !restored.missed.is_empty() && checkpoints.has_rest() {
+                    lines.push("/undo again does the rest once that is solved".to_owned());
+                }
+            }
+            lines
         }
         Err(err) => error_lines(&err),
     };
@@ -954,6 +1166,15 @@ pub fn outside_change_lines(changes: &[FileChange], redo: bool) -> Vec<String> {
         .to_owned(),
     );
     lines
+}
+
+/// What can follow the two commands.
+pub const fn usage(redo: bool) -> &'static str {
+    if redo {
+        "usage: /redo [confirm]"
+    } else {
+        "usage: /undo [preview|confirm]"
+    }
 }
 
 /// An error and its hint, one line each.
@@ -1009,9 +1230,10 @@ pub struct Own {
     files: SortedSet<String>,
     /// Those somebody else changed after that.
     mixed: SortedSet<String>,
-    /// When its commands ran, and what was found changed after them.
+    /// When its commands ran, and what was found changed after them, each as it is
+    /// spelled.
     ran: Vec<(SystemTime, SystemTime)>,
-    changed: SortedSet<String>,
+    changed: SortedMap<String, String>,
     /// Whether something else ran that can change any file.
     unseen: bool,
 }
@@ -1061,7 +1283,7 @@ impl Own {
         let Some(time) = last_change(&workspace.join(file)) else {
             return Whose::Turn;
         };
-        let found = named || self.changed.contains(&name);
+        let found = named || self.changed.contains_key(&name);
         // One that is moved can keep its time.
         if time < began {
             return if found { Whose::Turn } else { Whose::Both };
@@ -1299,7 +1521,8 @@ pub fn own_changes(
         ran: commands.iter().filter_map(|changes| changes.ran).collect(),
         changed: commands
             .iter()
-            .flat_map(|changes| changes.files.iter().cloned().map(lower))
+            .flat_map(|changes| &changes.files)
+            .map(|file| (file.to_lowercase(), file.clone()))
             .collect(),
         unseen,
     }
@@ -1347,8 +1570,9 @@ struct State {
     /// How the calls of the turn call the files they name, with the name each has.
     names: Vec<(String, String)>,
     latest: Option<CheckpointRecord>,
-    /// Whether a snapshot was asked for, rather than only the preparation.
-    asked: bool,
+    /// How many jobs were sent when the last snapshot of a turn was asked for, rather than
+    /// the preparation, which belongs to no session.
+    asked: u64,
     /// Jobs sent and jobs finished, so a restore can wait for the queue to drain.
     sent: u64,
     done: u64,
@@ -1369,6 +1593,15 @@ impl Shared {
 
     fn beside(&self) -> std::sync::MutexGuard<'_, Beside> {
         self.beside.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits at most so long until something `is` so, and says whether it is.
+    fn wait_for(&self, wait: Duration, is: impl Fn(&State) -> bool) -> bool {
+        let state = self.lock();
+        let waited = self
+            .ready
+            .wait_timeout_while(state, wait, |state| !is(state));
+        is(&waited.unwrap_or_else(PoisonError::into_inner).0)
     }
 }
 
@@ -1535,8 +1768,9 @@ pub struct Checkpoints {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     shadow: Arc<Mutex<Shadow>>,
-    /// The folder of it, which is known also while a snapshot is written.
+    /// The folder of it and the project, which are known also while a snapshot is written.
     store: Utf8PathBuf,
+    workspace: Utf8PathBuf,
     record: Record,
 }
 
@@ -1565,7 +1799,10 @@ impl Checkpoints {
         delay: Duration,
     ) -> Self {
         let shared = Arc::new(Shared {
-            beside: Mutex::new(beside_of(&shadow, &session)),
+            beside: Mutex::new(beside_of(
+                &shadow.session_folder(&session),
+                shadow.workspace(),
+            )),
             state: Mutex::new(State {
                 session,
                 ..State::default()
@@ -1575,6 +1812,7 @@ impl Checkpoints {
         let (sender, receiver) = channel::unbounded::<Option<Job>>();
         let worker_shared = Arc::clone(&shared);
         let store = shadow.git_dir().to_owned();
+        let workspace = shadow.workspace().to_owned();
         let shadow = Arc::new(Mutex::new(shadow));
         let worker_shadow = Arc::clone(&shadow);
         let worker_record = Arc::clone(&record);
@@ -1593,6 +1831,11 @@ impl Checkpoints {
                         Some(job) => take(&shadow, &session, &worker_record, &worker_shared, job),
                         None => shadow.stage().map(|_| ()),
                     };
+                    if outcome.is_err()
+                        && let Some(job) = &job
+                    {
+                        give_up(&worker_record, &worker_shared, job);
+                    }
                     let ends = job
                         .as_ref()
                         .is_some_and(|job| job.boundary == Boundary::End);
@@ -1625,6 +1868,7 @@ impl Checkpoints {
             worker,
             shadow,
             store,
+            workspace,
             record,
         }
     }
@@ -1652,10 +1896,32 @@ impl Checkpoints {
         }
     }
 
-    /// Waits until the snapshots asked for are written, so none of them is
+    /// Waits until the snapshots of turns are written, so none of them is
     /// recorded in a session opened next.
     pub fn settle(&self) {
-        self.wait_idle(RESTORE_WAIT);
+        self.shared
+            .wait_for(RESTORE_WAIT, |state| state.done >= state.asked);
+    }
+
+    /// Waits a moment for the snapshots of turns or, for a step `back` or forward, for all.
+    /// Where that is not enough, returns a thread that ends when they are written: somebody
+    /// has to keep the terminal alive meanwhile.
+    pub fn still_writing(&self, back: bool) -> Option<JoinHandle<()>> {
+        /// How long that goes without a word.
+        const QUIET: Duration = Duration::from_millis(300);
+        let written = move |state: &State| {
+            let timeline = &state.timeline;
+            let steps = timeline.undo_target().is_some() || timeline.redo_target().is_some();
+            state.done >= state.asked && (!back || !steps || state.done >= state.sent)
+        };
+        if self.shared.wait_for(QUIET, written) {
+            return None;
+        }
+        let shared = Arc::clone(&self.shared);
+        let wait = move || {
+            shared.wait_for(Duration::MAX, written);
+        };
+        crate::on_thread("rune-waiting", Box::new(wait)).ok()
     }
 
     fn session(&self) -> String {
@@ -1675,15 +1941,107 @@ impl Checkpoints {
             .map(|log| log.events.into_iter().map(|frame| frame.event).collect())
             .unwrap_or_default();
         let mut timeline = Timeline::from_events(&events);
-        let cut_off = {
-            let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
-            let beside = beside_of(&shadow, id.as_str());
-            timeline.know_beside(&beside);
-            *self.shared.beside() = beside;
-            take_up_cut_off(&shadow, id.as_str(), &mut timeline, &self.record)
-        };
+        // The store is not needed for that, which the preparation can have for long.
+        let mut beside = beside_of(&paths.session_dir(id), &self.workspace);
+        timeline.know_beside(&mut beside);
+        let session = id.as_str();
+        let cut_off = take_up_cut_off(
+            &self.store,
+            session,
+            &mut timeline,
+            &mut beside,
+            &self.record,
+        );
+        *self.shared.beside() = beside;
         self.follow(id.as_str(), timeline, same_files);
-        cut_off.is_ok_and(|cut_off| cut_off).then_some(CUT_OFF)
+        cut_off.ok().flatten()
+    }
+
+    /// Does what the last step in this direction left: it was cut off, or files could not
+    /// be written. Returns what came of it and whether it was cut off, or nothing where
+    /// nothing is left that could be done.
+    fn do_the_rest(
+        &self,
+        redo: bool,
+        dry_run: bool,
+    ) -> Result<Option<(RestoreRequest, Restored, bool)>> {
+        let way = if redo { Way::Forward } else { Way::Back };
+        let mut cut_off = false;
+        if Shadow::noted(&self.store, &self.session()).is_some() && self.wait_idle(RESTORE_WAIT) {
+            // One that failed in this run is taken up as one of an earlier run.
+            let mut timeline = self.timeline();
+            let session = self.session();
+            let mut beside = self.shared.beside();
+            take_up_cut_off(
+                &self.store,
+                &session,
+                &mut timeline,
+                &mut beside,
+                &self.record,
+            )?;
+            drop(beside);
+            self.shared.lock().timeline = timeline;
+        }
+        let outcome = self.restore(
+            |timeline| {
+                let shadow = Shadow::noted(&self.store, &self.session());
+                let half = shadow.as_ref().and_then(halfway);
+                cut_off = half.is_some_and(|(of, _)| of == way);
+                let beside = self.shared.beside();
+                let undone = |turn| timeline.undone.contains(&turn);
+                let last = timeline.redo.last();
+                // What came between has made an end of it.
+                let of_last = |turn| last.is_some_and(|step| step.turns.contains(&turn));
+                let turns = if redo {
+                    beside.waiting(undone)
+                } else {
+                    beside.stuck(|turn| undone(turn) && of_last(turn))
+                };
+                if !cut_off && !beside.can_go_on(&turns, way) {
+                    return Ok(None);
+                }
+                let turn = if redo {
+                    turns.last().map_or(timeline.running, |of| of.turn)
+                } else {
+                    last.and_then(|step| step.turns.first().copied())
+                        .unwrap_or(timeline.running)
+                };
+                Ok(Some(RestoreRequest {
+                    turn,
+                    target: String::new(),
+                    direction: if redo {
+                        RestoreDirection::Redo
+                    } else {
+                        RestoreDirection::Undo
+                    },
+                    by_id: false,
+                    rest: true,
+                }))
+            },
+            false,
+            dry_run,
+        )?;
+        Ok(match outcome {
+            Some((request, RestoreReport::Done(restored))) => Some((request, restored, cut_off)),
+            _ => None,
+        })
+    }
+
+    /// Whether the last step back left files that could go back.
+    fn has_rest(&self) -> bool {
+        let timeline = self.timeline();
+        let beside = self.shared.beside();
+        beside.can_go_on(
+            &beside.stuck(|turn| timeline.undone.contains(&turn)),
+            Way::Back,
+        )
+    }
+
+    /// The files that turns changed that are taken back, and that are not back.
+    fn still_missed(&self) -> Vec<Missed> {
+        let timeline = self.timeline();
+        let beside = self.shared.beside();
+        beside.still_missed(&beside.stuck(|turn| timeline.undone.contains(&turn)))
     }
 
     /// The session's checkpoints and restores so far.
@@ -1694,13 +2052,7 @@ impl Checkpoints {
     /// Blocks until every queued snapshot is written, at most `wait`.
     /// Returns false on timeout.
     pub fn wait_idle(&self, wait: Duration) -> bool {
-        let state = self.shared.lock();
-        let (state, _) = self
-            .shared
-            .ready
-            .wait_timeout_while(state, wait, |state| state.done < state.sent)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.done >= state.sent
+        self.shared.wait_for(wait, |state| state.done >= state.sent)
     }
 
     /// Waits for queued snapshots, then restores for the request `choose` picks.
@@ -1712,17 +2064,25 @@ impl Checkpoints {
         force: bool,
         dry_run: bool,
     ) -> Result<Option<(RestoreRequest, RestoreReport)>> {
-        if !self.wait_idle(RESTORE_WAIT) {
-            return Err(RuneError::new(
+        let of_turns = |state: &State| state.done >= state.asked;
+        let busy = || {
+            RuneError::new(
                 ErrorCode::LimitExceeded,
                 "a checkpoint is still being written; try again in a moment",
-            ));
+            )
+        };
+        if !self.shared.wait_for(RESTORE_WAIT, of_turns) {
+            return Err(busy());
         }
-        let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
         let mut timeline = self.timeline();
         let Some(request) = choose(&timeline)? else {
             return Ok(None);
         };
+        // The preparation has the store for as long as it takes.
+        if !self.wait_idle(RESTORE_WAIT) {
+            return Err(busy());
+        }
+        let shadow = self.shadow.lock().unwrap_or_else(PoisonError::into_inner);
         let session = self.session();
         let stores = Stores {
             shadow: &shadow,
@@ -1911,6 +2271,13 @@ impl Checkpoints {
         }
         self.shared.lock().names.append(&mut change.names);
         let mut missed = Vec::new();
+        if let Some((line, _)) = &change.line
+            && crate::gone::is_unclear(line)
+        {
+            let mut state = self.shared.lock();
+            let turn = state.requested;
+            state.timeline.unclear.insert(turn);
+        }
         if let Some((line, directory)) = &change.line
             && let Some(dialect) = rune_policy::effects::Dialect::of(&rune_exec::shell().0)
         {
@@ -1934,6 +2301,38 @@ impl Checkpoints {
         let mut files = change.files;
         files.retain(|file| !Utf8Path::new(file).is_absolute());
         self.keep_originals(workspace, (!change.any).then_some(files), say);
+    }
+
+    /// The files that commands were found to have changed and no checkpoint takes: those
+    /// in a repository of their own, and those that are too large.
+    fn not_kept(&self, own: &Own) -> Vec<Missed> {
+        let workspace = self.workspace.as_path();
+        let mut found = Vec::new();
+        for file in own.changed.values() {
+            let large = std::fs::symlink_metadata(workspace.join(file))
+                .is_ok_and(|meta| meta.len() > rune_session::shadow::LARGE_FILE_BYTES);
+            let why = if let Some(repository) = repository_of(workspace, file) {
+                format!("it is in the repository {repository}/")
+            } else if large {
+                crate::beside::NEW_AND_LARGE.to_owned()
+            } else {
+                continue;
+            };
+            found.push(Missed {
+                path: file.clone(),
+                why,
+            });
+        }
+        if !found.is_empty() {
+            let stored = self.stored();
+            let beside = self.shared.beside();
+            // The large ones that were there are looked at with the last snapshot.
+            found.retain(|missed| {
+                !stored.contains(&missed.path)
+                    && !beside.left_out().any(|file| *file == missed.path)
+            });
+        }
+        found
     }
 
     /// The files the first snapshot of the turn holds as they were before it, or none
@@ -2003,13 +2402,8 @@ impl Checkpoints {
 
     /// Whether the start snapshot of the current turn is written within `wait`.
     fn start_taken(&self, wait: Duration) -> bool {
-        let state = self.shared.lock();
-        let (state, _) = self
-            .shared
-            .ready
-            .wait_timeout_while(state, wait, |state| state.started < state.requested)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.started >= state.requested
+        self.shared
+            .wait_for(wait, |state| state.started >= state.requested)
     }
 
     /// Blocks until the start snapshot of the current turn is written, at most `wait`.
@@ -2112,7 +2506,8 @@ impl Checkpoints {
     ///
     /// Returns the files it changed that undo will not bring back.
     pub fn turn_finished(&self, turn: u64, own: Option<Own>) -> Vec<Missed> {
-        let mut missed = self.shared.beside().leave(turn);
+        let more = own.as_ref().map(|own| self.not_kept(own));
+        let mut missed = self.shared.beside().leave(turn, more.unwrap_or_default());
         if !missed.is_empty() {
             let stored = self.stored();
             missed.retain(|missed| !stored.contains(&missed.path));
@@ -2140,9 +2535,12 @@ impl Checkpoints {
     fn queue(&self, job: Option<Job>) {
         if let Some(sender) = &self.sender {
             let mut state = self.shared.lock();
-            state.asked |= job.is_some();
+            let of_turn = job.is_some();
             if sender.send(job).is_ok() {
                 state.sent = state.sent.saturating_add(1);
+                if of_turn {
+                    state.asked = state.sent;
+                }
             }
         }
     }
@@ -2153,7 +2551,7 @@ impl Drop for Checkpoints {
     /// there was no turn nothing is lost, so whoever leaves again does not wait.
     fn drop(&mut self) {
         self.sender.take();
-        if !self.shared.lock().asked {
+        if self.shared.lock().asked == 0 {
             return;
         }
         if let Some(worker) = self.worker.take() {
@@ -2162,10 +2560,9 @@ impl Drop for Checkpoints {
     }
 }
 
-/// What was kept of the files of a session that no checkpoint holds.
-pub fn beside_of(shadow: &Shadow, session: &str) -> Beside {
-    let folder = shadow.session_folder(session).join(crate::beside::FOLDER);
-    Beside::open(folder, shadow.workspace())
+/// What was kept of the files of a session that no checkpoint holds, by its folder.
+pub fn beside_of(folder: &Utf8Path, workspace: &Utf8Path) -> Beside {
+    Beside::open(folder.join(crate::beside::FOLDER), workspace)
 }
 
 /// The repository inside the project that a file is in, by its folder.
@@ -2229,9 +2626,55 @@ fn unheld(
     )
 }
 
+/// Notes a snapshot that could not be taken, so that what the turn did is not taken for
+/// nothing, and what came before it not for its work.
+fn give_up(record: &Record, shared: &Shared, job: &Job) {
+    let (tree, turn) = {
+        let state = shared.lock();
+        let start = state.timeline.starts.get(&job.turn);
+        let tree = start.map(|start| start.tree.clone());
+        (tree.or_else(|| state.timeline.current.clone()), job.turn)
+    };
+    let nothing = job
+        .own
+        .as_ref()
+        .is_some_and(|(_, own)| !own.unseen && own.files.is_empty() && own.ran.is_empty());
+    if job.boundary == Boundary::End && nothing {
+        return;
+    }
+    let Some(tree) = tree else {
+        // There is none it could be told from.
+        shared.lock().timeline.unsaved.insert(turn);
+        return;
+    };
+    let unknown = CheckpointRecord {
+        turn,
+        boundary: job.boundary,
+        snapshot: Snapshot {
+            tree,
+            commit: String::new(),
+            parent: None,
+            skipped: Vec::new(),
+        },
+        complete: false,
+        before: None,
+        outside: Vec::new(),
+        mixed: false,
+        unheld: Vec::new(),
+    };
+    let _ = record(unknown.event());
+    shared.lock().timeline.apply(&unknown.event());
+}
+
 /// Takes one snapshot and records it, unless it repeats the previous one.
 fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &Job) -> Result<()> {
     let staged = shadow.stage();
+    if job.boundary == Boundary::Start
+        && let Ok((_, skipped)) = &staged
+    {
+        // Before anybody is told to go on: a command can remove one at once.
+        shared.beside().note_large(skipped);
+    }
     let mut originals = Vec::new();
     let (mut complete, previous) = {
         let mut state = shared.lock();
@@ -2280,10 +2723,18 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
     });
     let elsewhere = elsewhere.unwrap_or_default();
     if job.boundary == Boundary::Start {
-        shared.beside().note_large(&skipped);
+        // Whoever goes on has made an end of a step that was cut off.
+        shadow.end_restore(session);
     } else if let Some(start) = start {
-        if job.own.is_none() {
-            shared.beside().add_large(job.turn);
+        let own = job.own.as_ref();
+        if own.is_none_or(|(_, own)| own.unseen || !own.ran.is_empty()) {
+            let theirs = |file: &str| {
+                own.is_some_and(|(began, own)| {
+                    let whose = own.whose(shadow.workspace(), file, *began, &elsewhere, false);
+                    whose != Whose::Turn
+                })
+            };
+            shared.beside().add_large(job.turn, &skipped, theirs);
         }
         let beside = shared.beside().has(job.turn);
         if start != tree && (beside || (sure && job.own.is_some())) {
@@ -2582,11 +3033,16 @@ mod tests {
         events.push(works_in("/new"));
         assert_eq!(undo(&events), None);
         // It is still known where they were.
-        let left = Timeline::from_events(&events).left_behind;
+        let left = Timeline::from_events(&events).left_behind();
         assert_eq!(left, Some(("/old".to_owned(), 1)));
         events.push(checkpoint(2, Boundary::Start, "n1"));
         events.push(checkpoint(2, Boundary::End, "n2"));
         assert_eq!(undo(&events), Some((2, "n1".to_owned())));
+        // Back in the first one, what was done there can be taken back again.
+        events.push(works_in("/old"));
+        assert_eq!(undo(&events), Some((1, "t0".to_owned())));
+        let left = Timeline::from_events(&events).left_behind();
+        assert_eq!(left, Some(("/new".to_owned(), 2)));
     }
 
     #[test]
@@ -2628,6 +3084,7 @@ mod tests {
             target: target.to_owned(),
             direction: RestoreDirection::Turn,
             by_id,
+            rest: false,
         };
         let steps = timeline.steps(&request).into_iter();
         let way = steps.map(|step| {
@@ -2708,6 +3165,7 @@ mod tests {
                 target: timeline.before_turn(turn).expect("start").tree,
                 direction: RestoreDirection::Turn,
                 by_id: false,
+                rest: false,
             };
             {
                 let stores = Stores {
@@ -3212,7 +3670,7 @@ mod tests {
         let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
         assert_eq!(
             lines,
-            ["nothing to undo: no turn in this session changed files"]
+            ["nothing to undo: each turn that changed files is taken back"]
         );
         undo_or_redo(&checkpoints, RestoreAsk::Redo, false);
         for name in names {
@@ -3257,6 +3715,120 @@ mod tests {
         assert_eq!(read(), "mine again\n");
         undo(RestoreAsk::Redo);
         assert_eq!(read(), "after\n");
+    }
+
+    /// The turn counted as taken back, and nothing but `/redo` and `/undo` helped.
+    #[test]
+    fn an_undo_that_could_not_write_a_file_is_finished_by_the_next() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        unheld_files(&fixture);
+        std::fs::create_dir(fixture.workspace.join("own")).expect("folder");
+        let ignored = "own/settings.local.json";
+        let path = fixture.workspace.join(ignored);
+        std::fs::write(&path, "mine\n").expect("file");
+        let (checkpoints, id) = worker(&fixture, Duration::ZERO);
+        let files = ["a.txt", ignored];
+        turn_over(&checkpoints, &fixture.workspace, 1, &["new.out"]);
+        turn_over(&checkpoints, &fixture.workspace, 2, &files);
+        let read = |name: &str| std::fs::read_to_string(fixture.workspace.join(name)).ok();
+        let undo = |checkpoints: &Checkpoints, ask| undo_or_redo(checkpoints, ask, false);
+        // One that cannot even be read is not said to have changed.
+        if let Some(closed) = crate::session::test_support::Unreadable::new(&path) {
+            for heading in ["restored 1 of 2 files", "restored 0 of 1 file"] {
+                let (lines, _) = undo(&checkpoints, RestoreAsk::Undo);
+                assert!(lines[0].starts_with(heading), "{lines:?}");
+            }
+            drop(closed);
+            let (lines, _) = undo(&checkpoints, RestoreAsk::Undo);
+            assert_eq!(
+                lines[0], "restored the workspace to before turn 2",
+                "{lines:?}"
+            );
+            undo(&checkpoints, RestoreAsk::Redo);
+            assert_eq!(
+                read(ignored).as_deref(),
+                Some(
+                    "after
+"
+                )
+            );
+        }
+        let Some(stuck) = crate::session::test_support::Stuck::new(&path) else {
+            return;
+        };
+        let (lines, told) = undo(&checkpoints, RestoreAsk::Undo);
+        assert_eq!(
+            lines[0], "restored 1 of 2 files to before turn 2",
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "restored a.txt +1 -1");
+        assert!(
+            lines[2].starts_with(&format!("not restored: {ignored} (")),
+            "{lines:?}"
+        );
+        assert!(!lines[2].contains("os error"), "{lines:?}");
+        assert_eq!(lines[3], "/undo again does the rest once that is solved");
+        assert!(told.expect("told").contains(ignored));
+        // Still not: it is said again, and no other turn is taken back in its place.
+        let (lines, told) = undo(&checkpoints, RestoreAsk::Undo);
+        assert_eq!(
+            lines[0], "restored 0 of 1 file to before turn 2",
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[2],
+            "/undo tries again; /undo confirm goes on without it"
+        );
+        assert_eq!((told, read("new.out").as_deref()), (None, Some("after\n")));
+        drop(checkpoints);
+        drop(stuck);
+
+        // A later run knows of it too.
+        let checkpoints = reopened(&fixture, &id);
+        let (lines, _) = undo(&checkpoints, RestoreAsk::Undo);
+        assert_eq!(
+            lines[0], "restored the workspace to before turn 2",
+            "{lines:?}"
+        );
+        assert_eq!(lines[1..], [format!("restored {ignored} +1 -1")]);
+        assert_eq!(read(ignored).as_deref(), Some("mine\n"));
+        assert_eq!(read("new.out").as_deref(), Some("after\n"));
+        let stuck = crate::session::test_support::Stuck::new(&path).expect("again");
+        let (lines, _) = undo(&checkpoints, RestoreAsk::Redo);
+        assert_eq!(
+            lines[0], "restored 1 of 2 files to after turn 2",
+            "{lines:?}"
+        );
+        drop(stuck);
+        let (lines, _) = undo(&checkpoints, RestoreAsk::Redo);
+        assert_eq!(
+            lines[0], "restored the workspace to after turn 2",
+            "{lines:?}"
+        );
+        for name in files {
+            assert_eq!(read(name).as_deref(), Some("after\n"));
+        }
+
+        // It is left alone once its owner has changed it, and one can go on without it.
+        let stuck = crate::session::test_support::Stuck::new(&path).expect("again");
+        undo(&checkpoints, RestoreAsk::Undo);
+        let (lines, _) = undo(&checkpoints, RestoreAsk::UndoConfirm);
+        assert_eq!(
+            lines[0], "restored 1 of 2 files to before turn 1",
+            "{lines:?}"
+        );
+        assert_eq!(read("new.out"), None);
+        drop(stuck);
+        std::fs::write(&path, "mine again\n").expect("file");
+        let (lines, _) = undo(&checkpoints, RestoreAsk::Undo);
+        assert_eq!(
+            lines,
+            ["nothing to undo: each turn that changed files is taken back"]
+        );
+        assert_eq!(read(ignored).as_deref(), Some("mine again\n"));
     }
 
     /// What could be a secret is not written down, so a later run can only say so.
@@ -3305,6 +3877,21 @@ mod tests {
         assert_eq!(read(), "after\n");
     }
 
+    /// A command that ran at once could remove one before anybody knew it was there.
+    #[test]
+    fn a_turn_goes_on_only_once_the_large_files_are_noted() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let (checkpoints, _) = worker(&fixture, Duration::ZERO);
+        checkpoints.turn_started(1);
+        let nobody_can_note = checkpoints.shared.beside();
+        assert!(!checkpoints.wait_for_start(Duration::from_millis(1_500)));
+        drop(nobody_can_note);
+        assert!(checkpoints.wait_for_start(Duration::from_secs(60)));
+    }
+
     #[test]
     fn a_large_file_a_command_removed_is_named_and_so_is_a_repository_it_moved() {
         if !git_present() {
@@ -3334,9 +3921,11 @@ mod tests {
         ];
         assert_eq!(lines, expected);
         let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        // What is still not back is said again.
         let expected = [
-            "restored 0 of 1 file to before turn 1",
+            "restored 0 of 2 files to before turn 1",
             "not restored: api (a repository of its own)",
+            "not restored: data.sql (it is over 2 MiB)",
         ];
         assert_eq!(lines, expected);
     }
@@ -3378,6 +3967,89 @@ mod tests {
             hold("settings.local.json").expect_err("not held"),
             "git ignores `settings.local.json`, so no checkpoint holds it"
         );
+    }
+
+    /// `/new` stood still until the whole project was stored for a session that had not
+    /// begun.
+    #[test]
+    fn only_the_snapshots_of_turns_are_waited_for() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let (checkpoints, _) = worker(&fixture, Duration::ZERO);
+        let store = checkpoints.shadow.lock().expect("store");
+        checkpoints.prepare();
+        let asked = Instant::now();
+        checkpoints.settle();
+        assert!(checkpoints.still_writing(false).is_none());
+        // Nor by an undo that has nothing to take back.
+        assert!(checkpoints.still_writing(true).is_none());
+        let (lines, _) = undo_or_redo(&checkpoints, RestoreAsk::Undo, false);
+        assert_eq!(
+            lines,
+            ["nothing to undo: no turn in this session changed files"]
+        );
+        // Nor by whoever takes up another session.
+        let other = rune_core::id::SessionId::generate();
+        assert_eq!(checkpoints.follow_log(&fixture.paths, &other, false), None);
+        assert!(asked.elapsed() < RESTORE_WAIT);
+        checkpoints.turn_started(1);
+        let writing = checkpoints.still_writing(false).expect("a turn has begun");
+        assert!(!writing.is_finished());
+        drop(store);
+        writing.join().expect("written");
+        assert!(checkpoints.still_writing(false).is_none());
+    }
+
+    /// Nothing was said of what such a turn had changed, or that it was changed by the user
+    /// was not known.
+    #[test]
+    fn a_turn_whose_snapshot_failed_is_not_taken_for_one_that_changed_nothing() {
+        if !git_present() {
+            return;
+        }
+        let fixture = fixture();
+        let shadow = open(&fixture);
+        let store = shadow.git_dir().to_owned();
+        let away = store.with_file_name("away");
+        let id = rune_core::id::SessionId::generate();
+        let record = recorder_sink(&fixture, &id);
+        let checkpoints =
+            Checkpoints::start(shadow, id.as_str().to_owned(), record, Arc::new(|_| {}));
+        let path = fixture.workspace.join("a.txt");
+        let wait = || assert!(checkpoints.wait_idle(Duration::from_secs(60)));
+        checkpoints.turn_started(1);
+        wait();
+        std::fs::write(&path, "changed\n").expect("file");
+        std::fs::rename(&store, &away).expect("no store");
+        checkpoints.turn_finished(1, None);
+        wait();
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::rename(&away, &store).expect("the store again");
+        let undo = |ask| undo_or_redo(&checkpoints, ask, false).0;
+        // Who changed the file nobody can tell any more.
+        let lines = undo(RestoreAsk::Undo);
+        assert_eq!(lines[..2], [OUTSIDE_CHANGES, "M a.txt +1 -1"], "{lines:?}");
+        let lines = undo(RestoreAsk::UndoConfirm);
+        assert_eq!(lines[1], "restored a.txt +1 -1", "{lines:?}");
+
+        // Where the first one failed, what was there before is not taken for the turn's.
+        std::fs::write(&path, "mine\n").expect("file");
+        std::fs::rename(&store, &away).expect("no store");
+        checkpoints.turn_started(2);
+        wait();
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::rename(&away, &store).expect("the store again");
+        std::fs::write(fixture.workspace.join("new.txt"), "x\n").expect("file");
+        checkpoints.turn_finished(2, None);
+        wait();
+        let lines = undo(RestoreAsk::UndoConfirm);
+        assert!(
+            lines[0].contains("what turn 2 changed cannot be taken back"),
+            "{lines:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("there"), "mine\n");
     }
 
     #[test]

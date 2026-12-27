@@ -7,7 +7,7 @@ mod support;
 use support::CommandExt as _;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use rune_testkit::scripted::{ScriptedProvider, Turn};
 use serde_json::{Value, json};
@@ -75,8 +75,28 @@ impl Project {
     }
 
     fn rune(&self, provider: &str, args: &[&str]) -> Output {
+        self.command(provider, args).output().expect("rune")
+    }
+
+    /// Types these lines to the session of the last turn, and returns what it showed.
+    fn typed(&self, lines: &str) -> String {
+        let session = self.session.lock().expect("id").clone();
+        let args = ["--resume", session.as_str()];
+        let child = self
+            .command("http://127.0.0.1:9", &args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rune");
+        let output = support::answered(child, lines);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn command(&self, provider: &str, args: &[&str]) -> Command {
         let root = self.dir.path();
-        Command::new(env!("CARGO_BIN_EXE_rune"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rune"));
+        command
             .isolated_env()
             .with_external_programs()
             .env("HOME", root)
@@ -90,9 +110,8 @@ impl Project {
             .env("RUNE_API_KEY_ENV", "RUNE_FIXTURE_KEY")
             .env("RUNE_FIXTURE_KEY", "fixture-key")
             .current_dir(root.join("work"))
-            .args(args)
-            .output()
-            .expect("rune")
+            .args(args);
+        command
     }
 
     /// Runs one turn of these replies. `meanwhile` is what somebody else does once the
@@ -375,4 +394,262 @@ fn a_folder_that_was_moved_leaves_nothing_behind() {
     assert_eq!(project.read("d/k.local").as_deref(), Some("k\n"));
     assert_eq!(project.read("d/t.txt").as_deref(), Some("t\n"));
     assert!(!project.path("e").exists() && !project.path("new.out").exists());
+}
+
+/// Rune knew of both: they stand in the summary of the turn, and undo passed them over.
+#[test]
+fn what_a_command_changes_that_no_checkpoint_takes_is_named() {
+    let project = Project::new(&[("app.py", "one\n")]);
+    project.write("lib/l.py", "lib\n");
+    git(&project.path("lib"), &["init", "-q"]);
+    git(&project.path("lib"), &["add", "-A"]);
+    git(&project.path("lib"), &["commit", "-qm", "inner"]);
+    git(&project.path(""), &["add", "lib"]);
+    let line = "sh change.out; echo q > app.py";
+    project.write(
+        "change.out",
+        "echo changed > lib/l.py\nhead -c 3000000 /dev/zero > big.bin\n",
+    );
+    let output = project.turn(vec![shell("1", line), Turn::text("Done.")]);
+    let said = String::from_utf8_lossy(&output.stderr);
+    let names = [
+        "lib/l.py (it is in the repository lib/)",
+        "big.bin (it is new and over 2 MiB)",
+    ];
+    for name in names {
+        assert!(said.contains(name), "{said}");
+    }
+    let done = project.restore(&[]);
+    let mut missed = paths(&done, "not_restored");
+    missed.sort();
+    assert_eq!(missed, ["big.bin", "lib/l.py"], "{done}");
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"));
+    assert_eq!(project.read("lib/l.py").as_deref(), Some("changed\n"));
+}
+
+/// It was said that no turn had changed files.
+#[test]
+fn a_large_new_file_alone_is_enough_for_a_turn_to_have_changed_something() {
+    let project = Project::new(&[("app.py", "one\n")]);
+    project.write(
+        "make.out",
+        "head -c 3000000 /dev/zero > big.bin
+",
+    );
+    project.turn(vec![shell("1", "sh make.out"), Turn::text("Done.")]);
+    let shown = project.typed("/undo\n/undo\n/quit\n");
+    let expected = "not restored: big.bin (it is new and over 2 MiB)";
+    // With the first undo, and again as long as it is there.
+    assert_eq!(shown.matches(expected).count(), 2, "{shown}");
+    assert!(!shown.contains("restored the workspace"), "{shown}");
+    assert!(
+        !shown.contains("no turn in this session changed files"),
+        "{shown}"
+    );
+    assert!(project.path("big.bin").exists());
+}
+
+/// Nothing tells what a script does to files that git ignores.
+#[test]
+fn what_a_script_does_to_ignored_files_is_not_known_and_said_so() {
+    let project = Project::new(&[("app.py", "one\n")]);
+    project.write("data/mine.txt", "notes\n");
+    project.write("clean.out", "rm -rf data\n");
+    project.turn(vec![shell("1", "sh clean.out"), Turn::text("Done.")]);
+    let shown = project.typed("/undo\n/quit\n");
+    let expected = "nothing to undo that Rune knows of: no turn in this session changed files, but a \
+                    command may have changed files that git ignores";
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words(&shown).contains(expected), "{shown}");
+    project.turn(vec![
+        shell("1", "sh clean.out; echo q > app.py"),
+        Turn::text("Done."),
+    ]);
+    let shown = project.typed("/undo\n/quit\n");
+    assert!(
+        shown.contains("restored all Rune knows of to before"),
+        "{shown}"
+    );
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"));
+}
+
+/// A command says by itself which file it makes, so that goes with the turn.
+#[test]
+fn a_file_a_command_line_makes_goes_with_the_turn_whatever_its_size() {
+    let project = Project::new(&[(
+        "app.py", "one
+",
+    )]);
+    let line = "head -c 3000000 /dev/zero > big.bin; echo x > made.local";
+    project.turn(vec![shell("1", line), Turn::text("Done.")]);
+    let shown = project.typed(
+        "/undo
+/quit
+",
+    );
+    assert!(
+        shown.contains("restored the workspace to before"),
+        "{shown}"
+    );
+    assert!(!project.path("big.bin").exists() && !project.path("made.local").exists());
+}
+
+/// Whether this system takes names that differ in their case alone for one.
+const ONE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// It was counted twice, and its last version taken for somebody else's.
+#[test]
+fn a_file_called_by_two_spellings_is_one_file() {
+    if !ONE_CASE {
+        return;
+    }
+    let project = Project::new(&[("app.py", "one\n"), ("Notes.local", "v0\n")]);
+    let output = project.turn(vec![
+        edit("1", "app.py", "one", "two"),
+        edit("2", "APP.py", "two", "three"),
+        edit("3", "Notes.local", "v0", "v1"),
+        edit("4", "notes.LOCAL", "v1", "v2"),
+        Turn::text("Done."),
+        // Asked to check its work.
+        Turn::text("Done."),
+    ]);
+    let result: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(result["changed_files"], 2, "{result}");
+    let done = project.restore(&[]);
+    assert_eq!(done["outside_changes"], Value::Null, "{done}");
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"), "{done}");
+    assert_eq!(project.read("Notes.local").as_deref(), Some("v0\n"));
+}
+
+/// Nothing was known of it, so the names stayed and undo said that nothing had changed.
+#[test]
+fn a_name_that_changed_only_its_case_is_changed_back() {
+    if !ONE_CASE {
+        return;
+    }
+    let project = Project::new(&[("app.py", "one\n"), ("a.local", "v0\n")]);
+    let made = json!({ "path": "new.local", "content": "made\n" });
+    let rename = |id: &str, from: &str, to: &str| {
+        let arguments = json!({ "path": from, "new_path": to });
+        Turn::call(id, "rename_file", &arguments.to_string())
+    };
+    project.turn(vec![
+        rename("1", "app.py", "App.py"),
+        shell("2", "mv a.local A.local"),
+        Turn::call("3", "write_file", &made.to_string()),
+        rename("4", "new.local", "New.local"),
+        Turn::text("Done."),
+        Turn::text("Done."),
+    ]);
+    let names = || {
+        let names = std::fs::read_dir(project.path("")).expect("list");
+        let mut names: Vec<String> = names
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("text")
+            })
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(), ["A.local", "App.py", "New.local"]);
+    let shown = project.typed("/undo\n/quit\n");
+    assert!(
+        shown.contains("restored the workspace to before"),
+        "{shown}"
+    );
+    assert_eq!(names(), ["a.local", "app.py"], "{shown}");
+    let shown = project.typed("/redo\n/quit\n");
+    assert_eq!(names()[..2], ["A.local", "App.py"], "{shown}");
+}
+
+impl Project {
+    /// Goes on with the session in another folder.
+    fn go_on_in(&self, folder: &Path) {
+        let provider = ScriptedProvider::start(vec![Turn::text("Hello.")]);
+        let session = self.session.lock().expect("id").clone();
+        let args = ["ask", "--resume", session.as_str(), "--here", "hello"];
+        let output = self
+            .command(&provider.base_url(), &args)
+            .current_dir(folder)
+            .output()
+            .expect("rune");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// The same as [`Self::typed`] in another folder, where the session is by now.
+    fn typed_in(&self, folder: &Path, lines: &str) -> String {
+        let session = self.session.lock().expect("id").clone();
+        let child = self
+            .command("http://127.0.0.1:9", &["--resume", session.as_str()])
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rune");
+        let output = support::answered(child, lines);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+}
+
+/// A file of the same name in the other folder was taken for the session's change, and
+/// what was done in the first could never be taken back again.
+#[test]
+fn a_session_that_was_in_another_folder_can_undo_there_and_only_there() {
+    let project = Project::new(&[("app.py", "one\n"), ("a.local", "v0\n")]);
+    project.turn(vec![
+        edit("1", "app.py", "one", "two"),
+        edit("2", "a.local", "v0", "v1"),
+        Turn::text("Done."),
+        Turn::text("Done."),
+    ]);
+    let other = project.dir.path().join("other");
+    std::fs::create_dir(&other).expect("folder");
+    git(&other, &["init", "-q"]);
+    std::fs::write(other.join(".gitignore"), "*.local\n").expect("file");
+    std::fs::write(other.join("a.local"), "its own\n").expect("file");
+    project.go_on_in(&other);
+    let shown = project.typed_in(&other, "/diff\n/undo\n/undo confirm\n/quit\n");
+    assert!(!shown.contains("its own"), "{shown}");
+    assert_eq!(
+        shown.matches("nothing to undo here: turn 1 was in").count(),
+        2,
+        "{shown}"
+    );
+    let own = std::fs::read_to_string(other.join("a.local")).expect("there");
+    assert_eq!(own, "its own\n");
+
+    project.go_on_in(&project.path(""));
+    let shown = project.typed("/undo\n/quit\n");
+    assert!(
+        shown.contains("restored the workspace to before"),
+        "{shown}"
+    );
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"));
+    assert_eq!(project.read("a.local").as_deref(), Some("v0\n"));
+}
+
+/// It was another folder for Rune, with no session and no checkpoints.
+#[test]
+fn a_project_whose_name_changed_its_case_is_the_same_one() {
+    if !ONE_CASE {
+        return;
+    }
+    let project = Project::new(&[("app.py", "one\n")]);
+    project.turn(vec![
+        edit("1", "app.py", "one", "two"),
+        Turn::text("Done."),
+        Turn::text("Done."),
+    ]);
+    std::fs::rename(project.path(""), project.dir.path().join("Work")).expect("renamed");
+    let done = project.restore(&[]);
+    assert_eq!(project.read("app.py").as_deref(), Some("one\n"), "{done}");
+    let provider = ScriptedProvider::start(vec![Turn::text("Hello.")]);
+    let output = project.rune(&provider.base_url(), &["ask", "--continue", "hello"]);
+    assert!(output.status.success(), "{output:?}");
 }

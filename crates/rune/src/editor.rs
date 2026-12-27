@@ -705,6 +705,9 @@ impl Extras for EditorSession {
             ["undo", "confirm"] => (RestoreAsk::UndoConfirm, false),
             ["redo"] => (RestoreAsk::Redo, false),
             ["redo", "confirm"] => (RestoreAsk::RedoConfirm, false),
+            [name @ ("undo" | "redo"), ..] => {
+                return Some(crate::checkpoint::usage(*name == "redo").to_owned());
+            }
             _ => return None,
         };
         let (lines, update) = crate::checkpoint::undo_or_redo(&checkpoints, ask, preview);

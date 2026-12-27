@@ -170,6 +170,22 @@ impl Conversation<'_> {
                 note("terminal setup needs the interactive terminal".to_owned());
             }
             Handled::TerminalSetup => self.terminal_setup(sink, keys, &mut note)?,
+            handled @ (Handled::NewSession
+            | Handled::Fork
+            | Handled::Rewind(_)
+            | Handled::Undo
+            | Handled::UndoConfirm
+            | Handled::UndoPreview
+            | Handled::Redo
+            | Handled::RedoConfirm)
+                if !host.wait_for_snapshots(
+                    !matches!(handled, Handled::NewSession | Handled::Fork),
+                    keys.reader,
+                    &sink.stream,
+                )? =>
+            {
+                note("nothing was done: the project is still being saved for undo".to_owned());
+            }
             Handled::NewSession => self.start_new(&mut note)?,
             Handled::Fork => self.fork(&mut note),
             Handled::Rewind(asked) => self.rewind(&asked, sink, keys, &mut note)?,
@@ -221,6 +237,9 @@ impl Conversation<'_> {
             Handled::Aside(Some(question)) => self.aside(&question, keys, &mut note),
             Handled::Pin(constraint) => self.pin(constraint, &mut note)?,
             // Its conversation is not sent to another account unasked.
+            Handled::Resume(_) if !host.wait_for_snapshots(false, keys.reader, &sink.stream)? => {
+                note("nothing was done: the project is still being saved for undo".to_owned());
+            }
             Handled::Resume(requested) => match self.resume(requested, sink, keys, &mut note)? {
                 Some(Ok(model)) => return Ok(Step::UseModel { model, keep: false }),
                 Some(Err(why)) => note(why),
@@ -1000,9 +1019,14 @@ pub(super) fn handle_command<W: std::io::Write>(
         "new" => Ok(Handled::NewSession),
         "undo" if arguments.trim() == "preview" => Ok(Handled::UndoPreview),
         "undo" if arguments.trim() == "confirm" => Ok(Handled::UndoConfirm),
-        "undo" => Ok(Handled::Undo),
+        "undo" if arguments.trim().is_empty() => Ok(Handled::Undo),
         "redo" if arguments.trim() == "confirm" => Ok(Handled::RedoConfirm),
-        "redo" => Ok(Handled::Redo),
+        "redo" if arguments.trim().is_empty() => Ok(Handled::Redo),
+        // Half a word is no reason to go back at once.
+        "undo" | "redo" => {
+            let _ = writeln!(output, "{}", crate::checkpoint::usage(name == "redo"));
+            Ok(Handled::Continue)
+        }
         "resume" => {
             let id = arguments.trim();
             Ok(Handled::Resume((!id.is_empty()).then(|| id.to_owned())))

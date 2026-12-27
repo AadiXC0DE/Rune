@@ -81,6 +81,21 @@ pub fn named_by(line: &str, place: &Place<'_>) -> Named {
     found.named
 }
 
+/// Whether a line may change files that its words do not name. Checks do not count: what
+/// they write can be made again.
+pub fn is_unclear(line: &str) -> bool {
+    use rune_policy::checks::{reads_only, runs_check, runs_check_script};
+    let steps = Dialect::of(&rune_exec::shell().0).and_then(|dialect| effects::of(line, dialect));
+    let known = |step: &effects::Step| {
+        let program = step.program.is_some() || step.ordinary;
+        let bare = step.bare.as_deref();
+        let checks = |bare: &str| runs_check(bare) || runs_check_script(bare);
+        let harmless = |bare: &str| reads_only(bare) || checks(bare);
+        step.redirected.is_some() && (program || bare.is_some_and(harmless))
+    };
+    !reads_only(line) && !steps.is_some_and(|steps| steps.iter().all(known))
+}
+
 struct Finding<'a> {
     place: &'a Place<'a>,
     named: Named,

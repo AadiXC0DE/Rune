@@ -2335,7 +2335,7 @@ fn run_session_restore(
         _ => None,
     });
     if let Some(recorded) = &recorded
-        && recorded.as_str() != here.as_str()
+        && !trust::is_folder(recorded, &here)
     {
         return Err(RuneError::new(
             ErrorCode::InvalidState,
@@ -2352,10 +2352,6 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
-    if shadow.cut_off_restore(id.as_str()).is_some() {
-        return Err(RuneError::new(ErrorCode::InvalidState, checkpoint::CUT_OFF)
-            .with_hint(format!("open the session with `rune resume {id}`")));
-    }
     let (request, place) = match asked {
         Ok(turn) => {
             let start = timeline.before_turn(turn).ok_or_else(|| {
@@ -2369,6 +2365,7 @@ fn run_session_restore(
                 target: start.tree,
                 direction: RestoreDirection::Turn,
                 by_id: false,
+                rest: false,
             };
             (request, format!("before turn {turn}"))
         }
@@ -2379,6 +2376,7 @@ fn run_session_restore(
                 target: tree,
                 direction: RestoreDirection::Turn,
                 by_id: true,
+                rest: false,
             };
             (request, format!("checkpoint {checkpoint}"))
         }
@@ -2403,10 +2401,14 @@ fn run_session_restore(
             None => Ok(()),
         })
     };
+    // Should one have been cut off, what it left is done with this.
+    let mut beside = checkpoint::beside_of(&paths.session_dir(&id), &here);
+    let store = shadow.git_dir();
+    checkpoint::take_up_cut_off(store, id.as_str(), &mut timeline, &mut beside, &record)?;
     let stores = checkpoint::Stores {
         shadow: &shadow,
         session: id.as_str(),
-        beside: &mut checkpoint::beside_of(&shadow, id.as_str()),
+        beside: &mut beside,
         record: &record,
     };
     let report = checkpoint::restore_to(stores, &mut timeline, &request, force, dry_run)?;
@@ -2415,7 +2417,7 @@ fn run_session_restore(
         RestoreReport::OutsideChanges(changes) => (
             checkpoint::Restored {
                 changes,
-                missed: Vec::new(),
+                ..checkpoint::Restored::default()
             },
             true,
         ),
@@ -2457,6 +2459,9 @@ fn run_session_restore(
         });
         if refused {
             value["outside_changes"] = serde_json::Value::Bool(true);
+        }
+        if restored.unclear {
+            value["ignored_files"] = "not known".into();
         }
         if !restored.missed.is_empty() {
             let missed = restored.missed.iter();

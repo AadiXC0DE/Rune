@@ -151,6 +151,26 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - `mv` and `cp` of files git ignores leave nothing behind after `/undo`, and `/undo` lists at most
   40 files.
 - On Windows `/undo` puts back a file that may only be read, and it keeps that mark.
+- A file that `/undo` could not put back, for one because another program had it open, is put back
+  by the next `/undo`. That said that no turn had changed files. An undo that was cut off is
+  finished the same way, and what is still not back is named again.
+- `/undo` names files that a command changed in a repository inside the project or a submodule, and
+  new files over 2 MiB, which it passed over while it said that the workspace was restored. After a
+  script it says that what that did to files git ignores is not known.
+- On Windows and macOS a file that the model calls by two spellings, `app.py` and `APP.py`, counts
+  as one, and `/undo` no longer asks about it. A rename that only changes the case of a name is
+  taken back.
+- A session that was taken to another folder with `--here` and comes back can undo what it had done
+  there. In the other folder `/diff` and `/undo` no longer take a file of the same name for its
+  change.
+- `/new`, `/fork` and `/resume` no longer stand still while a large project is stored for undo the
+  first time, 23 seconds for 30,000 files. Where `/undo` has to wait for it, that is said and you
+  can type.
+- A project stays the same one for its sessions and checkpoints when only the case of its folder's
+  name changes.
+- `/undo` with a word it does not know shows how it is used. It went back at once.
+- When git fails at the end of a turn, `/undo` asks about what changed. It could say that no turn
+  had changed files.
 
 ## 0.2.1
 
