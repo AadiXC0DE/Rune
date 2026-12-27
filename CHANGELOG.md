@@ -172,6 +172,11 @@ Notable changes, newest first. Each entry describes what a user can observe.
   when it is dangerous. It said `Run this?`, though the program can be a shell on another machine.
 - "Give it another key" for a server of your own asks for the key alone. For the first server you
   connected it asked for the address again, with an empty field.
+- A key typed where something else is asked for is not shown any more: behind `/connect NAME`, in
+  the field for an address, in the lists of models and sessions, while a provider is asked, and in
+  the errors of `rune connect`, which can be in a log. No list takes it for the name of a model,
+  and an address with a key in it is refused in a shell too. `rune connect KEY` says that the key
+  is in the history of your shell.
 
 ## 0.2.1
 

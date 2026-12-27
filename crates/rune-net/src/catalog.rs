@@ -311,11 +311,12 @@ impl Catalog {
 ///
 /// Accepts the letters, digits, and separators that appear in real identifiers,
 /// including an optional nonempty `:tag` suffix, and rejects anything with
-/// whitespace or a shell metacharacter.
+/// whitespace or a shell metacharacter. A key is not one either: it would be sent as
+/// the name of a model, and written down as that.
 #[must_use]
 pub fn looks_like_model_id(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() || value.len() > 256 {
+    if value.is_empty() || value.len() > 256 || rune_core::secrets::holds_key(value) {
         return false;
     }
     let clean_segment = |segment: &str| {

@@ -3,7 +3,7 @@
 
 use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_core::secrets::{key_among, may_be_key};
+use rune_core::secrets::{hidden_count, holds_key};
 use rune_term::footer::UiState;
 use rune_term::input::{KeyAction, KeyReader};
 use rune_term::theme::Slot;
@@ -13,7 +13,7 @@ use super::super::composer::{next_key, suspend_session};
 use super::super::screen::LiveSink;
 use super::super::text::styled;
 use super::super::{SessionHost, Standing, lock_value};
-use super::{draft_rows, fitted, hidden};
+use super::{draft_rows, fitted};
 use crate::connect_flow::{self, Key};
 use crate::provider_setup;
 
@@ -162,7 +162,7 @@ pub(super) fn ask(
             let text = answer.expanded_line().trim().to_owned();
             let menu = rows(host, problem.as_deref(), &field.title, &field.notes, &keys);
             if field.hidden {
-                let shown = hidden(text.chars().count());
+                let shown = hidden_count(text.chars().count());
                 draw(host, out, (&shown, shown.len()), &menu, false)?;
             } else {
                 let line = (answer.line(), answer.column());
@@ -258,7 +258,7 @@ pub(super) fn ask_address(
     loop {
         let failed = problem.is_some();
         let check = |value: &str| {
-            if key_among(value).is_some() || may_be_key(value) {
+            if holds_key(value) {
                 return Err("that looks like an API key, not an address".to_owned());
             }
             let address = provider_setup::typed_address(value);

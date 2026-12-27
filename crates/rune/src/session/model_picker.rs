@@ -15,6 +15,7 @@ use rune_core::channel;
 use rune_core::config::{Effort, Settings, provider_key};
 use rune_core::error::Result;
 use rune_core::paths::Paths;
+use rune_core::secrets::holds_key;
 use rune_net::catalog::ModelMetadata;
 use rune_net::models_dev::ProviderLimits;
 use rune_term::input::{KeyAction, Side};
@@ -32,6 +33,7 @@ use super::setup::{Keys, decide, fitted, key_rows};
 use super::text::styled;
 use super::viewer::view_transcript;
 use super::{SessionHost, Standing, lock_value};
+use crate::connect_flow;
 use crate::connections::{Connections, Used};
 use crate::other_provider::{self, There};
 use crate::provider_setup::{self, CompatSource};
@@ -975,6 +977,9 @@ fn menu(
     {
         notes.push(effort_note(source.efforts(id), level));
     }
+    if holds_key(picker.query()) {
+        notes.insert(0, connect_flow::KEY_AS_MODEL.to_owned());
+    }
     // The list needs at least three rows of its own beside its title and keys.
     let spare = room.saturating_sub(5);
     let mut notes: Vec<String> = notes
@@ -1149,7 +1154,7 @@ pub(super) fn go_elsewhere(
     effort: Option<Effort>,
     keep: bool,
 ) -> After {
-    let selection = crate::connect_flow::selection(target, Some(id.to_owned()));
+    let selection = connect_flow::selection(target, Some(id.to_owned()));
     let name = &selection.provider;
     let started = lock_value(&host.transcript)
         .iter()
@@ -1202,7 +1207,7 @@ pub(super) fn way_to(host: &SessionHost, config: &Standing, model: &str) -> Opti
         let _ =
             provider_setup::enrich_from_cache(&target, &config.paths, std::slice::from_mut(entry));
     }
-    let selection = crate::connect_flow::selection(&target, Some(id));
+    let selection = connect_flow::selection(&target, Some(id));
     Some(move_to(
         host,
         config,

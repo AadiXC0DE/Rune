@@ -307,7 +307,10 @@ impl Transcript {
     pub fn header(&self) -> Option<String> {
         let query = sanitize(self.query.as_deref()?);
         if self.hits.is_empty() {
-            return Some(format!("no match for {query:?}"));
+            return Some(match rune_core::secrets::hidden_while_typed(&query) {
+                Some(hidden) => format!("no match for {hidden}"),
+                None => format!("no match for {query:?}"),
+            });
         }
         let position = self.selected.map_or(1, |index| index.saturating_add(1));
         Some(format!(

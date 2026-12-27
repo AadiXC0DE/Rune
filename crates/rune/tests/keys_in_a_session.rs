@@ -176,6 +176,26 @@ impl Home {
             .expect("run")
     }
 
+    /// The same with lines on standard input, as answers or as a session of lines.
+    fn typed(
+        &self,
+        args: &[&str],
+        lines: &str,
+        more: &[(&'static str, &str)],
+    ) -> std::process::Output {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(args)
+            .env_clear()
+            .envs(self.environment(more))
+            .current_dir(self.0.path().join("project"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("rune");
+        support::answered(child, lines)
+    }
+
     /// The files of this home that hold `text`: requests, history, sessions and
     /// drafts are all among them.
     fn holding(&self, text: &str) -> Vec<String> {
@@ -1383,22 +1403,7 @@ fn an_exported_key_goes_to_no_new_address_without_a_word_about_it() {
     assert_eq!((home.config(), service.server.asked().len()), before);
 
     // With a person there it is a question that names both, and the answer is no.
-    let ask = |answers: &str| {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
-            .args(&connect[..4])
-            .env_clear()
-            .envs(home.environment(exported))
-            .current_dir(home.0.path().join("project"))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("rune");
-        std::io::Write::write_all(child.stdin.as_mut().expect("input"), answers.as_bytes())
-            .expect("answers");
-        child.wait_with_output().expect("output")
-    };
-    let kept = ask("\n\n");
+    let kept = home.typed(&connect[..4], "\n\n", exported);
     let said = String::from_utf8_lossy(&kept.stdout).into_owned();
     assert!(
         said.contains(&format!("send the key in ANTHROPIC_API_KEY to {place}?")),
@@ -1599,11 +1604,7 @@ fn a_letter_in_a_word_is_no_yes() {
     terminal.press("\x1b[B\x1b[B");
     terminal.see("> remove it");
     enter(&mut terminal);
-    let screen = terminal.see("remove corp?");
-    assert!(
-        screen.contains("y then enter remove it   n keep it"),
-        "{screen}"
-    );
+    terminal.see("y then enter remove it   n keep it");
     // Letter by letter, as somebody types who did not see it open.
     std::thread::sleep(Duration::from_millis(1_000));
     for letter in ["t", "r", "y", " ", "m", "y"] {
@@ -1627,5 +1628,131 @@ enter remove it   n keep it",
     let screen = terminal.until("no question", |screen| !screen.contains("remove corp?"));
     // What was typed is still there.
     assert!(screen.contains("> try my"), "{screen}");
+    assert_eq!(home.config(), before);
+}
+
+/// Everybody who connected one server has it under the name of its protocol.
+#[test]
+fn another_key_for_a_server_does_not_ask_where_it_is() {
+    let service = Service::serving("", "house-model");
+    let home = Home::new("");
+    let url = service.url();
+    let first = home.typed(
+        &["connect", "chat_completions", "--url", &url],
+        "first-fixture-key\n",
+        &[],
+    );
+    assert!(first.status.success(), "{first:?}");
+    let mut terminal = home.start(&[]);
+    terminal.see("/ commands");
+    choose(&mut terminal, &[(0, "> choose another model")]);
+    terminal.press("\x1b[B");
+    terminal.see("> give it another key");
+    enter(&mut terminal);
+    let screen = terminal.see("API key for your own server, in place of the one saved here");
+    assert!(!screen.contains("address of the server"), "{screen}");
+    terminal.press("second-fixture-key");
+    terminal.see("(hidden, 18 characters)");
+    enter(&mut terminal);
+    terminal.see("connected your own server; this session uses house-model");
+    assert_eq!(service.keys().last().expect("asked"), "second-fixture-key");
+    assert!(home.config().contains(&url), "{}", home.config());
+    assert_eq!(home.holding("first-fixture-key"), Vec::<String>::new());
+}
+
+/// A key can be typed wherever something else is asked for. It is drawn nowhere, and no
+/// error repeats it.
+#[test]
+fn a_key_typed_for_something_else_is_not_shown() {
+    let service = Service::taking("good-fixture-key");
+    let home = Home::on(&service);
+    let mut terminal = home.start(&[("GROQ_API_KEY", "good-fixture-key")]);
+    terminal.see("/ commands");
+    // Behind the name of a provider it needs no shape.
+    let plain = "VdD53X83k3Vx9Qm2Tz7Lp4Wb8Rn5";
+    terminal.press(&format!("/connect mistral {plain}"));
+    let screen = terminal.see("> /connect mistral (hidden, 28 characters)");
+    assert!(!screen.contains(plain), "{screen}");
+    enter(&mut terminal);
+    let screen = terminal.see("enter connect mistral");
+    assert!(!screen.contains(plain), "{screen}");
+    terminal.press("\x1b");
+    terminal.until("no offer", |screen| !screen.contains("esc forget it"));
+
+    // Behind a command and as a note.
+    let key = key_like("sk-ant-api03-");
+    for line in [format!("/plan {key}"), format!("# {key}")] {
+        terminal.press(&line);
+        let screen = terminal.see("enter connect anthropic");
+        assert!(!screen.contains(part(&key)), "{screen}");
+        terminal.press("\x1b");
+        terminal.until("no offer", |screen| !screen.contains("esc forget it"));
+    }
+
+    // In the list of models, where it would be sent as the name of one.
+    terminal.submit("/model");
+    terminal.see("tab only here");
+    terminal.press(&key);
+    let screen = terminal.see("that looks like an API key, not the id of a model");
+    assert!(!screen.contains(part(&key)), "{screen}");
+    for _ in 0..3 {
+        enter(&mut terminal);
+    }
+    terminal.press("\x1b");
+    terminal.see("/ commands");
+    terminal.submit("/quit");
+    assert_eq!(terminal.ended(), Some(0));
+    for secret in [plain, part(&key)] {
+        assert_eq!(home.holding(secret), Vec::<String>::new());
+        assert!(
+            !service
+                .server
+                .asked()
+                .iter()
+                .any(|one| one.body.contains(secret))
+        );
+    }
+}
+
+/// The same in a shell, where what is said can be in a log.
+#[test]
+fn a_key_given_to_a_command_is_not_repeated() {
+    let home = Home::new("");
+    let key = key_like("sk-ant-api03-");
+    let plain = "VdD53X83k3Vx9Qm2Tz7Lp4Wb8Rn5";
+    let before = home.config();
+    let address = format!("https://house.example/v1?key={key}");
+    let exported = format!("export OPENAI_API_KEY={key}");
+    let unknown = "x".repeat(60);
+    let said = |output: &std::process::Output| {
+        assert_ne!(output.status.code(), Some(0), "{output:?}");
+        [&output.stdout[..], &output.stderr[..]]
+            .iter()
+            .map(|text| String::from_utf8_lossy(text).into_owned())
+            .collect::<String>()
+    };
+    for (args, why) in [
+        (&["connect", &key][..], "history of your shell"),
+        (&["connect", plain], "history of your shell"),
+        (&["connect", &exported], "history of your shell"),
+        (&["connect", &unknown], "that is not a provider"),
+        (
+            &["connect", "corp", "--url", &address],
+            "there is an API key in that address",
+        ),
+    ] {
+        let said = said(&home.run(args, &[]));
+        assert!(said.contains(why), "{said}");
+        for secret in [part(&key), plain, unknown.as_str()] {
+            assert!(!said.contains(secret), "{said}");
+        }
+    }
+    let lines = format!("{exported}\nmy key is {key}\n{plain}\n");
+    let said = said(&home.typed(&["connect"], &lines, &[]));
+    assert_eq!(said.matches("looks like an API key").count(), 3, "{said}");
+    assert!(
+        !said.contains(part(&key)) && !said.contains(plain),
+        "{said}"
+    );
     assert_eq!(home.config(), before);
 }

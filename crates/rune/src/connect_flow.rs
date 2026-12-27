@@ -17,7 +17,7 @@ use std::time::Duration;
 use rune_core::config::{ACCOUNT_SEPARATOR, Layer, Settings, is_account};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
-use rune_core::secrets::{key_among, token_kind, unwrapped};
+use rune_core::secrets::{holds_key, key_among, token_kind, unwrapped};
 use rune_net::chatgpt::USAGE_PAGE;
 use rune_net::providers::{self, CredentialKind, KnownProvider};
 
@@ -138,6 +138,13 @@ pub enum Picked {
 /// Said to a key given where a provider is asked for.
 pub const KEY_TOO_EARLY: &str = "That looks like an API key, so it was not kept or sent. Choose its provider first; the key is asked for after that.";
 
+/// Said to a key that was typed as a part of a command.
+const KEY_IN_HISTORY: &str = "if you typed it as a command, it is in the history of your shell now: \
+                              delete it there, or make a new one";
+
+/// The longest name of a provider that an error repeats.
+const LONGEST_NAME: usize = 40;
+
 /// The answer that shows every provider.
 const MORE: &str = "more";
 
@@ -217,7 +224,7 @@ pub fn pick(ready: &[Ready], answers: &mut dyn Answers) -> Result<Picked> {
                     None => Err(unknown_provider(answer)),
                 }
             }
-            (Some(answer), _) if token_kind(answer).is_some() => {
+            (Some(answer), _) if holds_key(answer) && resolve_choice(answer).is_none() => {
                 println!();
                 println!("{KEY_TOO_EARLY}");
                 println!();
@@ -342,6 +349,18 @@ pub fn is_taken(paths: &Paths, settings: &Settings, name: &str, base_url: &str) 
 
 /// The error for a name that is neither a preset nor a configured provider.
 pub fn unknown_provider(name: &str) -> RuneError {
+    if holds_key(name) {
+        return RuneError::new(ErrorCode::InvalidConfiguration, KEY_TOO_EARLY)
+            .with_hint(KEY_IN_HISTORY);
+    }
+    // Nobody calls a provider so, and it may be a secret of a kind Rune does not know.
+    if name.chars().count() > LONGEST_NAME {
+        return RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            "that is not a provider this build knows",
+        )
+        .with_hint("run `rune connect` to see the list");
+    }
     let hint = match name.trim().to_ascii_lowercase().as_str() {
         "aws" | "bedrock" | "azure" | "foundry" | "vertex" => {
             "clouds have no entry of their own; an address there that speaks the protocol of \
@@ -1013,7 +1032,9 @@ pub fn ask_endpoint(name: &str, answers: &mut dyn Answers) -> Result<String> {
     println!("Include the version path, as in `https://host/v1`.");
     println!();
 
-    let value = provider_setup::typed_address(&answers.line("endpoint: ")?.unwrap_or_default());
+    let typed = answers.line("endpoint: ")?.unwrap_or_default();
+    refuse_key_in_address(&typed)?;
+    let value = provider_setup::typed_address(&typed);
     if value.is_empty() {
         return Err(
             RuneError::new(ErrorCode::InvalidConfiguration, "no endpoint was given")
@@ -1026,6 +1047,22 @@ pub fn ask_endpoint(name: &str, answers: &mut dyn Answers) -> Result<String> {
     let private = rune_net::transport::private_http_host(&value);
     rune_net::transport::validate_url_agreed(&value, private.as_deref())?;
     Ok(value)
+}
+
+/// Refuses an address with a key in it: an address is written down and shown.
+///
+/// # Errors
+///
+/// Fails when there is one, without repeating it.
+pub fn refuse_key_in_address(typed: &str) -> Result<()> {
+    if holds_key(typed) {
+        return Err(RuneError::invalid_field(
+            "url",
+            "there is an API key in that address, so nothing was sent or saved",
+        )
+        .with_hint("give the address alone; the key is asked for, or read with --key-env"));
+    }
+    Ok(())
 }
 
 /// Settles whether a connection may use plain HTTP to a private address, and
@@ -1386,7 +1423,7 @@ pub fn establish(
             if id.is_empty() {
                 return Err(no_model(name, &why));
             }
-            if token_kind(&id).is_some() {
+            if holds_key(&id) {
                 return Err(no_model(name, KEY_AS_MODEL));
             }
             (Some(id), None)

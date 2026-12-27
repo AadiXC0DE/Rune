@@ -729,6 +729,35 @@ pub fn may_be_key(text: &str) -> bool {
         && variety(text) >= 10
 }
 
+/// The most of a key that is drawn before it can be told from a word.
+const KEY_BEGINS: usize = 12;
+
+/// What is drawn of a text while it is typed, when that is a key or the start of one: how
+/// long it is. It would stay in the scrollback otherwise.
+#[must_use]
+pub fn hidden_while_typed(text: &str) -> Option<String> {
+    let text = text.trim();
+    (key_in(text).is_some() || text.len() > KEY_BEGINS && begins_like_token(text))
+        .then(|| hidden_count(text.chars().count()))
+}
+
+/// How long a secret is, in place of it.
+#[must_use]
+pub fn hidden_count(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        1 => "(hidden, 1 character)".to_owned(),
+        count => format!("(hidden, {count} characters)"),
+    }
+}
+
+/// Whether there is a key in what was typed where a name is expected: one with a shape,
+/// also among other words, or a single word that looks like one.
+#[must_use]
+pub fn holds_key(text: &str) -> bool {
+    key_in(text).is_some() || key_among(text).is_some() || may_be_key(unwrapped(text))
+}
+
 /// Whether a text begins as such a token does, and may still become one.
 #[must_use]
 pub fn begins_like_token(text: &str) -> bool {

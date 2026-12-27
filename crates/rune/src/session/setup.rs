@@ -16,7 +16,10 @@ use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::Paths;
-use rune_core::secrets::{begins_like_token, key_among, key_in, may_be_key, token_kind};
+use rune_core::secrets::{
+    begins_like_token, hidden_count, hidden_while_typed, holds_key, key_among, key_in, may_be_key,
+    token_kind,
+};
 use rune_net::catalog::ModelMetadata;
 use rune_net::providers::{self, KnownProvider};
 use rune_net::transport::Endpoint;
@@ -272,7 +275,7 @@ impl Setup {
     /// Keeps a message to send later. A key is not one: it is not kept, and
     /// what is shown next says why.
     pub(super) fn hold(&self, draft: &str, literal: bool) -> bool {
-        if token_kind(draft.trim()).is_some() {
+        if is_key(draft) {
             self.explain(Some(connect_flow::KEY_TOO_EARLY.to_owned()));
             return false;
         }
@@ -792,17 +795,14 @@ pub(super) fn is_key(line: &str) -> bool {
     key_in(line).is_some()
 }
 
-/// The most of a key that is drawn before it can be told from a word.
-const KEY_BEGINS: usize = 12;
-
-/// How long a secret is, in place of it.
-fn hidden(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        1 => "(hidden, 1 character)".to_owned(),
-        count => format!("(hidden, {count} characters)"),
-    }
+/// Whether a line that was read whole is a key, or a command with nothing but one.
+pub(super) fn gives_key(line: &str, connected: bool) -> bool {
+    pasted_key(line, true, connected).is_some()
 }
+
+/// The shortest word behind the name of a provider that is taken for a key while it is
+/// typed: nothing else is expected there.
+const BEHIND_PROVIDER: usize = 12;
 
 /// Lays out a line that is being typed. A key is counted and not drawn, wherever it is
 /// typed: it would stay in the scrollback.
@@ -813,17 +813,18 @@ pub(super) fn draft_rows(
     width: usize,
 ) -> (Vec<String>, (u16, u16)) {
     let typed = parts(line);
-    let long = typed.rest.len() > KEY_BEGINS;
-    let one_word = !typed.rest.contains(char::is_whitespace);
-    // Behind the name of a provider nothing else is expected.
-    if is_key(typed.rest)
-        || long && (begins_like_token(typed.rest) || typed.provider.is_some() && one_word)
-    {
-        let before = line.trim().strip_suffix(typed.rest).unwrap_or_default();
-        let shown = format!("{before}{}", hidden(typed.rest.chars().count()));
-        return transcript::render_draft_at(marker, &shown, shown.chars().count(), width);
-    }
-    transcript::render_draft_at(marker, line, column, width)
+    let secret = hidden_while_typed(typed.rest).or_else(|| {
+        let one_word = !typed.rest.contains(char::is_whitespace);
+        let long = typed.rest.len() > BEHIND_PROVIDER;
+        (typed.provider.is_some() && one_word && long)
+            .then(|| hidden_count(typed.rest.chars().count()))
+    });
+    let Some(secret) = secret else {
+        return transcript::render_draft_at(marker, line, column, width);
+    };
+    let before = line.trim().strip_suffix(typed.rest).unwrap_or_default();
+    let shown = format!("{before}{secret}");
+    transcript::render_draft_at(marker, &shown, shown.chars().count(), width)
 }
 
 /// Finds out whether what is typed is a key and no message. One without a shape is
@@ -846,7 +847,9 @@ fn pasted_key<'a>(line: &'a str, sent: bool, connected: bool) -> Option<Pasted<'
     if connects && let Some(key) = key_among(rest) {
         return Some(made(token_kind(key), key));
     }
-    (sent && (provider.is_some() || !connected) && may_be_key(rest)).then(|| made(None, rest))
+    // Behind another command it may be the name of a session.
+    let expected = provider.is_some() || !connected && (connects || rest == line.trim());
+    (sent && expected && may_be_key(rest)).then(|| made(None, rest))
 }
 
 /// Takes a key out of the prompt, where a message was expected, and offers it to the
@@ -1299,7 +1302,7 @@ pub(super) fn connect(
     config: &Standing,
     named: &str,
 ) -> Result<After> {
-    if token_kind(named).is_some() {
+    if holds_key(named) {
         return Ok(After::Card(Some(connect_flow::KEY_TOO_EARLY.to_owned())));
     }
     let act = lock_value(&host.setup.act)
@@ -1439,7 +1442,7 @@ pub(super) fn connect(
             let check = |value: &str| {
                 if value.is_empty() {
                     Err("type a model id".to_owned())
-                } else if token_kind(value).is_some() {
+                } else if holds_key(value) {
                     Err(connect_flow::KEY_AS_MODEL.to_owned())
                 } else {
                     Ok(value.to_owned())

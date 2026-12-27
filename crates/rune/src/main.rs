@@ -1703,6 +1703,9 @@ fn run_connect(
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
+    if let Some(url) = launch.flag("--url") {
+        connect_flow::refuse_key_in_address(url)?;
+    }
     let given = launch.flag("--url").map(provider_setup::typed_address);
     let configured = given.clone().or_else(|| {
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
