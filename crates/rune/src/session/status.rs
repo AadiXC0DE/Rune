@@ -128,6 +128,9 @@ impl SessionHost {
                 {
                     hints.insert(0, "ctrl-o expands the paste");
                 }
+                if self.lanes_pending() {
+                    hints.insert(0, "alt-up edit queued");
+                }
                 hints
             },
             running_hints: {

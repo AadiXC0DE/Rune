@@ -57,6 +57,40 @@ impl SessionHost {
         self.draw_stream_with(reader.line(), reader.column());
     }
 
+    /// Has what is in the prompt sent after what is going on.
+    pub(super) fn queue_typed(&self, reader: &mut rune_term::input::KeyReader) {
+        let text = lane_text(reader);
+        if text.is_empty() {
+            return;
+        }
+        lock_value(&self.lanes.queued).push_back(Queued::of(reader, text));
+        reader.clear();
+    }
+
+    /// Brings the newest message that waits for its turn back into the prompt. Returns
+    /// false when none does.
+    pub(super) fn pull_queued(&self, reader: &mut rune_term::input::KeyReader) -> bool {
+        let Some(message) = lock_value(&self.lanes.queued).pop_back() else {
+            return false;
+        };
+        let typed = Queued::of(reader, reader.expanded_line());
+        put_in_draft(reader, &[typed, message]);
+        true
+    }
+
+    /// Whether a message waits for somewhere to go.
+    pub(super) fn is_holding(&self) -> bool {
+        self.setup.is_holding() || !lock_value(&self.lanes.queued).is_empty()
+    }
+
+    /// Whether the next message in line has nowhere to go: no provider, or no model.
+    pub(super) fn is_stuck(&self) -> bool {
+        !self.can_send()
+            && lock_value(&self.lanes.queued)
+                .front()
+                .is_some_and(|next| setup::needs_connection(&Input::parse(&next.text)))
+    }
+
     /// Whether the session is to end once the turn has, however that goes.
     pub(super) fn is_leaving(&self) -> bool {
         lock_value(&self.lanes.queued).iter().any(leaves)

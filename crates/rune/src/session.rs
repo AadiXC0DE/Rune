@@ -48,7 +48,7 @@ use background::{choose_task, task_list};
 use calls::Calls;
 use commands::Step;
 use completing::command_candidates;
-use composer::{Drafts, await_submission};
+use composer::{Drafts, await_submission, take_submission};
 use context_meter::Meter;
 use costs::Costs;
 use hooks::SessionEnd;
@@ -553,6 +553,8 @@ fn converse(live: Live) -> Result<Ended> {
         // what was typed rather than waiting for the terminal to decide the
         // line is finished.
         let mut reason = ExitReason::EndOfInput;
+        // Whether what a message in line waits for was asked for.
+        let mut offered = false;
         loop {
             write_sequence(&out, crate::program_resume::report(&host.session_id_name()));
             crate::herdr::session(&host.session_id_name());
@@ -560,17 +562,29 @@ fn converse(live: Live) -> Result<Ended> {
             // A message queued during the last turn starts the next one by
             // itself. A turn that failed or was interrupted has already put
             // the queue back in the draft, so nothing is left here then.
+            let stuck = host.is_stuck();
             let next = || lock_value(&host.lanes.queued).pop_front();
             lock_value(&host.drafts.sending).take();
+            // It is asked once for what it waits for, and then on Enter.
+            if stuck && !std::mem::replace(&mut offered, true) {
+                if host.setup.is_connected() {
+                    pick_first = true;
+                } else if !host.setup.is_asking() {
+                    host.open_card(None);
+                }
+            }
+            offered &= stuck;
             let input = if let Some(text) = retry_next.take() {
                 Input::Prompt(text)
             } else if std::mem::take(&mut pick_first) {
                 setup::pick_model()
             } else if let Some(input) = setup::send_held(&host, &mut reader) {
                 input
-            } else if let Some(message) = next() {
-                *lock_value(&host.drafts.pending_images) = message.files();
-                Input::parse(&message.text)
+            } else if let Some(message) = (!stuck).then(next).flatten() {
+                let input = Input::parse(&message.text);
+                take_submission(&host, &input, message.files());
+                host.keep_typed_now(&reader.expanded_line());
+                input
             } else {
                 match await_submission(
                     &completions,
@@ -658,7 +672,7 @@ fn converse(live: Live) -> Result<Ended> {
                     let after = setup::connect(&mut reader, &host, &out, &config, &name)?;
                     moving = follow(&host, &mut sink, after)?;
                     if let Some(to) = &moving
-                        && !host.setup.is_holding()
+                        && !host.is_holding()
                         && let Some(text) = host.failed_message()
                         // A key given in place of a refused one was given for this.
                         && (host.wanted_key_of(to.provider())

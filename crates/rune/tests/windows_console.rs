@@ -564,7 +564,9 @@ fn saved_draft(fixture: &Fixture, text: &str) {
     loop {
         let drafts = std::fs::read_dir(fixture.path("state").join("drafts"));
         let found = drafts.into_iter().flatten().flatten().any(|entry| {
-            std::fs::read_to_string(entry.path()).is_ok_and(|draft| draft.contains(text))
+            // One is written beside it first, and then takes its place.
+            entry.path().extension().is_some_and(|end| end == "txt")
+                && std::fs::read_to_string(entry.path()).is_ok_and(|draft| draft.contains(text))
         });
         if found {
             return;

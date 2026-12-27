@@ -157,6 +157,11 @@ impl Setup {
         self.look();
     }
 
+    /// Whether the card is open.
+    pub(super) fn is_asking(&self) -> bool {
+        lock_value(&self.card).is_some()
+    }
+
     /// Starts looking for keys and local servers, once.
     fn look(&self) {
         let mut looking = lock_value(&self.looking);
@@ -609,7 +614,7 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
     }
     let room = host.menu_room();
     let width = usize::from(host.width()).saturating_sub(1).max(1);
-    let holding = host.setup.is_holding();
+    let holding = host.is_holding();
     let theme = host.theme();
     let mut card = lock_value(&host.setup.card);
     let Some(card) = card.as_mut() else {
@@ -1025,6 +1030,7 @@ pub(super) fn hold_input(
     // A line typed before this one arrived is recalled with Up.
     if !reader.line().is_empty() && reader.line() != text {
         host.save_cleared(&reader.expanded_line());
+        host.commit_notice("what you were typing is kept: up brings it back");
     }
     reader.replace(&text);
     if !host.setup.hold(reader.line(), literal) {
@@ -1057,6 +1063,7 @@ pub(super) fn send_held(
         Input::parse(&text)
     };
     take_submission(host, &input, images);
+    host.keep_typed_now("");
     Some(input)
 }
 
@@ -1115,20 +1122,26 @@ pub(super) fn wait_beside(
             draw_prompt(reader, host, out, &menu, &prompt_marker(host), None)?;
         }
         reader.set_context(rune_term::keys::Context::Editor);
-        let key = reader.poll_key(POLL);
+        let key = reader.poll_key(POLL).map(|key| whole_key(reader, key));
         reader.set_context(rune_term::keys::Context::Menu);
         changed = key.is_some() || host.resize_wait().is_some();
+        let sent = matches!(key, Some(KeyAction::Submit | KeyAction::Queue));
+        if pasted_key(&reader.expanded_line(), sent, host.setup.is_connected()).is_some() {
+            reader.forget();
+            host.commit_lines(&[KEY_NOT_SENT.to_owned()]);
+            continue;
+        }
         match key {
             Some(KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt) => return Ok(false),
             Some(KeyAction::Suspend) => suspend_session(host, out)?,
             // A message finished while this runs is sent after it.
-            Some(KeyAction::Submit)
-                if !reader.line().trim().is_empty() && !host.setup.hold(reader.line(), false) =>
-            {
-                reader.forget();
+            Some(KeyAction::Submit | KeyAction::Queue) => host.queue_typed(reader),
+            Some(KeyAction::PullQueued) => {
+                host.pull_queued(reader);
             }
             _ => {}
         }
+        host.keep_typed(&reader.expanded_line());
     }
     Ok(true)
 }

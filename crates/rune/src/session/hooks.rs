@@ -248,10 +248,7 @@ pub(super) fn wait_for_start(
         /// Columns of the message that are shown.
         const SHOWN: usize = 60;
         let text = shorten(&transcript::sanitize(&text), SHOWN, host.ascii);
-        let doing = [
-            format!("> {text}"),
-            "waits for the session_start hook".to_owned(),
-        ];
+        let doing = [format!("\"{text}\" waits for the session_start hook")];
         setup::wait_beside(host, reader, out, &doing, &thread)?;
     }
     host.show_hook_notices();

@@ -441,6 +441,10 @@ pub(super) fn await_submission(
             host.toggle_plan();
             continue;
         }
+        if key == KeyAction::PullQueued {
+            host.pull_queued(reader);
+            continue;
+        }
         if key == KeyAction::Help {
             super::commands::show_help(reader, host, discovered, true)?;
             continue;
@@ -647,6 +651,7 @@ pub(super) fn await_submission(
                     autosave.sent(&typed);
                 }
                 take_submission(host, &input, images);
+                host.keep_typed_now("");
                 return Ok(Some(input));
             }
         }
@@ -669,13 +674,10 @@ pub(super) fn take_submission(host: &SessionHost, input: &Input, images: Vec<std
         .on_chip
         .store(false, std::sync::atomic::Ordering::Relaxed);
     *lock_value(&host.drafts.pending_images) = images;
-    if let Input::Prompt(text) = input {
-        *lock_value(&host.drafts.sending) = Some(text.clone());
-    }
-    host.keep_typed_now("");
     let Input::Prompt(text) = input else {
         return;
     };
+    *lock_value(&host.drafts.sending) = Some(text.clone());
     for mention in mentions(text) {
         let (path, range) = split_line_range(&mention);
         host.touch(path);

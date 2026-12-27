@@ -76,6 +76,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 ### Fixed
 - What an earlier session left unsent is no longer put in the prompt, where it was sent as one
   message with what you typed at the start. A line says what it was, and Up brings it back.
+- A message you send while a `session_start` hook runs or `/mcp reconnect` connects a server is
+  sent, whatever you type after it. It stayed in the prompt in one piece with the rest.
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
   anybody, so it was accepted, and the first message failed.
 - A proxy that does not answer is named, with the variable it comes from. Rune said that the

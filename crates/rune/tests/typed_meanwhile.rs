@@ -72,7 +72,10 @@ fn saved(place: &Place, text: &str) {
             .into_iter()
             .flatten()
             .flatten()
-            .any(|file| std::fs::read_to_string(file.path()).is_ok_and(|kept| kept.contains(text)));
+            .map(|file| file.path())
+            // One is written beside it first, and then takes its place.
+            .filter(|path| path.extension().is_some_and(|end| end == "txt"))
+            .any(|path| std::fs::read_to_string(path).is_ok_and(|kept| kept.contains(text)));
         if found {
             return;
         }
@@ -127,6 +130,53 @@ fn the_prompt_is_alive_while_a_start_hook_runs_and_the_message_waits_for_it() {
     session.see("ANSWERED");
     assert!(done.exists(), "it was sent before the hook had ended");
     assert_eq!(place.provider.request_count(), 1);
+}
+
+/// Whether this is what stands in the prompt.
+fn prompts(screen: &str, text: &str) -> bool {
+    screen.lines().any(|row| row.trim_end() == text)
+}
+
+/// The model's side of a conversation: the last message of each request.
+fn asked(place: &Place) -> Vec<String> {
+    place
+        .provider
+        .requests()
+        .iter()
+        .map(|request| {
+            let body: serde_json::Value = serde_json::from_str(&request.body).expect("JSON");
+            let last = body["messages"].as_array().and_then(|all| all.last());
+            last.expect("a message")["content"].to_string()
+        })
+        .collect()
+}
+
+/// They stood in the prompt in one piece, `firstsecondhalf`, and nothing was sent.
+#[test]
+fn messages_sent_while_a_start_hook_runs_keep_their_order_and_their_ends() {
+    let place = Place::new(vec![Turn::text("ONE"), Turn::text("TWO")]);
+    let done = place.root.path().join("done");
+    with_hook(&place, "session_start", &slow(8, &done));
+    let mut session = place.start(&[], 100, 30);
+    session.see("/ commands");
+    session.submit("first");
+    session.see("waits for the session_start hook");
+    session.submit("second");
+    session.see("queued 1: second");
+    session.press("half");
+    session.see("> half");
+    assert!(!done.exists(), "typed too late to say anything");
+    session.see("TWO");
+    session.until("what is still being typed", |screen| {
+        prompts(screen, "> half")
+    });
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("first"), "{asked:?}");
+    assert!(
+        asked[1].contains("second") && !asked[1].contains("half"),
+        "{asked:?}"
+    );
 }
 
 /// It is over at once, whatever still runs at its start.
@@ -413,6 +463,34 @@ fn the_prompt_is_alive_while_a_server_is_connected_again() {
     session.see("esc stops waiting");
     session.press("\u{1b}");
     session.see("still connecting notes; /mcp says when it is there");
+}
+
+#[test]
+fn a_message_sent_while_a_server_is_connected_again_is_sent_without_what_follows() {
+    let place = Place::new(vec![Turn::text("ANSWERED")]);
+    with_servers(&place, SLOW_AGAIN, &["notes"]);
+    let mut session = place.start(&[], 110, 40);
+    session.see("/ commands");
+    session.until("the server to be there", |screen| {
+        screen.contains("mcp 1/1")
+    });
+    session.submit("/mcp reconnect notes");
+    session.see("reconnecting notes...");
+    session.submit("fix it");
+    session.see("queued 1: fix it");
+    session.press("and then");
+    let screen = session.see("> and then");
+    assert!(!screen.contains("reconnected MCP server"), "{screen}");
+    session.see("ANSWERED");
+    session.until("what is still being typed", |screen| {
+        prompts(screen, "> and then")
+    });
+    let asked = asked(&place);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(
+        asked[0].contains("fix it") && !asked[0].contains("and then"),
+        "{asked:?}"
+    );
 }
 
 /// Adds this to the configuration file while a session is open.
