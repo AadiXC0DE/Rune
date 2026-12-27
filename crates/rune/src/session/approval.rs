@@ -1294,7 +1294,11 @@ pub(super) fn names_command(tool: &str) -> bool {
 
 /// The request as plain lines, for a session of lines.
 pub(super) fn approval_lines(request: &ApprovalRequest) -> Vec<String> {
-    request.card(&Look::default()).lines()
+    let mut lines = request.card(&Look::default()).lines();
+    if request.rememberable && request.act.is_told {
+        lines.push("An answer for the session holds whatever it is told".to_owned());
+    }
+    lines
 }
 
 /// Uses the session renderer and reports if the choice cannot be displayed.
