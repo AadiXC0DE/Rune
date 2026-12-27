@@ -473,8 +473,71 @@ pub(super) fn not_done(tool: &str, target: Option<&str>) -> String {
     }
 }
 
+/// What stays of a call that was not allowed: what was not done, and why.
+pub(super) fn refused(tool: &str, target: Option<&str>, reason: &str) -> String {
+    let first = target.and_then(|target| target.lines().next());
+    let what = not_done(tool, first.or(Some(tool)).filter(|_| tool != "subagent"));
+    let reason = transcript::sanitize(reason);
+    // What follows the first line tells the model how to go on.
+    let reason = reason.lines().next().unwrap_or_default().trim();
+    if reason.contains(" changed on disk after you last saw it") {
+        return format!("{what}. It changed on disk meanwhile, so it is read again first");
+    }
+    let rule = reason
+        .strip_prefix("deny: matched ")
+        .and_then(|rest| rest.strip_suffix(" layer")?.rsplit_once(" at the "));
+    let why = match rule {
+        Some(("`plan mode`", _)) => "Plan mode only reads".to_owned(),
+        Some((rule, "user")) => format!("Your rule {rule} forbids it"),
+        Some((rule, "project")) => format!("This project's rule {rule} forbids it"),
+        Some((rule, _)) => format!("The rule {rule} forbids it"),
+        None => {
+            let said = reason.strip_prefix("deny: ").unwrap_or(reason);
+            // Nobody could be asked, which the rest of it says.
+            let said = said.strip_prefix("ask: ").map_or(said, |said| {
+                said.split_once("; ").map_or(said, |(_, rest)| rest)
+            });
+            sentence(said)
+        }
+    };
+    format!("{what}. {why}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_was_refused_says_what_and_why_in_plain_words() {
+        for (tool, target, reason, said) in [
+            (
+                "edit_file",
+                "app.py",
+                "deny: matched `plan mode` at the session layer",
+                "not changed: app.py. Plan mode only reads",
+            ),
+            (
+                "shell",
+                "git push\nand more",
+                "deny: matched `shell git push *` at the user layer",
+                "not run: git push. Your rule `shell git push *` forbids it",
+            ),
+            (
+                "shell",
+                "make",
+                "ask: no rule matched, so the mode's default applies; nobody could be asked",
+                "not run: make. Nobody could be asked",
+            ),
+            (
+                "write_file",
+                "a.txt",
+                "`a.txt` changed on disk after you last saw it, so it was not overwritten. These \
+                 lines are new to you:\n     2\tmine",
+                "not changed: a.txt. It changed on disk meanwhile, so it is read again first",
+            ),
+        ] {
+            assert_eq!(refused(tool, Some(target), reason), said);
+        }
+    }
+
     use camino::Utf8PathBuf;
     use serde_json::json;
 

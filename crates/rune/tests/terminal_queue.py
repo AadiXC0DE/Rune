@@ -146,7 +146,7 @@ with tempfile.TemporaryDirectory(prefix="rune-queue-") as directory:
         os.write(master, b"first\r")
         wait_for("STARTED-first", start)
         # While the turn runs, the hint row names the keys that act on it.
-        wait_for("enter steer   tab queue", start)
+        wait_for("enter tell it now   tab send later", start)
 
     try:
         if scenario == "order":
@@ -154,7 +154,7 @@ with tempfile.TemporaryDirectory(prefix="rune-queue-") as directory:
             start = len(transcript)
             os.write(master, b"second\t")
             wait_for("queued 1: second", start)
-            wait_for("tab queue   alt-up edit queued", start)
+            wait_for("tab send later   alt-up edit queued", start)
             os.write(master, b"third\t")
             wait_for("queued 2: third", start)
             capture("queued")

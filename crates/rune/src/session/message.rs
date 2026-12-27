@@ -31,8 +31,10 @@ use crate::session_log;
 /// A turn that has ended, whatever came of it.
 struct Ran {
     number: u64,
-    /// What it cost, where that is known.
-    cost: Option<u64>,
+    /// What it cost, as far as that is known.
+    cost: rune_net::cost::Cost,
+    /// Whether its message named a file without `@`.
+    names_a_file: bool,
     /// What a thread that failed left to say.
     diagnostic: Option<String>,
     /// What was typed meanwhile and never sent.
@@ -73,6 +75,7 @@ impl Conversation<'_> {
         let offered = lock_value(&host.continue_offer).take();
         let continuing = offered.filter(|_| text.trim().is_empty());
         let retry_text = text.clone();
+        let names_a_file = names_a_file_without_a_mention(&text);
         // Images are read before anything is sent, so a bad file
         // keeps the draft and sends nothing.
         let image_files = std::mem::take(&mut *lock_value(&host.drafts.pending_images));
@@ -117,6 +120,8 @@ impl Conversation<'_> {
         };
         host.had_turn
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        host.absorb_helper_usage();
+        let before = host.spend();
         let totals = lock_value(&host.costs.totals).clone();
         lock_value(&host.costs.spending).turn_begins(turn_number, totals);
         if let Some(checkpoints) = &host.undo.checkpoints {
@@ -165,7 +170,8 @@ impl Conversation<'_> {
         }
         let ran = Ran {
             number: turn_number,
-            cost: host.settle_main_usage(),
+            cost: host.settle_turn(before),
+            names_a_file,
             diagnostic: steered.diagnostic,
             unsent: steered.unsent,
             stopped: steered.interrupted || steered.failed,
@@ -257,9 +263,6 @@ impl Conversation<'_> {
         sink.flush()?;
         host.hint_shown
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        if names_a_file_without_a_mention(&text) {
-            host.offer_hint(crate::hints::Hint::Mention);
-        }
 
         // Recorded before the turn runs, so a prompt that is interrupted
         // or blocked is still recallable.
@@ -445,7 +448,12 @@ impl Conversation<'_> {
             if let Some(diagnostic) = &ran.diagnostic {
                 transcript.push(Entry::notice(diagnostic));
             }
-            transcript.push(Entry::notice(err.message()));
+            // In the words of the conversation.
+            transcript.push(Entry::notice(if err.code() == ErrorCode::Cancelled {
+                "interrupted"
+            } else {
+                err.message()
+            }));
         }
         if !keys.reader.is_active() && !host.accessible {
             return Err(err);
@@ -543,16 +551,17 @@ impl Conversation<'_> {
         host.set_doing(Doing::Done);
         host.notify_turn_end(keys.reader.focus(), elapsed.unwrap_or_default(), "finished");
         let mut lines = report_turn(outcome, host, &reasoning)?;
+        // How far the plan is belongs to a turn that had to do with it.
+        let plan = outcome
+            .calls
+            .iter()
+            .any(|call| call.call.name == "update_plan" && !call.output.is_error)
+            .then(|| plan_progress(self.history))
+            .flatten();
         let proof = crate::proof::of_turn(outcome, host.context.workspace());
         if host.accessible
-            && let Some(segments) = summary_segments(
-                outcome,
-                elapsed,
-                ran.cost,
-                plan_progress(self.history),
-                usize::MAX,
-                true,
-            )
+            && let Some(segments) =
+                summary_segments(outcome, elapsed, ran.cost, plan, usize::MAX, true)
         {
             // Every segment, since nothing has to fit a width.
             let text = segments
@@ -570,7 +579,7 @@ impl Conversation<'_> {
                 outcome,
                 elapsed,
                 ran.cost,
-                plan_progress(self.history),
+                plan,
                 usize::from(host.width()),
                 host.ascii,
             )
@@ -590,7 +599,7 @@ impl Conversation<'_> {
                 .join(summary_separator(host.ascii));
             let mut rows = vec![format!("{dim}  {summary}{reset}")];
             if let Some(proof) = &proof {
-                rows.push(host.proof_row(proof, outcome.verification));
+                rows.extend(host.proof_rows(proof, outcome.verification));
             }
             lines.extend(host.spaced(RowKind::Summary, &rows));
         }
@@ -620,6 +629,10 @@ impl Conversation<'_> {
         host.plan_block
             .finished
             .store(planned, std::sync::atomic::Ordering::Relaxed);
+        // After the work, never between a question and what comes of it.
+        if ran.names_a_file {
+            host.offer_hint(crate::hints::Hint::Mention);
+        }
         if tool_calls >= TRANSCRIPT_HINT_CALLS {
             host.offer_hint(crate::hints::Hint::Transcript);
         }

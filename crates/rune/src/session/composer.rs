@@ -4,7 +4,6 @@
 use std::sync::Mutex;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rune_core::config::PermissionMode;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
 use rune_term::footer::UiState;
@@ -28,7 +27,7 @@ use super::permissions::cycle_mode;
 use super::plan_ready::{PlanCard, PlanKey};
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
-use super::text::styled;
+use super::text::{shorten, styled};
 use super::turn_report::{Recovery, retry_on_enter};
 use super::turns::Queued;
 use super::viewer::{TranscriptScreen, view_transcript};
@@ -100,7 +99,7 @@ impl SessionHost {
             &self.drafts.escape_armed,
             rune_term::shell::ESCAPE_CANCEL_WINDOW,
         ) {
-            Some("esc again to interrupt")
+            Some("esc again stops")
         } else {
             within(&self.drafts.line_broken, LINE_BREAK_NOTICE).then_some(ENTER_WAS_PASTE)
         }
@@ -130,7 +129,13 @@ impl SessionHost {
             return;
         }
         let dim = self.theme().sgr(Slot::Dim, self.depth);
-        self.commit_lines(&[styled(&dim, &format!("hint: {text}"))]);
+        let room = usize::from(self.width()).saturating_sub(3).max(1);
+        let lines = rune_term::width::wrap(&format!("tip: {text}"), room);
+        let rows: Vec<String> = lines
+            .iter()
+            .map(|line| styled(&dim, &format!("  {line}")))
+            .collect();
+        self.commit_lines(&rows);
     }
 
     /// Forgets the saved draft: it was sent, or the session is ending.
@@ -218,8 +223,10 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
 /// `recall` supplies earlier prompts for the up and down arrows. Passing an
 /// empty slice leaves those keys doing nothing, which is what a session with no
 /// recorded history wants.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn await_submission(
     commands: &[CommandCandidate<'_>],
+    discovered: &rune_context::commands::Discovery,
     reader: &mut rune_term::input::KeyReader,
     host: &SessionHost,
     out: &LiveSink,
@@ -271,8 +278,7 @@ pub(super) fn await_submission(
                     &matching_values(found, partial),
                     found.1.as_deref(),
                     selected,
-                    &host.theme(),
-                    host.depth(),
+                    &host.menu_look(),
                     host.menu_room(),
                 )
             });
@@ -285,21 +291,9 @@ pub(super) fn await_submission(
             None
         };
         let rows = if let Some(paths) = &paths {
-            path_completion_rows(
-                paths,
-                selected,
-                &host.theme(),
-                host.depth(),
-                host.menu_room(),
-            )
+            path_completion_rows(paths, selected, &host.menu_look(), host.menu_room())
         } else if let Some(menu) = &mention {
-            mention_rows(
-                menu,
-                selected,
-                &host.theme(),
-                host.depth(),
-                host.menu_room(),
-            )
+            mention_rows(menu, selected, &host.menu_look(), host.menu_room())
         } else if let Some(rows) = value_menu.clone() {
             rows
         } else {
@@ -307,8 +301,7 @@ pub(super) fn await_submission(
                 commands,
                 reader.line(),
                 selected,
-                &host.theme(),
-                host.depth(),
+                &host.menu_look(),
                 host.menu_room(),
             )
         };
@@ -382,7 +375,7 @@ pub(super) fn await_submission(
             continue;
         }
         if key == KeyAction::Help {
-            show_keys(reader, host)?;
+            super::commands::show_help(reader, host, discovered, true)?;
             continue;
         }
         if key == KeyAction::PasteImage {
@@ -636,13 +629,6 @@ const LOOK_AROUND: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long that is said.
 const LINE_BREAK_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Opens the list of keys in the viewer, where all of it can be reached and searched.
-fn show_keys(reader: &mut rune_term::input::KeyReader, host: &SessionHost) -> Result<()> {
-    let text = rune_term::keys::help_text(reader.keymap());
-    let page = transcript::Entry::page(format!("every key; /help has the commands\n\n{text}"));
-    super::viewer::view_text(reader, host, vec![page])
-}
-
 /// What a key pressed at the idle prompt leads to.
 pub(super) enum Idle {
     /// Keep reading keys.
@@ -803,6 +789,18 @@ pub(super) fn idle_key(
     }
 }
 
+/// What stands in the prompt of a conversation nothing was said in yet.
+const FIRST_WORDS: &str = "say what to change, or ask about this project";
+
+impl SessionHost {
+    /// Whether nothing was said in this conversation.
+    fn is_untouched(&self) -> bool {
+        !self.had_turn.load(std::sync::atomic::Ordering::Relaxed)
+            && lock_value(&self.transcript).is_empty()
+            && !self.accessible
+    }
+}
+
 /// Draws the prompt row, with any rows that belong below it.
 ///
 /// The visible draft scrolls with the caret so the terminal's cursor is where
@@ -834,25 +832,33 @@ pub(super) fn draw_prompt_as(
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (rows, caret) = transcript::render_draft_at(
+    let (mut rows, caret) = transcript::render_draft_at(
         marker,
         reader.line(),
         reader.column(),
         usize::from(host.width()),
     );
-    let ui = menu.last().map(|last| {
-        // One that ends with its keys needs no second line of them above it.
-        let own = [
-            ", esc ",
-            "   esc ",
-            "esc stops ",
-            "esc forget",
-            "up/down choose",
-        ];
-        if own.iter().any(|keys| last.contains(keys)) {
-            UiState::Card
-        } else {
+    // What one can do here, until something was said or is being typed.
+    if reader.line().is_empty()
+        && menu.is_empty()
+        && host.is_untouched()
+        && let Some(row) = rows.first_mut()
+    {
+        let room = usize::from(host.width())
+            .saturating_sub(rune_term::width::str_width(marker))
+            .saturating_sub(1);
+        let dim = host.theme().sgr(Slot::Dim, host.depth);
+        *row = format!(
+            "{marker}{}",
+            styled(&dim, &shorten(FIRST_WORDS, room, host.ascii))
+        );
+    }
+    // Whatever stands under the prompt says its keys itself, where there is room.
+    let ui = (!menu.is_empty()).then(|| {
+        if host.menu_room() < super::completing::KEYS_FROM {
             UiState::Menu
+        } else {
+            UiState::Card
         }
     });
     let painted = host.paint_in(ui, &[], notice, &rows, &[], menu, caret, if_changed)?;
@@ -893,26 +899,23 @@ pub(super) fn suspend_session(host: &SessionHost, out: &LiveSink) -> Result<()> 
     Ok(())
 }
 
-/// Returns the prompt marker, coloured for the mode and naming plan mode in
-/// words so colour is not the only signal.
+/// Returns the prompt marker. The mode is told by its word in the status row, and
+/// plan mode here as well, since it changes what a message does.
 pub(super) fn prompt_marker(host: &SessionHost) -> String {
     let planning = host.planning.load(std::sync::atomic::Ordering::Relaxed);
-    let slot = if planning {
-        Slot::Warning
-    } else {
-        match host.mode() {
-            PermissionMode::Ask => Slot::Fg,
-            PermissionMode::Auto => Slot::Success,
-            PermissionMode::FullAccess => Slot::Error,
-        }
-    };
-    let open = host.theme().sgr(slot, host.depth());
-    let marker = rune_term::shell::prompt();
+    let marker = open_marker(host);
     if planning {
-        format!("{} {}", styled(&open, "plan"), styled(&open, marker))
+        let open = host.theme().sgr(Slot::Accent, host.depth());
+        format!("{} {marker}", styled(&open, "plan"))
     } else {
-        styled(&open, marker)
+        marker
     }
+}
+
+/// The sign in front of whatever one types, also where it narrows a list.
+pub(super) fn open_marker(host: &SessionHost) -> String {
+    let open = host.theme().sgr(Slot::Accent, host.depth());
+    styled(&open, rune_term::shell::prompt())
 }
 
 /// Runs `/image <path>`: puts the file in the draft as an image chip.
@@ -970,7 +973,6 @@ mod tests {
         *lock_value(&host.hints) = crate::hints::Hints::load(&root);
         let bytes = capture_output(&host);
         host.offer_hint(crate::hints::Hint::Transcript);
-        host.offer_hint(crate::hints::Hint::Queue);
         host.offer_hint(crate::hints::Hint::Mention);
         let written = String::from_utf8_lossy(&bytes.lock().expect("bytes")).into_owned();
         assert_eq!(written, "Hint: @ mentions a file\n");
@@ -990,7 +992,7 @@ mod tests {
         };
         assert!(
             wide.contains(&format!(
-                "/ commands   @ files   shift-tab mode   {newline}"
+                "/ commands   @ files   shift-tab mode   ? keys   {newline}"
             )),
             "{wide:?}"
         );

@@ -334,12 +334,6 @@ impl Picker {
         }
         rows
     }
-
-    /// Returns the keys the picker responds to.
-    #[must_use]
-    pub const fn hint() -> &'static str {
-        "type to narrow, up/down choose, enter accept, esc cancel"
-    }
 }
 
 /// Wraps `text` in `open`, closing it again.

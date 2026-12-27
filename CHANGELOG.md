@@ -20,6 +20,58 @@ Notable changes, newest first. Each entry describes what a user can observe.
   used. It failed only with the first message.
 - The answer to an edit says that all of it was done instead of counting matches, which models
   took for a reason to look at the file again.
+- The grey of keys, times, costs and notes is brighter in every dark palette. It was too dark to
+  read well on the backgrounds of Windows Terminal, VS Code and others, and the signs between two
+  facts could not be seen at all. On a terminal with 16 colours the accent is cyan, since blue on
+  black is the hardest to read.
+- A colour means one thing. Green is only what is done or added; code in a sentence has the
+  background of code instead, the context reading is grey, amber from 80% and red from 95%, and
+  the prompt sign no longer changes with the mode and looks the same in every list. Headings
+  below the second level are bold without a colour. The background of code can be seen on light
+  terminals and in VS Code.
+- The status row begins with what limits the session, the mode and what waits, then says where it
+  is and what it used, with `·` between: `auto · claude-sonnet-5-6 · main · ctx 12% · $0.06`. Set
+  `statusline` for another order.
+- The answer of a command stands under the command as you typed it, set in and with an empty line
+  above. The answers of `/tasks`, `/permissions` and others ran into one another.
+- The menu that `/` opens shows eight commands, what people do most first (`/model`, `/undo`,
+  `/diff`, `/resume`), each with a short explanation that fits an 80 column terminal and ends with
+  `…` where a narrower one cuts it. What can follow a command is shown once its name is complete.
+- The row of each step says what was done in plain words: `ran`, `read`, `edited`, `created`,
+  `searched the web for ...`, `subagent 1` with what it said below. Tool names stay in `--json`,
+  in Ctrl-O and in permission rules. A command left running is `started` with a dot, not a tick.
+- Notes of Rune are set in by two columns, without brackets, and a call that was not allowed says
+  what was not done and why: `not changed: app.py. Plan mode only reads`.
+- `/context`, `/goal` and the names of subagents use everyday words, and only one word for each
+  thing.
+- Tips are given after the work, never between a message and its answer, and no longer for keys
+  that the row above the prompt names.
+- Every list names its keys in one row under it, in one way: `↑↓ choose   enter switch   esc
+  back`, with what else it can do between. While the model works the row says `esc stop   enter
+  tell it now   tab send later`. A window too low for that row has the keys above the prompt.
+- `/help` and `?` open one page: the first steps, the commands in five groups, then the keys,
+  where `?` begins. Headings stand out, explanations are grey, and keys are written as the row
+  above the prompt has them (`shift-tab`). `/help` while the model works opens the page too, where
+  it filled the conversation.
+- `/usage`, `/config` and `/sessions` do what they are called for (`/cost`, `/settings`,
+  `/resume`) where they only told what to type. `/skills` lists the skills.
+- `/settings` is a list, and Enter on an entry leads to where it is changed. `/statusline` shows
+  its fields with ticks.
+- The start says where Rune runs, which instruction files are read and what you did there last;
+  the prompt says what you can write. Model, mode and folder stood there twice, with a tip and a
+  session id nobody could use yet. The id is in `/status`, and the row above the prompt no longer
+  repeats the folder; `statusline` brings it back.
+- A plan stands in the conversation whole once; afterwards each step that was finished is one
+  line, `✓ step 1 of 3: Read the code`. How far it is is said only under turns that had to do with
+  it.
+- The line under a turn has an empty line above it and says what one looks for: `1 file +1 -1 · 1
+  of 4 tests failed · $0.04 · 1.6s`, a failure in the colour of errors. Tokens are in `/cost`.
+  What was not verified has a `!` before it and wraps in a narrow window.
+- `/undo` and `/redo` name the message they went back to, and `/undo` says that `/redo` brings it
+  back.
+- The list of `/resume` says how a session is only where it waits, works or ended badly.
+- While a provider is asked again the row names it: `anthropic limits requests; again in 4s (3 of
+  10)`.
 
 ### Fixed
 - A wrong key for OpenRouter or Vercel is refused while you connect. Their lists of models are open to
@@ -63,6 +115,22 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - A command you stop stays on the screen with what it printed last.
 - The `@` list has a file made in another window when it opens again. It could be missing for 30
   seconds.
+- What a command says about several things stands in lines of its own. After `/resume` two
+  sentences had grown together; now it says `resumed "why is the build slow?" with MODEL, auto`
+  and how to go back.
+- A command that failed says how it ended (`exit 3`, in the colour of errors) and shows up to
+  three lines of what it printed: the first that names an error, then the last ones, and how many
+  more there are. It showed only the last line, which often said nothing. One that worked no
+  longer says `exit 0`.
+- Why a file could not be read or changed is told in full and in plain words, such as `outside
+  this project; start Rune with --add-dir <folder> to allow it`. The reason stood behind a long
+  path and was cut away.
+- The cost under a turn counts everything the turn asked for, also what a reviewer of `auto` mode
+  and subagents cost. It was lower than what the session's total rose by.
+- The list of `/resume` said that Tab completes; it shows the sessions of all workspaces, and says
+  so now.
+- A command typed after `!` that fails is told once, not three times. Ctrl-X without a running
+  subagent says so. An interrupted turn is called the same in the conversation and in Ctrl-O.
 
 ## 0.2.1
 

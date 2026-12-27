@@ -29,6 +29,7 @@ use super::permissions::lock_rules;
 use super::screen::{LockedSink, RowKind};
 use super::text::{shorten_middle, show_hidden, styled};
 use super::{SessionHost, hosts, lock_value};
+use crate::agent_board::called;
 use crate::auto_review::{Left, OpenCall};
 
 /// The approval being asked for, and those given for the session.
@@ -668,7 +669,7 @@ impl ApprovalRequest {
         notes.extend(
             self.who
                 .iter()
-                .map(|name| format!("Subagent {} asks", show_hidden(name))),
+                .map(|name| format!("Subagent {} asks", show_hidden(called(name)))),
         );
         notes.extend(self.why.notes.iter().cloned());
         // Without colours the dangerous part cannot be marked, so it is named.
@@ -972,7 +973,7 @@ impl SessionHost {
             ascii,
         );
         let said = match (&request.who, request.tool.as_str()) {
-            (Some(name), _) => format!("allowed for subagent {name}: {what}"),
+            (Some(name), _) => format!("allowed for subagent {}: {what}", called(name)),
             (None, hosts::TOOL) => format!("commands may reach {what}"),
             // Said by the notice that it is on.
             (None, "network") => return Vec::new(),
@@ -1246,7 +1247,7 @@ pub(super) fn draw_choice(
         .and_then(|slot| slot.clone())
         .ok_or_else(|| RuneError::new(ErrorCode::InputRequired, "choice output is unavailable"))?;
     let painted = host.paint_in(
-        Some(UiState::Approval),
+        Some(UiState::Card),
         settled,
         Some(title),
         &[],

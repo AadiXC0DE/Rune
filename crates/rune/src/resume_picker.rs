@@ -39,8 +39,8 @@ const STOPPING: &str = "stopping it";
 const RESET: &str = "\u{1b}[0m";
 
 /// Rows the frame needs besides the list: the title, the query, the
-/// preview, the range row and the status rows of a session.
-const FRAME_ROWS: usize = 10;
+/// preview, the range row, the keys and the status rows of a session.
+const FRAME_ROWS: usize = 11;
 
 /// Narrowest terminal that also shows turns and the model.
 const WIDE: usize = 60;
@@ -241,18 +241,35 @@ pub fn rows(paths: &Paths, workspace: Option<&Utf8Path>) -> Vec<ResumeRow> {
     rows
 }
 
-/// Renders one row: state, title and age, then the folder when the list is of
-/// every folder, or turns and model where there is room for them.
+/// The state of a session where it says something: that it waits, works or ended
+/// badly. Nearly all are done, and one that is new has not begun.
+fn telling_state(row: &ResumeRow) -> Option<&'static str> {
+    let state = row.summary.status.state;
+    (!matches!(state, State::Done | State::New)).then(|| state.label())
+}
+
+/// Renders one row: state, where the list has `states`, title and age, then the
+/// folder when the list is of every folder, or turns and model where there is room.
 #[must_use]
-pub fn row_text(row: &ResumeRow, everywhere: bool, now_ms: u64, width: usize) -> String {
+pub fn row_text(
+    row: &ResumeRow,
+    (states, everywhere): (bool, bool),
+    now_ms: u64,
+    width: usize,
+) -> String {
     let summary = &row.summary;
-    let head = format!("{:7}  ", summary.status.state.label());
+    let head = if states {
+        format!("{:7}  ", telling_state(row).unwrap_or_default())
+    } else {
+        String::new()
+    };
     let mut tail = format!("  {}", age_of(summary, now_ms));
     if !everywhere && width >= WIDE {
         let _ = write!(
             tail,
-            "  {} turns  {}",
+            "  {} {}  {}",
             summary.turns,
+            if summary.turns == 1 { "turn" } else { "turns" },
             summary.model.as_deref().unwrap_or("-"),
         );
     }
@@ -284,9 +301,7 @@ pub fn value_label(summary: &Summary) -> String {
 /// it ended, then its last exchange.
 fn details(row: &ResumeRow) -> [String; 3] {
     let [user, reply, more] = row.preview().clone();
-    let stops =
-        crate::background::can_stop(&row.summary.glance).then(|| "ctrl-x stops it".to_owned());
-    match note_of(&row.summary).or(stops) {
+    match note_of(&row.summary) {
         Some(note) => [note, user, reply],
         None => [user, reply, more],
     }
@@ -328,18 +343,19 @@ pub fn preview(state: &SessionState) -> [String; 3] {
 /// Builds the picker for one scope.
 fn picker_for(listed: &Listed, everywhere: bool, width: usize) -> Picker {
     let title = match (everywhere, listed.elsewhere) {
-        (true, _) => "sessions in every workspace (tab: this workspace)".to_owned(),
-        (false, 0) => "sessions in this workspace (tab: all workspaces)".to_owned(),
+        (true, _) => "sessions in every workspace".to_owned(),
+        (false, 0) => "sessions in this workspace".to_owned(),
         (false, count) => {
-            format!("sessions in this workspace (tab: all, {count} waiting)")
+            format!("sessions in this workspace; {count} waiting in others")
         }
     };
     let listed = &listed.rows;
     let now = now_ms();
+    let states = listed.iter().any(|row| telling_state(row).is_some());
     // The picker draws a two-column marker before each item.
     let items: Vec<String> = listed
         .iter()
-        .map(|row| row_text(row, everywhere, now, width.saturating_sub(2)))
+        .map(|row| row_text(row, (states, everywhere), now, width.saturating_sub(2)))
         .collect();
     let haystack = items
         .iter()
@@ -388,13 +404,21 @@ pub fn pick(
     draw: &mut Draw<'_>,
     paths: &Paths,
     workspace: &Utf8Path,
+    ascii: bool,
 ) -> Result<Option<String>> {
     let depth = rune_term::theme::detect_depth(
         "auto",
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         |key| std::env::var(key).ok(),
     );
-    pick_styled(reader, draw, paths, workspace, "", (&Theme::dark(), depth))
+    pick_styled(
+        reader,
+        draw,
+        paths,
+        workspace,
+        "",
+        (&Theme::dark(), depth, ascii),
+    )
 }
 
 /// Runs the picker with the colours of a running session, searching for `query`.
@@ -404,7 +428,7 @@ pub fn pick_styled(
     paths: &Paths,
     workspace: &Utf8Path,
     query: &str,
-    (theme, depth): (&Theme, ColorDepth),
+    (theme, depth, ascii): (&Theme, ColorDepth, bool),
 ) -> Result<Option<String>> {
     // A reader that sees no keys would leave this loop waiting forever.
     if !reader.is_active() {
@@ -413,6 +437,7 @@ pub fn pick_styled(
     let draft = reader.line().to_owned();
     reader.replace(query);
     let dim = theme.sgr(Slot::Dim, depth);
+    let open = theme.sgr(Slot::Accent, depth);
     let (mut cols, _) = rune_term::shell::terminal_size().unwrap_or((80, 24));
     let mut everywhere = false;
     let mut listed = Listed::read(paths, Some(workspace));
@@ -430,7 +455,10 @@ pub fn pick_styled(
             picker.set_query(reader.line());
         }
         picker.set_window(DEFAULT_WINDOW.min(usize::from(height).saturating_sub(FRAME_ROWS)));
-        let mut frame = vec![picker.title().to_owned(), format!("> {}", reader.line())];
+        let mut frame = vec![
+            format!("{}{}", styled(&open, "> "), reader.line()),
+            picker.title().to_owned(),
+        ];
         if listed.rows.is_empty() {
             frame.push(styled(&dim, &format!("  {EMPTY}")));
         } else if let Some(count) = listed.looking_through().filter(|_| !picker.has_matches()) {
@@ -450,8 +478,22 @@ pub fn pick_styled(
                 .iter()
                 .map(|line| styled(&dim, &format!("    {}", fit(line, room)))),
         );
+        let mut more = vec![if everywhere {
+            "tab this workspace"
+        } else {
+            "tab all workspaces"
+        }];
+        if selected.is_some_and(|row| crate::background::can_stop(&row.summary.glance)) {
+            more.push("ctrl-x stop");
+        }
+        more.push("type to search");
+        let width = usize::from(cols).saturating_sub(1);
+        frame.push(styled(
+            &dim,
+            &rune_term::footer::list_keys("enter open", &more, "esc back", width, ascii),
+        ));
         let column = u16::try_from(reader.column().saturating_add(2)).unwrap_or(u16::MAX);
-        draw(&frame, (1, column))?;
+        draw(&frame, (0, column))?;
 
         // The draft's keys, and the one that stops what runs.
         reader.set_context(rune_term::keys::Context::Turn);
@@ -683,20 +725,20 @@ mod tests {
         let minute = 60_000;
         let hour = 60 * minute;
         assert_eq!(
-            row_text(&row, false, then + 5_000, 80),
-            "new      parser work  now  0 turns  fixture-model"
+            row_text(&row, (false, false), then + 5_000, 80),
+            "parser work  now  0 turns  fixture-model"
         );
-        assert!(row_text(&row, false, then + 7 * minute, 80).contains("  7m  "));
-        assert!(row_text(&row, false, then + 47 * hour, 80).contains("  47h  "));
-        assert!(row_text(&row, false, then + 72 * hour, 80).contains("  3d  "));
+        assert!(row_text(&row, (false, false), then + 7 * minute, 80).contains("  7m  "));
+        assert!(row_text(&row, (false, false), then + 47 * hour, 80).contains("  47h  "));
+        assert!(row_text(&row, (false, false), then + 72 * hour, 80).contains("  3d  "));
 
         let mut unnamed = row.clone();
         unnamed.summary.model = None;
-        assert!(row_text(&unnamed, false, then, 80).ends_with("0 turns  -"));
+        assert!(row_text(&unnamed, (false, false), then, 80).ends_with("0 turns  -"));
 
         let mut long = row.clone();
         long.summary.title = Some("x".repeat(100));
-        let text = row_text(&long, false, then, 40);
+        let text = row_text(&long, (false, false), then, 40);
         assert_eq!(str_width(&text), 40, "{text}");
         assert!(text.contains("x…  now"), "{text}");
     }
@@ -738,11 +780,11 @@ mod tests {
     fn untitled_sessions_use_the_first_prompt() {
         let untitled = row(None, Some("fix the lexer\nwith detail"));
         let then = untitled.summary.updated_at_ms();
-        let text = row_text(&untitled, false, then, 80);
-        assert!(text.starts_with("new      fix the lexer  now"), "{text}");
+        let text = row_text(&untitled, (false, false), then, 80);
+        assert!(text.starts_with("fix the lexer  now"), "{text}");
         let titled = row(Some("renamed"), Some("fix the lexer"));
-        assert!(row_text(&titled, false, then, 80).starts_with("new      renamed  now"));
+        assert!(row_text(&titled, (false, false), then, 80).starts_with("renamed  now"));
         let bare = row(None, None);
-        assert!(row_text(&bare, false, then, 80).starts_with("new      untitled  now"));
+        assert!(row_text(&bare, (false, false), then, 80).starts_with("untitled  now"));
     }
 }

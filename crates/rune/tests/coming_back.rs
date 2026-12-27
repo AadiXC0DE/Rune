@@ -29,15 +29,19 @@ fn rows(screen: &str, from: &str, to: &str) -> Vec<String> {
         // The line that closes a turn says what it cost and how long it took, and
         // what cannot be undone is said once for each start.
         .filter(|row| {
-            !row.contains(" out \u{b7} ")
-                && !row.contains("verified: ")
-                && !row.contains("(no git repository)")
+            let summary = row.strip_prefix("  ").is_some_and(|row| {
+                row.starts_with(|first: char| first == '$' || first.is_ascii_digit())
+            });
+            !summary && !row.contains("verified: ") && !row.contains("(no git repository)")
         })
         .map(|row| {
+            // A time at the end moves what stands before it.
+            let time = |word: &str| {
+                word.ends_with('s') && word.starts_with(|first: char| first.is_ascii_digit())
+            };
             row.split(" \u{b7} ")
-                .filter(|part| !part.ends_with("ms") && !part.ends_with('s'))
-                // A time at the end moves what stands before it.
                 .flat_map(str::split_whitespace)
+                .filter(|word| !time(word))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -69,11 +73,11 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
     .expect("file");
     let arguments = ["--permission-mode", "full-access"];
     let mut evening = place.start(&arguments, 100, 60);
-    evening.see("session ");
+    evening.see("/ commands");
     evening.submit("fix the sum");
     evening.see("There is nothing to run here.");
     evening.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
     evening.submit("now a new file");
     let screen = evening.see("Nothing to run for that either.");
@@ -82,9 +86,9 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
         "- ",
         "return a - b",
         "return a + b",
-        "[no full check has passed since the change; Rune asked the model for one]",
+        "not tested yet; Rune asked for a test run",
         "+ first = 1",
-        "read_file missing.py",
+        "read missing.py",
     ] {
         assert!(
             seen.iter().any(|row| row.contains(part)),
@@ -92,7 +96,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
         );
     }
     evening.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
     evening.submit("/quit");
     evening.see("saved; rune -c goes on here");
@@ -100,7 +104,7 @@ fn the_next_day_opens_the_work_and_it_looks_as_it_did() {
 
     // Somebody looks in and leaves again without a word.
     let mut look = place.start(&arguments, 100, 60);
-    look.see("session ");
+    look.see("/ commands");
     look.submit("/quit");
     assert_eq!(look.ended(), Some(0));
     let screen = look.screen();
@@ -145,7 +149,7 @@ fn a_change_that_was_undone_is_said_to_be_when_the_work_is_opened_again() {
     let output = place.run(&arguments, lines);
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        shown.contains("restored the workspace to before turn 1"),
+        shown.contains("restored the workspace to before \"fix the sum\""),
         "{shown}"
     );
 
@@ -153,7 +157,7 @@ fn a_change_that_was_undone_is_said_to_be_when_the_work_is_opened_again() {
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     let steps: Vec<&str> = shown
         .lines()
-        .filter(|line| line.contains("edit_file") || line.contains("done: the files"))
+        .filter(|line| line.contains("edited app.py") || line.contains("done: the files"))
         .collect();
     let back = "Notice: undone: the files went back to before \"fix the sum\"";
     let forward = "Notice: redone: the files went forward to after \"fix the sum\"";
@@ -240,16 +244,16 @@ fn an_editor_lists_no_session_that_was_opened_and_left_without_a_word() {
 fn a_command_typed_before_a_message_is_shown_as_it_was() {
     let place = Place::new(vec![Turn::text("I saw it.")]);
     let mut first = place.start(&["--permission-mode", "full-access"], 100, 50);
-    first.see("session ");
+    first.see("/ commands");
     first.submit("! echo SEEN-BY-BOTH");
     first.until("the command to end", |screen| {
-        screen.contains("exit 0") && screen.contains("/ commands")
+        screen.contains("✓ ran") && screen.contains("/ commands")
     });
     first.submit("what did it print?");
     let screen = first.see("I saw it.");
     let seen = rows(&screen, "! echo", "I saw it.");
     first.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
     first.submit("/quit");
     first.see("saved; rune -c goes on here");
@@ -264,7 +268,7 @@ fn a_command_typed_before_a_message_is_shown_as_it_was() {
 /// Waits until the turn on screen has ended.
 fn turn_ends(session: &mut Terminal) {
     session.until("the turn to end", |screen| {
-        screen.contains("/ commands") && !screen.contains("ctrl-c interrupt")
+        screen.contains("/ commands") && !screen.contains("esc stop")
     });
 }
 
@@ -286,9 +290,9 @@ fn what_is_said_to_a_running_turn_stays_where_it_was_delivered() {
     ]);
     let arguments = ["--permission-mode", "full-access"];
     let mut first = place.start(&arguments, 100, 50);
-    first.see("session ");
+    first.see("/ commands");
     first.submit("run it");
-    first.see("Running echo SLOW");
+    first.see("running  echo SLOW");
     first.submit("use tabs please");
     first.see("steering: use tabs please");
     first.see("Tabs it is.");
@@ -302,19 +306,19 @@ fn what_is_said_to_a_running_turn_stays_where_it_was_delivered() {
         assert_eq!(found.len(), 1, "{what:?} in {seen:#?}");
         found[0]
     };
-    assert!(at("shell echo SLOW") < at("use tabs please"), "{seen:#?}");
+    assert!(at("ran echo SLOW") < at("use tabs please"), "{seen:#?}");
     assert!(at("use tabs please") < at("Tabs it is."), "{seen:#?}");
     assert!(!screen.contains("applied 1"), "{screen}");
 
     // A turn that is stopped first gives the words back, and they are shown once
     // when they are sent after all.
     first.submit("go on");
-    first.see("Running echo AGAIN");
+    first.see("running  echo AGAIN");
     first.submit("use spaces please");
     first.see("steering: use spaces please");
     first.press("\u{1b}");
     let screen = first.until("the words back in the prompt", |screen| {
-        screen.contains("[interrupted]") && screen.contains("> use spaces please")
+        screen.contains("  interrupted") && screen.contains("> use spaces please")
     });
     assert_eq!(
         screen.matches("use spaces please").count(),
@@ -355,7 +359,7 @@ fn the_next_day_says_what_was_denied() {
         Turn::text("Not installed."),
     ]);
     let mut first = place.start(&["--permission-mode", "ask"], 100, 50);
-    first.see("session ");
+    first.see("/ commands");
     first.submit("install it");
     first.see("do not, and say what to do instead");
     std::thread::sleep(std::time::Duration::from_millis(1000));

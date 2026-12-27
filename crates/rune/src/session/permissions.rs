@@ -90,7 +90,7 @@ impl Conversation<'_> {
             note("plan mode is off; changes and commands may run again".to_owned());
         } else {
             note(format!(
-                "plan mode is on: Rune reads and plans, and changes nothing{}; /plan off leaves it",
+                "plan mode is on: Rune reads and plans, but changes nothing{}\n/plan off leaves it",
                 super::plan_model::note(host)
             ));
             if let Some(task) = argument {

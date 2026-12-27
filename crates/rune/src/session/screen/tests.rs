@@ -399,8 +399,8 @@ fn a_card_stands_above_the_status_row_and_is_gone_when_answered() {
         assert!(row("said before") < row("said meanwhile"));
         assert!(row("said meanwhile") < row("Run this?"));
         assert!(row("line 2") < row("y   yes"));
-        assert!(row("n   no") < row("test | "), "{screen}");
-        assert!(row("test | ") < row("> a draft"), "{screen}");
+        assert!(row("n   no") < row("auto · "), "{screen}");
+        assert!(row("auto · ") < row("> a draft"), "{screen}");
         assert_eq!(screen.matches("/ commands").count(), 0, "{screen}");
     }
     host.draw_stream();
@@ -668,7 +668,7 @@ fn turns_are_separated_by_one_blank_row() {
     host.commit(&[Entry::user("second question")]);
     let mut grid = rune_term::Grid::new(80, 40).expect("grid");
     grid.feed(&bytes.lock().expect("bytes")).expect("replay");
-    let rows: Vec<String> = (0..12).map(|row| grid.row_text(row)).collect();
+    let rows: Vec<String> = (0..13).map(|row| grid.row_text(row)).collect();
     assert_eq!(
         rows,
         [
@@ -681,6 +681,7 @@ fn turns_are_separated_by_one_blank_row() {
             "  tool two",
             "",
             "the answer",
+            "",
             "  summary",
             "",
             "\u{258c} second question",

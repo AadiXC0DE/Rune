@@ -75,30 +75,30 @@ fn completion_and_model_menus_fit_a_short_terminal_and_close_cleanly() {
             .lines()
             .nth(usize::from(grid.cursor().row))
             .expect("input row");
-        assert!(matches!(input, ">" | "> /"), "{stage}: {screen}");
+        let empty = "> say what to change, or ask a…";
+        assert!(
+            matches!(input, ">" | "> /") || input == empty,
+            "{stage}: {screen}"
+        );
         let hints = screen
             .lines()
-            .filter(|row| row.starts_with("/ commands") || row.starts_with("up/down select"))
+            .filter(|row| row.starts_with("/ commands") || row.contains("esc back"))
             .count();
         assert_eq!(hints, 1, "{stage}: {screen}");
         let open = matches!(stage.as_str(), "completion-last" | "model-last");
-        assert_eq!(
-            screen.contains("up/down select   tab complete"),
-            open,
-            "{stage}: {screen}"
-        );
+        assert_eq!(screen.contains("esc back"), open, "{stage}: {screen}");
         let status = screen
             .lines()
-            .filter(|row| row.starts_with("menu-model-01 | auto"))
+            .filter(|row| row.starts_with("auto · menu-model-01"))
             .count();
         assert_eq!(status, 1, "{stage}: {screen}");
         match stage.as_str() {
             "completion-last" => assert!(screen.contains("> /quit"), "{screen}"),
             "model-last" => assert!(screen.contains("> menu-model-15"), "{screen}"),
             _ => {
-                assert_eq!(input, ">", "{stage}: {screen}");
+                assert_eq!(input, empty, "{stage}: {screen}");
                 assert!(!screen.contains("models from"), "{stage}: {screen}");
-                assert!(!screen.contains("type to narrow"), "{stage}: {screen}");
+                assert!(!screen.contains("type to search"), "{stage}: {screen}");
                 assert!(!screen.contains(" of "), "{stage}: {screen}");
                 assert!(!screen.contains("menu-model-15"), "{stage}: {screen}");
                 assert!(!screen.contains("/quit"), "{stage}: {screen}");
@@ -142,7 +142,7 @@ fn discovered_custom_slash_command_can_be_completed_and_expanded_in_a_terminal()
                     assert!(
                         grid.text()
                             .lines()
-                            .any(|row| row == "up/down select   tab complete   esc close"),
+                            .any(|row| row == "↑↓ choose   enter take   esc back"),
                         "{stage}: {}",
                         grid.text()
                     );

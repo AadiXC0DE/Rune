@@ -740,7 +740,6 @@ fn pick(
     models: &mut Models,
     answers: &channel::Receiver<(usize, Result<rune_net::catalog::Catalog>)>,
 ) -> Result<Option<Chosen>> {
-    let marker = rune_term::shell::prompt();
     let mut level = Level {
         wanted: host.effective_effort().1,
         moved: false,
@@ -855,7 +854,14 @@ fn pick(
                 &level,
                 slow,
             );
-            draw_prompt(query, host, out, &menu, marker, None)?;
+            draw_prompt(
+                query,
+                host,
+                out,
+                &menu,
+                &super::composer::open_marker(host),
+                None,
+            )?;
         }
 
         let due = models
@@ -980,13 +986,14 @@ fn menu(
     // A low terminal shows the first of them, below a title and four rows of the list.
     let left = room.saturating_sub(notes.len());
     let own = usize::from(typed.is_some());
-    let mut keys = key_rows(KEYS, width);
+    let keys = format!("{} {KEYS}", footer::arrows(host.ascii));
+    let mut keys = key_rows(&keys, width);
     keys.truncate(left.saturating_sub(own.saturating_add(5)).max(1));
     let more = keys.len().saturating_sub(1).saturating_add(own);
     let mut rows = picker_menu(
         picker,
-        &theme,
-        host.depth,
+        "enter use",
+        &host.menu_look(),
         left.saturating_sub(more).max(4).min(left),
     );
     let decorated = rows.len() > 1 && left >= 4;
@@ -1022,7 +1029,7 @@ fn menu(
 }
 
 /// The keys of the list.
-const KEYS: &str = "enter use, also for new sessions   tab only here   esc close   type to narrow";
+const KEYS: &str = "choose   enter use, also for new sessions   tab only here   esc back";
 
 /// The effort line under the list.
 fn effort_note(efforts: &[Effort], level: &Level) -> String {

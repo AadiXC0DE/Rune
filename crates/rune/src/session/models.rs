@@ -517,7 +517,7 @@ mod tests {
             1,
             "the report was not kept on screen:\n{screen}"
         );
-        for row in ["/ commands", "| auto |"] {
+        for row in ["/ commands", "auto \u{b7} "] {
             assert_eq!(
                 screen.matches(row).count(),
                 1,

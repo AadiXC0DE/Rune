@@ -18,32 +18,39 @@ fn row_of(screen: &str, what: &str) -> usize {
 }
 
 #[test]
-fn the_opening_says_what_runs_where_before_the_session_id() {
+fn the_opening_says_where_it_runs_and_what_one_can_do() {
     let place = Place::new(Vec::new());
     let mut session = place.start(&[], 100, 30);
-    let screen = session.until("the prompt", |screen| {
-        screen.contains("session ") && screen.contains("/ commands")
-    });
+    let screen = session.see("> say what to change, or ask about this project");
     assert!(
         screen
             .lines()
             .next()
-            .is_some_and(|row| row.starts_with("rune ")),
+            .is_some_and(|row| row.starts_with("rune ") && row.contains(" in ~")),
         "{screen}"
     );
-    assert!(row_of(&screen, "session ") > 0, "{screen}");
+    // Each fact stands there once, and an id nobody can use yet not at all.
+    for once in ["scripted", "auto", "project"] {
+        let found = screen
+            .lines()
+            .filter(|row| !row.starts_with('>') && row.contains(once))
+            .count();
+        assert_eq!(found, 1, "{once} in:\n{screen}");
+    }
+    assert!(!screen.contains("session "), "{screen}");
+    assert!(!screen.contains("tip: "), "{screen}");
     assert!(!screen.contains("counts as the project"), "{screen}");
     let status = screen
         .lines()
-        .find(|row| row.contains("scripted | auto"))
+        .find(|row| row.contains("auto · scripted"))
         .unwrap_or_else(|| panic!("no status row in:\n{screen}"));
-    assert!(status.contains("| ctx "), "{status}");
+    assert!(status.contains("· ctx "), "{status}");
     for never in ["(", "unsandboxed", "request bytes", "left"] {
         assert!(!status.contains(never), "{never} in {status}");
     }
     #[cfg(windows)]
     {
-        assert!(status.contains("| no sandbox |"), "{status}");
+        assert!(status.contains("· no sandbox"), "{status}");
         session.submit("/status");
         session.see("sandbox        none: commands run as you");
     }
@@ -54,7 +61,7 @@ fn a_home_folder_is_said_to_be_the_whole_project() {
     let place = Place::new(Vec::new());
     let home = place.root.path().to_path_buf();
     let mut session = place.start_in(&home, &[], 120, 30);
-    session.see("[this is your home folder: everything in it counts as the project;");
+    session.see("  this is your home folder: everything in it counts as the project;");
 }
 
 /// Asks about `command` at 100 columns and returns the screen with the question.
@@ -66,7 +73,7 @@ fn asked(command: &str) -> (Place, Terminal, String) {
     ]);
     std::fs::write(place.project().join("old.txt"), "words\n").expect("file");
     let mut session = place.start(&["--permission-mode", "ask"], 100, 40);
-    session.see("session ");
+    session.see("/ commands");
     session.submit("go on");
     let screen = session.see("do not, and say what to do instead");
     (place, session, screen)
@@ -89,7 +96,7 @@ fn a_question_about_a_command_is_in_words_a_person_understands() {
     // The user knows what they just did.
     let row = r"- not run: echo 'C:\Users\me\new app'";
     assert!(screen.lines().any(|line| line.trim() == row), "{screen}");
-    for never in ["refused shell", "the user denied"] {
+    for never in ["refused ", "the user denied"] {
         assert!(!screen.contains(never), "{never} in:\n{screen}");
     }
 }
@@ -103,7 +110,7 @@ fn what_cannot_be_undone_says_why_and_how_to_run_it() {
     ]);
     std::fs::write(place.project().join("old.txt"), "words\n").expect("file");
     let mut session = place.start(&["--permission-mode", "auto"], 100, 40);
-    session.see("session ");
+    session.see("/ commands");
     session.submit("go on");
     let screen = session.see("do not, and say what to do instead");
     assert!(
@@ -147,14 +154,14 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
         let mut session = place.start(&[], cols, 40);
         session.see("/ commands");
         session.submit("/help");
-        let screen = session.see("Every command:");
+        let screen = session.see("This conversation");
         let steps = ["any text", "esc", "/undo", "/model", "shift-tab", "/quit"];
         let first = row_of(&screen, "any text");
         for (at, step) in steps.iter().enumerate() {
             let row = screen
                 .lines()
                 .skip(first)
-                .find(|row| row.starts_with(step))
+                .find(|row| row.starts_with(&format!("  {step} ")))
                 .unwrap_or_else(|| panic!("no {step:?} after {at} in:\n{screen}"));
             // Two columns, with room for the second at 60 columns too.
             assert!(
@@ -163,7 +170,7 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
             );
         }
         assert!(
-            first < row_of(&screen, "Every command:"),
+            first < row_of(&screen, "This conversation"),
             "the steps come first:\n{screen}"
         );
         for row in screen.lines() {
@@ -172,7 +179,7 @@ fn the_help_begins_with_six_steps_and_holds_its_columns() {
         // What does not fit goes on under its own column.
         for row in screen.lines().skip(first).take_while(|row| !row.is_empty()) {
             let indent = row.len() - row.trim_start().len();
-            assert!(indent == 0 || indent == 24, "{row:?} at {cols}");
+            assert!(indent == 2 || indent == 24, "{row:?} at {cols}");
         }
     }
 }
@@ -281,7 +288,7 @@ fn a_queued_word_is_a_message_like_any_other() {
     let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
     session.see("/ commands");
     session.submit("run it");
-    session.see("Running echo SLOW");
+    session.see("running  echo SLOW");
     // Not told to the turn that runs either.
     session.submit("/plan_model");
     session.see("rune config set plan_model <value>");
@@ -342,8 +349,8 @@ fn unconnected(place: &Place, cols: u16, rows: u16) -> Terminal {
 fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
     let place = Place::new(Vec::new());
     let mut session = unconnected(&place, 50, 30);
-    let screen = session.see("up/down choose   enter connect   esc not now");
-    assert!(!screen.contains("up/down select"), "{screen}");
+    let screen = session.see("↑↓ choose   enter connect   esc not now");
+    assert!(!screen.contains("up/down"), "{screen}");
     let plan = screen
         .lines()
         .find(|row| row.contains("ChatGPT"))
@@ -352,9 +359,9 @@ fn the_list_of_providers_says_its_keys_once_and_marks_what_it_cuts() {
 
     // A list of names that Tab completes says so still.
     let mut session = place.start(&[], 100, 30);
-    session.see("session ");
+    session.see("/ commands");
     session.press("/mod");
-    session.see("up/down select   tab complete   esc close");
+    session.see("↑↓ choose   enter take   esc back");
 }
 
 #[test]
@@ -406,7 +413,7 @@ fn every_key_can_be_reached_on_a_small_screen() {
     let mut session = place.start(&[], 80, 24);
     session.see("/ commands");
     session.press("?");
-    let screen = session.see("first of all");
+    let screen = session.see("Keys while it works");
     let stop = screen
         .lines()
         .find(|row| row.contains("stop the running turn; with text, press twice"))

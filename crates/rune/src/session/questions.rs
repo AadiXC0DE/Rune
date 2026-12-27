@@ -190,7 +190,7 @@ fn question_card(question: &Question, count: String, ascii: bool) -> Card {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let options = question.options.iter();
-    let arrows = if ascii { "up/down" } else { "\u{2191}\u{2193}" };
+    let arrows = rune_term::footer::arrows(ascii);
     Card {
         title: line(&question.text),
         count,

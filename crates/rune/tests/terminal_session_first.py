@@ -312,7 +312,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
     try:
         if scenario == "question":
             start()
-            terminal.expect("session ", "not connected", "connect a model to start")
+            terminal.expect("rune ", "not connected", "connect a model to start")
             terminal.type(QUESTION)
             terminal.enter()
             terminal.expect("your message is kept")
@@ -340,7 +340,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             assert 'local = "alpha-1"' in saved, saved
             # The next start needs nothing.
             start()
-            terminal.expect("session ", "alpha-1")
+            terminal.expect("rune ", "alpha-1")
             assert "not connected" not in terminal.text(), terminal.text()
             terminal.quit()
         elif scenario == "argument":
@@ -554,7 +554,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             connected("mistral", beta.url, "key-beta")
             connected("anthropic", alpha.url.removesuffix("/v1"), "key-alpha")
             start()
-            terminal.expect("session ", "alpha-1")
+            terminal.expect("rune ", "alpha-1")
 
             def turn(text, answer):
                 terminal.type(text)
@@ -601,7 +601,7 @@ with tempfile.TemporaryDirectory(prefix="rune-session-first-") as directory:
             small = {"cols": 32, "rows": 10} if scenario == "list-narrow" else {}
             loose = {"RUNE_PERMISSION_MODE": "full-access", "RUNE_ALLOW_UNSANDBOXED": "true"}
             start(**small, **(loose if scenario == "keeps" else {}))
-            terminal.expect("session ", "beta-1")
+            terminal.expect("rune ", "beta-1")
             asked = len(alpha.listings)
             if scenario == "switch":
                 terminal.type("use a tool")

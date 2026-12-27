@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
     def countdown(start):
         """Returns the newest countdown number drawn after `start`."""
         # Only changed cells are redrawn, so the number is read on its own.
-        found = re.findall(rb"(\d+)s \(attempt", bytes(transcript[start:]))
+        found = re.findall(rb"(\d+)s \(", bytes(transcript[start:]))
         assert found, transcript[start:].decode(errors="replace")
         return int(found[-1])
 
@@ -158,8 +158,8 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("RECOVERED", again)
             assert requests == ["please work", "please work"], requests
         elif scenario == "rate":
-            wait_for("rate limited, retrying in", start)
-            wait_for("(attempt 2 of 5)", start)
+            wait_for("limits requests; again in", start)
+            wait_for("(2 of 5)", start)
             first = countdown(start)
             mark = len(transcript)
             # What was drawn before may arrive late, so the lower number is waited for.
@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             until = time.monotonic() + 10
             while second >= first and time.monotonic() < until:
                 read_some(0.2)
-                if b"s (attempt" in transcript[mark:]:
+                if b" of 5)" in transcript[mark:]:
                     second = countdown(mark)
             assert second < first, (first, second)
             interrupted = len(transcript)

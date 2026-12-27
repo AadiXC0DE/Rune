@@ -44,7 +44,7 @@ pub enum Slot {
     Success,
     /// Hyperlinks.
     Link,
-    /// Rules between regions.
+    /// Rules between regions, and what stands between two facts.
     Divider,
     /// The rail beside user input.
     UserRail,
@@ -1134,7 +1134,7 @@ const fn colorblind_color(slot: Slot, light: bool) -> Option<Color> {
         (Slot::DiffAddedWord, false) => 0x2d_4f75,
         (Slot::DiffRemovedWord, false) => 0x7a_5220,
         (Slot::Success | Slot::String, true) => 0x00_72b2,
-        (Slot::Error, true) => 0xd5_5e00,
+        (Slot::Error, true) => 0xb8_4f00,
         (Slot::DiffAddedBg, true) => 0xdc_ecf7,
         (Slot::DiffRemovedBg, true) => 0xf9_e3d3,
         (Slot::DiffAddedWord, true) => 0xb3_d4ec,
@@ -1152,7 +1152,8 @@ const fn base_ansi16(base: Base, slot: Slot) -> Ansi16 {
         Base::Light | Base::Ansi { light: true } => light_color(slot).1,
         Base::HighContrast => high_contrast_color(slot).1,
         Base::Colorblind { light } => match (slot, light) {
-            (Slot::Success, _) => Ansi16::Blue,
+            (Slot::Success, false) => Ansi16::BrightBlue,
+            (Slot::Success, true) => Ansi16::Blue,
             (Slot::Error, false) => Ansi16::Yellow,
             (Slot::Error, true) => Ansi16::Red,
             (_, true) => light_color(slot).1,
@@ -1182,7 +1183,7 @@ const fn high_contrast_color(slot: Slot) -> (Color, Ansi16) {
     match slot {
         Slot::Fg => (rgb(0xff_ffff), Ansi16::Default),
         Slot::Bg => (rgb(0x00_0000), Ansi16::Default),
-        Slot::Accent => (rgb(0x5f_d7ff), Ansi16::Blue),
+        Slot::Accent => (rgb(0x5f_d7ff), Ansi16::Cyan),
         Slot::Dim => (rgb(0xd7_d7d7), Ansi16::BrightBlack),
         Slot::Error => (rgb(0xff_8787), Ansi16::Red),
         Slot::Success => (rgb(0x87_ff87), Ansi16::Green),
@@ -1193,12 +1194,12 @@ const fn high_contrast_color(slot: Slot) -> (Color, Ansi16) {
         Slot::String => (rgb(0x87_ff87), Ansi16::Green),
         Slot::Number => (rgb(0xff_d75f), Ansi16::Yellow),
         Slot::Comment => (rgb(0xd7_d7d7), Ansi16::BrightBlack),
-        Slot::Function => (rgb(0x5f_d7ff), Ansi16::Blue),
+        Slot::Function => (rgb(0x5f_d7ff), Ansi16::Cyan),
         Slot::Variable => (rgb(0xff_ffff), Ansi16::Default),
         Slot::Operator => (rgb(0x5f_d7ff), Ansi16::Cyan),
         Slot::Warning => (rgb(0xff_d75f), Ansi16::Yellow),
-        Slot::Heading => (rgb(0x5f_d7ff), Ansi16::Blue),
-        Slot::CodeBg => (rgb(0x1c_1c1c), Ansi16::Default),
+        Slot::Heading => (rgb(0x5f_d7ff), Ansi16::Cyan),
+        Slot::CodeBg => (rgb(0x26_2626), Ansi16::Default),
         Slot::DiffAddedBg => (rgb(0x00_5f00), Ansi16::Default),
         Slot::DiffRemovedBg => (rgb(0x5f_0000), Ansi16::Default),
         Slot::DiffAddedWord => (rgb(0x00_8700), Ansi16::Default),
@@ -1207,27 +1208,30 @@ const fn high_contrast_color(slot: Slot) -> (Color, Ansi16) {
 }
 
 /// Returns the built-in dark palette.
+///
+/// Blue text is the hardest of the 16 colors to read on black, so the choices that
+/// would use it take cyan instead.
 const fn dark_color(slot: Slot) -> (Color, Ansi16) {
     match slot {
         Slot::Fg => (rgb(0xe6_e6e6), Ansi16::Default),
         Slot::Bg => (rgb(0x10_1014), Ansi16::Default),
-        Slot::Accent => (rgb(0x7a_a2f7), Ansi16::Blue),
-        Slot::Dim => (rgb(0x6b_7280), Ansi16::BrightBlack),
+        Slot::Accent => (rgb(0x7a_a2f7), Ansi16::Cyan),
+        Slot::Dim => (rgb(0x9a_a2b1), Ansi16::BrightBlack),
         Slot::Error => (rgb(0xf7_768e), Ansi16::Red),
         Slot::Success => (rgb(0x9e_ce6a), Ansi16::Green),
         Slot::Link => (rgb(0x7d_cfff), Ansi16::Cyan),
-        Slot::Divider => (rgb(0x2a_2a33), Ansi16::BrightBlack),
+        Slot::Divider => (rgb(0x9a_a2b1), Ansi16::BrightBlack),
         Slot::UserRail => (rgb(0xbb_9af7), Ansi16::Magenta),
         Slot::Keyword => (rgb(0xbb_9af7), Ansi16::Magenta),
         Slot::String => (rgb(0x9e_ce6a), Ansi16::Green),
         Slot::Number => (rgb(0xff_9e64), Ansi16::Yellow),
-        Slot::Comment => (rgb(0x56_5f89), Ansi16::BrightBlack),
-        Slot::Function => (rgb(0x7a_a2f7), Ansi16::Blue),
+        Slot::Comment => (rgb(0x7a_84b0), Ansi16::BrightBlack),
+        Slot::Function => (rgb(0x7a_a2f7), Ansi16::Cyan),
         Slot::Variable => (rgb(0xc0_caf5), Ansi16::Default),
         Slot::Operator => (rgb(0x89_ddff), Ansi16::Cyan),
         Slot::Warning => (rgb(0xe0_af68), Ansi16::Yellow),
-        Slot::Heading => (rgb(0x7a_a2f7), Ansi16::Blue),
-        Slot::CodeBg => (rgb(0x1a_1b26), Ansi16::Default),
+        Slot::Heading => (rgb(0x7a_a2f7), Ansi16::Cyan),
+        Slot::CodeBg => (rgb(0x24_283b), Ansi16::Default),
         Slot::DiffAddedBg => (rgb(0x1f_3326), Ansi16::Default),
         Slot::DiffRemovedBg => (rgb(0x3b_1f24), Ansi16::Default),
         Slot::DiffAddedWord => (rgb(0x2f_5a3a), Ansi16::Default),
@@ -1244,11 +1248,11 @@ const fn light_color(slot: Slot) -> (Color, Ansi16) {
         Slot::Fg => (rgb(0x1f_2328), Ansi16::Default),
         Slot::Bg => (rgb(0xff_ffff), Ansi16::Default),
         Slot::Accent => (rgb(0x09_69da), Ansi16::Blue),
-        Slot::Dim => (rgb(0x6e_7781), Ansi16::BrightBlack),
+        Slot::Dim => (rgb(0x5f_6872), Ansi16::BrightBlack),
         Slot::Error => (rgb(0xcf_222e), Ansi16::Red),
         Slot::Success => (rgb(0x1a_7f37), Ansi16::Green),
         Slot::Link => (rgb(0x09_69da), Ansi16::Blue),
-        Slot::Divider => (rgb(0xd0_d7de), Ansi16::BrightBlack),
+        Slot::Divider => (rgb(0x5f_6872), Ansi16::BrightBlack),
         Slot::UserRail => (rgb(0x82_50df), Ansi16::Magenta),
         Slot::Keyword => (rgb(0xcf_222e), Ansi16::Magenta),
         Slot::String => (rgb(0x0a_3069), Ansi16::Green),
@@ -1259,7 +1263,7 @@ const fn light_color(slot: Slot) -> (Color, Ansi16) {
         Slot::Operator => (rgb(0x05_50ae), Ansi16::Blue),
         Slot::Warning => (rgb(0x9a_6700), Ansi16::Magenta),
         Slot::Heading => (rgb(0x09_69da), Ansi16::Blue),
-        Slot::CodeBg => (rgb(0xf6_f8fa), Ansi16::Default),
+        Slot::CodeBg => (rgb(0xea_eef2), Ansi16::Default),
         Slot::DiffAddedBg => (rgb(0xda_fbe1), Ansi16::Default),
         Slot::DiffRemovedBg => (rgb(0xff_ebe9), Ansi16::Default),
         Slot::DiffAddedWord => (rgb(0xac_eebb), Ansi16::Default),
@@ -1949,14 +1953,14 @@ mod tests {
         assert_eq!(dark.get(Slot::Accent), Theme::dark().get(Slot::Accent));
         let light = Theme::builtin(Base::Colorblind { light: true });
         assert_eq!(light.get(Slot::String), Color::Rgb(0x00, 0x72, 0xb2));
-        assert_eq!(light.get(Slot::Error), Color::Rgb(0xd5, 0x5e, 0x00));
+        assert_eq!(light.get(Slot::Error), Color::Rgb(0xb8, 0x4f, 0x00));
         assert_eq!(
             light.get(Slot::DiffRemovedWord),
             Color::Rgb(0xf0, 0xc3, 0xa0)
         );
         assert_eq!(
             dark.style(Slot::Success, ColorDepth::Ansi16).fg,
-            Ansi16::Blue.color()
+            Ansi16::BrightBlue.color()
         );
         assert_eq!(
             dark.style(Slot::Error, ColorDepth::Ansi16).fg,
@@ -1991,6 +1995,82 @@ mod tests {
             assert_eq!(theme.style(slot, ColorDepth::None), Style::new());
         }
         assert_ne!(theme.sgr(Slot::Error, ColorDepth::TrueColor), "");
+    }
+
+    /// What the interface says in words or signs has to be read on the grounds
+    /// people have, not only on the one a palette was drawn for.
+    #[test]
+    fn every_role_reads_on_common_backgrounds() {
+        // The consoles of Windows, an editor's terminal, and One Dark.
+        let dark = [(0x0c, 0x0c, 0x0c), (0x1e, 0x1e, 0x1e), (0x28, 0x2c, 0x34)];
+        let light = [(0xff, 0xff, 0xff), (0xfa, 0xfa, 0xfa)];
+        let roles = [
+            Slot::Fg,
+            Slot::Dim,
+            Slot::Divider,
+            Slot::Accent,
+            Slot::Heading,
+            Slot::Link,
+            Slot::Success,
+            Slot::Error,
+            Slot::Warning,
+            Slot::UserRail,
+        ];
+        let mut palettes = vec![
+            ("dark", Theme::dark(), false),
+            ("light", Theme::light(), true),
+        ];
+        for on_light in [false, true] {
+            let colorblind = Theme::builtin(Base::Colorblind { light: on_light });
+            palettes.push(("colorblind", colorblind, on_light));
+            for name in PALETTE_NAMES {
+                let text = palette_text(name, on_light).expect("shipped");
+                palettes.push((name, Theme::parse_toml(text).expect("parses"), on_light));
+            }
+        }
+        for (name, theme, on_light) in palettes {
+            for ground in if on_light { &light[..] } else { &dark[..] } {
+                for slot in roles {
+                    let ratio = contrast(rgb_of(theme.get(slot)), *ground);
+                    let slot = slot.name();
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: {slot} on {ground:x?} is {ratio:.2}:1"
+                    );
+                }
+            }
+            // Code in a sentence has no other mark than what is behind it.
+            if matches!(name, "dark" | "light" | "colorblind") {
+                for ground in if on_light { &light[..] } else { &dark[..] } {
+                    let ratio = contrast(rgb_of(theme.get(Slot::CodeBg)), *ground);
+                    assert!(
+                        ratio >= 1.04,
+                        "{name}: code is not to be told from {ground:x?}, {ratio:.2}:1"
+                    );
+                }
+            }
+            // The secondary text also where only 256 colours can be shown.
+            for ground in if on_light { &light[..] } else { &dark[..] } {
+                let [r, g, b] = palette_rgb(theme.style(Slot::Dim, ColorDepth::Ansi256).fg);
+                let ratio = contrast((r, g, b), *ground);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: dim at 256 on {ground:x?} is {ratio:.2}:1"
+                );
+            }
+            let code = contrast(
+                rgb_of(theme.get(Slot::Variable)),
+                rgb_of(theme.get(Slot::CodeBg)),
+            );
+            assert!(code >= 4.5, "{name}: code in text is {code:.2}:1");
+        }
+        // The accent of a dark terminal with 16 colours is no blue.
+        for slot in [Slot::Accent, Slot::Heading] {
+            assert_eq!(
+                Theme::dark().style(slot, ColorDepth::Ansi16).fg,
+                Ansi16::Cyan.color()
+            );
+        }
     }
 
     #[test]

@@ -131,7 +131,7 @@ fn part(terminal: &mut Terminal, part: &str, whole: &str) {
 /// Opens the list and narrows it.
 fn narrow(terminal: &mut Terminal, text: &str) {
     terminal.submit("/model");
-    terminal.see("type to narrow");
+    terminal.see("tab only here");
     terminal.press(text);
     terminal.see(&format!("> {text}"));
     terminal.until("the narrowed list", |screen| !screen.contains("talker"));
@@ -249,7 +249,7 @@ fn a_model_without_tools_is_named_so_and_used_only_after_a_yes() {
     enter(&mut terminal);
     terminal.see("talker cannot use tools: it can talk, but not read or change files.");
     terminal.press("n");
-    terminal.see("type to narrow");
+    terminal.see("tab only here");
     enter(&mut terminal);
     terminal.see("use it anyway?");
     terminal.press("y");
@@ -430,7 +430,7 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
 
     // The same is offered in the list of a session.
     terminal.submit("/model");
-    terminal.see("type to narrow");
+    terminal.see("tab only here");
     terminal.press("3.2:3b");
     terminal.see("> 3.2:3b");
     terminal.press("\x1b[B");

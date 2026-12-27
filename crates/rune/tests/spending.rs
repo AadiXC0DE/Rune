@@ -368,29 +368,48 @@ fn a_turn_that_failed_is_counted_when_its_session_is_opened_again() {
     }
 }
 
+/// Hands what `begin` asks to a subagent. Each of the three requests costs $0.00707.
+fn delegating() -> RouteServer {
+    RouteServer::start(|asked| {
+        if asked.path != "/v1/chat/completions" {
+            return Reply::missing();
+        }
+        let usage = json!({"prompt_tokens": 700, "completion_tokens": 7});
+        let body = asked.json();
+        let last = body["messages"].as_array().and_then(|all| all.last());
+        if !last.is_some_and(|last| last["content"].to_string().contains("begin")) {
+            return Reply::chat(&["Answered."], &usage);
+        }
+        let task = json!({"action": "run", "task": "CHILD look"}).to_string();
+        Reply::events(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":"c","type":"function",
+                "function":{"name":"subagent","arguments":task}
+            }]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":usage}),
+        ])
+    })
+}
+
+#[test]
+fn a_turn_costs_what_its_subagents_cost_as_well() {
+    let first = delegating();
+    let home = Home::new(&first, &first, "permission_mode = 'full-access'");
+    let shown = home.session("begin\n/cost\n/quit\n");
+    assert_eq!(chats(&first).len(), 3, "{shown}");
+    assert!(shown.contains("spent $0.02 this session"), "{shown}");
+    let summary = shown
+        .lines()
+        .find(|line| line.starts_with("Summary: "))
+        .expect("the line of the turn");
+    assert!(summary.contains("$0.02"), "{shown}");
+}
+
 #[test]
 fn the_log_counts_what_a_subagent_used() {
     for host in HOSTS {
-        let first = RouteServer::start(|asked| {
-            if asked.path != "/v1/chat/completions" {
-                return Reply::missing();
-            }
-            let usage = json!({"prompt_tokens": 700, "completion_tokens": 7});
-            let body = asked.json();
-            let last = body["messages"].as_array().and_then(|all| all.last());
-            if !last.is_some_and(|last| last["content"].to_string().contains("begin")) {
-                return Reply::chat(&["Answered."], &usage);
-            }
-            let task = json!({"action": "run", "task": "CHILD look"}).to_string();
-            Reply::events(&[
-                json!({"choices":[{"index":0,"delta":{"tool_calls":[{
-                    "index":0,"id":"c","type":"function",
-                    "function":{"name":"subagent","arguments":task}
-                }]}}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
-                json!({"choices":[],"usage":usage}),
-            ])
-        });
+        let first = delegating();
         let home = Home::new(&first, &first, "permission_mode = 'full-access'");
         turn(&home, host, "begin");
         assert_eq!(chats(&first).len(), 3, "{host}");

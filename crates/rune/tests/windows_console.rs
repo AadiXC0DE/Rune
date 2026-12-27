@@ -119,7 +119,13 @@ fn submit(console: &mut ConPty, text: &str) {
 
 /// Returns the rows that hold the prompt.
 fn prompt_rows(screen: &str) -> Vec<&str> {
-    screen.lines().filter(|row| row.starts_with('>')).collect()
+    // What stands in an empty prompt before the first message is no draft.
+    let words = "> say what to change, or ask about this project";
+    screen
+        .lines()
+        .filter(|row| row.starts_with('>'))
+        .map(|row| if row.trim_end() == words { ">" } else { row })
+        .collect()
 }
 
 #[test]
@@ -144,7 +150,7 @@ fn startup_shows_the_prompt() {
     let mut console = fixture.spawn(&[], 100, 24);
     let screen = console
         .wait_until("the session line and an empty prompt", WAIT, |screen| {
-            screen.contains("session ") && prompt_rows(screen) == [">"]
+            screen.contains("/ commands") && prompt_rows(screen) == [">"]
         })
         .unwrap_or_else(|message| panic!("{message}"));
     assert!(screen.contains("console-fixture"), "{screen}");
@@ -222,7 +228,7 @@ fn a_first_start_takes_an_exported_key_on_enter() {
     let mut console = fixture.spawn_in(&[binary], &environment, 100, 24);
     let screen = expect_screen(&mut console, "> anthropic    ANTHROPIC_API_KEY is set");
     assert!(
-        screen.contains("session "),
+        screen.contains("rune ") && !screen.contains("ctx "),
         "no session behind it:\n{screen}"
     );
     console.write(b"\r").expect("enter");
@@ -291,14 +297,14 @@ fn that_commands_run_without_a_sandbox_is_said_once_at_the_start() {
     let mut second = fixture.spawn(&[], 80, 30);
     let screen = expect_screen(&mut second, "/ commands");
     assert!(!screen.contains("without a sandbox"), "{screen}");
-    assert!(screen.contains("| no sandbox |"), "{screen}");
+    assert!(screen.contains("· no sandbox"), "{screen}");
 }
 
 #[test]
 fn a_streamed_answer_appears() {
     let fixture = Fixture::new(vec![Turn::text("STREAMED_ANSWER_TEXT")]);
     let mut console = fixture.spawn(&[], 100, 24);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     submit(&mut console, "hello");
     expect_screen(&mut console, "STREAMED_ANSWER_TEXT");
     assert_eq!(fixture.provider.request_count(), 1);
@@ -320,7 +326,7 @@ fn a_question_on_the_side_is_answered_during_a_turn_and_between_turns() {
         aside("and now?", "ANSWERED_AFTER"),
     ]);
     let mut console = fixture.spawn(&[], 100, 30);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     submit(&mut console, "hello");
     expect_screen(&mut console, "thinking");
     submit(&mut console, "/btw while it runs?");
@@ -350,7 +356,7 @@ fn an_approval_can_be_answered() {
         100,
         30,
     );
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     submit(&mut console, "run it");
     expect_screen(&mut console, "Run this command?");
     expect_screen(&mut console, "echo APPROVAL_RAN");
@@ -389,7 +395,7 @@ fn a_message_being_typed_approves_nothing() {
         100,
         30,
     );
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     submit(&mut console, "run it");
     let message = "also any other package may be fine, say why and pray";
     let type_on = |console: &mut ConPty, text: &str| {
@@ -440,7 +446,7 @@ fn a_command_leaves_the_sandbox_only_with_a_yes() {
         "full-access",
     ];
     let mut console = fixture.spawn_in(&argv, &environment, 100, 30);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     submit(&mut console, "run it");
     expect_screen(&mut console, "Run this outside the sandbox?");
     std::thread::sleep(Duration::from_millis(400));
@@ -456,7 +462,7 @@ fn a_command_leaves_the_sandbox_only_with_a_yes() {
 fn a_large_paste_becomes_a_chip() {
     let fixture = Fixture::new(Vec::new());
     let mut console = fixture.spawn(&[], 100, 24);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     // A console paste arrives as keys in a burst; Enter inside the burst is a
     // line of the paste, not a submission.
     let pasted = (1..=40).fold(String::new(), |mut pasted, line| {
@@ -475,7 +481,7 @@ fn a_paste_with_line_feeds_is_one_message() {
     for ending in ["\r\n", "\n"] {
         let fixture = Fixture::new(vec![Turn::text("PASTE_READ")]);
         let mut console = fixture.spawn(&[], 100, 24);
-        expect_screen(&mut console, "session ");
+        expect_screen(&mut console, "/ commands");
         let line = |n: usize| format!("pasted line {n} ends");
         let text = (1..=40).map(line).collect::<Vec<_>>().join(ending);
         console.write(text.as_bytes()).expect("paste");
@@ -500,7 +506,7 @@ fn a_paste_with_line_feeds_is_one_message() {
 fn a_page_of_text_is_pasted_at_once_and_whole() {
     let fixture = Fixture::new(vec![Turn::text("PASTE_READ")]);
     let mut console = fixture.spawn(&[], 100, 24);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     let line = |n: usize| format!("{n:03} a line of a log, some words long");
     let text = (1..=200).map(line).collect::<Vec<_>>().join("\r");
     let begun = Instant::now();
@@ -525,7 +531,7 @@ fn a_dropped_image_file_is_attached() {
     let picture = fixture.root.path().join("shot.png");
     std::fs::write(&picture, [0x89, b'P', b'N', b'G', 13, 10, 26, 10]).expect("picture");
     let mut console = fixture.spawn(&[], 100, 24);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     let path = picture.to_str().expect("UTF-8");
     console.write(path.as_bytes()).expect("drop");
     expect_screen(&mut console, "[image #1: shot.png");
@@ -536,17 +542,17 @@ fn a_dropped_image_file_is_attached() {
 fn the_list_of_keys_stays_until_it_is_closed() {
     let fixture = Fixture::new(Vec::new());
     let mut console = fixture.spawn(&[], 100, 40);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     // The console's own form of a key: down, and then up.
     console.write(b"\x1b[191;53;63;1;16;1_").expect("down");
-    expect_screen(&mut console, "every key; /help has the commands");
+    expect_screen(&mut console, "Keys while it works");
     console.write(b"\x1b[191;53;63;0;16;1_").expect("up");
     std::thread::sleep(Duration::from_millis(700));
-    let screen = expect_screen(&mut console, "every key; /help has the commands");
+    let screen = expect_screen(&mut console, "Keys while it works");
     assert!(!screen.contains("> ?"), "{screen}");
     console.write(b"q").expect("close");
     let gone = Instant::now();
-    while console.screen().contains("every key; /help") {
+    while console.screen().contains("Keys while it works") {
         assert!(gone.elapsed() < Duration::from_secs(10), "still open");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -572,7 +578,7 @@ fn saved_draft(fixture: &Fixture, text: &str) {
 fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
     let fixture = Fixture::new(Vec::new());
     let mut first = fixture.spawn(&[], 100, 30);
-    expect_screen(&mut first, "session ");
+    expect_screen(&mut first, "/ commands");
     first.write(b"see ").expect("type");
     expect_screen(&mut first, "> see");
     std::thread::sleep(Duration::from_millis(300));
@@ -588,7 +594,7 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
     let mut second = fixture.spawn(&[], 100, 30);
     let screen = second
         .wait_until("an empty prompt", WAIT, |screen| {
-            screen.contains("session ") && prompt_rows(screen) == [">"]
+            screen.contains("/ commands") && prompt_rows(screen) == [">"]
         })
         .unwrap_or_else(|message| panic!("{message}"));
     assert!(!screen.contains("restored the unsent draft"), "{screen}");
@@ -608,7 +614,7 @@ fn a_draft_stays_with_its_session_and_comes_back_with_what_was_pasted() {
 fn resize_redraws_without_garbage() {
     let fixture = Fixture::new(Vec::new());
     let mut console = fixture.spawn(&[], 100, 24);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     console.write(b"draft before resize").expect("type");
     expect_screen(&mut console, "> draft before resize");
     console.resize(60, 24).expect("resize");
@@ -666,7 +672,7 @@ fn ctrl_d_exits_cleanly() {
     let python = support::python();
     let binary = env!("CARGO_BIN_EXE_rune");
     let mut console = fixture.spawn_argv(&[python, "-c", MODE_PROBE, binary], 100, 24);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     std::thread::sleep(Duration::from_millis(300));
     console.write(b"\x04").expect("ctrl-d");
     expect_screen(&mut console, "probe-after in=");
@@ -928,16 +934,19 @@ fn slow_child_turns() -> Vec<Turn> {
 fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     let fixture = Fixture::new(slow_child_turns());
     let mut console = fixture.spawn(&["--permission-mode", "full-access"], 120, 30);
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
     submit(&mut console, "delegate it");
-    expect_screen(&mut console, "1 agent");
-    expect_screen(&mut console, "ctrl-x agents");
+    expect_screen(&mut console, "1 subagent");
+    expect_screen(&mut console, "ctrl-x subagents");
     // Ctrl-X opens the list of the turn's children.
     console.write(b"\x18").expect("ctrl-x");
-    let screen = expect_screen(&mut console, "child-1  running");
+    let screen = expect_screen(&mut console, "1  running");
     assert!(screen.contains("subagents"), "{screen}");
     assert!(screen.contains("SLOW-CHILD survey the tree"), "{screen}");
-    assert!(screen.contains("enter view   k stop   s steer"), "{screen}");
+    assert!(
+        screen.contains("enter read   s tell it something   k stop   esc back"),
+        "{screen}"
+    );
     // Enter shows the child's transcript; q comes back to the list.
     console.write(b"\r").expect("view");
     let viewer = console
@@ -950,14 +959,14 @@ fn a_running_child_shows_a_chip_and_ctrl_x_can_stop_it() {
     expect_screen(&mut console, "k stop");
     // s asks for one line and queues it for the child.
     console.write(b"s").expect("steer");
-    expect_screen(&mut console, "steer child-1: one line");
+    expect_screen(&mut console, "tell subagent 1 something: one line");
     submit(&mut console, "look only at src");
-    expect_screen(&mut console, "steering queued for child-1");
+    expect_screen(&mut console, "subagent 1 is told at its next step");
     let stopped = Instant::now();
     console.write(b"k").expect("stop");
     // The stop ends the child at once, and the list closes with the turn.
     let screen = expect_screen(&mut console, "PARENT_DONE");
-    assert!(screen.contains("the user stopped child-1"), "{screen}");
+    assert!(screen.contains("the user stopped subagent 1"), "{screen}");
     assert!(!screen.contains("k stop"), "{screen}");
     assert!(
         stopped.elapsed() < Duration::from_secs(20),
@@ -996,11 +1005,11 @@ fn an_accessible_session_announces_a_child_in_lines() {
     console.write(b"delegate it\r").expect("prompt");
     expect_screen(
         &mut console,
-        "Notice: agent child-1 started: QUICK-CHILD read the parser",
+        "Notice: subagent 1 started: QUICK-CHILD read the parser",
     );
-    let screen = expect_screen(&mut console, "Notice: agent child-1 finished (");
+    let screen = expect_screen(&mut console, "Notice: subagent 1 finished (");
     expect_screen(&mut console, "PARENT_DONE");
-    assert!(!screen.contains("1 agent"), "{screen}");
+    assert!(!screen.contains("1 subagent"), "{screen}");
 }
 
 #[test]
@@ -1082,7 +1091,7 @@ fn ctrl_x_in_the_session_list_stops_a_run() {
     );
     let mut console = fixture.spawn(&["-r"], 80, 20);
     expect_screen(&mut console, "working  count the files");
-    expect_screen(&mut console, "ctrl-x stops it");
+    expect_screen(&mut console, "ctrl-x stop");
     console.write(b"\t").expect("tab");
     expect_screen(&mut console, "sessions in every workspace");
     console.write(b"\x18").expect("ctrl-x");
@@ -1090,7 +1099,7 @@ fn ctrl_x_in_the_session_list_stops_a_run() {
     run.0.wait().expect("the run ended by itself");
     // At rest it opens like any other session.
     console.write(b"\r").expect("enter");
-    expect_screen(&mut console, "session ");
+    expect_screen(&mut console, "/ commands");
 }
 
 /// What a white terminal answers when it is asked for its background.

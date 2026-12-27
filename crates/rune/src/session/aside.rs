@@ -97,7 +97,7 @@ impl Conversation<'_> {
             }
             Ok(asked) => {
                 for entry in host.aside_entries(asked.ask()) {
-                    note(format!("{}\n", entry.text));
+                    note(entry.text);
                 }
             }
         }

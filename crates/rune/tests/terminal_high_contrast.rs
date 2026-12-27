@@ -28,8 +28,7 @@ fn high_contrast_draws_explicit_pairs_and_no_color_suppresses_them() {
         let mut grid = rune_term::Grid::new(100, 24).expect("grid");
         grid.feed(&bytes).expect("terminal output");
         assert!(
-            grid.text()
-                .contains("up/down select   tab complete   esc close"),
+            grid.text().contains("↑↓ choose   enter take   esc back"),
             "{stage}"
         );
         assert!(grid.text().contains("/model"), "{stage}");

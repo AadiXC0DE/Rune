@@ -1310,7 +1310,7 @@ fn run_interactive(
             None
         }
         Some(ResumeTarget::Picker) if picker_terminal() && !launch.accessible => {
-            match pick_session(paths, workspace)? {
+            match pick_session(paths, workspace, settings.ascii)? {
                 Some(id) => Some(id.parse()?),
                 None => return Ok(ExitCode::from(EXIT_OK)),
             }
@@ -1435,7 +1435,7 @@ fn write_crash(
 ///
 /// The key reader and the renderer are dropped before returning, so the
 /// session that follows starts on a restored terminal.
-fn pick_session(paths: &Paths, workspace: &Utf8Path) -> Result<Option<String>> {
+fn pick_session(paths: &Paths, workspace: &Utf8Path, ascii: bool) -> Result<Option<String>> {
     use std::io::Write as _;
 
     let mut reader = rune_term::input::KeyReader::new();
@@ -1458,7 +1458,7 @@ fn pick_session(paths: &Paths, workspace: &Utf8Path) -> Result<Option<String>> {
             out.flush()?;
             Ok(())
         };
-        resume_picker::pick(&mut reader, &mut draw, paths, workspace)
+        resume_picker::pick(&mut reader, &mut draw, paths, workspace, ascii)
     };
     let cleared = inline.clear();
     let _ = out.write_all(&cleared);

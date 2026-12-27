@@ -181,7 +181,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         return start
 
     try:
-        wait_for("session ")
+        wait_for("/ commands")
         start = permission()
         assert not side_effect.exists(), "shell ran before approval"
         confirmed_at = len(transcript)
@@ -230,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         for cancel in [b"\x03", b"\x04"]:
             start = permission()
             send(cancel)
-            settled_reply("[interrupted]", start)
+            settled_reply("  interrupted", start)
             assert side_effect.read_bytes() == b"x", "cancelled shell ran"
             start = len(transcript)
             send(b"after-cancel\r")

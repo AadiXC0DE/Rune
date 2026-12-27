@@ -205,7 +205,8 @@ fn an_unknown_command_names_the_one_that_was_meant() {
     for wanted in [
         "unknown command `/undoo`; did you mean /undo?",
         "there is no `/clear` here; /new starts a fresh conversation",
-        "there is no `/usage` here; /cost shows what this session has spent",
+        // `/usage` is another name of `/cost`.
+        "no requests have been made in this session yet",
     ] {
         assert!(said.contains(wanted), "{wanted}: {said}");
     }
@@ -260,7 +261,7 @@ fn work_that_ends_without_a_word_is_said_to() {
     session.see("/ commands");
     session.submit("say hi");
     session
-        .see("[the model answered nothing; send the message again, or /model picks another model]");
+        .see("  the model answered nothing; send the message again, or /model picks another model");
     let full = ["--permission-mode", "full-access"];
     let output = place.run(&[&full[..], &["--accessible"]].concat(), "say hi\n");
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();

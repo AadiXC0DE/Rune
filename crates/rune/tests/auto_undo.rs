@@ -431,7 +431,7 @@ fn redo_can_go_over_changes_made_outside() {
     let done = project.run(Vec::new(), &go_on, "/redo confirm\n/quit\n");
     let shown = String::from_utf8_lossy(&done.output.stdout);
     assert!(
-        shown.contains("restored the workspace to after turn 2"),
+        shown.contains("restored the workspace to after \""),
         "{shown}"
     );
     assert_eq!(

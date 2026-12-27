@@ -106,15 +106,15 @@ fn the_resume_picker_filters_toggles_scope_and_switches_sessions() {
             }
             "picker-working" => {
                 assert!(shown.contains("> working  take your time"), "{shown}");
-                assert!(shown.contains("done     beta task"), "{shown}");
+                // One that is done says nothing of it.
+                assert!(shown.contains("           beta task"), "{shown}");
             }
             "picker-stopped" => {
                 assert!(shown.contains("> stopped  take your time"), "{shown}");
                 assert!(!shown.contains("working"), "{shown}");
             }
             _ => {
-                assert!(shown.contains("resumed session"), "{shown}");
-                assert!(shown.contains("(alpha task); /resume "), "{shown}");
+                assert!(shown.contains("resumed \"alpha task\""), "{shown}");
                 assert!(shown.contains("REPLY alpha task"), "{shown}");
                 assert!(!shown.contains("sessions in this workspace"), "{shown}");
             }

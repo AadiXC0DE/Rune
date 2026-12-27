@@ -20,14 +20,18 @@
 pub struct MarkdownStyle {
     /// Whether Markdown is styled at all. Off leaves text exactly as written.
     pub enabled: bool,
-    /// Opens a heading.
+    /// Opens a heading of the first two levels.
     pub heading: String,
+    /// Opens a heading below those.
+    pub subheading: String,
     /// Opens strong emphasis.
     pub bold: String,
     /// Opens emphasis.
     pub italic: String,
     /// Opens inline code.
     pub code: String,
+    /// Written on both sides of inline code where no style marks it.
+    pub code_mark: &'static str,
     /// Opens struck-through text.
     pub strike: String,
     /// Opens link text.
@@ -64,9 +68,11 @@ impl MarkdownStyle {
         Self {
             enabled: true,
             heading: "\u{1b}[1m".to_owned(),
+            subheading: "\u{1b}[1m".to_owned(),
             bold: "\u{1b}[1m".to_owned(),
             italic: "\u{1b}[3m".to_owned(),
             code: String::new(),
+            code_mark: "`",
             strike: STRIKE.to_owned(),
             link: "\u{1b}[4m".to_owned(),
             dim: "\u{1b}[2m".to_owned(),
@@ -176,12 +182,12 @@ fn style_line_with(
     if indent_len <= 3
         && let Some(text) = heading(rest)
     {
-        return StyledLine::plain(format!(
-            "{}{}{}",
-            style.heading,
-            inline(text, ctx),
-            style.reset
-        ));
+        let open = if rest.starts_with("###") {
+            &style.subheading
+        } else {
+            &style.heading
+        };
+        return StyledLine::plain(format!("{open}{}{}", inline(text, ctx), style.reset));
     }
     if indent_len <= 3
         && let Some(text) = rest.strip_prefix('>')
@@ -328,7 +334,9 @@ fn inline(text: &str, ctx: Ctx<'_>) -> String {
                     code
                 };
                 out.push_str(&style.code);
+                out.push_str(style.code_mark);
                 out.push_str(code);
+                out.push_str(style.code_mark);
                 out.push_str(&style.reset);
                 at = at.saturating_add(close).saturating_add(ticks);
                 continue;
@@ -764,9 +772,11 @@ mod tests {
         MarkdownStyle {
             enabled: true,
             heading: "<h>".to_owned(),
+            subheading: "<sub>".to_owned(),
             bold: "<b>".to_owned(),
             italic: "<i>".to_owned(),
             code: "<c>".to_owned(),
+            code_mark: "",
             strike: "<s>".to_owned(),
             link: "<a>".to_owned(),
             dim: "<d>".to_owned(),

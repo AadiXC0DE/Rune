@@ -128,7 +128,7 @@ fn what_is_typed_during_a_command_of_ones_own_follows_it_by_itself() {
     let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
     session.see("/ commands");
     session.submit(&format!("!{}", sleep(4, "FIRST-OUT")));
-    session.see("Running sleep 4");
+    session.see("running  sleep 4");
     session.submit("!!echo SECOND-OUT");
     session.see("queued 1: !!echo SECOND-OUT");
     session.submit("next");
@@ -152,7 +152,7 @@ fn a_command_of_ones_own_typed_during_a_turn_is_no_correction() {
     let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
     session.see("/ commands");
     session.submit("run it");
-    session.see("Running sleep 4");
+    session.see("running  sleep 4");
     session.submit("!echo OWN-OUT");
     session.see("queued 1: !echo OWN-OUT");
     session.see("TURN-DONE");
@@ -170,7 +170,7 @@ fn what_waits_for_a_stopped_command_comes_back_into_the_prompt() {
     let mut session = place.start(&["--permission-mode", "full-access"], 100, 40);
     session.see("/ commands");
     session.submit(&format!("!{}", sleep(30, "NEVER")));
-    session.see("Running sleep 30");
+    session.see("running  sleep 30");
     session.submit("next");
     session.see("queued 1: next");
     session.press("\u{1b}");
@@ -182,7 +182,7 @@ fn what_waits_for_a_stopped_command_comes_back_into_the_prompt() {
 
 /// Whether a row of the screen says how many commands run.
 fn counts_one(screen: &str) -> bool {
-    screen.contains("| 1 running")
+    screen.contains("· 1 running")
 }
 
 #[test]
@@ -452,10 +452,10 @@ fn a_stopped_command_stays_on_the_screen_with_what_it_printed() {
         screen.lines().any(|row| row.trim() == "part-one")
     });
     session.press("\u{1b}");
-    let screen = session.see("[interrupted]");
+    let screen = session.see("  interrupted");
     let row = screen
         .lines()
-        .find(|row| row.contains("shell echo part-one;"))
+        .find(|row| row.contains("ran      echo part-one;"))
         .unwrap_or_else(|| panic!("no row of the command in:\n{screen}"));
     assert!(row.contains("interrupted"), "{row}");
     assert!(

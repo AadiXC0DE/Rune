@@ -1380,6 +1380,15 @@ pub fn latest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
         })
 }
 
+/// The newest session of a workspace, where the user said something in it. Only that
+/// one is read, so it can be asked for while a session starts.
+pub fn newest_in(paths: &Paths, workspace: &Utf8Path) -> Option<Summary> {
+    list_matching(paths, Some(workspace), None, Wanted::Newest(1))
+        .into_iter()
+        .next()
+        .filter(|row| row.first_prompt.is_some() && !row.is_damaged())
+}
+
 /// Opens a session that is to go on, with what its log holds. The log is read
 /// once, and whoever needs something from it takes it from there.
 ///

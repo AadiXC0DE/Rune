@@ -354,9 +354,6 @@ pub(super) fn run_turn_steerable(
 /// Tool calls in one turn after which the transcript hint appears.
 pub(super) const TRANSCRIPT_HINT_CALLS: usize = 3;
 
-/// How long a turn runs before the queue hint appears.
-const QUEUE_HINT_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Runs `work` on its own thread while the keyboard stays live, with the
 /// same steering, cancellation and approval handling as a turn.
 pub(super) fn run_steerable<T: Send>(
@@ -447,9 +444,6 @@ pub(super) fn run_steerable<T: Send>(
             }
             host.flush_frame();
             host.tick();
-            if host.turn_elapsed() >= QUEUE_HINT_AFTER {
-                host.offer_hint(crate::hints::Hint::Queue);
-            }
             return;
         };
         host.note_line_break(reader.took_enter_for_paste());
@@ -527,16 +521,28 @@ pub(super) fn run_steerable<T: Send>(
                         }
                         TurnCommandKind::Run => {
                             reader.clear();
-                            let mut lines = turn_command(host, context, &name, &arguments);
-                            if name == "help" {
-                                lines.push(String::new());
-                                lines.extend(
-                                    rune_term::input::render_bindings_help(true, reader.keymap())
-                                        .lines()
-                                        .map(str::to_owned),
+                            if name == "help" && !host.accessible {
+                                let shown = super::commands::show_help(
+                                    reader,
+                                    host,
+                                    context.commands,
+                                    false,
                                 );
+                                match shown {
+                                    Ok(()) => host.draw_stream_with("", 0),
+                                    Err(err) => host.draw_notice_with(err.message(), "", 0),
+                                }
+                                return;
                             }
-                            host.commit_lines(&lines);
+                            let lines = turn_command(host, context, &name, &arguments);
+                            host.answers(Some(super::line::typed_command(&name, &arguments)));
+                            let rows = if host.accessible {
+                                lines
+                            } else {
+                                host.told_rows(&lines)
+                            };
+                            host.answers(None);
+                            host.commit_lines(&rows);
                             host.draw_stream_with("", 0);
                             return;
                         }
@@ -672,6 +678,10 @@ pub(super) fn run_steerable<T: Send>(
             KeyAction::Agents => {
                 gesture.disarm();
                 host.arm_escape_hint(false);
+                if host.footer_agents() == 0 {
+                    host.draw_notice_with("no subagent is working", reader.line(), reader.column());
+                    return;
+                }
                 choose_agent(host, reader, &mut || {
                     if stashed.is_none() {
                         stashed = pending.try_recv().ok();
@@ -1020,7 +1030,7 @@ mod tests {
                 "{screen}"
             );
             assert_eq!(screen.matches("/ commands").count(), 1, "{screen}");
-            assert_eq!(screen.matches("test | ").count(), 1, "{screen}");
+            assert_eq!(screen.matches("auto · test").count(), 1, "{screen}");
             assert_eq!(screen.matches("draft after panic").count(), 1, "{screen}");
             assert!(screen.contains("partial before panic"), "{screen}");
             assert!(screen.contains("next turn answer"), "{screen}");
@@ -1192,7 +1202,7 @@ mod tests {
         )
         .join("\n");
         assert!(lines.contains("half an answer"), "{lines}");
-        assert!(lines.contains("[interrupted]"), "{lines}");
+        assert!(lines.contains("  interrupted"), "{lines}");
         assert!(
             !lines.contains("failed"),
             "a cancel is not a failure: {lines}"
@@ -1267,11 +1277,17 @@ mod tests {
     fn the_running_hints_offer_alt_up_only_while_something_waits() {
         let host = test_host();
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
-        assert!(hints.contains("enter steer   tab queue"), "{hints}");
+        assert!(
+            hints.contains("enter tell it now   tab send later"),
+            "{hints}"
+        );
         assert!(!hints.contains("alt-up edit queued"), "{hints}");
         lock_value(&host.lanes.queued).push_back("later".to_owned().into());
         let hints = transcript::sanitize(&host.status_line_in(200, Some(UiState::Running)));
-        assert!(hints.contains("tab queue   alt-up edit queued"), "{hints}");
+        assert!(
+            hints.contains("tab send later   alt-up edit queued"),
+            "{hints}"
+        );
         assert!(hints.contains("queued 1"), "{hints}");
     }
 

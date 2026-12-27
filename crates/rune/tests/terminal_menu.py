@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="rune-terminal-menu-") as directory:
             start = len(transcript)
             capture("custom-menu-tab", b"/audit", "> /audit-command")
             # The hint row names the menu's keys while the menu is open.
-            wait_for("up/down select   tab complete   esc close", start)
+            wait_for("↑↓ choose   enter take   esc back", start)
             capture("custom-tab", b"\t", "> /audit-command")
             capture("custom-menu-enter", b"\x15/audit", "> /audit-command")
             capture("custom-enter", b"\r", "> /audit-command")

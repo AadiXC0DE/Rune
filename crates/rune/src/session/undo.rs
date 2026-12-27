@@ -500,6 +500,30 @@ impl SessionHost {
     }
 }
 
+/// Names a turn by the message that began it, which is what one remembers: `before
+/// "fix the sum"` for `before turn 1`.
+fn by_its_message(host: &SessionHost, line: &str) -> String {
+    /// The most columns of the message.
+    const SHOWN: usize = 40;
+    let named = || {
+        let (before, number) = line.rsplit_once(" turn ")?;
+        let number: u64 = number.parse().ok()?;
+        let recorder = host.recorder.as_ref()?;
+        let messages = crate::session_log::user_messages(&lock_value(recorder)).ok()?;
+        let message = messages
+            .iter()
+            .find(|message| message.turn == Some(number))?;
+        let words = message
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words = super::text::shorten(&words, SHOWN, host.ascii);
+        Some(format!("{before} \"{words}\""))
+    };
+    named().unwrap_or_else(|| line.to_owned())
+}
+
 /// Puts back what the session changed and reports each file.
 ///
 /// A file that could not be restored is reported and the rest are still
@@ -510,7 +534,16 @@ pub(super) fn report_undo(
     sink: &mut LockedSink,
     ask: RestoreAsk,
 ) -> Result<()> {
-    if let Some(lines) = host.checkpoint_restore(ask, false) {
+    if let Some(mut lines) = host.checkpoint_restore(ask, false) {
+        let restored = lines
+            .first()
+            .is_some_and(|line| line.starts_with("restored "));
+        if let Some(first) = lines.first_mut().filter(|_| restored) {
+            *first = by_its_message(host, first);
+        }
+        if restored && matches!(ask, RestoreAsk::Undo | RestoreAsk::UndoConfirm) {
+            lines.push("/redo brings it back".to_owned());
+        }
         flush_lines(host, sink, &lines)?;
         return Ok(());
     }

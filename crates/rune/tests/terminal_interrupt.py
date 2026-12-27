@@ -196,7 +196,7 @@ with tempfile.TemporaryDirectory(prefix="rune-interrupt-") as directory:
                 + transcript.decode(errors="replace")
             )
             read_some(0.01)
-        wait_for("[interrupted]", start)
+        wait_for("  interrupted", start)
 
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 10, transcript) == 0
@@ -221,7 +221,7 @@ with tempfile.TemporaryDirectory(prefix="rune-interrupt-") as directory:
             start = hold()
             os.write(master, b"\x1b")
             pressed = time.monotonic()
-            wait_for("[interrupted]", start)
+            wait_for("  interrupted", start)
             assert time.monotonic() - pressed < 0.5, transcript.decode(errors="replace")
             release.set()
             start = len(transcript)
@@ -236,11 +236,11 @@ with tempfile.TemporaryDirectory(prefix="rune-interrupt-") as directory:
             os.write(master, b"abc")
             wait_for("> abc", start)
             os.write(master, b"\x1b")
-            wait_for("esc again to interrupt", start)
-            assert b"[interrupted]" not in transcript[start:], transcript
+            wait_for("esc again stops", start)
+            assert b"  interrupted" not in transcript[start:], transcript
             os.write(master, b"\x1b")
-            wait_for("[interrupted]", start)
-            wait_for("> abc", transcript.rindex(b"[interrupted]"))
+            wait_for("  interrupted", start)
+            wait_for("> abc", transcript.rindex(b"  interrupted"))
             leave()
         elif scenario == "ctrl-c-idle":
             wait_for("/ commands")

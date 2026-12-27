@@ -14,38 +14,45 @@ use super::{SessionHost, go_on, lock_value};
 use crate::when;
 
 impl SessionHost {
-    /// The row under a turn's summary that says what its result rests on.
-    pub(super) fn proof_row(&self, proof: &str, verdict: turn::Verification) -> String {
-        const INDENT: usize = 2;
-        let theme = self.theme();
-        let slot = match verdict {
-            turn::Verification::Failed => Slot::Error,
-            turn::Verification::Partial | turn::Verification::Unverified => Slot::Warning,
-            _ => Slot::Dim,
+    /// The rows under a turn's summary that say what its result rests on, with a
+    /// sign where that is not enough.
+    pub(super) fn proof_rows(&self, proof: &str, verdict: turn::Verification) -> Vec<String> {
+        let (slot, sign) = match verdict {
+            turn::Verification::Failed => (Slot::Error, "! "),
+            turn::Verification::Partial | turn::Verification::Unverified => (Slot::Warning, "! "),
+            _ => (Slot::Dim, ""),
         };
-        let text = transcript::sanitize(proof);
-        let width = usize::from(self.width()).saturating_sub(INDENT);
-        let (shown, _) = rune_term::width::truncate_to_width(&text, width);
-        format!(
-            "{}  {shown}{}",
-            theme.sgr(slot, self.depth),
-            rune_term::engine::Style::RESET
-        )
+        let open = self.theme().sgr(slot, self.depth);
+        let indent = sign.len().saturating_add(2);
+        let width = usize::from(self.width()).saturating_sub(indent).max(1);
+        rune_term::width::wrap(&transcript::sanitize(proof), width)
+            .iter()
+            .enumerate()
+            .map(|(at, row)| {
+                let before = if at == 0 { sign } else { "" };
+                format!(
+                    "{open}  {before:<pad$}{row}{}",
+                    rune_term::engine::Style::RESET,
+                    pad = sign.len()
+                )
+            })
+            .collect()
     }
 
     /// Returns the line the activity line should show for a finished turn.
     #[must_use]
     pub fn activity_line(outcome: &turn::TurnOutcome) -> Option<String> {
         match outcome.stop_reason {
-            StopReason::ObjectiveBudget => {
-                Some(String::from("exhausted the objective token budget"))
-            }
+            StopReason::ObjectiveBudget => Some(GOAL_SPENT.to_owned()),
             StopReason::StepLimit => Some(String::from("reached the step limit")),
             StopReason::Cancelled => Some(String::from("interrupted")),
             _ => None,
         }
     }
 }
+
+/// Said when a goal may use no more tokens.
+const GOAL_SPENT: &str = "the tokens set for this goal are used up; /goal --budget sets more";
 
 /// One part of the turn summary row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,14 +64,8 @@ pub(super) struct SummarySegment {
     pub(super) slot: Option<Slot>,
 }
 
-/// Bytes the model is taken to read as one token.
-const BYTES_PER_TOKEN: usize = 4;
-
-/// Saved tokens below this are not worth a segment.
-const SAVED_SHOWN_FROM: usize = 5_000;
-
 /// Summarizes a finished turn in one line: what changed, whether it was
-/// tested and verified, what it cost and how long it took.
+/// tested, what it cost and how long it took. What it read and wrote is in `/cost`.
 ///
 /// Omitted for a turn that used no tool and reported no usage, where the
 /// answer is the whole story. The session paints `summary_segments` itself;
@@ -78,6 +79,10 @@ fn turn_summary(
     width: usize,
     ascii: bool,
 ) -> Option<String> {
+    let cost = rune_net::cost::Cost {
+        known: cost,
+        ..rune_net::cost::Cost::default()
+    };
     let segments = summary_segments(outcome, elapsed, cost, plan, width, ascii)?;
     Some(
         segments
@@ -97,7 +102,7 @@ pub(super) fn summary_separator(ascii: bool) -> &'static str {
 pub(super) fn summary_segments(
     outcome: &turn::TurnOutcome,
     elapsed: Option<std::time::Duration>,
-    cost: Option<u64>,
+    cost: rune_net::cost::Cost,
     plan: Option<(usize, usize)>,
     width: usize,
     ascii: bool,
@@ -158,66 +163,26 @@ pub(super) fn summary_segments(
         } else {
             String::new()
         };
-        push!(
-            2,
-            format!(
-                "tests {passed}/{} passed{more}",
-                passed.saturating_add(*failed)
-            ),
-            None,
-        );
+        let total = passed.saturating_add(*failed);
+        if *failed > 0 {
+            let failed = format!("{failed} of {} failed{more}", plural(total, "test"));
+            push!(2, failed, Some(Slot::Error));
+        } else {
+            push!(2, format!("{} passed{more}", plural(total, "test")), None);
+        }
     }
     if let Some(judge) = &outcome.judge {
-        push!(4, format!("judge {}", judge.rounds), None);
+        let times = plural(usize::try_from(judge.rounds).unwrap_or(usize::MAX), "time");
+        push!(4, format!("goal checked {times}"), None);
     }
-    if let Some(input) = outcome.usage.input_tokens {
-        let cached = outcome
-            .usage
-            .cache_read_tokens
-            .filter(|cached| *cached > 0 && input > 0)
-            .map(|cached| {
-                format!(
-                    " ({}% cached)",
-                    cached
-                        .saturating_mul(100)
-                        .checked_div(input)
-                        .unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        push!(
-            7,
-            format!("{} in{cached}", footer::format_tokens(input)),
-            None,
-        );
-    }
-    if let Some(output) = outcome.usage.output_tokens {
-        push!(8, format!("{} out", footer::format_tokens(output)), None);
-    }
-    let saved = outcome
-        .calls
-        .iter()
-        .filter_map(|call| {
-            let full = call.output.full_text.as_ref()?;
-            Some(full.len().saturating_sub(call.output.text.len()))
-        })
-        .fold(0usize, usize::saturating_add)
-        / BYTES_PER_TOKEN;
-    if saved >= SAVED_SHOWN_FROM {
-        push!(
-            9,
-            format!(
-                "saved {}",
-                footer::format_tokens(u64::try_from(saved).unwrap_or(u64::MAX))
-            ),
-            None,
-        );
-    }
-    if executed.is_empty() && segments.is_empty() && plan.is_none() {
+    let counted = outcome.usage.input_tokens.or(outcome.usage.output_tokens);
+    if executed.is_empty() && segments.is_empty() && plan.is_none() && counted.is_none() {
         return None;
     }
-    if let Some(cost) = cost {
-        push!(6, rune_net::cost::short_dollars(cost), None);
+    if cost.known.is_some()
+        && let Some(cost) = cost.words(rune_net::cost::short_dollars)
+    {
+        push!(6, cost, None);
     }
     if let Some(elapsed) = elapsed {
         push!(5, format_elapsed(elapsed), None);
@@ -359,7 +324,7 @@ pub(super) fn report_turn(
     }
     match outcome.stop_reason {
         StopReason::ObjectiveBudget => {
-            notices.push(Entry::notice("exhausted the objective token budget"));
+            notices.push(Entry::notice(GOAL_SPENT));
         }
         StopReason::StepLimit => notices.push(Entry::notice("reached the model step limit")),
         StopReason::Cancelled => notices.push(Entry::notice("interrupted")),
@@ -580,6 +545,7 @@ pub(super) fn retry_row(
         .and_then(|at| at.duration_since(now).ok())
         .map_or(0, |left| left.as_millis().div_ceil(1000));
     let (attempt, max) = (retry.attempt, retry.max_attempts);
+    let name = crate::connect_flow::spoken(provider);
     match retry.kind {
         footer::LIMIT => {
             let until = retry.retry_at.unwrap_or(now);
@@ -590,22 +556,21 @@ pub(super) fn retry_row(
             )
         }
         "rate_limited" | "quota_exceeded" => {
-            format!("rate limited, retrying in {seconds}s (attempt {attempt} of {max})")
+            format!("{name} limits requests; again in {seconds}s ({attempt} of {max})")
         }
         "unreachable" => format!(
-            "cannot reach {}, trying again in {seconds}s; esc stops",
+            "cannot reach {}; again in {seconds}s ({attempt} of {max})",
             rune_net::transport::first_stop(base_url)
         ),
         kind => {
-            let name = crate::connect_flow::spoken(provider);
             let (who, why) = match kind {
-                "unavailable" => (name, "is not available"),
+                "unavailable" => (name, "is overloaded or down"),
                 "timeout" => (name, "did not answer in time"),
                 "network" => ("the connection", "broke"),
                 "incomplete_stream" => (name, "broke off its answer"),
                 _ => (name, "had an error"),
             };
-            format!("{who} {why}, retrying in {seconds}s (attempt {attempt} of {max})")
+            format!("{who} {why}; again in {seconds}s ({attempt} of {max})")
         }
     }
 }

@@ -1,7 +1,5 @@
 //! Slash commands: what each one asks for, and which may run during a turn.
 
-use std::io::Write as _;
-
 use camino::Utf8Path;
 use rune_core::error::Result;
 use rune_core::paths::Paths;
@@ -17,14 +15,14 @@ use super::export::{copy_command, no_conversation};
 use super::line::{Conversation, Keys};
 use super::models::set_effort;
 use super::permissions::{set_network, set_permissions};
-use super::pickers::confirm_choice;
+use super::pickers::{confirm_choice, pick_index};
 use super::profile::set_agent;
 use super::screen::{LockedSink, flush_lines};
 use super::servers::{self, mcp_command, mcp_login};
 use super::status::{SessionInfo, render_settings, render_status, set_statusline};
 use super::text::{error_note, output_lines};
 use super::theme::{set_theme_named, theme_names};
-use super::viewer::view_text;
+use super::viewer::view_page;
 use super::warming::ends_warming;
 use super::{SessionHost, aside, lock_value, model_picker, review};
 use crate::checkpoint::RestoreAsk;
@@ -88,39 +86,26 @@ impl Conversation<'_> {
             &mut captured,
         )?;
         if name == "help" {
-            let (keyed, keymap) = (keys.reader.is_active(), keys.reader.keymap());
-            let mode_key = keymap
-                .keys("mode_cycle")
-                .first()
-                .map(|key| key.replace('+', "-"));
-            // What somebody new needs comes before the whole list.
-            let mut page = format!(
-                "{}\n\nEvery command:\n",
-                rune_term::commands::render_first_steps(
-                    keyed,
-                    &mode_key.unwrap_or_else(|| "/permissions".to_owned())
-                )
-            )
-            .into_bytes();
-            page.append(&mut captured);
-            captured = page;
-            let _ = writeln!(
-                captured,
-                "\n{}",
-                rune_term::input::render_bindings_help(keyed, keymap)
-            );
             // A terminal reads it in the viewer instead of scrollback.
             if keys.reader.is_active() && !host.accessible {
-                let text = String::from_utf8_lossy(&captured).trim_end().to_owned();
-                view_text(
-                    keys.reader,
-                    host,
-                    vec![Entry::page(format!("commands and keys\n\n{text}"))],
-                )?;
+                show_help(keys.reader, host, self.commands, false)?;
                 return Ok(Step::Continue);
             }
+            captured = help_page(None, self.commands).into_bytes();
         }
-        let mut note = |text: String| captured.extend_from_slice(text.as_bytes());
+        if rune_term::commands::canonical(name) == "settings"
+            && keys.reader.is_active()
+            && !host.accessible
+        {
+            return self.change_setting(&info, sink, keys);
+        }
+        // Each note is a line of its own, however many a command writes.
+        let mut note = |text: String| {
+            captured.extend_from_slice(text.as_bytes());
+            if !text.ends_with('\n') {
+                captured.push(b'\n');
+            }
+        };
         // A model chosen by a command belongs to the prompt right after
         // it, so any other command in between drops it.
         lock_value(&host.pending_model).take();
@@ -149,7 +134,7 @@ impl Conversation<'_> {
             Handled::Diff(path) => match review::diff_entries(host, path.as_deref(), false) {
                 Ok(entries) => {
                     for entry in entries {
-                        note(format!("{}\n", entry.text));
+                        note(entry.text);
                     }
                 }
                 Err(line) => note(line),
@@ -204,7 +189,8 @@ impl Conversation<'_> {
                 self.history.freeze_pins();
                 host.forget_context();
                 note(
-                    "instructions reloaded; the next request rebuilds the cached prefix".to_owned(),
+                    "instructions, skills and the map are read again, for the next message"
+                        .to_owned(),
                 );
                 if let Some(left) = servers::not_taken_up(host, config) {
                     note(left);
@@ -213,7 +199,6 @@ impl Conversation<'_> {
             Handled::Context => {
                 for row in context_view(host, self.history)? {
                     note(row);
-                    note("\n".to_owned());
                 }
             }
             Handled::Compact => {
@@ -351,6 +336,56 @@ impl Conversation<'_> {
         Ok(next)
     }
 
+    /// `/settings` where a list can be shown: what the session is set to, each
+    /// with the command that changes it.
+    fn change_setting(
+        &self,
+        info: &SessionInfo<'_>,
+        sink: &LockedSink,
+        keys: &mut Keys<'_>,
+    ) -> Result<Step> {
+        let host = self.host;
+        let theme = lock_value(&host.theme_name).clone();
+        let shown = lock_value(&host.statusline).len();
+        let settings = [
+            ("model", info.model.clone(), "/model"),
+            ("provider", info.provider.to_owned(), "/connect"),
+            ("effort", info.effort.to_string(), "/effort "),
+            ("permissions", info.mode.label().to_owned(), "/permissions "),
+            ("colours", theme, "/theme"),
+            (
+                "row above the prompt",
+                format!("{shown} fields"),
+                "/statusline ",
+            ),
+        ];
+        let rows: Vec<String> = settings
+            .iter()
+            .map(|(name, value, _)| format!("{name:<22}{value}"))
+            .collect();
+        let title = "what this session is set to";
+        let chosen = pick_index(
+            keys.reader,
+            host,
+            &sink.stream,
+            title,
+            "enter change",
+            &rows,
+        )?;
+        keys.reader.clear();
+        Ok(match chosen.and_then(|at| settings.get(at)) {
+            None => Step::Continue,
+            Some((_, _, "/model")) => Step::PickModel(String::new()),
+            Some((_, _, "/theme")) => Step::PickTheme,
+            Some((_, _, "/connect")) => Step::Connect(None),
+            // Its values are offered as if it had been typed.
+            Some((_, _, command)) => {
+                keys.reader.replace(command);
+                Step::Continue
+            }
+        })
+    }
+
     /// `/terminal-setup`: shows what a terminal needs for its newline key, and
     /// writes it once the user agrees.
     fn terminal_setup(
@@ -435,19 +470,19 @@ impl Conversation<'_> {
             note(GOAL_JUDGE_USAGE.to_owned());
         } else {
             note(recorder.objective().map_or_else(
-                || "no active objective".to_owned(),
-                |objective| format!("active objective: {objective}"),
+                || "no goal is set; /goal <text> sets one".to_owned(),
+                |objective| format!("goal: {objective}"),
             ));
             if let Some((budget, tokens)) = recorder.objective_budget() {
                 note(format!(
-                    "\nobjective tokens: {tokens}/{budget}; {} remaining",
+                    "tokens for it: {tokens} of {budget} used, {} left",
                     budget.saturating_sub(tokens)
                 ));
             }
             if recorder.objective().is_some()
                 && host.goal_judge.load(std::sync::atomic::Ordering::Relaxed)
             {
-                note("\njudge: on".to_owned());
+                note("judge: on".to_owned());
             }
         }
         Ok(())
@@ -478,7 +513,7 @@ impl Conversation<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(Entry::notice(&line));
-            note(format!("{line}\n"));
+            note(line);
         }
         let active = keys.reader.is_active();
         note(expand_into_draft(
@@ -494,10 +529,74 @@ impl Conversation<'_> {
     }
 }
 
+/// Everything there is to know about using a session, on one page: the first steps,
+/// the commands by what they are about, and the keys, where keys are read.
+pub(super) fn help_page(
+    keymap: Option<&rune_term::keys::Keymap>,
+    commands: &rune_context::commands::Discovery,
+) -> String {
+    let mode_key = keymap
+        .and_then(|keymap| keymap.keys("mode_cycle").first().cloned())
+        .map(|key| key.replace('+', "-"));
+    let mut parts = vec![
+        format!(
+            "First steps\n{}",
+            rune_term::commands::render_first_steps(
+                keymap.is_some(),
+                &mode_key.unwrap_or_else(|| "/permissions".to_owned())
+            )
+        ),
+        rune_term::commands::render_help(),
+    ];
+    if !commands.commands.is_empty() {
+        let listing = rune_context::commands::render_listing(&commands.commands);
+        parts.push(format!("Commands of your own\n{}", listing.trim_end()));
+    }
+    let ignored = commands
+        .commands
+        .iter()
+        .filter_map(rune_context::commands::Command::ignored_notice);
+    // A command file that was refused is invisible otherwise, and a silent skip
+    // looks like a file that was never read.
+    let refused = commands
+        .warnings
+        .iter()
+        .map(|warning| format!("skipped {}: {}", warning.path, warning.reason));
+    let notes: Vec<String> = ignored
+        .chain(refused)
+        .map(|note| format!("  {note}"))
+        .collect();
+    if !notes.is_empty() {
+        parts.push(notes.join("\n"));
+    }
+    parts.push(keymap.map_or_else(
+        || rune_term::input::LINE_INPUT_HELP.to_owned(),
+        rune_term::keys::help_text,
+    ));
+    parts.join("\n\n")
+}
+
+/// Shows that page in the viewer, from its top or from the keys on.
+pub(super) fn show_help(
+    reader: &mut rune_term::input::KeyReader,
+    host: &SessionHost,
+    commands: &rune_context::commands::Discovery,
+    at_keys: bool,
+) -> Result<()> {
+    let page = help_page(Some(reader.keymap()), commands);
+    let at = at_keys.then_some(rune_term::keys::KEYS_HEADING);
+    view_page(reader, host, page, at)
+}
+
 /// Classifies a command name typed during a turn. `custom` says whether a
 /// discovered command has the name.
 pub(super) fn turn_command_kind(name: &str, custom: bool) -> TurnCommandKind {
-    let builtin = rune_term::commands::is_command(name);
+    let name = if custom {
+        name
+    } else {
+        rune_term::commands::canonical(name)
+    };
+    let builtin = rune_term::commands::find(name).is_some();
     if builtin && TURN_SAFE_COMMANDS.contains(&name) {
         TurnCommandKind::Run
     } else if builtin || custom {
@@ -770,7 +869,7 @@ pub(super) struct GoalRequest {
 }
 
 /// Printed for a `/goal --judge` that names no usable objective.
-const GOAL_JUDGE_USAGE: &str = "usage: /goal --judge [--budget <positive tokens>] <objective>";
+const GOAL_JUDGE_USAGE: &str = "usage: /goal --judge [--budget <tokens>] <text>";
 
 /// What the input loop does after handling one line.
 pub(super) enum Step {
@@ -820,15 +919,18 @@ pub(super) fn handle_command<W: std::io::Write>(
     info: &SessionInfo<'_>,
     output: &mut W,
 ) -> Result<Handled> {
+    // A command somebody wrote comes before another name of one of ours.
+    let name = if commands.commands.iter().any(|command| command.name == name) {
+        name
+    } else {
+        rune_term::commands::canonical(name)
+    };
     match name {
-        "quit" | "exit" => Ok(Handled::Exit),
+        "quit" => Ok(Handled::Exit),
         // A model named inline is taken as given rather than checked against a
         // catalog, because an endpoint may serve a model it does not advertise
         // and a typo is visible in the status line right after.
-        // `/models` is accepted as a spelling of `/model`, because reaching for
-        // the plural is what most people do first and refusing it teaches
-        // nothing.
-        "model" | "models" => {
+        "model" => {
             let requested = arguments.trim();
             if requested.is_empty() {
                 return Ok(Handled::PickModel);
@@ -892,7 +994,7 @@ pub(super) fn handle_command<W: std::io::Write>(
         "retry" => Ok(Handled::Retry),
         "init" => Ok(Handled::Init),
         "image" => Ok(Handled::Image(arguments.trim().to_owned())),
-        "connect" | "login" => Ok(Handled::Connect(
+        "connect" => Ok(Handled::Connect(
             (!arguments.trim().is_empty()).then(|| arguments.trim().to_owned()),
         )),
         "new" => Ok(Handled::NewSession),
@@ -943,7 +1045,7 @@ pub(super) fn handle_command<W: std::io::Write>(
                 let usage = if arguments.split_whitespace().any(|word| word == "--judge") {
                     GOAL_JUDGE_USAGE
                 } else {
-                    "usage: /goal --budget <positive tokens> <objective>"
+                    "usage: /goal --budget <tokens> <text>"
                 };
                 let _ = writeln!(output, "{usage}");
                 return Ok(Handled::Continue);
@@ -964,6 +1066,11 @@ pub(super) fn handle_command<W: std::io::Write>(
         }
         "settings" => {
             let _ = writeln!(output, "{}", render_settings(info));
+            Ok(Handled::Continue)
+        }
+        "skills" => {
+            let found = crate::skills_cmd::list(&Paths::from_process(), self_workspace)?;
+            let _ = write!(output, "{}", crate::skills_cmd::render_names(&found));
             Ok(Handled::Continue)
         }
         "history" => {
@@ -1003,28 +1110,7 @@ pub(super) fn handle_command<W: std::io::Write>(
             Ok(Handled::Continue)
         }
         "help" => {
-            // Read from the same table the dropdown offers, so a command that is
-            // listed is one that works and the two cannot drift apart. The table
-            // is longer than the summary the dropdown shows, so it is printed as
-            // a whole rather than as one line.
-            let _ = writeln!(output, "{}", rune_term::commands::render_help());
-            // `clear` and the session argument are forms of `/history`, which
-            // the table lists once; they are named here so they are findable.
-            let _ = writeln!(output, "/history clear  forget every recorded prompt");
-            let listing = rune_context::commands::render_listing(&commands.commands);
-            let _ = writeln!(output, "{listing}");
-            for line in commands
-                .commands
-                .iter()
-                .filter_map(rune_context::commands::Command::ignored_notice)
-            {
-                let _ = writeln!(output, "{line}");
-            }
-            // A command file that was refused is invisible otherwise, and a
-            // silent skip looks like a file that was never read.
-            for warning in &commands.warnings {
-                let _ = writeln!(output, "skipped {}: {}", warning.path, warning.reason);
-            }
+            let _ = writeln!(output, "{}", help_page(None, commands));
             Ok(Handled::Continue)
         }
         other => {
@@ -1301,8 +1387,16 @@ mod tests {
         .expect("handled");
         let text = String::from_utf8_lossy(&output);
         for command in [
-            "/model", "/models", "/status", "/cost", "/compact", "/undo", "/copy", "/new",
-            "/rename", "/tree",
+            "/model",
+            "/settings",
+            "/status",
+            "/cost",
+            "/compact",
+            "/undo",
+            "/copy",
+            "/new",
+            "/rename",
+            "/tree",
         ] {
             assert!(text.contains(command), "{command} is missing from: {text}");
         }
@@ -1382,7 +1476,7 @@ mod tests {
             .collect();
         assert_eq!(
             lines,
-            ["/commit: ignored frontmatter key allowed-tools, !`command` lines (2)"],
+            ["  /commit: ignored frontmatter key allowed-tools, !`command` lines (2)"],
             "{text}"
         );
         let listing = text.find("/plain").expect("listing");

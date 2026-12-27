@@ -49,9 +49,11 @@ fn session_style(depth: ColorDepth) -> MarkdownStyle {
     MarkdownStyle {
         enabled: true,
         heading: format!("\u{1b}[1m{}", sgr(Slot::Heading)),
+        subheading: "\u{1b}[1m".to_owned(),
         bold: "\u{1b}[1m".to_owned(),
         italic: "\u{1b}[3m".to_owned(),
-        code: sgr(Slot::String),
+        code: sgr(Slot::Variable) + &sgr(Slot::CodeBg),
+        code_mark: "",
         strike: STRIKE.to_owned(),
         link: format!("{}\u{1b}[4m", sgr(Slot::Link)),
         dim: sgr(Slot::Dim),

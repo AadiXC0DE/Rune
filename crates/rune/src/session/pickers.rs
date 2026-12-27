@@ -5,11 +5,10 @@ use std::io::Write as _;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::footer::UiState;
 use rune_term::input::KeyAction;
-use rune_term::theme::{ColorDepth, Theme};
 use rune_term::transcript;
 
 use super::approval::COMMENT_HINT;
-use super::completing::menu_window;
+use super::completing::{MenuLook, menu_window};
 use super::composer::{draw_prompt, next_key, suspend_session};
 use super::screen::{LiveSink, LockedSink};
 use super::viewer::view_transcript;
@@ -82,7 +81,7 @@ pub(super) fn read_line_field(
                 return None;
             }
             let (rows, caret) = transcript::render_draft_at(
-                rune_term::shell::prompt(),
+                &super::composer::open_marker(host),
                 field.line(),
                 field.column(),
                 usize::from(host.width()),
@@ -158,7 +157,7 @@ pub(super) fn confirm_choice(
     if !reader.is_active() {
         return Ok(false);
     }
-    let hint = [String::from("y yes   n no")];
+    let hint = [host.menu_look().dim("y yes   n no")];
     reader.with_temporary_line(|answer| {
         loop {
             {
@@ -166,7 +165,7 @@ pub(super) fn confirm_choice(
                     RuneError::new(ErrorCode::Internal, "the output lock was poisoned")
                 })?;
                 let (rows, caret) = transcript::render_draft_at(
-                    rune_term::shell::prompt(),
+                    &super::composer::open_marker(host),
                     "",
                     0,
                     usize::from(host.width()),
@@ -228,13 +227,12 @@ pub(super) fn run_picker(
     out: &LiveSink,
     mut picker: rune_term::picker::Picker,
 ) -> Result<Option<String>> {
-    let marker = rune_term::shell::prompt();
     // The draft is set aside whole, so a half-typed prompt is not lost to a
     // look at the list, nor are the pastes and images in it.
     reader.with_temporary_line(|reader| {
         loop {
             let room = host.menu_room();
-            let mut below = picker_menu(&mut picker, &host.theme(), host.depth, room);
+            let mut below = picker_menu(&mut picker, "enter use", &host.menu_look(), room);
             let typed = (picker.selected().is_none()
                 && rune_net::catalog::looks_like_model_id(picker.query()))
             .then(|| picker.query().to_owned());
@@ -253,7 +251,14 @@ pub(super) fn run_picker(
             // What is cut says so.
             let width = usize::from(host.width()).saturating_sub(1).max(1);
             let below = super::setup::fitted(below, width, host.ascii);
-            draw_prompt(reader, host, out, &below, marker, None)?;
+            draw_prompt(
+                reader,
+                host,
+                out,
+                &below,
+                &super::composer::open_marker(host),
+                None,
+            )?;
 
             let Some(key) = next_key(reader, host) else {
                 continue;
@@ -302,8 +307,8 @@ pub(super) fn run_picker(
 /// Fits the model menu to the remaining rows before rendering its choices.
 pub(super) fn picker_menu(
     picker: &mut rune_term::picker::Picker,
-    theme: &Theme,
-    depth: ColorDepth,
+    enter: &str,
+    look: &MenuLook,
     max_rows: usize,
 ) -> Vec<String> {
     if max_rows == 0 {
@@ -317,11 +322,11 @@ pub(super) fn picker_menu(
         rune_term::picker::DEFAULT_WINDOW,
         room,
     ));
-    let mut rows = picker.rows(theme, depth);
+    let mut rows = picker.rows(&look.theme, look.depth);
     rows.truncate(room);
     if decorated {
         rows.insert(0, picker.title().to_owned());
-        rows.push(rune_term::picker::Picker::hint().to_owned());
+        rows.push(look.keys(enter, &["type to search"]));
     }
     rows
 }
@@ -332,15 +337,22 @@ pub(super) fn pick_index(
     host: &SessionHost,
     out: &LiveSink,
     title: &str,
+    enter: &str,
     items: &[String],
 ) -> Result<Option<usize>> {
     let mut picker =
         rune_term::picker::Picker::new(title, items.to_vec(), rune_term::picker::DEFAULT_WINDOW);
-    let marker = rune_term::shell::prompt();
     loop {
         let room = host.menu_room();
-        let below = picker_menu(&mut picker, &host.theme(), host.depth, room);
-        draw_prompt(reader, host, out, &below, marker, None)?;
+        let below = picker_menu(&mut picker, enter, &host.menu_look(), room);
+        draw_prompt(
+            reader,
+            host,
+            out,
+            &below,
+            &super::composer::open_marker(host),
+            None,
+        )?;
         let Some(key) = next_key(reader, host) else {
             continue;
         };

@@ -12,7 +12,7 @@ use rune_policy::decision::Outcome;
 use rune_term::transcript::{self, Entry};
 use rune_tools::contract::{ExecutionContext, ToolOutput};
 
-use super::calls::printed_lines;
+use super::calls::{TYPED, printed_lines};
 use super::commands::Step;
 use super::line::{Conversation, Keys};
 use super::pickers::confirm_choice;
@@ -39,7 +39,7 @@ impl SessionHost {
         self.review
             .begin_turn(&format!("Run this command: {command}"));
         let call = turn::PreparedCall {
-            id: String::from("user-shell"),
+            id: TYPED.to_owned(),
             name: String::from("shell"),
             arguments: arguments.to_string(),
         };

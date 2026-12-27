@@ -58,7 +58,7 @@ fn history_search_restores_an_older_prompt_by_its_middle_word_without_submitting
                 );
                 ("> NEEDLE", 8)
             }
-            "search-control-d" => (">", 2),
+            "search-control-d" => ("> say what to change, or ask about this project", 2),
             "search-escape" | "search-control-c" => ("> absent", 8),
             _ => panic!("unexpected stage {stage}"),
         };
@@ -182,7 +182,7 @@ fn external_editor_reloads_the_draft_and_restores_the_terminal_on_success_and_fa
             // The steering scenario edits while a turn runs, whose hints differ.
             let screen = grid.text();
             assert_eq!(
-                screen.matches("/ commands").count() + screen.matches("enter steer").count(),
+                screen.matches("/ commands").count() + screen.matches("enter tell it now").count(),
                 1,
                 "{scenario}/{stage}"
             );

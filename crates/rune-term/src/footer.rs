@@ -30,8 +30,11 @@ pub const DEFAULT_PROMPT_ROWS: u16 = 1;
 /// The smallest terminal height the full layout is drawn in.
 pub const DEFAULT_MINIMUM_ROWS: u16 = 6;
 
-/// The share of the context window at which the reading is marked as a problem.
+/// The share of the context window at which the reading is marked.
 pub const CONTEXT_WARN_PERCENT: u8 = 80;
+
+/// The share at which there is hardly room for one more answer.
+pub const CONTEXT_FULL_PERCENT: u8 = 95;
 
 /// Space between two key hints.
 const HINT_GAP: &str = "   ";
@@ -44,7 +47,7 @@ pub enum UiState {
     Idle,
     /// A turn is running.
     Running,
-    /// A completion menu, path menu or picker is open.
+    /// A list is open on a screen too low for the row of keys under it.
     Menu,
     /// A list or a question is open that says its keys itself.
     Card,
@@ -56,6 +59,34 @@ pub enum UiState {
     Review,
 }
 
+/// The arrow keys as a row of keys names them.
+#[must_use]
+pub const fn arrows(ascii: bool) -> &'static str {
+    if ascii { "up/down" } else { "\u{2191}\u{2193}" }
+}
+
+/// The row of keys under a list: how to choose, what Enter does, the keys the list
+/// has besides, and last how to get back. Where that is too wide the keys between go
+/// first, and then the arrows.
+#[must_use]
+pub fn list_keys(enter: &str, more: &[&str], back: &str, width: usize, ascii: bool) -> String {
+    let choose = format!("{} choose", arrows(ascii));
+    let mut keys = vec![choose.as_str(), enter];
+    keys.extend_from_slice(more);
+    keys.push(back);
+    loop {
+        let row = keys.join(HINT_GAP);
+        if keys.len() == 1 || str_width(&row) <= width {
+            return row;
+        }
+        keys.remove(if keys.len() > 3 {
+            keys.len().saturating_sub(2)
+        } else {
+            0
+        });
+    }
+}
+
 /// Returns the key hints that work in an interface state.
 ///
 /// A narrow screen drops them from the right, so a screen that covers the
@@ -64,10 +95,11 @@ pub enum UiState {
 pub const fn hints(ui: UiState) -> &'static str {
     match ui {
         UiState::Idle => "/ commands",
-        UiState::Running => "ctrl-c interrupt   enter steer",
-        UiState::Menu => "up/down select   tab complete   esc close",
+        UiState::Running => "esc stop   enter tell it now",
+        UiState::Menu => "esc back   enter choose",
+        // Has its keys under it.
         UiState::Card => "",
-        UiState::Approval => "up/down select   enter confirm   esc cancel",
+        UiState::Approval => "enter confirm   esc back",
         UiState::Viewer => "q close   / search   n/N next   e expand   v pager   G follow",
         UiState::Review => {
             "q leave   c comment   enter open/close   tab next file   n/N change   / search"
@@ -129,19 +161,20 @@ pub enum StatusField {
 }
 
 impl StatusField {
-    /// Every field, highest priority first, which is also the display order.
+    /// Every field, highest priority first, which is also the display order: what
+    /// limits the session now, where it is, and then what it uses.
     pub const ALL: [Self; 14] = [
-        Self::Model,
         Self::Mode,
-        Self::Unsandboxed,
-        Self::Context,
         Self::Queued,
         Self::Agents,
+        Self::Model,
         Self::Effort,
-        Self::Net,
         Self::Branch,
-        Self::Mcp,
+        Self::Context,
         Self::Cost,
+        Self::Unsandboxed,
+        Self::Net,
+        Self::Mcp,
         Self::Tasks,
         Self::Workspace,
         Self::Session,
@@ -212,6 +245,8 @@ pub struct FooterState {
     /// Hints after the running set, lowest priority last; each is shown only
     /// when it fits whole.
     pub running_hints: Vec<&'static str>,
+    /// What stopping means now, in place of the first hint of a running turn.
+    pub stop_hint: Option<&'static str>,
     /// A key gesture waiting for its second press, shown in place of the
     /// state's hints.
     pub gesture_hint: Option<&'static str>,
@@ -232,6 +267,8 @@ pub struct FooterState {
     pub tasks: usize,
     /// Subagents still working.
     pub agents: usize,
+    /// Whether only ASCII is drawn.
+    pub ascii: bool,
 }
 
 /// The kind of a [`ProviderRetry`] that waits for a limit to reset. It counts no
@@ -395,6 +432,11 @@ fn too_small_row(state: &FooterState, layout: &Layout, theme: &Theme, depth: Col
 /// Returns the hint row.
 fn hint_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usize) -> String {
     let mut text = state.gesture_hint.unwrap_or(hints(state.ui)).to_owned();
+    if let (UiState::Running, None, Some(stop)) = (state.ui, state.gesture_hint, state.stop_hint)
+        && let Some((_, rest)) = text.split_once(HINT_GAP)
+    {
+        text = format!("{stop}{HINT_GAP}{rest}");
+    }
     let extra: &[&str] = match state.ui {
         _ if state.gesture_hint.is_some() => &[],
         UiState::Idle => &state.idle_hints,
@@ -440,7 +482,7 @@ fn status_row(state: &FooterState, theme: &Theme, depth: ColorDepth, width: usiz
         .filter_map(|&field| field_text(state, field, theme, depth).map(|text| (field, text)))
         .collect();
     loop {
-        let row = join_fields(retry.as_deref(), &shown, theme, depth);
+        let row = join_fields(retry.as_deref(), &shown, theme, depth, state.ascii);
         if shown.len() <= 1 || str_width(&row) <= width {
             return row;
         }
@@ -454,6 +496,7 @@ fn join_fields(
     shown: &[(StatusField, String)],
     theme: &Theme,
     depth: ColorDepth,
+    ascii: bool,
 ) -> String {
     let mut row = String::new();
     let mut first = true;
@@ -466,7 +509,7 @@ fn join_fields(
             if *field == StatusField::Session {
                 row.push(' ');
             } else {
-                row.push_str(&divider(theme, depth));
+                row.push_str(&divider(theme, depth, ascii));
             }
         }
         row.push_str(text);
@@ -490,12 +533,13 @@ fn field_text(
     };
     match field {
         StatusField::Model => {
-            (!state.model.is_empty()).then(|| styled(Slot::Accent, flag::BOLD, &state.model))
+            (!state.model.is_empty()).then(|| styled(Slot::Fg, flag::BOLD, &state.model))
         }
         StatusField::Mode => Some(if state.planning {
             styled(Slot::Dim, 0, "plan")
         } else if state.permission_mode == PermissionMode::FullAccess {
-            styled(Slot::Warning, 0, state.permission_mode.label())
+            // It stands there all the time, so it is no alarm, only not dim.
+            styled(Slot::Fg, 0, state.permission_mode.label())
         } else {
             styled(Slot::Dim, 0, state.permission_mode.label())
         }),
@@ -507,7 +551,11 @@ fn field_text(
             (state.queued > 0).then(|| styled(Slot::Dim, 0, &format!("queued {}", state.queued)))
         }
         StatusField::Agents => (state.agents > 0).then(|| {
-            let noun = if state.agents == 1 { "agent" } else { "agents" };
+            let noun = if state.agents == 1 {
+                "subagent"
+            } else {
+                "subagents"
+            };
             styled(Slot::Dim, 0, &format!("{} {noun}", state.agents))
         }),
         StatusField::Effort => state
@@ -525,7 +573,7 @@ fn field_text(
                 .filter(|&(_, configured)| configured > 0)
                 .map(|(connected, configured)| {
                     let slot = if connected < configured {
-                        Slot::Warning
+                        Slot::Fg
                     } else {
                         Slot::Dim
                     };
@@ -569,12 +617,12 @@ fn retry_field(retry: ProviderRetry, theme: &Theme, depth: ColorDepth) -> String
 /// An unstated window prints only the amount spent, since a percentage of a
 /// window the provider never stated would be a guess.
 fn context_field(state: &FooterState, theme: &Theme, depth: ColorDepth) -> String {
-    let slot = if state.context_is_tight() {
+    let slot = if state.context_percent() >= CONTEXT_FULL_PERCENT {
         Slot::Error
-    } else if state.context_limit == 0 || state.context_source.is_some() {
-        Slot::Dim
+    } else if state.context_is_tight() {
+        Slot::Warning
     } else {
-        Slot::Success
+        Slot::Dim
     };
     let amount = match (state.context_limit, state.context_used) {
         (0, 0) => "?".to_owned(),
@@ -592,9 +640,9 @@ fn context_field(state: &FooterState, theme: &Theme, depth: ColorDepth) -> Strin
 }
 
 /// Returns a styled field divider.
-fn divider(theme: &Theme, depth: ColorDepth) -> String {
+fn divider(theme: &Theme, depth: ColorDepth, ascii: bool) -> String {
     let mut out = paint(theme, Slot::Divider, depth, 0);
-    out.push_str(" | ");
+    out.push_str(if ascii { " - " } else { " \u{b7} " });
     out.push_str(&reset(theme));
     out
 }
@@ -812,8 +860,14 @@ mod tests {
         }
         state.provider_retry.as_mut().expect("retry").delay = None;
         let status = status_of(&state, 80);
-        assert!(status.starts_with("provider retry 2/3 |"), "{status}");
+        assert!(status.starts_with("provider retry 2/3 \u{b7}"), "{status}");
         assert!(!status.contains("250ms"), "{status}");
+        state.ascii = true;
+        let status = status_of(&state, 80);
+        assert!(
+            status.starts_with("provider retry 2/3 - auto - "),
+            "{status}"
+        );
         assert!(status.is_ascii(), "{status}");
     }
 
@@ -865,7 +919,7 @@ mod tests {
         let status = status_of(&state(), 100);
         assert!(status.contains("claude-sonnet-4"), "{status}");
         assert!(status.contains("auto"), "{status}");
-        assert!(status.contains(" | ctx 12% | "), "{status}");
+        assert!(status.contains(" \u{b7} ctx 12% \u{b7} "), "{status}");
         assert!(status.contains("/Users/dev/rune"), "{status}");
         assert!(status.contains("9f2c1a7b"), "{status}");
     }
@@ -891,6 +945,22 @@ mod tests {
         assert!(full.context_is_tight());
         let status = status_of(&full, 100);
         assert!(status.contains("95%"), "{status}");
+        // Grey while there is room, however it is known; then amber, then red.
+        let depth = ColorDepth::TrueColor;
+        for (used, slot) in [
+            (24_500, Slot::Dim),
+            (158_000, Slot::Dim),
+            (160_000, Slot::Warning),
+            (188_000, Slot::Warning),
+            (190_000, Slot::Error),
+        ] {
+            full.context_used = used;
+            let field = context_field(&full, &Theme::dark(), depth);
+            assert!(
+                field.starts_with(&paint(&Theme::dark(), slot, depth, 0)),
+                "{used}: {field:?}"
+            );
+        }
     }
 
     #[test]
@@ -908,10 +978,10 @@ mod tests {
         for source in [None, Some("request bytes"), Some("saved usage")] {
             state.context_source = source;
             for (window, used, shown) in [
-                (200_000, 2_600, "| ctx 1% |"),
-                (200_000, 1_234, "| ctx <1% |"),
-                (200_000, 0, "| ctx 0% |"),
-                (0, 4_200, "| ctx 4.2k |"),
+                (200_000, 2_600, "\u{b7} ctx 1% \u{b7}"),
+                (200_000, 1_234, "\u{b7} ctx <1% \u{b7}"),
+                (200_000, 0, "\u{b7} ctx 0% \u{b7}"),
+                (0, 4_200, "\u{b7} ctx 4.2k \u{b7}"),
             ] {
                 (state.context_limit, state.context_used) = (window, used);
                 let status = status_of(&state, 120);
@@ -948,16 +1018,18 @@ mod tests {
     }
 
     #[test]
-    fn full_access_mode_is_drawn_as_a_warning() {
+    fn full_access_mode_stands_out_and_nothing_in_the_row_is_an_alarm() {
         let theme = Theme::dark();
         let warning = theme.sgr(Slot::Warning, ColorDepth::TrueColor);
+        let text = theme.sgr(Slot::Fg, ColorDepth::TrueColor);
         let mut state = state();
         state.permission_mode = PermissionMode::FullAccess;
         let row = status_row(&state, &theme, ColorDepth::TrueColor, 200);
-        assert!(row.contains(&format!("{warning}full access")), "{row:?}");
+        assert!(row.contains(&format!("{text}full access")), "{row:?}");
+        assert!(!row.contains(&warning), "{row:?}");
         state.permission_mode = PermissionMode::Auto;
         let row = status_row(&state, &theme, ColorDepth::TrueColor, 200);
-        assert!(!row.contains(&format!("{warning}auto")), "{row:?}");
+        assert!(!row.contains(&format!("{text}auto")), "{row:?}");
     }
 
     #[test]
@@ -1037,16 +1109,37 @@ mod tests {
     }
 
     #[test]
+    fn a_list_names_its_keys_in_one_way_and_always_how_to_leave_it() {
+        let row = |width, ascii| {
+            list_keys(
+                "enter open",
+                &["tab all folders", "ctrl-x stop"],
+                "esc back",
+                width,
+                ascii,
+            )
+        };
+        assert_eq!(
+            row(80, false),
+            "\u{2191}\u{2193} choose   enter open   tab all folders   ctrl-x stop   esc back"
+        );
+        assert_eq!(
+            row(52, true),
+            "up/down choose   enter open   tab all folders   esc back"
+                .replace("tab all folders   ", "")
+        );
+        assert_eq!(row(24, false), "enter open   esc back");
+        assert_eq!(row(9, false), "esc back");
+    }
+
+    #[test]
     fn hints_follow_the_interface_state() {
         let mut state = state();
         for (ui, expected) in [
             (UiState::Idle, "/ commands"),
-            (UiState::Running, "ctrl-c interrupt   enter steer"),
-            (UiState::Menu, "up/down select   tab complete   esc close"),
-            (
-                UiState::Approval,
-                "up/down select   enter confirm   esc cancel",
-            ),
+            (UiState::Running, "esc stop   enter tell it now"),
+            (UiState::Menu, "esc back   enter choose"),
+            (UiState::Approval, "enter confirm   esc back"),
         ] {
             state.ui = ui;
             assert_eq!(hints(ui), expected);
@@ -1057,7 +1150,12 @@ mod tests {
         assert_eq!(hint_of(&state, 100), "/ commands   ctrl-j newline");
         assert_eq!(hint_of(&state, 20), "/ commands");
         state.ui = UiState::Running;
-        assert_eq!(hint_of(&state, 100), "ctrl-c interrupt   enter steer");
+        assert_eq!(hint_of(&state, 100), "esc stop   enter tell it now");
+        state.stop_hint = Some("esc stops waiting");
+        assert_eq!(
+            hint_of(&state, 100),
+            "esc stops waiting   enter tell it now"
+        );
         state.ui = UiState::Idle;
         assert_eq!(hint_of(&state, 12), "/ commands");
     }
@@ -1079,9 +1177,9 @@ mod tests {
     fn a_gesture_hint_replaces_the_state_hints() {
         let mut state = full();
         state.ui = UiState::Running;
-        state.running_hints = vec!["tab queue"];
-        state.gesture_hint = Some("esc again to interrupt");
-        assert_eq!(hint_of(&state, 100), "esc again to interrupt");
+        state.running_hints = vec!["tab send later"];
+        state.gesture_hint = Some("esc again stops");
+        assert_eq!(hint_of(&state, 100), "esc again stops");
     }
 
     #[test]
@@ -1089,42 +1187,39 @@ mod tests {
         let mut state = state();
         state.ui = UiState::Running;
         state.idle_hints = vec!["ctrl-j newline"];
-        state.running_hints = vec!["tab queue", "alt-up edit queued"];
+        state.running_hints = vec!["tab send later", "alt-up edit queued"];
         assert_eq!(
             hint_of(&state, 100),
-            "ctrl-c interrupt   enter steer   tab queue   alt-up edit queued"
+            "esc stop   enter tell it now   tab send later   alt-up edit queued"
         );
         assert_eq!(
             hint_of(&state, 50),
-            "ctrl-c interrupt   enter steer   tab queue"
+            "esc stop   enter tell it now   tab send later"
         );
-        assert_eq!(hint_of(&state, 35), "ctrl-c interrupt   enter steer");
+        assert_eq!(hint_of(&state, 35), "esc stop   enter tell it now");
         state.ui = UiState::Idle;
         assert_eq!(hint_of(&state, 100), "/ commands   ctrl-j newline");
     }
 
     #[test]
     fn low_priority_fields_drop_whole_on_narrow_rows() {
-        let state = full();
-        assert_eq!(
-            status_of(&state, 200),
-            "replay-model-01 | auto | ctx 2.7k | queued 2 | effort high | net \
-             | main | mcp 1/1 | $0.0123 | 1 running | /Users/dev/rune 9f2c1a7b"
-        );
+        let mut state = full();
+        state.ascii = true;
+        let whole = "auto - queued 2 - replay-model-01 - effort high - main - ctx 2.7k - $0.0123 \
+                     - net - mcp 1/1 - 1 running - /Users/dev/rune 9f2c1a7b";
+        assert_eq!(status_of(&state, 200), whole);
         assert_eq!(
             status_of(&state, 103),
-            "replay-model-01 | auto | ctx 2.7k | queued 2 | effort high | net \
-             | main | mcp 1/1 | $0.0123 | 1 running"
+            whole.split(" - /Users").next().expect("a part")
         );
         assert_eq!(
             status_of(&state, 102),
-            "replay-model-01 | auto | ctx 2.7k | queued 2 | effort high | net \
-             | main | mcp 1/1 | $0.0123"
+            whole.split(" - 1 running").next().expect("a part")
         );
-        assert_eq!(status_of(&state, 43), "replay-model-01 | auto | ctx 2.7k");
-        assert_eq!(status_of(&state, 32), "replay-model-01 | auto");
-        assert_eq!(status_of(&state, 16), "replay-model-01");
-        assert_eq!(status_of(&state, 9), "replay-mo");
+        assert_eq!(status_of(&state, 43), "auto - queued 2 - replay-model-01");
+        assert_eq!(status_of(&state, 32), "auto - queued 2");
+        assert_eq!(status_of(&state, 14), "auto");
+        assert_eq!(status_of(&state, 3), "aut");
         let mut retried = state;
         retried.provider_retry = Some(ProviderRetry {
             attempt: 2,
@@ -1133,33 +1228,23 @@ mod tests {
             retry_at: None,
             kind: "unavailable",
         });
-        assert_eq!(
-            status_of(&retried, 40),
-            "provider retry 2/3 | replay-model-01"
-        );
+        assert_eq!(status_of(&retried, 30), "provider retry 2/3 - auto");
     }
 
     #[test]
     fn the_agents_chip_shows_while_children_run_and_drops_after_queued() {
         let mut state = full();
+        state.ascii = true;
         assert!(!status_of(&state, 200).contains("agent"));
         state.agents = 1;
-        assert!(status_of(&state, 200).contains("| queued 2 | 1 agent | effort high |"));
+        assert!(
+            status_of(&state, 200).starts_with("auto - queued 2 - 1 subagent - replay-model-01")
+        );
         state.agents = 3;
-        assert_eq!(
-            status_of(&state, 200),
-            "replay-model-01 | auto | ctx 2.7k | queued 2 | 3 agents | effort high | net | main | mcp 1/1 | $0.0123 | 1 running | /Users/dev/rune 9f2c1a7b"
-        );
-        // Lower fields go first; the chip outlasts the effort and everything
+        // Lower fields go first; the chip outlasts the model and everything
         // after it.
-        assert_eq!(
-            status_of(&state, 55),
-            "replay-model-01 | auto | ctx 2.7k | queued 2 | 3 agents"
-        );
-        assert_eq!(
-            status_of(&state, 54),
-            "replay-model-01 | auto | ctx 2.7k | queued 2"
-        );
+        assert_eq!(status_of(&state, 30), "auto - queued 2 - 3 subagents");
+        assert_eq!(status_of(&state, 24), "auto - queued 2");
         state.fields = Some(vec![StatusField::Model, StatusField::Session]);
         assert!(!status_of(&state, 200).contains("agents"));
         assert_eq!(StatusField::from_name("Agents"), Some(StatusField::Agents));
@@ -1168,6 +1253,7 @@ mod tests {
     #[test]
     fn statusline_setting_orders_and_limits_fields() {
         let mut state = full();
+        state.ascii = true;
         state.fields = Some(vec![StatusField::Session]);
         assert_eq!(status_of(&state, 120), "9f2c1a7b");
         state.fields = Some(vec![
@@ -1175,8 +1261,8 @@ mod tests {
             StatusField::Branch,
             StatusField::Model,
         ]);
-        assert_eq!(status_of(&state, 120), "ctx 2.7k | main | replay-model-01");
-        assert_eq!(status_of(&state, 17), "ctx 2.7k | main");
+        assert_eq!(status_of(&state, 120), "ctx 2.7k - main - replay-model-01");
+        assert_eq!(status_of(&state, 17), "ctx 2.7k - main");
         assert_eq!(status_of(&state, 13), "ctx 2.7k");
         state.fields = Some(Vec::new());
         assert_eq!(status_of(&state, 120), "");
@@ -1190,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_field_warns_when_a_server_is_missing() {
+    fn mcp_field_stands_out_when_a_server_is_missing() {
         let theme = Theme::dark();
         let depth = ColorDepth::TrueColor;
         let layout = solve((100, 40), 1, false, DEFAULT_MINIMUM_ROWS);
@@ -1200,14 +1286,11 @@ mod tests {
                 .pop()
                 .expect("status row")
         };
-        let warning = paint(&theme, Slot::Warning, depth, 0);
+        let text = paint(&theme, Slot::Fg, depth, 0);
         let dim = paint(&theme, Slot::Dim, depth, 0);
-        assert_ne!(warning, dim);
+        assert_ne!(text, dim);
         let missing = row_of(Some((1, 2)));
-        assert!(
-            missing.contains(&format!("{warning}mcp 1/2")),
-            "{missing:?}"
-        );
+        assert!(missing.contains(&format!("{text}mcp 1/2")), "{missing:?}");
         let all = row_of(Some((2, 2)));
         assert!(all.contains(&format!("{dim}mcp 2/2")), "{all:?}");
         for none in [None, Some((0, 0))] {

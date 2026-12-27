@@ -1123,7 +1123,7 @@ fn a_key_sent_from_an_editor_is_refused() {
 /// Opens the list of what is connected and chooses there: rows down, then Enter, for each step.
 fn choose(terminal: &mut Terminal, steps: &[(usize, &str)]) -> String {
     terminal.submit("/connect");
-    terminal.see("up/down choose   enter open");
+    terminal.see("choose   enter open");
     let mut screen = String::new();
     for (down, then) in steps {
         for _ in 0..*down {

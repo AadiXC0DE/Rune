@@ -1166,7 +1166,7 @@ fn a_run_that_ends_stops_its_background_children_and_keeps_their_changes() {
     );
     let stderr = run.stderr();
     assert!(
-        stderr.contains("agent child-1 was stopped because the turn ended"),
+        stderr.contains("subagent 1 was stopped because the turn ended"),
         "{stderr}"
     );
     assert!(

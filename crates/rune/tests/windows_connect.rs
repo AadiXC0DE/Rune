@@ -466,11 +466,11 @@ fn a_host_that_cannot_be_reached_is_named_while_it_is_tried_again() {
     let screen = expect(
         &mut console,
         &format!(
-            "cannot reach the proxy {} (from HTTPS_PROXY), trying again in",
+            "cannot reach the proxy {} (from HTTPS_PROXY); again in",
             proxy.trim_start_matches("http://")
         ),
     );
-    assert!(screen.contains("esc stops"), "{screen}");
+    assert!(screen.contains("esc stop"), "{screen}");
     assert!(!screen.contains("provider error"), "{screen}");
     console.write(b"\x1b").expect("escape");
     expect(&mut console, "interrupted");

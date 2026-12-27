@@ -685,20 +685,20 @@ pub(super) fn card_rows(host: &SessionHost) -> Vec<String> {
         };
         let title = about.unwrap_or_else(|| vec![title.to_owned()]);
         rows.splice(0..0, title.into_iter().chain(problem));
-        let on_linked = card.picker.cursor() < linked;
+        let (enter, back) = if card.about.is_some() {
+            ("enter do it", "esc back")
+        } else if card.picker.cursor() < linked {
+            ("enter open", "esc not now")
+        } else if card.free {
+            ("enter connect", "esc back")
+        } else if card.again == Some(card.picker.cursor()) {
+            ("enter try again", "esc not now")
+        } else {
+            ("enter connect", "esc not now")
+        };
         rows.push(styled(
             &theme.sgr(Slot::Dim, host.depth),
-            if card.about.is_some() {
-                "up/down choose   enter do it   esc back"
-            } else if on_linked {
-                "up/down choose   enter open   esc not now"
-            } else if card.free {
-                "up/down choose   enter connect   esc back"
-            } else if card.again == Some(card.picker.cursor()) {
-                "up/down choose   enter try again   esc not now"
-            } else {
-                "up/down choose   enter connect   esc not now"
-            },
+            &rune_term::footer::list_keys(enter, &[], back, width, host.ascii),
         ));
     }
     fitted(rows, width, host.ascii)

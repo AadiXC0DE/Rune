@@ -15,8 +15,8 @@ use rune_term::transcript::{self, Display, Entry};
 
 use super::line::{Conversation, Keys};
 use super::past::{self, Past};
-use super::screen::{LockedSink, flush_lines};
-use super::text::error_note;
+use super::screen::{LockedSink, flush_rows};
+use super::text::{error_note, styled};
 use super::turn_report::Recovery;
 use super::undo::load_preimages;
 use super::{SessionHost, lock_value};
@@ -186,7 +186,7 @@ impl Conversation<'_> {
                 );
                 host.follow_session(&config.paths, &id, true);
                 if let Some(notice) = attach_results(self.history, &config.paths, &id) {
-                    note(format!("{notice}\n"));
+                    note(notice);
                 }
                 *lock_value(&host.results) = Some(self.history.result_store().clone());
                 note(format!(
@@ -224,14 +224,14 @@ impl Conversation<'_> {
                 crate::overview::waiting_first(&mut rows);
                 let now = crate::overview::now_ms();
                 note(crate::overview::render(&rows, false, None, now));
-                note(format!("\n{RESUME_USAGE}"));
+                note(RESUME_USAGE.to_owned());
                 None
             }
             query => {
                 let stream = Arc::clone(&sink.stream);
                 let mut draw = |rows: &[String], caret: (u16, u16)| -> Result<()> {
                     let painted = host.paint_in(
-                        Some(UiState::Menu),
+                        Some(UiState::Card),
                         &[],
                         None,
                         rows,
@@ -255,7 +255,7 @@ impl Conversation<'_> {
                     &config.paths,
                     &config.workspace,
                     query.as_deref().unwrap_or_default(),
-                    (&host.theme(), host.depth),
+                    (&host.theme(), host.depth, host.ascii),
                 ) {
                     Ok(chosen) => chosen,
                     Err(err) => {
@@ -284,14 +284,14 @@ impl Conversation<'_> {
                         &state.id,
                     );
                     let taken_up = crate::goes_on::left_on(&config.paths, &state.id).map(|left| {
-                        let line = host.take_up(&left, &config.settings);
+                        let on = host.take_up(&left, &config.settings);
                         if back.is_none() {
                             self.switch(&left.model);
                         }
                         // Nothing of this conversation has to fit another model.
                         lock_value(&host.earlier).take();
                         lock_value(&host.left_to_plan).take();
-                        line
+                        on
                     });
                     let (past, results) = adopt_session(
                         host,
@@ -306,7 +306,7 @@ impl Conversation<'_> {
                     )?;
                     if let Some(other) = &moved {
                         host.queue_update(other.update(&config.workspace));
-                        note(format!("{}\n", other.moved_line()));
+                        note(other.moved_line());
                     }
                     // A resumed session keeps the title it was given.
                     *self.is_first_prompt = false;
@@ -318,19 +318,22 @@ impl Conversation<'_> {
                             // Each line names its speaker already.
                             host.commit_lines(&rows);
                         } else {
-                            flush_lines(host, sink, &rows)?;
+                            flush_rows(host, sink, &rows)?;
                         }
                     }
                     if let Some(notice) = results {
-                        note(format!("{notice}\n"));
+                        note(notice);
                     }
-                    note(format!(
-                        "resumed session {key} ({}); /resume {previous} returns",
-                        state.title.as_deref().unwrap_or("untitled")
+                    let named = state
+                        .title
+                        .as_deref()
+                        .map_or_else(|| format!("session {key}"), |title| format!("\"{title}\""));
+                    let with = taken_up.map_or_else(String::new, |on| format!(" with {on}"));
+                    note(format!("resumed {named}{with}"));
+                    note(styled(
+                        &host.theme().sgr(Slot::Dim, host.depth),
+                        &format!("/resume {previous} goes back"),
                     ));
-                    if let Some(line) = taken_up {
-                        note(line);
-                    }
                 }
             },
         }

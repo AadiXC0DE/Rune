@@ -1,4 +1,4 @@
-"""Start banner tips and /init through the real binary in a PTY."""
+"""The start and /init through the real binary in a PTY."""
 
 import fcntl
 import http.server
@@ -20,7 +20,7 @@ import time
 prompts = []
 errors = []
 scenario = sys.argv[2]
-assert scenario in {"tips", "init", "first", "leave", "ready", "again", "unlisted", "nothing"}, scenario
+assert scenario in {"start", "init", "first", "leave", "ready", "again", "unlisted", "nothing"}, scenario
 authorizations = []
 tunnels = []
 
@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
     if scenario == "first":
         child, master, transcript = start()
         try:
-            wait_for(child, master, transcript, "session ")
+            wait_for(child, master, transcript, "rune ")
             begin = choose_own_service(child, master, transcript, server.server_port)
             wait_for(child, master, transcript, "name for this server", begin)
             wait_for(child, master, transcript, "> local", begin)
@@ -262,7 +262,7 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
             wait_for(child, master, transcript, "enter try again   ctrl-s save without checking", begin)
             begin = len(transcript)
             os.write(master, bytes([0x1b]))
-            wait_for(child, master, transcript, "up/down choose   enter connect", begin)
+            wait_for(child, master, transcript, "↑↓ choose   enter connect", begin)
             begin = len(transcript)
             os.write(master, b"\x1b")
             wait_for(child, master, transcript, "\x1b[?25h", begin)
@@ -292,22 +292,17 @@ with tempfile.TemporaryDirectory(prefix="rune-first-run-") as directory:
             if child.poll() is None:
                 child.kill()
                 drain_wait(child, master, 10, bytearray())
-    elif scenario == "tips":
-        tips = []
-        for _ in range(2):
-            child, master, transcript = start()
-            try:
-                wait_for(child, master, transcript, "/ commands")
-                assert b"rune " in transcript and b" auto " in transcript, transcript
-                text = transcript.decode(errors="replace")
-                line = next(row for row in text.replace("\r", "\n").split("\n") if "tip: " in row)
-                tips.append(line[line.index("tip: "):])
-                quit(child, master, transcript)
-            finally:
-                if child.poll() is None:
-                    child.kill()
-                    drain_wait(child, master, 10, bytearray())
-        assert tips[0] != tips[1], tips
+    elif scenario == "start":
+        child, master, transcript = start()
+        try:
+            wait_for(child, master, transcript, "say what to change, or ask about this project")
+            assert b"rune " in transcript and b" in " in transcript, transcript
+            assert b"session " not in transcript, transcript
+            quit(child, master, transcript)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                drain_wait(child, master, 10, bytearray())
     else:
         child, master, transcript = start()
         try:

@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory(prefix="rune-tasks-") as directory:
         os.write(master, b"make a plan\r")
         seen = wait_for("Planned.", mark)
         # Rows drawn after the answer belong to the live region, not scrollback.
-        seen = wait_for("[~]", seen)
+        seen = wait_for("●", seen)
         wait_for("/ commands", seen)
         time.sleep(0.5)
         mark = len(transcript)
@@ -110,10 +110,10 @@ with tempfile.TemporaryDirectory(prefix="rune-tasks-") as directory:
         # A frame drawn before the key arrived may still hold the plan; the
         # newest frame must not.
         newest = hidden.rsplit(b"\x1b[?2026h", 1)[-1]
-        assert b"[~]" not in newest, hidden.decode(errors="replace")
+        assert "●".encode() not in newest, hidden.decode(errors="replace")
         mark = len(transcript)
         os.write(master, b"\x14")
-        wait_for("[~]", mark)
+        wait_for("●", mark)
         os.write(master, b"/quit\r")
         assert drain_wait(child, master, 15, transcript) == 0
     finally:

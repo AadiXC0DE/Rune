@@ -1529,9 +1529,11 @@ high-contrast is selected. Accessible mode continues to produce colorless output
 Four more palettes ship with Rune: `ember` (warm), `fjord` (cool), `moss`
 (green) and `dusk` (violet). Each has a dark and a light variant; the bare name
 follows the terminal's background and `-dark` or `-light` pins one, as in
-`theme = "fjord-light"`. Every text colour in them reads at 4.5:1 or better on
-the palette's own background, secondary text at 3:1, and a test keeps it so.
-`dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
+`theme = "fjord-light"`. What the interface says in words and signs, the grey ones too, reads
+at 4.5:1 or better in every palette, on its own background and on those that Windows
+Terminal, editors and other dark or light terminals have. A test keeps it so. A colour means
+one thing: green is done or added, red is failed or removed, amber asks or warns, and the
+accent marks where you are. `dark`, `light`, `colorblind` (changes in blue and orange) and `ansi` (your terminal's
 own 16 colours) are the others. `auto` asks the terminal for its background and picks
 dark or light. Windows Terminal answers since version 1.22. Another console on Windows may
 not, and `/status` then says `background unknown`: text keeps the terminal's own colour
@@ -1614,12 +1616,14 @@ history. Press Alt with lowercase `r`.
 
 ### Session commands
 
-Type `/` to see them, with those of your project and your own. `/help` prints the list
-with the keys.
+Type `/` to see them, what is used most first, with those of your project and your own. What
+can follow a name is shown once the name is complete. `/help` has the list with the keys.
+`/usage`, `/config`, `/sessions`, `/models`, `/login` and `/exit` work too: they are `/cost`,
+`/settings`, `/resume`, `/model`, `/connect` and `/quit`.
 
 | Command | What it does |
 | --- | --- |
-| `/model [id]`, `/models` | choose a model, of any connected provider |
+| `/model [id]` | choose a model, of any connected provider |
 | `/connect [provider]` | connect, change or remove a provider |
 | `/effort [level]` | show or set the reasoning effort |
 | `/plan [task\|off]` | plan read-only before acting, sending the task at once, or leave plan mode |
@@ -1645,12 +1649,15 @@ with the keys.
 | `/export [html] [path] [--json \| --html]` | write the conversation to a file |
 | `/cost`, `/budget [dollars\|off]` | what the session has spent, and its limit |
 | `/status`, `/statusline [field]` | show the setup; turn a field of the status row on or off for this session |
+| `/settings` | what the session is set to, as a list whose entries can be changed |
+| `/skills` | the skills the model can use here |
 | `/theme [name]`, `/terminal-setup` | colours; make Shift-Enter insert a newline |
 | `/help`, `/quit` | commands and keys; leave. `exit`, `quit` or `:q` alone at the prompt leaves too |
 
 ### Keys
 
-`?` on an empty prompt lists every key, and `rune keys` lists them with the name of the
+`/help` opens one page with the first steps, the commands by what they are about, and every
+key; `?` on an empty prompt opens it at the keys. `rune keys` lists them with the name of the
 action each belongs to. Those used most:
 
 | Key | What it does |
@@ -2948,8 +2955,8 @@ described nowhere else here:
 | `cache_warming` | `false`, `true` | keep a Claude model's prompt cache alive while a session is idle; costs a small request every 4.5 minutes, for up to 27 minutes |
 | `model_catalog` | `true`, `false` | download the published prices and context windows when they are missing or a day old |
 | `session_titles` | `true`, `false` | name a session after its first prompt |
-| `banner` | `true`, `false` | open a session with the version and a tip |
-| `statusline` | every field | the fields of the status row, the most important first: `model`, `mode`, `unsandboxed` (shown as `no sandbox`), `context`, `queued`, `agents`, `effort`, `net`, `branch`, `mcp`, `cost`, `tasks`, `workspace`, `session` |
+| `banner` | `true`, `false` | open a session with the version, the folder, the instruction files that are read and the last session here |
+| `statusline` | all but `workspace` and `session` | the fields of the status row, the most important first: `mode`, `queued`, `agents`, `model`, `effort`, `branch`, `context` (amber from 80%, red from 95%), `cost`, `unsandboxed` (shown as `no sandbox`), `net`, `mcp`, `tasks`, `workspace`, `session` |
 | `terminal_title` | `true`, `false` | show the session and its state in the title of the window |
 | `terminal_status` | `true`, `false` | tell a terminal that shows it, and Herdr, what the session is doing; see [Saved sessions](#saved-sessions) |
 | `notify` | `auto`, `bell`, `off` | tell you that a turn ended or waits for you while the terminal is in the background |

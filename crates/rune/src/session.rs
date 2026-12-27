@@ -79,6 +79,7 @@ mod completing;
 mod composer;
 mod context_meter;
 mod costs;
+mod did;
 mod doing;
 mod export;
 mod go_on;
@@ -123,6 +124,7 @@ mod typed;
 mod undo;
 mod viewer;
 mod warming;
+mod went_wrong;
 
 pub(crate) use calls::{call_line, handed_over, refusal_line};
 pub(crate) use export::call_subject;
@@ -408,7 +410,7 @@ impl SessionHost {
             }
             return lines;
         }
-        let mut lines = self.styled_tool_rows(&row, output.is_error);
+        let mut lines = self.styled_tool_rows(&row);
         if !output.is_error {
             lines.extend(self.change_preview(call, output));
         }
@@ -571,6 +573,7 @@ fn converse(live: Live) -> Result<Ended> {
             } else {
                 match await_submission(
                     &completions,
+                    &commands,
                     &mut reader,
                     &host,
                     &out,
@@ -1211,14 +1214,15 @@ mod tests {
                 host.theme = Mutex::new(theme.clone());
                 host.depth = depth;
                 assert!(host.status_line(100).is_ascii());
-                let rows = completion_rows(&commands, "/", 0, &theme, depth, 8);
+                let look = host.menu_look();
+                let rows = completion_rows(&commands, "/", 0, &look, 8);
                 assert!(rows.iter().all(|row| row.is_ascii()));
                 let paths = crate::path_completion::Paths {
                     // The values are content, while the selection is a decoration.
                     range: 0..0,
                     matches: vec!["one".to_owned(), "two".to_owned()],
                 };
-                let rows = path_completion_rows(&paths, 0, &theme, depth, 8);
+                let rows = path_completion_rows(&paths, 0, &look, 8);
                 assert!(rows.iter().all(|row| row.is_ascii()));
             }
         }

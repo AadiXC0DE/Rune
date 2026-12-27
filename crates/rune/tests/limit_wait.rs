@@ -710,7 +710,7 @@ mod console {
         console.press("y");
         console.see("esc stops waiting");
         console.press("\u{1b}");
-        console.see("[interrupted]");
+        console.see("  interrupted");
         console.see("/ commands");
         assert_eq!(chats(&first).len(), 2);
         console.press("\r");
