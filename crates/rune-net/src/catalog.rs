@@ -70,6 +70,9 @@ pub struct ModelMetadata {
     /// Published prices, when a catalog lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<crate::models_dev::Prices>,
+    /// Whether the endpoint itself says so, which is what it asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prices_listed: bool,
     /// Reasoning efforts the model accepts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
@@ -89,6 +92,7 @@ impl ModelMetadata {
             context_source: None,
             max_output_tokens: None,
             prices: None,
+            prices_listed: false,
             reasoning_efforts: Vec::new(),
             capabilities: Capabilities::unknown(),
         }
@@ -467,6 +471,7 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
         }
         if !on_a_plan {
             model.prices = listed_prices(entry, unit);
+            model.prices_listed = model.prices.is_some();
         }
         if native_gemini {
             model.context_window = number(entry, &["inputTokenLimit"]).or(model.context_window);
@@ -736,6 +741,7 @@ mod tests {
             context_source: None,
             max_output_tokens: Some(8192),
             prices: None,
+            prices_listed: false,
             reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
             capabilities: Capabilities {
                 tools: true,

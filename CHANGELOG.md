@@ -182,6 +182,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Characters that are not seen, change the direction or look like a space are shown by their
   number on a permission, as in `<2060>`. Some of them were, but most went to the terminal as they
   are.
+- The price a gateway lists is the one that is shown and counted, where an older one built into
+  Rune or published elsewhere won before.
 
 ## 0.2.1
 

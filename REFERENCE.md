@@ -523,8 +523,7 @@ all of them:
 
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
-  not known is called unknown. A gateway that lists its prices is believed where nothing is
-  published about a model. Type to narrow the list, by provider name too; an id
+  not known is called unknown. Where a gateway lists its prices they are the ones shown. Type to narrow the list, by provider name too; an id
   that is not listed is used as typed, on the provider in use, after you press Enter
   once more. The nearest listed name stands above it.
 - A model that calls no tools can talk, but not read or change files. It stands after the
@@ -1086,9 +1085,11 @@ Setting `RUNE_MODEL` to a different identifier discards the configured model's
 declared window. Until the new model's capacity is resolved, configuration
 reports the default 128000-token window.
 
-A model's prices are the ones you declare, else those in the cached models.dev
-catalog, else the ones built into Rune for the models it starts on, so a first run
-knows them before anything was downloaded. The catalog is fetched in the
+A model's prices are the ones you declare, else those a gateway lists beside it, else
+those in the cached models.dev catalog, else the ones built into Rune for the models it
+starts on, so a first run knows them before anything was downloaded. Some gateways list the
+price of a token and some that of a million; Rune tells by the size of the numbers, and
+believes a list that could be either not at all. The catalog is fetched in the
 background when it is missing or a day old. You declare prices for a model the
 catalog does not have, or has wrong, in millionths of a dollar per million tokens
 ($0.28 and $0.42 here):

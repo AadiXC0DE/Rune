@@ -444,3 +444,44 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
     terminal.answer("n");
     terminal.see("model set to llama3.2:3b, also for new sessions");
 }
+
+/// What a gateway lists is what it asks for, and what is known of its models from before
+/// can be older.
+#[test]
+fn a_listed_price_wins_over_one_known_before() {
+    let server = RouteServer::start(|asked: &Asked| {
+        if asked.method == "GET" {
+            let now = json!({"prompt": "0.000009", "completion": "0.00009"});
+            let id = "anthropic/claude-sonnet-5.5";
+            // Also asked for what it says of the key.
+            return Reply::json(&json!({"data": [{"id": id, "pricing": now}]}));
+        }
+        let usage = json!({"prompt_tokens": 100_000, "completion_tokens": 10_000});
+        Reply::chat(&["GATEWAY-ANSWER"], &usage)
+    });
+    let home = Home::with("");
+    let url = format!("{}/v1", server.address());
+    let run = |args: &[&str]| -> Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(args)
+            .env_clear()
+            .envs(home.environment())
+            .env("OPENROUTER_API_KEY", "fixture-key")
+            .current_dir(home.0.path().join("project"))
+            .output()
+            .expect("rune");
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("JSON")
+    };
+    let named = ["--key-env", "OPENROUTER_API_KEY", "--json"];
+    run(&[&["connect", "openrouter", "--url", &url][..], &named].concat());
+    let prices = &run(&["models", "--json"])["models"][0]["prices"];
+    assert_eq!(
+        (&prices["input"], &prices["output"]),
+        (&json!(9_000_000), &json!(90_000_000)),
+        "{prices}"
+    );
+    // $0.90 for what was read and $0.90 for what was written.
+    let asked = run(&["ask", "hi", "--json"]);
+    assert_eq!(asked["cost_usd"], "1.800000", "{asked}");
+}
