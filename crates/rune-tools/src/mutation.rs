@@ -2654,12 +2654,14 @@ mod tests {
     fn what_a_dead_process_staged_is_removed_and_nothing_else() {
         let dir = dir();
         let mine = stage_name(&file_in(&dir, ""));
-        let theirs = file_in(&dir, ".rune-stage-ac4-18f476739302f320-0");
-        let other = file_in(&dir, ".rune-stage-ac41-18f476739302f320-0");
+        // Any fixed number is the one of this process some day.
+        let dead = std::process::id() ^ 1;
+        let theirs = file_in(&dir, &format!("{STAGE_PREFIX}{dead:x}-18f476739302f320-0"));
+        let other = file_in(&dir, &format!("{STAGE_PREFIX}{dead:x}1-18f476739302f320-0"));
         for file in [&mine, &theirs, &other] {
             std::fs::write(file, "x").expect("seed");
         }
-        clear_staged(&file_in(&dir, ""), 0xac4);
+        clear_staged(&file_in(&dir, ""), dead);
         assert!(!theirs.exists());
         assert!(mine.exists() && other.exists());
     }
