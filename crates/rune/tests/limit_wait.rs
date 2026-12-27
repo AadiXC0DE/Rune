@@ -546,6 +546,8 @@ fn a_run_waits_when_its_subagent_reaches_the_limit() {
         &["ask", "--json", "--wait-for-limit", "4h", "delegate it"],
     ));
     waiting(&home);
+    // It is listed as waiting a moment before the wait begins to count.
+    std::thread::sleep(Duration::from_millis(300));
     Clock::of(&home).pass(3 * HOUR + 60);
     let result = run.end_with_json();
     assert_eq!(result["output"], "WENT ON", "{result}");

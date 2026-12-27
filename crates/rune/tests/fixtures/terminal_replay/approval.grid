@@ -65,8 +65,8 @@ approval-write: 80x24, caret 2,22
 13|▌   + second note|
 14|▌|
 15|▌   y     yes, this once|
-16|▌   a     yes, and for the rest of this session|
-17|▌   p     always allow this in this project|
+16|▌   a     yes, and further changes to it in this session|
+17|▌   p     always allow changes to it in this project|
 18|▌   n     no|
 19|▌   tab   no, and say what to do instead|
 20||

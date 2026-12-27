@@ -1563,11 +1563,15 @@ fn an_enter_by_habit_after_a_pasted_key_sends_it_nowhere() {
     }
     agree(&mut terminal);
     terminal.submit("/help");
-    terminal.see("/model");
+    terminal.see("First steps");
     assert!(!service.keys().contains(&foreign), "{:?}", service.keys());
     assert_eq!(home.holding(part(&foreign)), Vec::<String>::new());
     assert_eq!(home.holding("corp-fixture-key"), ["credentials.json"]);
+    // Escape and a letter right behind it would be one key.
     terminal.press("\x1b");
+    terminal.until("the page to close", |screen| {
+        !screen.contains("First steps")
+    });
 
     // Said in a word it is sent, and what is gone is named.
     terminal.press(&foreign);
