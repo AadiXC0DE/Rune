@@ -138,6 +138,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
   it, and a file comes back when its folder is gone too.
 - A file is put back whole or not at all: when the disk is full or Rune is killed meanwhile it holds
   what it held before, never a part of it.
+- `/undo` asks before it replaces a file you saved after the turn had edited it, also when the turn
+  ran a command. One command was enough for it to take back everything that had changed meanwhile,
+  your work and that of another session in the same folder included. What only you or that session
+  touched now stays.
 
 ## 0.2.1
 

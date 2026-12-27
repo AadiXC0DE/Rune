@@ -40,6 +40,8 @@ pub(super) struct Undo {
     pub(super) unread: Mutex<Vec<(Utf8PathBuf, String)>>,
     /// Workspace snapshots at turn boundaries, when the workspace is a git work tree.
     pub(super) checkpoints: Option<crate::checkpoint::Checkpoints>,
+    /// Who changed files during the turn that ran last.
+    pub(super) own: Mutex<Option<crate::checkpoint::Own>>,
     /// Turn whose start snapshot a changing tool call already waited for.
     pub(super) waited: std::sync::atomic::AtomicU64,
     /// Lines the checkpoint worker asked to show, not yet in the transcript.

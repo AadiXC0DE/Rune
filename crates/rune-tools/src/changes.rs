@@ -26,6 +26,9 @@ pub struct Changes {
     pub newest: Option<std::time::SystemTime>,
     /// Why `files` may be missing some, when it may.
     pub gap: Option<Gap>,
+    /// When the command began and ended, unless something of the session went on beside
+    /// it or after it. What changed outside of that was not this command.
+    pub ran: Option<(std::time::SystemTime, std::time::SystemTime)>,
 }
 
 /// How far behind the clock the time of a file can be that is written now: the time
@@ -61,7 +64,7 @@ impl Watcher {
     pub fn warm(&mut self) {}
     pub fn settle(&mut self) {}
     pub fn begin(&mut self) {}
-    pub fn end(&mut self, _call: &str) {}
+    pub fn end(&mut self, _call: &str, _only_checks: bool) {}
     pub fn touched(&mut self, _paths: &[camino::Utf8PathBuf]) {}
     pub fn still_lacks_lines(&mut self, _path: &str) -> bool {
         true
@@ -146,10 +149,14 @@ mod native {
 
     #[derive(Debug)]
     struct Running {
-        /// The call the comparison is for; none for the first scan of a turn.
-        call: Option<String>,
+        /// The call the comparison is for, with when its command began and ended; none
+        /// for the first scan of a turn.
+        call: Option<Call>,
         worker: JoinHandle<(Box<Tree>, Changes)>,
     }
+
+    /// A call whose command is compared.
+    type Call = (String, Option<(SystemTime, SystemTime)>);
 
     impl Watcher {
         /// Follows the files under `root`; without one, every comparison says
@@ -195,8 +202,12 @@ mod native {
                 // The scan died with its state, so nothing more is known.
                 Err(_) => cut_short(),
             };
-            if let Some(call) = running.call {
-                self.done.push((call, changes));
+            self.push(running.call, changes);
+        }
+
+        fn push(&mut self, call: Option<Call>, changes: Changes) {
+            if let Some((call, ran)) = call {
+                self.done.push((call, Changes { ran, ..changes }));
             }
         }
 
@@ -210,11 +221,17 @@ mod native {
         }
 
         /// Starts comparing the workspace with what [`Self::begin`] noted, for
-        /// the command of `call`.
-        pub fn end(&mut self, call: &str) {
-            self.generation = crate::shell::background().1;
+        /// the command of `call`. One that `only_checks` is listed with what changed
+        /// meanwhile, and is not taken to have changed what was there before.
+        pub fn end(&mut self, call: &str, only_checks: bool) {
+            let began = self.generation;
+            let (alive, generation) = crate::shell::background();
+            self.generation = generation;
             let since = (!self.background).then_some(self.started);
-            self.spawn(Some(call.to_owned()), move |tree| tree.compare(since));
+            let alone = since.filter(|_| alive == 0 && generation == began);
+            let ran = alone.map(|since| (since, SystemTime::now()));
+            let call = (call.to_owned(), ran);
+            self.spawn(Some(call), move |tree| tree.compare(since, only_checks));
         }
 
         /// Takes files another tool just changed as they are now, so that the
@@ -235,8 +252,8 @@ mod native {
             })
         }
 
-        /// Whether a file is as a command of this turn left it. `None` when none
-        /// changed it, as far as is known.
+        /// Whether a file is as a command of this turn left it, or gone as it left it.
+        /// `None` when none changed it, as far as is known.
         pub fn by_command(&mut self, path: &Utf8Path) -> Option<bool> {
             self.settle();
             let tree = self.tree.as_ref()?;
@@ -247,16 +264,12 @@ mod native {
             }
             let theirs = !tree.others.contains(&relative);
             let (directory, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
-            let listed = tree.files.as_ref()?.get(directory)?;
+            let listed = tree.files.as_ref()?.get(directory);
+            let was = listed.and_then(|files| files.iter().find(|(known, _)| known == name));
             let stamp = std::fs::symlink_metadata(path)
                 .ok()
                 .map(|now| Stamp::of(&now));
-            Some(
-                theirs
-                    && listed
-                        .iter()
-                        .any(|(known, was)| known == name && Some(*was) == stamp),
-            )
+            Some(theirs && was.map(|(_, was)| *was) == stamp)
         }
 
         /// Returns the comparisons finished since the last call, each with the
@@ -268,13 +281,11 @@ mod native {
 
         fn spawn(
             &mut self,
-            call: Option<String>,
+            call: Option<Call>,
             work: impl FnOnce(&mut Tree) -> Changes + Send + 'static,
         ) {
             let Some(mut tree) = self.tree.take() else {
-                if let Some(call) = call {
-                    self.done.push((call, cut_short()));
-                }
+                self.push(call, cut_short());
                 return;
             };
             let worker = std::thread::Builder::new()
@@ -285,11 +296,7 @@ mod native {
                 });
             match worker {
                 Ok(worker) => self.running = Some(Running { call, worker }),
-                Err(_) => {
-                    if let Some(call) = call {
-                        self.done.push((call, cut_short()));
-                    }
-                }
+                Err(_) => self.push(call, cut_short()),
             }
         }
     }
@@ -439,7 +446,7 @@ mod native {
         ///
         /// A file that changed after the last scan but before `since` was
         /// changed by someone else between two commands and is left out.
-        fn compare(&mut self, since: Option<SystemTime>) -> Changes {
+        fn compare(&mut self, since: Option<SystemTime>, only_checks: bool) -> Changes {
             let Some(before) = self.files.take() else {
                 return cut_short();
             };
@@ -474,6 +481,8 @@ mod native {
                     if self.loses_lines(&path) {
                         changes.rewritten.push(path.clone());
                     }
+                    self.others.remove(&path);
+                    self.commands.insert(path.clone());
                     changes.files.push(path);
                 }
             }
@@ -512,8 +521,12 @@ mod native {
                     if old.is_some_and(|old| !self.differs(&path, old, *stamp)) {
                         continue;
                     }
-                    self.others.remove(&path);
-                    self.commands.insert(path.clone());
+                    if only_checks && old.is_some() {
+                        self.commands.remove(&path);
+                    } else {
+                        self.others.remove(&path);
+                        self.commands.insert(path.clone());
+                    }
                     let last = stamp.modified.max(stamp.arrived);
                     times = Some(times.map_or((last, last), |(newest, oldest)| {
                         (newest.max(last), oldest.min(last))
@@ -1218,10 +1231,67 @@ mod native {
         fn changed_in(watcher: &mut Watcher, command: impl FnOnce()) -> Changes {
             watcher.begin();
             command();
-            watcher.end("call");
+            watcher.end("call", false);
             let mut done = watcher.take();
             assert_eq!(done.len(), 1);
-            done.remove(0).1
+            let changes = done.remove(0).1;
+            assert!(changes.ran.is_some_and(|(began, ended)| began <= ended));
+            Changes {
+                ran: None,
+                ..changes
+            }
+        }
+
+        /// Of what a test run finds changed only the new files count as made by it: who
+        /// saves a source meanwhile is most likely its owner.
+        #[test]
+        fn a_command_that_only_checks_changed_no_file_that_was_there() {
+            let (_dir, root) = repository(&[
+                (
+                    "a.rs", "one
+",
+                ),
+                (
+                    "b.rs", "one
+",
+                ),
+            ]);
+            let mut watcher = Watcher::new(Some(&root), is_test);
+            watcher.begin();
+            write(
+                &root, "a.rs", "saved
+",
+            );
+            write(
+                &root,
+                "report.xml",
+                "made
+",
+            );
+            watcher.end("call", true);
+            let by_command =
+                |watcher: &mut Watcher, name: &str| watcher.by_command(&root.join(name));
+            assert_eq!(by_command(&mut watcher, "a.rs"), None);
+            assert_eq!(by_command(&mut watcher, "report.xml"), Some(true));
+            assert_eq!(watcher.take()[0].1.files, ["a.rs", "report.xml"]);
+            changed_in(&mut watcher, || {
+                write(
+                    &root,
+                    "a.rs",
+                    "by the command
+",
+                );
+                std::fs::remove_file(root.join("b.rs")).expect("remove");
+            });
+            assert_eq!(by_command(&mut watcher, "a.rs"), Some(true));
+            assert_eq!(by_command(&mut watcher, "b.rs"), Some(true));
+            write(
+                &root,
+                "b.rs",
+                "made again
+",
+            );
+            assert_eq!(by_command(&mut watcher, "b.rs"), Some(false));
         }
 
         #[test]
@@ -1404,10 +1474,10 @@ mod native {
             write(&root, "a.rs", "by hand\n");
             // The command starts well after that edit.
             let later = SystemTime::now().checked_add(Duration::from_secs(60));
-            assert_eq!(tree.compare(later).files, [""; 0]);
+            assert_eq!(tree.compare(later, false).files, [""; 0]);
             // A background command may have been at work all along.
             write(&root, "b.rs", "by a watcher\n");
-            assert_eq!(tree.compare(None).files, ["b.rs"]);
+            assert_eq!(tree.compare(None, false).files, ["b.rs"]);
         }
 
         #[test]
@@ -1439,10 +1509,10 @@ mod native {
             tree.max_files = 1;
             tree.scan_first();
             write(&root, "a.rs", "two\n");
-            assert_eq!(tree.compare(None), cut_short());
+            assert_eq!(tree.compare(None, false), cut_short());
             // The rest of the turn does not spend the same time again.
             tree.max_files = MAX_FILES;
-            assert_eq!(tree.compare(None), cut_short());
+            assert_eq!(tree.compare(None, false), cut_short());
             // Nor does the next turn, which starts with a watcher of its own.
             let edit = || write(&root, "a.rs", "three\n");
             assert_eq!(changed(&root, edit), cut_short());

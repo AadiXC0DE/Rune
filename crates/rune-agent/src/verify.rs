@@ -406,15 +406,36 @@ pub fn paths_in(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// The files the calls of a turn changed, as the model named them. `None` when they
-/// do not tell: after a command, a child or a tool of a server, which can change any.
+/// What the calls of a turn tell of the files it changed.
+#[derive(Debug, Default)]
+pub struct Changed<'a> {
+    /// Those its file tools changed, as the model named them.
+    pub named: Vec<String>,
+    /// What was found changed after each command, with when it ran.
+    pub commands: Vec<&'a rune_tools::changes::Changes>,
+    /// Whether something ran that can change any file and was not followed: a child, a
+    /// tool of a server, or a command with something in the background beside it.
+    pub unseen: bool,
+}
+
+/// Which files the calls of a turn changed, as far as they tell.
 #[must_use]
-pub fn changed_by_name(calls: &[CallResult]) -> Option<Vec<String>> {
+pub fn changed(calls: &[CallResult]) -> Changed<'_> {
     use rune_tools::Activity;
-    let mut named = Vec::new();
-    for call in calls.iter().filter(|call| call.executed) {
+    let mut found = Changed::default();
+    for call in calls {
+        if let Some(changes) = &call.output.changes
+            && changes.ran.is_some()
+            && changes.gap.is_none()
+        {
+            found.commands.push(changes);
+            continue;
+        }
+        if !call.executed {
+            continue;
+        }
         if names_paths(&call.call.name) {
-            named.extend(named_paths(&call.call));
+            found.named.extend(named_paths(&call.call));
             continue;
         }
         let reads = || {
@@ -422,12 +443,12 @@ pub fn changed_by_name(calls: &[CallResult]) -> Option<Vec<String>> {
                 .is_some_and(|command| checks::reads_only(&command))
         };
         match crate::turn::infer_activity(&call.call.name) {
-            Activity::Delegate => return None,
-            Activity::Execute if call.call.name != "shell" || !reads() => return None,
+            Activity::Delegate => found.unseen = true,
+            Activity::Execute if call.call.name != "shell" || !reads() => found.unseen = true,
             _ => {}
         }
     }
-    Some(named)
+    found
 }
 
 /// Returns the check a call ran, once its outcome is known.
@@ -976,6 +997,7 @@ mod tests {
             rewritten: Vec::new(),
             gap,
             newest: None,
+            ..rune_tools::changes::Changes::default()
         }));
         result
     }

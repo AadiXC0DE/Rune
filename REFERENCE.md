@@ -2553,11 +2553,15 @@ Going back takes away what the session's turns changed and nothing else. What ch
 between two turns, or since the last one, is yours: a file only you touched stays as it is,
 also with several `/undo` in a row. A file you had changed before a turn did goes back to
 your version, and so does one you saved while the turn ran, if the turn had not touched it
-before. One the turn did not touch at all stays, as long as the turn used only file tools:
-a command can change any file, so after one what changed during the turn goes back with it.
-Where you changed a file after a turn had, nothing is written: the file is named, and
+before. One the turn did not touch at all stays. A command can change any file, so what
+changed while one ran is taken for its work and goes back with the turn; what you saved at
+another time is yours, and so is what another session in the same folder changed with its
+file tools.
+Where you changed a file after a turn had, also while that turn still ran, nothing is
+written: the file is named, and
 `/undo confirm`, `confirm` after `/rewind` or `--force` goes ahead. The same holds for what a
-turn changed that was cut off by a crash, since nothing says which changes were its own. The
+turn changed that was cut off by a crash, since nothing says which changes were its own, and
+for a file you saved while tests ran after the turn had edited it. The
 files as they were are kept in any case, and `/redo` brings them back.
 
 `rune session restore --dry-run` says the same, and with

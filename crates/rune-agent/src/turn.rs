@@ -2605,6 +2605,7 @@ fn record_changes(watcher: &mut Watcher, calls: &mut [CallResult], history: &mut
             history.ledger_mut().record_changes(call);
         }
     }
+    history.views.note_others(|path| watcher.by_command(path));
 }
 
 /// Refuses another provider request once the objective budget is exhausted.
@@ -4898,7 +4899,10 @@ fn execute_call(
             }
             watcher.settle();
         }
-        Writes::Anything => watcher.begin(),
+        Writes::Anything => {
+            watcher.begin();
+            history.views.note_others(|path| watcher.by_command(path));
+        }
     }
     // Retained output is owned by the history rather than the host. Supply
     // that store only after advertisement and policy checks have passed.
@@ -4938,7 +4942,17 @@ fn execute_call(
                 note_brought_back(watcher, host, output);
             }
         }
-        Writes::Anything => watcher.end(&call.id),
+        Writes::Anything => {
+            let command = shell_run_command(&call.arguments);
+            let only_checks = command
+                .as_deref()
+                .is_some_and(rune_policy::checks::is_repeatable_check);
+            watcher.end(&call.id, only_checks);
+            if let Some(command) = command.filter(|_| !only_checks) {
+                let root = host.changes_workspace();
+                history.views.leave_named(&command, root.as_deref());
+            }
+        }
     }
     let result = finish_call(&call, host, execution, elapsed, cancelled);
     with_note(result, note.as_deref())

@@ -93,13 +93,21 @@ impl SessionHost {
 
     /// Runs one turn with the children it starts.
     pub(super) fn run_turn(&self, history: &mut History) -> Result<turn::TurnOutcome> {
-        crate::subagent::run_turn(
+        let ran = crate::subagent::run_turn(
             history,
             self,
             self,
             &self.registry,
             self.subagent.as_deref(),
-        )
+        );
+        // Also of one that was stopped, which is an error for whoever waits for it.
+        let own = ran
+            .as_ref()
+            .ok()
+            .filter(|_| self.undo.checkpoints.is_some());
+        *lock_value(&self.undo.own) =
+            own.map(|ran| crate::checkpoint::own_changes(&self.context, &self.hooks, ran));
+        ran
     }
 
     /// A context for one tool call of the current turn.

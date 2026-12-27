@@ -410,7 +410,7 @@ impl Conversation<'_> {
             host.notify("turn_failed", &format!("turn failed: {}", err.message()));
         }
         if let Some(checkpoints) = &host.undo.checkpoints {
-            checkpoints.turn_finished(ran.number, None);
+            checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
         }
         let history_start = host
             .transcript_history_len
@@ -519,8 +519,7 @@ impl Conversation<'_> {
             .turn(outcome)?;
         host.notify("turn_finished", "turn finished");
         if let Some(checkpoints) = &host.undo.checkpoints {
-            let own = crate::checkpoint::own_changes(&host.context, &host.hooks, outcome);
-            checkpoints.turn_finished(ran.number, own);
+            checkpoints.turn_finished(ran.number, lock_value(&host.undo.own).take());
         }
         host.capture_history(self.history);
         host.record_context_usage(self.history, &outcome.last_request)?;

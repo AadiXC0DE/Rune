@@ -217,6 +217,7 @@ pub fn configure(
         review,
         checkpoints: Mutex::new(checkpoints),
         waited: AtomicU64::default(),
+        own: Mutex::default(),
         news: Mutex::new(news),
         paths: paths.clone(),
         settings: settings.clone(),
@@ -318,6 +319,8 @@ pub struct EditorSession {
     /// The snapshots `/undo` goes back to, once the session is open, in a
     /// folder that has a repository.
     checkpoints: Mutex<Option<Arc<Checkpoints>>>,
+    /// Who changed files during the turn that ran last.
+    own: Mutex<Option<crate::checkpoint::Own>>,
     /// The turn whose first snapshot a changing call has waited for.
     waited: AtomicU64,
     /// What the model should hear of with the next prompt.
@@ -760,13 +763,15 @@ impl Extras for EditorSession {
         self.subagent.wait_for_arrival(turn.host)
     }
 
+    fn turn_ran(&self, turn: &TurnScope<'_>, outcome: &TurnOutcome) {
+        let hooks = &self.settings.hooks;
+        let own = crate::checkpoint::own_changes(&turn.host.context(), hooks, outcome);
+        *lock(&self.own) = Some(own);
+    }
+
     fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>) {
         if let Some(checkpoints) = self.checkpoints() {
-            let own = outcome.ok().and_then(|outcome| {
-                let hooks = &self.settings.hooks;
-                crate::checkpoint::own_changes(&turn.host.context(), hooks, outcome)
-            });
-            checkpoints.turn_finished(turn.number, own);
+            checkpoints.turn_finished(turn.number, lock(&self.own).take());
         }
         self.tell_late(turn.host);
         match outcome.err().map(RuneError::message) {

@@ -3481,7 +3481,7 @@ pub fn run(
             if let Some(checkpoints) = host.checkpoints() {
                 let hooks = &host.settings.hooks;
                 let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome);
-                checkpoints.turn_finished(turn_number, own);
+                checkpoints.turn_finished(turn_number, Some(own));
             }
             log.id.to_string()
         }

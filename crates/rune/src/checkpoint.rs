@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::channel::{self, Sender};
@@ -426,6 +426,8 @@ impl Timeline {
                 continue;
             };
             let (from, unsure) = left_by(turn);
+            let all = |outside: &Outside| outside.files.iter().any(|file| file == ALL);
+            let unsure = unsure || self.outside_of(turn).any(all);
             steps.push(Step {
                 outside: self.outside_of(turn).cloned().collect(),
                 ..step(from, &start.tree, unsure)
@@ -968,21 +970,162 @@ pub fn open(
 struct Job {
     turn: u64,
     boundary: Boundary,
-    /// At the end of a turn, the files it changed, where its calls tell.
-    own: Option<Own>,
+    /// At the end of a turn, when it began and who changed files during it, where its
+    /// calls tell.
+    own: Option<(SystemTime, Own)>,
 }
 
-/// The files a turn changed, relative to the workspace and in lower case.
+/// What is known of who changed files during a turn. They are named relative to the
+/// workspace, or absolute for one elsewhere, in lower case.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Own {
-    files: Vec<String>,
-    /// Those somebody else changed after it.
-    mixed: Vec<String>,
+    /// Those its file tools changed.
+    files: SortedSet<String>,
+    /// Those somebody else changed after that.
+    mixed: SortedSet<String>,
+    /// When its commands ran, and what was found changed after them.
+    ran: Vec<(SystemTime, SystemTime)>,
+    changed: SortedSet<String>,
+    /// Whether something else ran that can change any file.
+    unseen: bool,
+}
+
+/// Whose work a file is that changed during a turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Turn,
+    Others,
+    /// Of both, or nobody can tell.
+    Both,
+}
+
+impl Own {
+    /// Whose work `file` is, one that is not at the end of the turn as it was when the
+    /// turn `began`. `elsewhere` has what another session changed since.
+    ///
+    /// A command can change any file, so what changed while one ran is taken for its
+    /// work. What a file says it changed at another time was somebody else.
+    fn whose(
+        &self,
+        workspace: &Utf8Path,
+        file: &str,
+        began: SystemTime,
+        elsewhere: &SortedSet<String>,
+    ) -> Whose {
+        let name = file.to_lowercase();
+        if self.mixed.contains(&name) {
+            return Whose::Both;
+        }
+        if elsewhere.contains(&name) {
+            return if self.files.contains(&name) {
+                Whose::Both
+            } else {
+                Whose::Others
+            };
+        }
+        if self.unseen || self.files.contains(&name) {
+            return Whose::Turn;
+        }
+        if self.ran.is_empty() {
+            return Whose::Others;
+        }
+        // One that is gone does not say when it went.
+        let Some(time) = last_change(&workspace.join(file)) else {
+            return Whose::Turn;
+        };
+        let found = self.changed.contains(&name);
+        // One that is moved can keep its time.
+        if time < began {
+            return if found { Whose::Turn } else { Whose::Both };
+        }
+        // Some file systems keep whole or even seconds alone, and round them down.
+        let whole = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .is_ok_and(|since| since.subsec_nanos() == 0);
+        let step = if whole {
+            Duration::from_secs(2)
+        } else {
+            rune_tools::changes::FILE_CLOCK_STEP
+        };
+        let meanwhile = |(from, until): &(SystemTime, SystemTime)| {
+            time.checked_add(step).is_none_or(|time| time >= *from) && time <= *until
+        };
+        match self.ran.iter().any(meanwhile) {
+            true => Whose::Turn,
+            false if found => Whose::Both,
+            false => Whose::Others,
+        }
+    }
+}
+
+/// The file in a store that tells the sessions of one folder what the others change.
+const CHANGED: &str = "rune-changed";
+
+/// Milliseconds since 1970, by which that file tells the time.
+fn milliseconds(time: SystemTime) -> u64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
+/// Tells other sessions that `session` is about to change `files`. That is a line for
+/// each call of a file tool, so a failure only leaves out what they would be told.
+fn tell_others(store: &Utf8Path, session: &str, files: &[String]) {
+    /// Largest it may grow. What is older than a turn that runs is of no use.
+    const LARGEST: u64 = 1024 * 1024;
+    let path = store.join(CHANGED);
+    let line = serde_json::json!([milliseconds(SystemTime::now()), session, files]);
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LARGEST) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = rune_core::paths::append_private(
+        &path,
+        &format!(
+            "{line}
+"
+        ),
+    );
+}
+
+/// The files other sessions changed in the folder since then, in lower case.
+fn told_by_others(store: &Utf8Path, session: &str, since: SystemTime) -> SortedSet<String> {
+    let told = std::fs::read_to_string(store.join(CHANGED)).unwrap_or_default();
+    let since = milliseconds(since);
+    let mut files = SortedSet::new();
+    for line in told.lines() {
+        let Ok(line) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if line[0].as_u64() >= Some(since) && line[1] != session {
+            let named = line[2].as_array().into_iter().flatten();
+            files.extend(named.filter_map(|file| Some(file.as_str()?.to_lowercase())));
+        }
+    }
+    files
+}
+
+/// When a file, or what it is called, changed last, as far as it says.
+fn last_change(path: &Utf8Path) -> Option<SystemTime> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let arrived = {
+        use std::os::unix::fs::MetadataExt as _;
+        let since = Duration::new(
+            u64::try_from(meta.ctime()).unwrap_or_default(),
+            u32::try_from(meta.ctime_nsec()).unwrap_or_default(),
+        );
+        SystemTime::UNIX_EPOCH.checked_add(since)
+    };
+    #[cfg(not(unix))]
+    let arrived = meta.created().ok();
+    Some(arrived.map_or(modified, |arrived| arrived.max(modified)))
 }
 
 /// Most files told apart as somebody else's at the end of a turn. More of them come
 /// from another branch or an unpacked archive, and belong to a large project.
 const MOST_OUTSIDE: usize = 1_000;
+/// Stands for all files of a turn, where nobody can tell which of them are its own.
+const ALL: &str = "*";
 
 /// The files a call can change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1029,14 +1172,7 @@ pub fn changes_of(
     let files = rune_agent::verify::paths_in(name, arguments)
         .iter()
         // One that cannot be resolved is refused.
-        .filter_map(|raw| {
-            let file = in_project(context, &workspace, raw)?;
-            if file.is_empty() {
-                let elsewhere = rune_tools::resolve(context, raw).ok()?.path;
-                return Some(spelled(&elsewhere).into_string());
-            }
-            Some(file)
-        })
+        .filter_map(|raw| named_file(context, &workspace, raw))
         .collect();
     Change {
         files,
@@ -1106,32 +1242,53 @@ fn in_project(
     Some(relative.replace('\\', "/"))
 }
 
-/// The files the calls of a turn changed. `None` when that is not known: after
-/// commands, with `hooks` that may change any file, and while something runs in the
-/// background.
+/// What the calls of a turn tell of who changed files. With `hooks`, and while something
+/// runs in the background, any file may have been changed at any time.
 pub fn own_changes(
     context: &rune_tools::contract::ExecutionContext,
     hooks: &[rune_core::config::Hook],
     outcome: &rune_agent::turn::TurnOutcome,
-) -> Option<Own> {
-    if !hooks.is_empty() || rune_tools::shell::background().0 > 0 {
-        return None;
-    }
+) -> Own {
     let workspace = spelled(context.workspace());
-    // One outside the project is in no snapshot.
-    let named = |raw: &str| {
-        let file = in_project(context, &workspace, raw)?;
-        Some(file.to_lowercase())
-    };
-    let files = rune_agent::verify::changed_by_name(&outcome.calls)?;
-    let after = &outcome.checks.changed_after;
-    Some(Own {
-        files: files.iter().map(|raw| named(raw)).collect::<Option<_>>()?,
-        mixed: after
+    let lower = |name: String| name.to_lowercase();
+    let named = |raw: &str| named_file(context, &workspace, raw).map(lower);
+    let changed = rune_agent::verify::changed(&outcome.calls);
+    let mut unseen = changed.unseen || !hooks.is_empty() || rune_tools::shell::background().0 > 0;
+    let mut files = SortedSet::new();
+    for raw in &changed.named {
+        match named(raw) {
+            Some(file) => {
+                files.insert(file);
+            }
+            None => unseen = true,
+        }
+    }
+    let after = outcome.checks.changed_after.iter();
+    let commands = &changed.commands;
+    Own {
+        files,
+        mixed: after.filter_map(|path| named(path.as_str())).collect(),
+        ran: commands.iter().filter_map(|changes| changes.ran).collect(),
+        changed: commands
             .iter()
-            .filter_map(|path| named(path.as_str()))
+            .flat_map(|changes| changes.files.iter().cloned().map(lower))
             .collect(),
-    })
+        unseen,
+    }
+}
+
+/// The same, by its whole path when it is outside.
+fn named_file(
+    context: &rune_tools::contract::ExecutionContext,
+    workspace: &Utf8Path,
+    raw: &str,
+) -> Option<String> {
+    let file = in_project(context, workspace, raw)?;
+    if file.is_empty() {
+        let elsewhere = rune_tools::resolve(context, raw).ok()?.path;
+        return Some(spelled(&elsewhere).into_string());
+    }
+    Some(file)
 }
 
 /// What the worker publishes to the threads that wait on it.
@@ -1139,8 +1296,9 @@ pub fn own_changes(
 struct State {
     /// The session snapshots are taken for.
     session: String,
-    /// Turn of the latest start snapshot asked for.
+    /// Turn of the latest start snapshot asked for, and when that was.
     requested: u64,
+    began: Option<SystemTime>,
     /// Turn of the latest start snapshot taken.
     started: u64,
     /// Turns that changed files nobody can name while their start snapshot was not
@@ -1336,6 +1494,8 @@ pub struct Checkpoints {
     shared: Arc<Shared>,
     worker: Option<JoinHandle<()>>,
     shadow: Arc<Mutex<Shadow>>,
+    /// The folder of it, which is known also while a snapshot is written.
+    store: Utf8PathBuf,
     record: Record,
 }
 
@@ -1373,6 +1533,7 @@ impl Checkpoints {
         });
         let (sender, receiver) = channel::unbounded::<Option<Job>>();
         let worker_shared = Arc::clone(&shared);
+        let store = shadow.git_dir().to_owned();
         let shadow = Arc::new(Mutex::new(shadow));
         let worker_shadow = Arc::clone(&shadow);
         let worker_record = Arc::clone(&record);
@@ -1422,6 +1583,7 @@ impl Checkpoints {
             shared,
             worker,
             shadow,
+            store,
             record,
         }
     }
@@ -1677,6 +1839,7 @@ impl Checkpoints {
         {
             let mut state = self.shared.lock();
             state.requested = turn;
+            state.began = Some(SystemTime::now());
             state.originals.clear();
         }
         self.shared.beside().begin(turn);
@@ -1705,6 +1868,7 @@ impl Checkpoints {
             self.wait_saying(QUIET_WAIT, CHANGE_WAIT, &say);
         }
         if !change.files.is_empty() {
+            tell_others(&self.store, &self.session(), &change.files);
             self.shared.beside().remember(&change.files);
         }
         let mut files = change.files;
@@ -1867,10 +2031,12 @@ impl Checkpoints {
         Ok(Held::Now(commit))
     }
 
-    /// Queues the end snapshot of `turn`. `own` has the files its calls changed, where
-    /// they tell: any other that is not as it was is somebody else's.
+    /// Queues the end snapshot of `turn`. `own` says who changed files, where its calls
+    /// tell.
     pub fn turn_finished(&self, turn: u64, own: Option<Own>) {
         self.shared.beside().leave(turn);
+        let began = self.shared.lock().began;
+        let own = began.zip(own);
         self.send(turn, Boundary::End, own);
     }
 
@@ -1880,7 +2046,7 @@ impl Checkpoints {
         self.shared.lock().latest.clone()
     }
 
-    fn send(&self, turn: u64, boundary: Boundary, own: Option<Own>) {
+    fn send(&self, turn: u64, boundary: Boundary, own: Option<(SystemTime, Own)>) {
         self.queue(Some(Job {
             turn,
             boundary,
@@ -1940,11 +2106,12 @@ fn unheld(
     shadow: &Shadow,
     shared: &Shared,
     job: &Job,
+    elsewhere: &SortedSet<String>,
     changed: &[Touched],
     left_out: &[String],
 ) -> Vec<String> {
     let same = |path: &str, file: &str| path.to_lowercase() == file.to_lowercase();
-    let mixed = job.own.as_ref().map(|own| own.mixed.as_slice());
+    let own = job.own.as_ref();
     shared.beside().settle(
         job.turn,
         |file, before, after| {
@@ -1970,7 +2137,12 @@ fn unheld(
                 "git ignores it".to_owned()
             }
         },
-        |file| mixed.unwrap_or_default().contains(&file.to_lowercase()),
+        |file| {
+            // Its words named the file, so the turn had a part in it.
+            own.is_some_and(|(began, own)| {
+                own.whose(shadow.workspace(), file, *began, elsewhere) != Whose::Turn
+            })
+        },
     )
 }
 
@@ -2019,6 +2191,11 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         let start = late.map(|start| start.tree.clone());
         (sure.is_some(), start.or(sure))
     };
+    let elsewhere = job.own.as_ref().map(|(began, _)| {
+        // By the time the first snapshot was asked for.
+        told_by_others(shadow.git_dir(), session, *began)
+    });
+    let elsewhere = elsewhere.unwrap_or_default();
     if job.boundary == Boundary::Start {
         shared.beside().note_large(&skipped);
     } else if let Some(start) = start {
@@ -2031,30 +2208,30 @@ fn take(shadow: &Shadow, session: &str, record: &Record, shared: &Shared, job: &
         }
         if beside {
             let changed = touched.first().map(Vec::as_slice).unwrap_or_default();
-            unheld = self::unheld(shadow, shared, job, changed, &skipped);
+            unheld = self::unheld(shadow, shared, job, &elsewhere, changed, &skipped);
         }
     }
     if complete && unheld.is_empty() && previous.as_deref() == Some(tree.as_str()) {
         return Ok(());
     }
     let (mut outside, mut mixed) = (Vec::new(), Vec::new());
-    if let Some(own) = job.own.as_ref().filter(|_| sure) {
-        let changed: Vec<String> = touched
-            .into_iter()
-            .flatten()
-            .map(|file| file.path)
-            .collect();
-        let others = |path: &&String| !own.files.contains(&path.to_lowercase());
-        let count = changed.iter().filter(others).count();
-        if count > 0 && count == changed.len() && unheld.is_empty() {
+    if let Some((began, own)) = job.own.as_ref().filter(|_| sure) {
+        let mut of_turn = !unheld.is_empty();
+        for file in touched.into_iter().flatten() {
+            match own.whose(shadow.workspace(), &file.path, *began, &elsewhere) {
+                Whose::Turn => of_turn = true,
+                Whose::Others => outside.push(file.path),
+                Whose::Both => mixed.push(file.path),
+            }
+        }
+        if !of_turn && mixed.is_empty() && !outside.is_empty() {
             // The turn changed nothing, and what there is counts as done after it.
             return Ok(());
         }
-        if count <= MOST_OUTSIDE {
-            outside.extend(changed.iter().filter(others).cloned());
+        if outside.len().max(mixed.len()) > MOST_OUTSIDE {
+            outside.clear();
+            mixed = vec![ALL.to_owned()];
         }
-        let both = |path: &&String| own.mixed.contains(&path.to_lowercase());
-        mixed.extend(changed.iter().filter(both).cloned());
     }
     let side = match job.boundary {
         Boundary::Start => "start",
@@ -2851,7 +3028,7 @@ mod tests {
         }
         let own = Own {
             files: files.iter().map(|file| file.to_lowercase()).collect(),
-            mixed: Vec::new(),
+            ..Own::default()
         };
         checkpoints.turn_finished(turn, Some(own));
         assert!(checkpoints.wait_idle(Duration::from_secs(60)));

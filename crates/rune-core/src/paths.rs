@@ -694,6 +694,15 @@ pub fn write_private_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Adds a line or more to the end of a private file, which is made when it is not there.
+pub fn append_private(path: &Utf8Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    set_open_mode(&mut options, FILE_MODE);
+    Ok(options.open(path)?.write_all(text.as_bytes())?)
+}
+
 /// What a file holds, and nothing for one that is not there. Any other failure is an
 /// error: a file nobody can read just now is not one that is gone.
 pub fn content_of(path: &Utf8Path) -> std::io::Result<Option<Vec<u8>>> {
