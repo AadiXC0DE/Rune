@@ -144,6 +144,10 @@ Notable changes, newest first. Each entry describes what a user can observe.
 - Enter pressed by habit after pasting a key no longer sends it to the provider in use or to the
   first one of the list, and no longer deletes the key that worked. The question names the host,
   waits a moment before it takes an answer, and wants `y` and Enter where a saved key is deleted.
+- The prices of a gateway that lists them for a million tokens, as some do, are read as that. They
+  were taken for the price of one token, so a short message was said to cost hundreds of dollars
+  and a spending limit ended the run after its first request. A price that no model can have is
+  not believed.
 
 ## 0.2.1
 
