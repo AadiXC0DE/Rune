@@ -863,7 +863,7 @@ fn a_question_with_yes_and_no_names_only_its_own_keys() {
     session.see("y yes   n no");
     let screen = session.until("only its keys", |screen| !screen.contains("/ commands"));
     assert!(!screen.contains("shift-tab mode"), "{screen}");
-    session.press("n");
+    session.answer("n");
     session.see("AGENTS.md unchanged");
     session.see("/ commands");
 }

@@ -118,12 +118,12 @@ impl Autosave {
         }
     }
 
-    /// The file for these messages, oldest first. One an earlier session left is not
-    /// in it twice while it stands in the prompt.
-    fn text_of(&self, waiting: &[&str], draft: &str) -> String {
+    /// The file for these messages, oldest first. One an earlier session left belongs to
+    /// the prompt once it stands there: whoever changes or deletes it then means it.
+    fn text_of(&mut self, waiting: &[&str], draft: &str) -> String {
+        self.before.retain(|left| left != draft);
         let left = self.before.iter().map(String::as_str);
         let all: Vec<&str> = left
-            .filter(|left| *left != draft)
             .chain(waiting.iter().copied())
             .chain([draft])
             .filter(|message| !message.trim().is_empty())
@@ -261,9 +261,15 @@ mod tests {
         // Brought back into the prompt it is there once, and sent it is gone.
         again.flush(&[], "three");
         assert_eq!(take(&path), ["one\ntwo", "queued", "typing", "three"]);
-        again.sent("three ");
+        // Deleted there it is gone too, and changed it is there as it is now.
         again.flush(&[], "");
         assert_eq!(take(&path), ["one\ntwo", "queued", "typing"]);
+        again.flush(&[], "typing");
+        again.flush(&[], "typing on");
+        assert_eq!(take(&path), ["one\ntwo", "queued", "typing on"]);
+        again.sent("queued ");
+        again.flush(&[], "");
+        assert_eq!(take(&path), ["one\ntwo"]);
         again.close(&["last"], "");
         assert_eq!(take(&path), ["last"]);
         again.close(&[], "");
