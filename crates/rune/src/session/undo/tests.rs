@@ -45,6 +45,29 @@ fn undo_preview_arguments_dispatch_without_applying_undo() {
     }
 }
 
+/// `/undo previw` went back at once.
+#[test]
+fn a_word_that_undo_does_not_know_goes_back_nowhere() {
+    for (name, arguments, expected) in [
+        ("undo", "previw", "usage: /undo [preview|confirm]"),
+        ("undo", "3 turns please", "usage: /undo [preview|confirm]"),
+        ("redo", "conf", "usage: /redo [confirm]"),
+    ] {
+        let mut output = Vec::new();
+        let handled = handle_command(
+            name,
+            arguments,
+            &empty_commands(),
+            None,
+            Utf8Path::new("/w"),
+            &test_info(),
+            &mut output,
+        );
+        assert_eq!(handled.expect("handled"), Handled::Continue);
+        assert_eq!(String::from_utf8_lossy(&output).trim(), expected);
+    }
+}
+
 #[test]
 fn undo_preview_shows_file_diffs_and_preserves_bytes_and_journals() {
     for accessible in [false, true] {
@@ -761,4 +784,138 @@ fn undoing_twice_reports_nothing_left_rather_than_doing_it_again() {
     assert!(host.can_undo());
     host.undo().expect("undo");
     assert!(!host.can_undo());
+}
+
+/// A session in a folder without a repository, with the file tools.
+fn plain_host() -> (tempfile::TempDir, Utf8PathBuf, SessionHost) {
+    let dir = tempfile::tempdir().expect("temp");
+    let root = Utf8Path::from_path(dir.path()).expect("utf8").join("work");
+    std::fs::create_dir(&root).expect("folder");
+    let mut host = test_host();
+    host.context = ExecutionContext::new(root.clone());
+    host.undo.preimage_dir = Mutex::new(Some(root.with_file_name("preimages")));
+    host.fresh_turn_context();
+    host.registry
+        .insert(Box::new(rune_tools::WriteFile::new()))
+        .expect("registered");
+    (dir, root, host)
+}
+
+/// Runs a call as a turn does, and returns whether it went well.
+fn called(host: &SessionHost, name: &str, arguments: &serde_json::Value) -> bool {
+    let output = host.execute(name, arguments);
+    let output = output.unwrap_or_else(|error| rune_tools::ToolOutput::from_error(&error));
+    let went_well = !output.is_error;
+    let _ = host.post_tool_effect(&rune_agent::turn::CallResult {
+        call: rune_agent::turn::PreparedCall {
+            id: "1".to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_string(),
+        },
+        output,
+        executed: true,
+    });
+    went_well
+}
+
+/// It was taken for one that was not there, and going back removed it.
+#[test]
+fn a_file_nobody_could_read_is_never_removed() {
+    let (_dir, root, host) = plain_host();
+    let (theirs, own) = (root.join("u.txt"), root.join("app.py"));
+    std::fs::write(&theirs, "theirs\n").expect("file");
+    std::fs::write(&own, "one\n").expect("file");
+    let Some(closed) = crate::session::test_support::Unreadable::new(&theirs) else {
+        return;
+    };
+    let write = |path: &str, text: &str| {
+        called(
+            &host,
+            "write_file",
+            &serde_json::json!({ "path": path, "content": text }),
+        )
+    };
+    assert!(!write("u.txt", "the model's\n"));
+    assert!(write("app.py", "two\n"));
+    drop(closed);
+    // The call changed nothing, so there is nothing to ask about either.
+    assert!(host.changed_since().is_empty());
+    assert_eq!(host.undo().expect("undo"), ["restored app.py"]);
+    assert_eq!(std::fs::read_to_string(&theirs).expect("there"), "theirs\n");
+    assert_eq!(std::fs::read_to_string(&own).expect("there"), "one\n");
+    assert!(!host.can_undo());
+
+    // One that was changed all the same is named, each time, and left alone.
+    let closed = crate::session::test_support::Unreadable::new(&theirs);
+    host.remember(&theirs);
+    drop(closed);
+    std::fs::write(&theirs, "changed\n").expect("file");
+    host.note_left_of(&["u.txt".to_owned()]);
+    for lines in [
+        host.preview_undo(),
+        host.undo().expect("undo"),
+        host.undo().expect("undo"),
+    ] {
+        let last = lines.last().expect("a line");
+        assert!(last.contains("u.txt (it could not be read"), "{lines:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&theirs).expect("there"),
+        "changed\n"
+    );
+}
+
+/// Reading a file after its owner had saved it made that version the session's own.
+#[test]
+fn a_file_read_after_it_was_saved_elsewhere_is_still_asked_about() {
+    let (_dir, root, host) = plain_host();
+    let path = root.join("app.py");
+    std::fs::write(&path, "one\n").expect("file");
+    let write = serde_json::json!({ "path": "app.py", "content": "two\n" });
+    assert!(called(&host, "write_file", &write));
+    assert!(host.changed_since().is_empty());
+    std::fs::write(&path, "mine\n").expect("file");
+    let read = serde_json::json!({ "path": "app.py" });
+    assert!(called(&host, "read_file", &read));
+    assert_eq!(host.changed_since(), ["M app.py"]);
+}
+
+/// It went on from what it had written.
+#[test]
+fn the_model_is_told_of_an_undo_without_checkpoints() {
+    let (_dir, root, host) = plain_host();
+    std::fs::write(
+        root.join("app.py"),
+        "one
+",
+    )
+    .expect("file");
+    for path in ["app.py", "new.py"] {
+        let write = serde_json::json!({ "path": path, "content": "two
+" });
+        assert!(called(&host, "write_file", &write));
+    }
+    let mut sink = LockedSink {
+        stream: Arc::new(Mutex::new(SharedBuffer(Arc::default()))),
+    };
+    report_undo(&host, &mut sink, RestoreAsk::Undo).expect("undone");
+    let told = format!("{:?}", host.take_updates());
+    assert!(
+        told.contains("restored app.py; removed new.py. Read them"),
+        "{told}"
+    );
+}
+
+/// A command of the turn took the folder away too.
+#[test]
+fn a_file_comes_back_with_the_folder_it_was_in() {
+    let (_dir, root, host) = plain_host();
+    let path = root.join("d/e/t.txt");
+    std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+    std::fs::write(&path, "t\n").expect("file");
+    let write = serde_json::json!({ "path": "d/e/t.txt", "content": "T\n" });
+    assert!(called(&host, "write_file", &write));
+    std::fs::remove_dir_all(root.join("d")).expect("removed");
+    assert_eq!(host.undo().expect("undo"), ["restored d/e/t.txt"]);
+    assert_eq!(std::fs::read_to_string(&path).expect("there"), "t\n");
 }

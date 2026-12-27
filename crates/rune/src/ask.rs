@@ -353,7 +353,9 @@ fn still_running_note(running: &[rune_tools::BackgroundTask]) -> String {
         .collect();
     format!(
         concat!(
-            "<harness_check>Still running: {}. The run ends with your answer, and this is              stopped then, finished or not. If its result is needed, wait for it with the shell              tool; if not, stop it. Then say how it ended.",
+            "<harness_check>Still running: {}. The run ends with your answer, and this is ",
+            "stopped then, finished or not. If its result is needed, wait for it with the shell ",
+            "tool; if not, stop it. Then say how it ended.",
             rune_agent::after_an_answer!()
         ),
         running.join(", ")
@@ -1562,7 +1564,7 @@ impl AskHost<'_> {
             let first = !self
                 .checkpoint_waited
                 .swap(true, std::sync::atomic::Ordering::SeqCst);
-            checkpoints.before_change(first, self.context.workspace(), change, |line| {
+            checkpoints.before_change(first, self.context.workspace(), change, &|line| {
                 let _ = writeln!(std::io::stderr(), "{line}");
             });
         }
@@ -3480,8 +3482,16 @@ pub fn run(
             }
             if let Some(checkpoints) = host.checkpoints() {
                 let hooks = &host.settings.hooks;
-                let own = crate::checkpoint::own_changes(&host.context, hooks, &outcome);
-                checkpoints.turn_finished(turn_number, own);
+                let own = crate::checkpoint::own_changes(
+                    Some(checkpoints),
+                    &host.context,
+                    hooks,
+                    &outcome,
+                );
+                let missed = checkpoints.turn_finished(turn_number, Some(own));
+                if let Some(said) = crate::checkpoint::not_covered(&missed) {
+                    let _ = writeln!(std::io::stderr(), "{said}");
+                }
             }
             log.id.to_string()
         }

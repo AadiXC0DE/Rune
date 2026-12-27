@@ -223,6 +223,47 @@ Notable changes, newest first. Each entry describes what a user can observe.
   hidden in the history of the arrow up as well. Removing a server of your own removes its
   headers.
 - An Enter that is still held after a message failed does not send it again and again.
+- Without a git repository, `/undo confirm` no longer removes a file that another program had open
+  while the model tried to change it. Rune took it for a file that had not been there. A call that
+  failed leaves nothing to undo.
+- Without a git repository, a file you saved is asked about by `/undo` also after the model has read
+  it, and a file comes back when its folder is gone too.
+- A file is put back whole or not at all: when the disk is full or Rune is killed meanwhile it holds
+  what it held before, never a part of it.
+- `/undo` asks before it replaces a file you saved after the turn had edited it, also when the turn
+  ran a command. One command was enough for it to take back everything that had changed meanwhile,
+  your work and that of another session in the same folder included. What only you or that session
+  touched now stays.
+- A folder that a command removes comes back with `/undo` when git ignores it, also with a link or a
+  repository inside it or with more than 2,000 files, up to 5,000. Nothing was kept of such a
+  folder, and `/undo` said that the workspace was restored. A repository inside is named and not
+  kept.
+- What undo will not bring back is said under the turn that removed it, with the reason.
+- On Windows a link that a command removed no longer comes back as a folder of copies. It is named.
+- `mv` and `cp` of files git ignores leave nothing behind after `/undo`, and `/undo` lists at most
+  40 files.
+- On Windows `/undo` puts back a file that may only be read, and it keeps that mark.
+- A file that `/undo` could not put back, for one because another program had it open, is put back
+  by the next `/undo`. That said that no turn had changed files. An undo that was cut off is
+  finished the same way, and what is still not back is named again.
+- `/undo` names files that a command changed in a repository inside the project or a submodule, and
+  new files over 2 MiB, which it passed over while it said that the workspace was restored. After a
+  script it says that what that did to files git ignores is not known.
+- On Windows and macOS a file that the model calls by two spellings, `app.py` and `APP.py`, counts
+  as one, and `/undo` no longer asks about it. A rename that only changes the case of a name is
+  taken back.
+- A session that was taken to another folder with `--here` and comes back can undo what it had done
+  there. In the other folder `/diff` and `/undo` no longer take a file of the same name for its
+  change.
+- `/new`, `/fork` and `/resume` no longer stand still while a large project is stored for undo the
+  first time, 23 seconds for 30,000 files. Where `/undo` has to wait for it, that is said and you
+  can type.
+- A project stays the same one for its sessions and checkpoints when only the case of its folder's
+  name changes.
+- `/undo` with a word it does not know shows how it is used. It went back at once.
+- When git fails at the end of a turn, `/undo` asks about what changed. It could say that no turn
+  had changed files.
+- Without a git repository the model is told of an `/undo`. It went on from what it had written.
 
 ## 0.2.1
 

@@ -8,7 +8,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::id::SessionId;
 use rune_core::paths::{Paths, display_path};
-use rune_policy::trust::canonical_workspace;
+use rune_policy::trust::{canonical_workspace, is_folder};
 
 use crate::cli::{Command, Launch, ResumeTarget};
 use crate::overview;
@@ -27,7 +27,7 @@ impl Other {
     #[must_use]
     pub fn than(workspace: &Utf8Path, recorded: Option<&str>) -> Option<Self> {
         let recorded = recorded?;
-        (recorded != canonical_workspace(workspace).as_str()).then(|| Self {
+        (!is_folder(recorded, &canonical_workspace(workspace))).then(|| Self {
             folder: display_path(recorded),
             gone: is_gone(Utf8Path::new(recorded)),
         })

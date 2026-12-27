@@ -1290,8 +1290,8 @@ fn result_summary(name: &str, output: &ToolOutput, ascii: bool) -> String {
                         .unwrap_or_else(|| detail.to_owned())
                 },
             ),
-        // Both names stand in the row already.
-        "rename_file" => String::new(),
+        // The row has both names already.
+        "rename_file" if !output.is_error => String::new(),
         // The rest of that line is written for the model.
         "subagent" if goes_on(name, &output.text) => "in the background".to_owned(),
         // What it says stands under the row.

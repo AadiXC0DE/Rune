@@ -116,7 +116,7 @@ mod spending;
 mod status;
 mod stream;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod text;
 mod theme;
 mod turn_report;

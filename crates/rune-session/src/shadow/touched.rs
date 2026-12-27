@@ -155,7 +155,7 @@ impl Shadow {
                 .iter()
                 .filter(|path| !left_out[from].contains(*path))
                 .collect();
-            appeared.sort_unstable();
+            rune_core::sort::by(&mut appeared, Ord::cmp);
             files.extend(appeared.into_iter().map(|path| Touched {
                 path: path.clone(),
                 before: None,

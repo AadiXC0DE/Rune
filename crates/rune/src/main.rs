@@ -40,6 +40,7 @@ mod draft;
 mod editor;
 mod file_index;
 mod goes_on;
+mod gone;
 mod headless_command;
 mod help;
 mod helper_usage;
@@ -2022,9 +2023,8 @@ fn run_session_migrate(paths: &Paths, launch: &Launch, output: &OutputFlags) -> 
     let state = session_log::inspect(paths, &id)?;
 
     let current = rune_session::event::SCHEMA_VERSION;
-    let mut seen: Vec<u32> = state.events.iter().map(|frame| frame.schema).collect();
-    seen.sort_unstable();
-    seen.dedup();
+    let seen = state.events.iter().map(|frame| frame.schema);
+    let seen: rune_core::SortedSet<u32> = seen.collect();
 
     let behind: Vec<u32> = seen.iter().copied().filter(|v| *v < current).collect();
     let ahead: Vec<u32> = seen.iter().copied().filter(|v| *v > current).collect();
@@ -2223,6 +2223,12 @@ fn run_session(
             eprintln!("warning: omitted incomplete session tail at byte {offset}");
         }
         if output.json {
+            // Read back from its line, which spares a second way to write each event.
+            let matches = matches.iter().map(|frame| {
+                let line = frame.encode()?;
+                Ok(serde_json::from_str::<serde_json::Value>(&line)?)
+            });
+            let matches = matches.collect::<Result<Vec<_>>>()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2345,7 +2351,7 @@ fn run_session_restore(
         _ => None,
     });
     if let Some(recorded) = &recorded
-        && recorded.as_str() != here.as_str()
+        && !trust::is_folder(recorded, &here)
     {
         return Err(RuneError::new(
             ErrorCode::InvalidState,
@@ -2362,10 +2368,6 @@ fn run_session_restore(
         )
     })?;
     let mut timeline = Timeline::from_events(&events);
-    if shadow.cut_off_restore(id.as_str()).is_some() {
-        return Err(RuneError::new(ErrorCode::InvalidState, checkpoint::CUT_OFF)
-            .with_hint(format!("open the session with `rune resume {id}`")));
-    }
     let (request, place) = match asked {
         Ok(turn) => {
             let start = timeline.before_turn(turn).ok_or_else(|| {
@@ -2379,6 +2381,7 @@ fn run_session_restore(
                 target: start.tree,
                 direction: RestoreDirection::Turn,
                 by_id: false,
+                rest: false,
             };
             (request, format!("before turn {turn}"))
         }
@@ -2389,6 +2392,7 @@ fn run_session_restore(
                 target: tree,
                 direction: RestoreDirection::Turn,
                 by_id: true,
+                rest: false,
             };
             (request, format!("checkpoint {checkpoint}"))
         }
@@ -2413,10 +2417,14 @@ fn run_session_restore(
             None => Ok(()),
         })
     };
+    // Should one have been cut off, what it left is done with this.
+    let mut beside = checkpoint::beside_of(&paths.session_dir(&id), &here);
+    let store = shadow.git_dir();
+    checkpoint::take_up_cut_off(store, id.as_str(), &mut timeline, &mut beside, &record)?;
     let stores = checkpoint::Stores {
         shadow: &shadow,
         session: id.as_str(),
-        beside: &mut checkpoint::beside_of(&shadow, id.as_str()),
+        beside: &mut beside,
         record: &record,
     };
     let report = checkpoint::restore_to(stores, &mut timeline, &request, force, dry_run)?;
@@ -2425,7 +2433,7 @@ fn run_session_restore(
         RestoreReport::OutsideChanges(changes) => (
             checkpoint::Restored {
                 changes,
-                missed: Vec::new(),
+                ..checkpoint::Restored::default()
             },
             true,
         ),
@@ -2439,7 +2447,7 @@ fn run_session_restore(
                 let action = match change.kind {
                     ChangeKind::Added => "delete",
                     ChangeKind::Modified | ChangeKind::Deleted => "restore",
-                    ChangeKind::Kept | ChangeKind::Repository => "keep",
+                    ChangeKind::Kept | ChangeKind::Repository | ChangeKind::Link => "keep",
                 };
                 let mut listed = serde_json::json!({
                     "path": change.path,
@@ -2449,6 +2457,7 @@ fn run_session_restore(
                         ChangeKind::Deleted => "deleted",
                         ChangeKind::Kept => "ignored",
                         ChangeKind::Repository => "repository",
+                        ChangeKind::Link => "link",
                     },
                     "added": change.added,
                     "removed": change.removed,
@@ -2466,6 +2475,9 @@ fn run_session_restore(
         });
         if refused {
             value["outside_changes"] = serde_json::Value::Bool(true);
+        }
+        if restored.unclear {
+            value["ignored_files"] = "not known".into();
         }
         if !restored.missed.is_empty() {
             let missed = restored.missed.iter();

@@ -12,17 +12,16 @@
 //! What was copied is recorded, so the changes made in the copy can be told
 //! later, and brought back only to files that are still as they were.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
-use rune_core::SortedMap;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::{self, Paths};
 use rune_core::private_files::{self, Below, PrivateFiles};
+use rune_core::{SortedMap, SortedSet};
 use sha2::{Digest as _, Sha256};
 
 use crate::shadow::{
@@ -149,7 +148,7 @@ pub struct WorkCopy {
     prefix: String,
     /// The commit its history began at.
     head: String,
-    base: BTreeMap<String, Stamp>,
+    base: SortedMap<String, Stamp>,
     objects: Vec<Utf8PathBuf>,
     left_out: Vec<String>,
     /// The user's private files in the project, which are never copied.
@@ -234,7 +233,7 @@ impl Copies {
             root: source.root.clone(),
             prefix: source.prefix.clone(),
             head: head.clone(),
-            base: BTreeMap::new(),
+            base: SortedMap::new(),
             objects: Vec::new(),
             left_out: Vec::new(),
             private: PrivateFiles::current().below(&workspace, &source.root),
@@ -411,8 +410,9 @@ impl Copies {
 
     /// The files of a repository and of those inside it that git tracks or
     /// would, relative to `root`, and the inner repositories themselves.
-    fn list(&self, root: &Utf8Path) -> Result<(BTreeSet<String>, Vec<String>, Vec<String>)> {
-        let mut files = BTreeSet::new();
+    fn list(&self, root: &Utf8Path) -> Result<(SortedSet<String>, Vec<String>, Vec<String>)> {
+        // Sorted once, when all are there.
+        let mut files = Vec::new();
         let mut inner = Vec::new();
         let mut left_out = Vec::new();
         let mut pending = vec![(String::new(), 0_usize)];
@@ -442,7 +442,7 @@ impl Copies {
                 };
                 if !meta.is_dir() {
                     if meta.is_file() || meta.is_symlink() {
-                        files.insert(path);
+                        files.push(path);
                     } else {
                         left_out.push(path);
                     }
@@ -462,13 +462,14 @@ impl Copies {
                 return Err(too_large(&format!("{MAX_FILES} files")));
             }
         }
-        Ok((files, inner, left_out))
+        Ok((files.into_iter().collect(), inner, left_out))
     }
 
     /// How the files under `root` differ from `base`.
-    fn compare(&self, root: &Utf8Path, base: &BTreeMap<String, Stamp>) -> Result<Vec<Change>> {
-        let (mut names, _, _) = self.list(root)?;
-        names.extend(base.keys().cloned());
+    fn compare(&self, root: &Utf8Path, base: &SortedMap<String, Stamp>) -> Result<Vec<Change>> {
+        let (names, _, _) = self.list(root)?;
+        let names = names.into_iter().chain(base.keys().cloned());
+        let names: SortedSet<String> = names.collect();
         let names: Vec<String> = names.into_iter().collect();
         let now = in_parallel(&names, |name| stamp(&root.join(name)))?;
         Ok(names
@@ -589,12 +590,12 @@ impl WorkCopy {
             .filter(|name| !self.private.holds(&source.root.join(name)))
             .collect();
         let mut bytes = 0_u64;
-        let mut folders = BTreeSet::new();
         for name in &names {
             let meta = std::fs::symlink_metadata(source.root.join(name));
             bytes = bytes.saturating_add(meta.map_or(0, |meta| meta.len()));
-            folders.extend(Utf8Path::new(name).parent());
         }
+        let folders = names.iter().filter_map(|name| Utf8Path::new(name).parent());
+        let folders: SortedSet<&str> = folders.map(Utf8Path::as_str).collect();
         if bytes > MAX_BYTES {
             return Err(too_large("2 GiB"));
         }
@@ -1204,7 +1205,7 @@ fn remove_folder(folder: &Utf8Path) -> Result<()> {
 }
 
 /// `f`, `x` or `l`, the digest in hex, a space, the path and a zero byte.
-fn encode(base: &BTreeMap<String, Stamp>) -> Vec<u8> {
+fn encode(base: &SortedMap<String, Stamp>) -> Vec<u8> {
     let mut text = String::new();
     for (path, stamp) in base {
         text.push(match stamp.kind {
@@ -1220,8 +1221,8 @@ fn encode(base: &BTreeMap<String, Stamp>) -> Vec<u8> {
     text.into_bytes()
 }
 
-fn decode(bytes: &[u8]) -> Option<BTreeMap<String, Stamp>> {
-    let mut base = BTreeMap::new();
+fn decode(bytes: &[u8]) -> Option<SortedMap<String, Stamp>> {
+    let mut base = Vec::new();
     for record in std::str::from_utf8(bytes).ok()?.split_terminator('\0') {
         let (head, path) = record.split_once(' ')?;
         let (kind, hex) = head.split_at_checked(1)?;
@@ -1236,9 +1237,9 @@ fn decode(bytes: &[u8]) -> Option<BTreeMap<String, Stamp>> {
             let at = index.saturating_mul(2);
             *byte = u8::from_str_radix(hex.get(at..at.saturating_add(2))?, 16).ok()?;
         }
-        base.insert(path.to_owned(), Stamp { kind, digest });
+        base.push((path.to_owned(), Stamp { kind, digest }));
     }
-    Some(base)
+    Some(base.into_iter().collect())
 }
 
 /// Whether a file lies in a folder of what a tool can make again, which a

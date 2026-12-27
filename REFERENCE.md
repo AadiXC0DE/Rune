@@ -1416,7 +1416,8 @@ terminal asks whether to go there or to go on here; without a terminal it is ref
 `--here` is given. When its folder is gone, because the project was renamed or moved, it goes
 on here and belongs to this folder from then on, and `rune -c` in a folder without a session
 offers the last one of a folder that is gone and had the same name or stood in the same place.
-You and the model are told of the new folder. `/undo` takes back only what was done in it.
+You and the model are told of the new folder. `/undo` takes back only what was done in it; what
+was done in the one before can be taken back there.
 
 The folder Rune is started in is the project. In a subfolder of a repository it has sessions
 of its own, and it does not read what the folder above says in `.rune.toml`, `.mcp.json`,
@@ -2570,11 +2571,15 @@ Going back takes away what the session's turns changed and nothing else. What ch
 between two turns, or since the last one, is yours: a file only you touched stays as it is,
 also with several `/undo` in a row. A file you had changed before a turn did goes back to
 your version, and so does one you saved while the turn ran, if the turn had not touched it
-before. One the turn did not touch at all stays, as long as the turn used only file tools:
-a command can change any file, so after one what changed during the turn goes back with it.
-Where you changed a file after a turn had, nothing is written: the file is named, and
+before. One the turn did not touch at all stays. A command can change any file, so what
+changed while one ran is taken for its work and goes back with the turn; what you saved at
+another time is yours, and so is what another session in the same folder changed with its
+file tools.
+Where you changed a file after a turn had, also while that turn still ran, nothing is
+written: the file is named, and
 `/undo confirm`, `confirm` after `/rewind` or `--force` goes ahead. The same holds for what a
-turn changed that was cut off by a crash, since nothing says which changes were its own. The
+turn changed that was cut off by a crash, since nothing says which changes were its own, and
+for a file you saved while tests ran after the turn had edited it. The
 files as they were are kept in any case, and `/redo` brings them back.
 
 `rune session restore --dry-run` says the same, and with
@@ -2583,25 +2588,45 @@ files as they were are kept in any case, and `/redo` brings them back.
 it takes one in the middle of a turn. When a
 turn changed the ignore rules, going back keeps what the older rules cover, and the
 list says `keep` for each such file. A restored file has the permissions it had, so one
-only you could read is not opened to others.
+only you could read is not opened to others. On Windows a file that may only be read keeps
+that mark, unless it was gone and a checkpoint had it.
 
 Some files are in no checkpoint: those git ignores, those in a repository inside the project
 such as a submodule, those over 2 MiB, private ones, and files outside the project.
-Before a file tool changes one, or a command that names it deletes or overwrites it, Rune keeps
-what it holds in the session's folder, up to 64 MiB for a turn and 256 MiB for a session, and
-the same `/undo` and `/redo` cover it. Of a private file and of a `.env` file nothing is
-written there: they are kept in memory, so only until you leave. A file that cannot be put
+Before a file tool changes one, or a command that names it, or a folder it is in, deletes,
+moves or overwrites it, Rune keeps
+what it holds in the session's folder, up to 5,000 files and 64 MiB for a turn and 256 MiB for
+a session, and
+the same `/undo` and `/redo` cover it. What such a command makes, as at the place it moves a
+folder to, goes with it. Of a private file and of a `.env` file nothing is
+written there: they are kept in memory, so only until you leave. Of a folder that is removed,
+a repository inside it is not kept, nor are `node_modules`, `__pycache__`, a cache such as
+cargo's `target` or a Python environment, which a tool can make again. A link comes back as a
+link, but on Windows it is only named.
+
+What undo will not bring back is said under the turn that did it: `undo does not cover
+data/repo/ (it is a repository of its own)`. A file that cannot be put
 back is listed as `not restored`, with the reason, the first line then counts the files
 (`restored 1 of 2 files to before turn 3`), and the model is told which ones. `--json` has them
 under `not_restored`. A nested repository itself is never put back to another commit, which is
-said too. Rune cannot know what a command does to files git ignores that it does not name,
-such as build output.
+said too. Once what kept a file from going back is solved, another program having it open for
+one, the next `/undo` puts back that file and nothing else, also after a restart, and `/redo`
+does the same the other way; `/undo confirm` goes on without it. A file that is still not back
+is named again with each `/undo`. An undo that was cut off is finished the same way.
+
+Rune cannot know what a script or a program does to files git ignores that its command line
+does not name. After one `/undo` says `restored all Rune knows of` in place of `restored the
+workspace`. Checks and builds do not count, since what they write can be made again.
 
 A session starts its first checkpoint as it opens. What git tracks is taken over from
 the project's own repository, which is only read: the objects the checkpoint needs are
 copied into Rune's store, so a later `git gc` takes nothing from it. Files git does not
 track are read and stored once, which takes longer the more there are. A home folder or
 a whole drive gets no checkpoints, since that would copy everything in it.
+
+Commands such as `/new` and `/resume` do not wait for that first one. `/undo`, `/redo` and
+`/rewind` do where there is something to take back, and say so; what you type meanwhile is
+kept, and Escape stops waiting.
 
 A turn waits up to 15 seconds for its checkpoint before it changes anything, and then goes
 on. Until it is there, Rune keeps what the files hold that file tools change, so the turn
@@ -2613,7 +2638,9 @@ endings, encodings or filters. A checkpoint an earlier version took holds what g
 of some of them. Going back to one gives a file the line endings or the encoding it has
 now, or those git gives it on a checkout when the file is gone. A file that cannot be
 read, because another program holds it, and a repository in the project that has no
-commit yet are left out of a checkpoint, and undo leaves them as they are.
+commit yet are left out of a checkpoint, and undo leaves them as they are. When git cannot
+take the checkpoint at the end of a turn, `/undo` asks before it takes that turn back, since
+nothing says any more which changes were its own.
 
 ### When a provider refuses or a limit is reached
 

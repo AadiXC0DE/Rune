@@ -217,6 +217,7 @@ pub fn configure(
         review,
         checkpoints: Mutex::new(checkpoints),
         waited: AtomicU64::default(),
+        own: Mutex::default(),
         news: Mutex::new(news),
         paths: paths.clone(),
         settings: settings.clone(),
@@ -318,6 +319,8 @@ pub struct EditorSession {
     /// The snapshots `/undo` goes back to, once the session is open, in a
     /// folder that has a repository.
     checkpoints: Mutex<Option<Arc<Checkpoints>>>,
+    /// Who changed files during the turn that ran last.
+    own: Mutex<Option<crate::checkpoint::Own>>,
     /// The turn whose first snapshot a changing call has waited for.
     waited: AtomicU64,
     /// What the model should hear of with the next prompt.
@@ -408,7 +411,7 @@ impl EditorSession {
     /// Waits once in a turn for the snapshot it started with, before a change.
     fn wait_for_checkpoint(&self, checkpoints: &Checkpoints, host: &dyn Host, change: Change) {
         let first = self.waited.swap(checkpoints.turn(), Ordering::SeqCst) != checkpoints.turn();
-        checkpoints.before_change(first, &self.workspace, change, |text| {
+        checkpoints.before_change(first, &self.workspace, change, &|text| {
             host.emit(Event::Notice { text });
         });
     }
@@ -702,6 +705,9 @@ impl Extras for EditorSession {
             ["undo", "confirm"] => (RestoreAsk::UndoConfirm, false),
             ["redo"] => (RestoreAsk::Redo, false),
             ["redo", "confirm"] => (RestoreAsk::RedoConfirm, false),
+            [name @ ("undo" | "redo"), ..] => {
+                return Some(crate::checkpoint::usage(*name == "redo").to_owned());
+            }
             _ => return None,
         };
         let (lines, update) = crate::checkpoint::undo_or_redo(&checkpoints, ask, preview);
@@ -760,13 +766,20 @@ impl Extras for EditorSession {
         self.subagent.wait_for_arrival(turn.host)
     }
 
+    fn turn_ran(&self, turn: &TurnScope<'_>, outcome: &TurnOutcome) {
+        let (hooks, context) = (&self.settings.hooks, turn.host.context());
+        let checkpoints = self.checkpoints();
+        let own = checkpoints.as_deref();
+        let own = crate::checkpoint::own_changes(own, &context, hooks, outcome);
+        *lock(&self.own) = Some(own);
+    }
+
     fn turn_ended(&self, turn: &TurnScope<'_>, outcome: Result<&TurnOutcome, &RuneError>) {
         if let Some(checkpoints) = self.checkpoints() {
-            let own = outcome.ok().and_then(|outcome| {
-                let hooks = &self.settings.hooks;
-                crate::checkpoint::own_changes(&turn.host.context(), hooks, outcome)
-            });
-            checkpoints.turn_finished(turn.number, own);
+            let missed = checkpoints.turn_finished(turn.number, lock(&self.own).take());
+            if let Some(text) = crate::checkpoint::not_covered(&missed) {
+                turn.host.emit(Event::Notice { text });
+            }
         }
         self.tell_late(turn.host);
         match outcome.err().map(RuneError::message) {

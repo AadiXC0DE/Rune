@@ -229,7 +229,7 @@ pub fn waiting_elsewhere(paths: &Paths, workspace: &Utf8Path) -> usize {
                 log.parent.is_none()
                     && log
                         .workspace
-                        .is_some_and(|there| there.as_str() != here.as_str())
+                        .is_some_and(|there| !rune_policy::trust::is_folder(&there, &here))
             })
     };
     for_each_session(&all_dirs(paths), waits)

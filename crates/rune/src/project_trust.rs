@@ -98,7 +98,7 @@ pub fn definition_digest(value: &serde_json::Value) -> String {
         match value {
             serde_json::Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort_unstable();
+                rune_core::sort::by(&mut keys, Ord::cmp);
                 serde_json::Value::Object(
                     keys.into_iter()
                         .filter_map(|key| map.get(key).map(|item| (key.clone(), sorted(item))))

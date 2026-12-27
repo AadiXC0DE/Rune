@@ -1015,9 +1015,10 @@ fn list_matching(
     // run it without the authority its parent had.
     let belongs = |log: &Metadata| {
         log.parent.is_none()
-            && wanted
-                .as_ref()
-                .is_none_or(|wanted| log.workspace.as_deref() == Some(wanted.as_str()))
+            && wanted.as_ref().is_none_or(|wanted| {
+                let there = log.workspace.as_deref();
+                there.is_some_and(|there| rune_policy::trust::is_folder(there, wanted))
+            })
     };
 
     let dirs = crate::overview::all_dirs(paths);

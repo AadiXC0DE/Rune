@@ -36,6 +36,7 @@ impl SessionHost {
         lock_value(&self.undo.before).clear();
         lock_value(&self.undo.theirs).clear();
         lock_value(&self.undo.left).clear();
+        lock_value(&self.undo.unread).clear();
         lock_value(&self.undo.closed).clear();
         if let Some(checkpoints) = &self.undo.checkpoints {
             if let Some(said) = checkpoints.follow_log(paths, id, same_files) {
