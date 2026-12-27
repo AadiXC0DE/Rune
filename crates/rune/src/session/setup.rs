@@ -1032,7 +1032,8 @@ pub(super) fn hold_input(
     // A line typed before this one arrived is recalled with Up.
     if !reader.line().is_empty() && reader.line() != text {
         host.save_cleared(&reader.expanded_line());
-        host.commit_notice("what you were typing is kept: up brings it back");
+        // What it waits for is asked for next, with the arrows.
+        host.commit_notice("what you were typing is kept: esc, then up brings it back");
     }
     reader.replace(&text);
     if !host.setup.hold(reader.line(), literal) {

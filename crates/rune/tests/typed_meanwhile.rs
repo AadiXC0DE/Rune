@@ -98,7 +98,10 @@ fn what_an_earlier_session_left_is_never_part_of_what_is_typed_at_the_start() {
     drop(session);
     let mut session = place.start(&[], 100, 30);
     type_on(&mut session, "what is this?\r");
-    let screen = session.see("A-RUST-PROJECT");
+    // Up is for the prompt, once the turn is over.
+    let screen = session.until("the end of the turn", |screen| {
+        screen.contains("A-RUST-PROJECT") && screen.contains("/ commands")
+    });
     let said = "not sent last time: \"delete the whole build folder and\"; up brings it back";
     assert!(screen.contains(said), "{screen}");
     let sent = place.provider.requests();
@@ -814,7 +817,9 @@ fn a_turn_that_fails_leaves_what_is_being_typed_alone() {
     session.see("1 unsent message(s) kept: up brings back the last one");
     session.until("the words alone", |screen| prompts(screen, "> half"));
     session.press("\r");
-    session.see("ANSWERED");
+    session.until("the end of the turn", |screen| {
+        screen.contains("ANSWERED") && screen.contains("/ commands")
+    });
     let asked = asked(&place);
     assert_eq!(asked.len(), 3, "{asked:?}");
     assert!(
