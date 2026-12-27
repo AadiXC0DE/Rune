@@ -671,7 +671,7 @@ fn saving_a_project_rule_appends_to_the_user_file() {
     assert_eq!(host.decide("shell", Some("docker ps")).0, Outcome::Ask);
 
     let shown = host
-        .save_project_rule("shell", "docker ps -a")
+        .save_project_rule("shell", Some("docker ps *"))
         .expect("saved");
     assert_eq!(shown, "allow shell \"docker ps *\" in /work/app");
     let after = std::fs::read_to_string(&config).expect("read");
@@ -698,7 +698,7 @@ fn saving_a_project_rule_appends_to_the_user_file() {
     let mut host = project_rule_host(&windows);
     host.permission_settings.workspace = Some(Utf8PathBuf::from(r"\\?\C:\work\app"));
     let shown = host
-        .save_project_rule("shell", "docker ps -a")
+        .save_project_rule("shell", Some("docker ps *"))
         .expect("saved");
     assert_eq!(shown, r#"allow shell "docker ps *" in C:\work\app"#);
     let text = std::fs::read_to_string(&windows).expect("created");
@@ -707,7 +707,7 @@ fn saving_a_project_rule_appends_to_the_user_file() {
     // A user file that does not exist yet is created, private.
     let fresh = root.join("fresh.toml");
     let host = project_rule_host(&fresh);
-    host.save_project_rule("shell", "cargo fmt --check")
+    host.save_project_rule("shell", Some("cargo fmt *"))
         .expect("saved");
     let text = std::fs::read_to_string(&fresh).expect("created");
     assert!(text.contains("match = \"cargo fmt *\""), "{text}");
@@ -824,6 +824,19 @@ fn a_permission_is_a_card_with_one_set_of_keys() {
     assert!(card.notes.is_empty(), "{:?}", card.notes);
     let strong = format!("&& {}git push origin main\u{1b}[0m", look.strong);
     assert!(!look.strong.is_empty() && card.about.contains(&strong));
+    // Also where it goes on in the next line.
+    let line = "git status && git push \\\n  --force origin main && ls\ngit log";
+    let card = shell_request(line).card(&look);
+    assert!(card.notes.is_empty(), "{:?}", card.notes);
+    let marked = |text: &str| format!("{}{text}\u{1b}[0m", look.strong);
+    assert_eq!(
+        card.about,
+        [
+            format!("git status && {}", marked(r"git push \<0a>")),
+            format!("{} && ls<0a>", marked("  --force origin main")),
+            "git log".to_owned(),
+        ]
+    );
     // Nothing is cut on a narrow screen, however narrow.
     for width in [40, 20] {
         let rows = drawn(&request, &menu, false, width);
@@ -880,7 +893,7 @@ fn approval_keys_map_to_outcomes() {
 
 fn preview(name: &str, arguments: &serde_json::Value, workspace: &Utf8Path) -> Vec<String> {
     let plain = rune_term::diff::DiffStyle::plain();
-    approval_preview(name, arguments, workspace, 80, true, &plain)
+    approval_preview(name, arguments, workspace, true, &plain)
 }
 
 #[test]
@@ -900,10 +913,10 @@ fn write_file_preview_diffs_an_existing_file() {
     });
     let arguments = serde_json::json!({ "path": "notes.txt", "content": long });
     let rows = preview("write_file", &arguments, &root);
-    assert!(rows.len() <= APPROVAL_PREVIEW_LINES + 1, "{rows:?}");
+    // The end is there as well, since that is what would be out of sight.
+    assert_eq!(rows.len(), 63, "{rows:?}");
     assert!(
-        rows.last()
-            .is_some_and(|row| row.contains("more changed lines")),
+        rows.last().is_some_and(|row| row.ends_with("line 59")),
         "{rows:?}"
     );
     let huge = "x\n".repeat(APPROVAL_PREVIEW_BYTES);
@@ -917,7 +930,7 @@ fn write_file_preview_diffs_an_existing_file() {
 }
 
 #[test]
-fn write_file_preview_shows_the_head_of_a_new_file() {
+fn write_file_preview_shows_a_new_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("utf8");
     let content: String = (1..=25).fold(String::new(), |mut text, n| {
@@ -928,8 +941,8 @@ fn write_file_preview_shows_the_head_of_a_new_file() {
     let rows = preview("write_file", &arguments, &root);
     assert_eq!(rows[0], "new file, 25 lines");
     assert_eq!(rows[1], "+ row 1");
-    assert_eq!(rows.len(), APPROVAL_PREVIEW_LINES + 1);
-    assert_eq!(rows.last().map(String::as_str), Some("+ row 20"));
+    assert_eq!(rows.len(), 26);
+    assert_eq!(rows.last().map(String::as_str), Some("+ row 25"));
     let patch = serde_json::json!({
         "input": "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch\n",
     });
@@ -1108,7 +1121,7 @@ fn an_unextendable_file_is_left_alone() {
     rune_core::paths::write_private(&config, before).expect("config");
     let host = project_rule_host(&config);
     let err = host
-        .save_project_rule("shell", "docker ps -a")
+        .save_project_rule("shell", Some("docker ps *"))
         .expect_err("refused");
     assert_eq!(
         err.message(),
@@ -1415,6 +1428,47 @@ fn a_remembered_approval_covers_the_same_action_and_nothing_else() {
     );
     let (other, _) = host.request_approval("shell", "npm run e2e -- --all", "asked".to_owned());
     assert_eq!(other, Outcome::Ask);
+}
+
+#[test]
+fn typing_into_a_program_is_not_called_running_it() {
+    let line = "rm -rf /srv/data";
+    let mut request = shell_request(line);
+    assert_eq!(
+        request.card(&Look::default()).title,
+        "Run this? It deletes files"
+    );
+    let call = serde_json::json!({"action": "interact", "chars": line});
+    request.act = test_host().act("shell", line, &call);
+    assert_eq!(
+        request.card(&Look::default()).title,
+        "Type this into a running command? It deletes files"
+    );
+}
+
+/// The rule that `p` saves holds for the next call, and for no other kind.
+#[test]
+fn a_saved_rule_for_subagents_tells_those_that_write_apart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = Utf8PathBuf::from_path_buf(dir.path().join("config.toml")).expect("utf8");
+    let host = project_rule_host(&config);
+    *lock_value(&host.mode) = PermissionMode::Ask;
+    let read = serde_json::json!({"action": "run", "task": "look"});
+    let write = serde_json::json!({"action": "run", "task": "fix", "write": true});
+    let decides = |call| host.decide_with_arguments("subagent", None, call).0;
+    assert_eq!(
+        (decides(&read), decides(&write)),
+        (Outcome::Ask, Outcome::Ask)
+    );
+    host.save_project_rule("subagent", Some("subagent"))
+        .expect("saved");
+    assert_eq!(
+        (decides(&read), decides(&write)),
+        (Outcome::Allow, Outcome::Ask)
+    );
+    host.save_project_rule("subagent", Some("subagent:write"))
+        .expect("saved");
+    assert_eq!(decides(&write), Outcome::Allow);
 }
 
 #[test]

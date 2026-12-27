@@ -248,11 +248,11 @@ fn a_model_without_tools_is_named_so_and_used_only_after_a_yes() {
     assert!(screen.contains("> talker"), "{screen}");
     enter(&mut terminal);
     terminal.see("talker cannot use tools: it can talk, but not read or change files.");
-    terminal.press("n");
+    terminal.answer("n");
     terminal.see("tab only here");
     enter(&mut terminal);
     terminal.see("use it anyway?");
-    terminal.press("y");
+    terminal.answer("y");
     terminal.see("model set to talker");
 
     // It stands after all others, although the gateway names it first.
@@ -409,7 +409,7 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
         ),
         "{screen}"
     );
-    terminal.press("y");
+    terminal.answer("y");
     terminal.see("connected ollama; this session uses llama3.2:3b-64k");
     let asked = server.asked();
     let made = asked.iter().find(|asked| asked.path == "/api/create");
@@ -441,6 +441,47 @@ fn an_ollama_without_a_usable_model_is_made_usable() {
     });
     enter(&mut terminal);
     terminal.see("make a copy with 65.5k");
-    terminal.press("n");
+    terminal.answer("n");
     terminal.see("model set to llama3.2:3b, also for new sessions");
+}
+
+/// What a gateway lists is what it asks for, and what is known of its models from before
+/// can be older.
+#[test]
+fn a_listed_price_wins_over_one_known_before() {
+    let server = RouteServer::start(|asked: &Asked| {
+        if asked.method == "GET" {
+            let now = json!({"prompt": "0.000009", "completion": "0.00009"});
+            let id = "anthropic/claude-sonnet-5.5";
+            // Also asked for what it says of the key.
+            return Reply::json(&json!({"data": [{"id": id, "pricing": now}]}));
+        }
+        let usage = json!({"prompt_tokens": 100_000, "completion_tokens": 10_000});
+        Reply::chat(&["GATEWAY-ANSWER"], &usage)
+    });
+    let home = Home::with("");
+    let url = format!("{}/v1", server.address());
+    let run = |args: &[&str]| -> Value {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rune"))
+            .args(args)
+            .env_clear()
+            .envs(home.environment())
+            .env("OPENROUTER_API_KEY", "fixture-key")
+            .current_dir(home.0.path().join("project"))
+            .output()
+            .expect("rune");
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("JSON")
+    };
+    let named = ["--key-env", "OPENROUTER_API_KEY", "--json"];
+    run(&[&["connect", "openrouter", "--url", &url][..], &named].concat());
+    let prices = &run(&["models", "--json"])["models"][0]["prices"];
+    assert_eq!(
+        (&prices["input"], &prices["output"]),
+        (&json!(9_000_000), &json!(90_000_000)),
+        "{prices}"
+    );
+    // $0.90 for what was read and $0.90 for what was written.
+    let asked = run(&["ask", "hi", "--json"]);
+    assert_eq!(asked["cost_usd"], "1.800000", "{asked}");
 }

@@ -28,6 +28,7 @@ use super::commands::{
 use super::composer::{edit_draft, prompt_marker, put_in_draft};
 use super::questions::{collect_accessible_questions, collect_questions, questions_line};
 use super::screen::{LockedSink, sync_layout};
+use super::setup::draft_rows;
 use super::text::output_lines;
 use super::viewer::view_transcript;
 use super::{SessionHost, lock_value, setup};
@@ -949,7 +950,7 @@ pub(super) fn close_turn(
     }
     let marker = &prompt_marker(host);
     sync_layout(reader, host, marker);
-    let (prompt_rows, caret) = transcript::render_draft_at(
+    let (prompt_rows, caret) = draft_rows(
         marker,
         reader.line(),
         reader.column(),

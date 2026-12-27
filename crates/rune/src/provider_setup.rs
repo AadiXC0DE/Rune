@@ -106,6 +106,21 @@ pub fn configured_endpoint(
         return traced(settings, anonymous.offline(settings.offline));
     }
     let provider = settings.provider.as_str();
+    // Both would be given the key of the other. No server can be connected under such a
+    // name now, but one may be from before.
+    if let Some(service) = crate::search_service::Service::named(provider) {
+        return Err(RuneError::new(
+            ErrorCode::InvalidConfiguration,
+            format!(
+                "nothing was sent: {provider} is also the name of a search service, and its key \
+                 would go to this server"
+            ),
+        )
+        .with_hint(format!(
+            "give the server another name: `rune connect my-{} --url {base_url}`",
+            service.name()
+        )));
+    }
     let signs_in = crate::chatgpt::signs_in(provider);
     let credential = if signs_in {
         // Read for each request instead: it lasts an hour, a session longer.
@@ -318,6 +333,18 @@ fn ready_among(
 #[must_use]
 pub fn typed_address(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
+    // What a server prints that listens to everybody is no address to reach it at.
+    let (scheme, place) = typed.split_once("://").unwrap_or(("", typed));
+    if let Some(rest) = place.strip_prefix("0.0.0.0")
+        && (rest.is_empty() || rest.starts_with([':', '/']))
+    {
+        let here = format!("127.0.0.1{rest}");
+        return typed_address(&if scheme.is_empty() {
+            here
+        } else {
+            format!("{scheme}://{here}")
+        });
+    }
     if typed.contains("://") {
         return typed.to_owned();
     }
@@ -1094,9 +1121,29 @@ fn fill_in(
         if model.max_output_tokens.is_none() {
             model.max_output_tokens = limit.output;
         }
-        // What is published has more to it than a list of models: the price of a long
-        // prompt, and of writing to a cache.
-        model.prices = limit.prices.or(model.prices);
+        model.prices = match (model.prices, limit.prices) {
+            (Some(listed), Some(published)) if model.prices_listed => {
+                Some(as_listed(listed, published))
+            }
+            (known, published) => published.or(known),
+        };
+    }
+}
+
+/// The prices an endpoint lists, with what a list of models leaves out and is published,
+/// such as the price of a long prompt. That holds only while both say the same of the
+/// rest: what is published can be older.
+fn as_listed(
+    listed: rune_net::models_dev::Prices,
+    published: rune_net::models_dev::Prices,
+) -> rune_net::models_dev::Prices {
+    if (listed.input, listed.output) != (published.input, published.output) {
+        return listed;
+    }
+    rune_net::models_dev::Prices {
+        cache_read: listed.cache_read.or(published.cache_read),
+        cache_write: listed.cache_write.or(published.cache_write),
+        ..published
     }
 }
 
@@ -1217,18 +1264,19 @@ pub fn prices_of(
             ..rune_net::models_dev::Prices::default()
         });
     }
-    published(settings, paths, model)
-        .and_then(|(limits, _)| limits.prices)
-        // A gateway lists its prices, also those of models newer than what is published.
-        .or_else(|| {
-            let known = crate::connections::Connections::load(paths);
-            let name = rune_core::config::provider_key(&settings.provider);
-            known
-                .models(&name)
-                .iter()
-                .find(|listed| listed.id == model)?
-                .prices
-        })
+    let published = published(settings, paths, model).and_then(|(limits, _)| limits.prices);
+    // A gateway lists its prices, also those of models newer than what is published, and
+    // what it lists is what it asks for.
+    let known = crate::connections::Connections::load(paths);
+    let name = rune_core::config::provider_key(&settings.provider);
+    let listed = (known.models(&name).iter())
+        .find(|listed| listed.id == model)
+        .and_then(|listed| Some((listed.prices?, listed.prices_listed)));
+    match (listed, published) {
+        (Some((listed, true)), Some(published)) => Some(as_listed(listed, published)),
+        (Some((listed, _)), None) => Some(listed),
+        (_, published) => published,
+    }
 }
 
 /// Returns whether the configured model takes images, without the network.
@@ -1545,6 +1593,10 @@ mod tests {
             ("host.example/v1", "https://host.example/v1"),
             ("192.168.1.20:11434", "http://192.168.1.20:11434/v1"),
             ("8.8.8.8", "https://8.8.8.8"),
+            // As a server prints it that listens to everybody.
+            ("0.0.0.0:8000", "http://127.0.0.1:8000/v1"),
+            ("http://0.0.0.0:8000/v1", "http://127.0.0.1:8000/v1"),
+            ("0.0.0.0.example.com", "https://0.0.0.0.example.com"),
             ("", ""),
             // What cannot be the name of a host stays as it is, and is refused.
             ("gateway", "gateway"),

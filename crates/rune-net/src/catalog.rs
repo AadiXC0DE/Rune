@@ -70,6 +70,9 @@ pub struct ModelMetadata {
     /// Published prices, when a catalog lists them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prices: Option<crate::models_dev::Prices>,
+    /// Whether the endpoint itself says so, which is what it asks for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prices_listed: bool,
     /// Reasoning efforts the model accepts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
@@ -89,6 +92,7 @@ impl ModelMetadata {
             context_source: None,
             max_output_tokens: None,
             prices: None,
+            prices_listed: false,
             reasoning_efforts: Vec::new(),
             capabilities: Capabilities::unknown(),
         }
@@ -311,11 +315,12 @@ impl Catalog {
 ///
 /// Accepts the letters, digits, and separators that appear in real identifiers,
 /// including an optional nonempty `:tag` suffix, and rejects anything with
-/// whitespace or a shell metacharacter.
+/// whitespace or a shell metacharacter. A key is not one either: it would be sent as
+/// the name of a model, and written down as that.
 #[must_use]
 pub fn looks_like_model_id(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() || value.len() > 256 {
+    if value.is_empty() || value.len() > 256 || rune_core::secrets::holds_key(value) {
         return false;
     }
     let clean_segment = |segment: &str| {
@@ -398,6 +403,7 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
 
     let mut catalog = Catalog::new(provider);
     catalog.source = CatalogSource::Endpoint;
+    let unit = unit_of_prices(provider, entries);
     for entry in entries {
         let native_gemini = matches!(rune_core::config::account_of(provider), "gemini" | "google");
         if native_gemini
@@ -464,7 +470,8 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
             model.capabilities.tools = false;
         }
         if !on_a_plan {
-            model.prices = listed_prices(entry);
+            model.prices = listed_prices(entry, unit);
+            model.prices_listed = model.prices.is_some();
         }
         if native_gemini {
             model.context_window = number(entry, &["inputTokenLimit"]).or(model.context_window);
@@ -481,18 +488,52 @@ pub fn from_endpoint_listing(provider: &str, body: &str) -> Option<Catalog> {
     Some(catalog)
 }
 
-/// Reads what a gateway says its model costs: dollars for one token, written as text.
-/// A price that depends on the request is given as a negative number and is none.
-fn listed_prices(entry: &serde_json::Value) -> Option<crate::models_dev::Prices> {
-    let pricing = entry.get("pricing")?;
+/// More than one token of any model costs, in dollars. A list with such a number in it
+/// writes the price of a million.
+const TOO_MUCH_FOR_A_TOKEN: f64 = 0.001;
+
+/// Reads a price beside a listed model, as a number or as text.
+fn dollars(entry: &serde_json::Value, key: &str) -> Option<f64> {
+    let value = entry.get("pricing")?.get(key)?;
+    match value.as_str() {
+        Some(text) => text.trim().parse().ok(),
+        None => value.as_f64(),
+    }
+}
+
+/// What turns a listed price into that of a million tokens, by which the rest of the
+/// program counts. Some gateways write the price of one token, some that of a million
+/// under the same names, and none says which. `None` when a list looks like both.
+fn unit_of_prices(provider: &str, entries: &[serde_json::Value]) -> Option<f64> {
+    const OF_A_TOKEN: f64 = 1e6;
+    const OF_A_MILLION: f64 = 1.0;
+    if rune_core::config::account_of(provider) == "openrouter" {
+        return Some(OF_A_TOKEN);
+    }
+    let prices: Vec<f64> = entries
+        .iter()
+        .flat_map(|entry| [dollars(entry, "prompt"), dollars(entry, "completion")])
+        .flatten()
+        .filter(|dollars| *dollars > 0.0)
+        .collect();
+    let high = |dollars: &&f64| **dollars >= TOO_MUCH_FOR_A_TOKEN;
+    match prices.iter().filter(high).count() {
+        0 => Some(OF_A_TOKEN),
+        all if all == prices.len() => Some(OF_A_MILLION),
+        _ => None,
+    }
+}
+
+/// Reads what a gateway says its model costs. A price that depends on the request is given
+/// as a negative number and is none, and so is one that no model has.
+fn listed_prices(
+    entry: &serde_json::Value,
+    unit: Option<f64>,
+) -> Option<crate::models_dev::Prices> {
+    let unit = unit?;
     let price = |key: &str| {
-        let value = pricing.get(key)?;
-        let dollars = match value.as_str() {
-            Some(text) => text.trim().parse::<f64>().ok()?,
-            None => value.as_f64()?,
-        };
-        // The rest of the program counts by the million tokens.
-        crate::models_dev::micros(dollars * 1e6)
+        let million = dollars(entry, key)? * unit;
+        crate::models_dev::micros(million).filter(|_| million < TOO_MUCH_FOR_A_TOKEN * 1e6)
     };
     Some(crate::models_dev::Prices {
         input: price("prompt")?,
@@ -605,6 +646,44 @@ mod tests {
         }
     }
 
+    /// The names are the same and the numbers differ by a million.
+    #[test]
+    fn a_price_is_read_in_the_unit_its_list_uses_or_not_at_all() {
+        let read = |provider: &str, prices: &[&str]| {
+            let entries: Vec<String> = prices
+                .iter()
+                .enumerate()
+                .map(|(at, pricing)| format!(r#"{{"id":"m{at}","pricing":{pricing}}}"#))
+                .collect();
+            let body = format!(r#"{{"data":[{}]}}"#, entries.join(","));
+            let catalog = from_endpoint_listing(provider, &body).expect("a list");
+            (0..prices.len())
+                .map(|at| {
+                    let prices = catalog.get(&format!("m{at}")).expect("listed").prices;
+                    prices.map(|prices| (prices.input, prices.output))
+                })
+                .collect::<Vec<_>>()
+        };
+        // As https://llm.chutes.ai/v1/models wrote it on 2026-12-27.
+        let million = r#"{"prompt":0.04,"completion":0.146,"input_cache_read":0.0108}"#;
+        let free = r#"{"prompt":0,"completion":0}"#;
+        assert_eq!(
+            read("chutes", &[million, free]),
+            [Some((40_000, 146_000)), Some((0, 0))]
+        );
+        let token = r#"{"prompt":"0.0000002","completion":"0.0000008"}"#;
+        assert_eq!(read("house", &[token]), [Some((200_000, 800_000))]);
+        // A list that looks like both is not believed, and neither is a price that no
+        // model has.
+        assert_eq!(read("house", &[million, token]), [None, None]);
+        assert_eq!(
+            read("openrouter", &[million, token]),
+            [None, Some((200_000, 800_000))]
+        );
+        let odd = r#"{"prompt":2.0,"completion":146000.0}"#;
+        assert_eq!(read("house", &[million, odd])[1], None);
+    }
+
     #[test]
     fn a_servers_loaded_window_is_read_and_its_trained_length_is_not() {
         for (entry, window) in [
@@ -662,6 +741,7 @@ mod tests {
             context_source: None,
             max_output_tokens: Some(8192),
             prices: None,
+            prices_listed: false,
             reasoning_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
             capabilities: Capabilities {
                 tools: true,

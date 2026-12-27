@@ -261,6 +261,7 @@ with tempfile.TemporaryDirectory(prefix="rune-state-", ignore_cleanup_errors=Tru
         session.send("limit me")
         session.says("state=working", "state=error")
         session.wait_for(b"when the limit of chat_completions resets?")
+        time.sleep(1.0)  # A question takes no key that was typed for something else.
         os.write(session.master, b"y")
         session.until(lambda: b":msg=" in session.seen, "the wait")
         # Nobody has to do anything, so it is not blocked; the words say why it stands still.

@@ -42,7 +42,8 @@ pub struct Connections {
     /// Newest first.
     #[serde(default)]
     used: Vec<Used>,
-    /// Hosts besides OpenAI's that the user said may have its exported key.
+    /// Hosts that the user said may have the key exported for a vendor, as [`agreed`]
+    /// writes them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     key_hosts: Vec<String>,
 }
@@ -128,10 +129,11 @@ impl Connections {
         &self.used
     }
 
-    /// Whether the user said that a host may have the exported key of OpenAI.
+    /// Whether the user said that a host may have the key in a variable.
     #[must_use]
-    pub fn may_have_key(&self, host: &str) -> bool {
-        self.key_hosts.iter().any(|known| known == host)
+    pub fn may_have_key(&self, variable: &str, host: &str) -> bool {
+        let said = agreed(variable, host);
+        self.key_hosts.contains(&said)
     }
 
     /// The address the user connected a provider at last.
@@ -462,9 +464,9 @@ pub fn forget(paths: &Paths, provider: &str) -> rune_core::error::Result<()> {
             edits.extend(place.iter().map(|key| Edit::remove(&[*key])));
         }
         // What was agreed and chosen for a server of one's own is no word about the next
-        // one of its name.
+        // one of its name, and a header of it can be a secret.
         if own {
-            edits.push(Edit::remove(&["providers", provider, "plain_http"]));
+            edits.push(Edit::remove(&["providers", provider]));
             edits.push(Edit::remove(&["models", provider]));
         }
         edits
@@ -477,11 +479,21 @@ pub fn forget(paths: &Paths, provider: &str) -> rune_core::error::Result<()> {
     Ok(())
 }
 
-/// Remembers that a host may have the exported key of OpenAI.
-pub fn allow_key(paths: &Paths, host: &str) {
+/// How it is written down that a host may have the key in a variable. The host stands
+/// alone for the key of OpenAI, the only one there was a question about at first.
+fn agreed(variable: &str, host: &str) -> String {
+    if variable == crate::connect_flow::OPENAI_KEY {
+        host.to_owned()
+    } else {
+        format!("{variable} {host}")
+    }
+}
+
+/// Remembers that a host may have the key in a variable.
+pub fn allow_key(paths: &Paths, variable: &str, host: &str) {
     change(paths, |connections| {
-        if !connections.may_have_key(host) {
-            connections.key_hosts.push(host.to_owned());
+        if !connections.may_have_key(variable, host) {
+            connections.key_hosts.push(agreed(variable, host));
         }
     });
 }

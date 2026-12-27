@@ -300,7 +300,9 @@ impl Picker {
             .collect::<Vec<usize>>();
 
         if shown.is_empty() {
-            return vec![styled(&dim, &format!("  no match for `{}`", self.query))];
+            let hidden = rune_core::secrets::hidden_while_typed(&self.query);
+            let query = hidden.as_deref().unwrap_or(&self.query);
+            return vec![styled(&dim, &format!("  no match for `{query}`"))];
         }
 
         let mut rows: Vec<String> = Vec::with_capacity(shown.len().saturating_add(1));

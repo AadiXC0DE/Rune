@@ -90,6 +90,7 @@ with tempfile.TemporaryDirectory(prefix="rune-bang-") as directory:
         mark = len(transcript)
         os.write(master, b"# always use tabs\r")
         wait_for("add to AGENTS.md? y/n", mark)
+        time.sleep(1.0)  # A question takes no key that was typed for something else.
         os.write(master, b"y")
         seen = wait_for("added to AGENTS.md", mark)
         wait_for("/ commands", seen)

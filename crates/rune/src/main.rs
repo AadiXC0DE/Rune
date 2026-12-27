@@ -1594,22 +1594,28 @@ fn run_connect(
     if let Some(service) = launch
         .args
         .first()
-        .filter(|_| launch.flag("--as").is_none())
+        .filter(|_| launch.flag("--as").is_none() && launch.flag("--url").is_none())
         .and_then(|name| search_service::Service::named(name))
     {
         search_service::connect(settings, paths, service, output.json)?;
         return Ok(ExitCode::from(EXIT_OK));
     }
     let answers = &mut connect_flow::StandardInput;
-    let mut named = launch.args.first().map(|value| {
+    let mut named = match launch.args.first() {
         // A server the user gave this name keeps it.
-        let known = connections::Connections::load(paths);
-        if known.address(value).is_some() {
-            value.clone()
-        } else {
-            connect_flow::connection_name(value)
+        Some(value)
+            if connections::Connections::load(paths)
+                .address(value)
+                .is_some() =>
+        {
+            Some(value.clone())
         }
-    });
+        Some(value) if launch.flag("--url").is_some() => {
+            Some(connect_flow::name_at_address(value)?)
+        }
+        Some(value) => Some(connect_flow::connection_name(value)),
+        None => None,
+    };
     if let Some(account) = launch.flag("--as") {
         let provider = named.ok_or_else(|| {
             RuneError::missing_field("provider")
@@ -1697,6 +1703,9 @@ fn run_connect(
     // it is only reused when this connection is for that same provider.
     // Reusing it otherwise would point a second provider at the first one's
     // endpoint, which succeeds and then sends every request to the wrong host.
+    if let Some(url) = launch.flag("--url") {
+        connect_flow::refuse_key_in_address(url)?;
+    }
     let given = launch.flag("--url").map(provider_setup::typed_address);
     let configured = given.clone().or_else(|| {
         provider_setup::inherited_endpoint(&settings.provider, settings.base_url.as_deref(), &name)
@@ -1706,7 +1715,9 @@ fn run_connect(
     } else {
         configured
     };
-    let mut typed = given.is_some_and(|url| !connect_flow::is_known(paths, settings, &name, &url));
+    let mut address = given.map_or(connect_flow::Address::Known, |url| {
+        connect_flow::Address::given(paths, settings, &name, &url)
+    });
     let base_url = match provider_setup::resolve_endpoint(&parsed, configured.as_deref()) {
         Ok(url) => url,
         // A name nobody knows is a mistake rather than a service to be asked
@@ -1721,7 +1732,7 @@ fn run_connect(
         Err(err) if output.json => return Err(err),
         Err(_) => {
             let url = connect_flow::ask_endpoint(&name, answers)?;
-            typed = !connect_flow::is_known(paths, settings, &name, &url);
+            address = connect_flow::Address::given(paths, settings, &name, &url);
             url
         }
     };
@@ -1746,7 +1757,7 @@ fn run_connect(
         &name,
         connect_flow::Place {
             base_url,
-            typed,
+            address,
             key_env: launch.flag("--key-env"),
             adds: false,
         },

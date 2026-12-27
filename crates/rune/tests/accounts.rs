@@ -397,7 +397,7 @@ fn an_exported_key_is_that_of_the_account_without_a_name() {
     );
     assert!(home.server.asked().is_empty(), "nothing was sent");
 
-    let (done, said) = connect(&[], &[exported]);
+    let (done, said) = connect(&["--key-env", "ANTHROPIC_API_KEY"], &[exported]);
     assert!(done, "{said}");
     let named = ("MY_WORK_KEY", WORK);
     let (done, said) = connect(

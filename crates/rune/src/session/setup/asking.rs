@@ -3,43 +3,44 @@
 
 use rune_core::config::Settings;
 use rune_core::error::{ErrorCode, Result, RuneError};
-use rune_core::secrets::{key_among, may_be_key};
+use rune_core::secrets::{hidden_count, holds_key};
 use rune_term::footer::UiState;
 use rune_term::input::{KeyAction, KeyReader};
 use rune_term::theme::Slot;
-use rune_term::transcript;
 
+use super::super::answer::{Reply, Yes, wait_for_yes};
 use super::super::composer::{next_key, suspend_session};
 use super::super::screen::LiveSink;
 use super::super::text::styled;
 use super::super::{SessionHost, Standing, lock_value};
-use super::fitted;
+use super::{draft_rows, fitted};
 use crate::connect_flow::{self, Key};
 use crate::provider_setup;
 
 /// Said beside a question that can be left without a check.
 const SAVE: &str = "ctrl-s save without checking";
 
-/// Draws a prompt that is not the draft, with rows under it.
+/// Draws a prompt that holds `shown` and its caret, with rows under it. With `if_changed`
+/// only when that changes the screen.
 fn draw(
     host: &SessionHost,
     out: &LiveSink,
-    shown: &str,
-    column: usize,
+    (shown, column): (&str, usize),
     menu: &[String],
+    if_changed: bool,
 ) -> Result<()> {
     host.refresh_size();
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (rows, caret) = transcript::render_draft_at(
+    let (rows, caret) = draft_rows(
         &crate::session::composer::open_marker(host),
         shown,
         column,
         usize::from(host.width()),
     );
     let ui = Some(UiState::Card);
-    let painted = host.paint_in(ui, &[], None, &rows, &[], menu, caret, false)?;
+    let painted = host.paint_in(ui, &[], None, &rows, &[], menu, caret, if_changed)?;
     if !painted.is_empty() {
         sink.write_all(&painted)?;
         sink.flush()?;
@@ -80,14 +81,14 @@ fn rows(
         .map(wrap)
         .unwrap_or_default()
         .iter()
-        .take(6)
+        .take(12)
         .map(|line| styled(&warning, line))
         .collect();
     rows.extend(wrap(title));
     let helps = notes.iter().flat_map(|note| wrap(note));
     rows.extend(
         helps
-            .chain(key_rows(keys, width))
+            .chain(key_rows(keys, width).iter().flat_map(|row| wrap(row)))
             .map(|line| styled(&dim, &line)),
     );
     fitted(rows, width, host.ascii)
@@ -161,14 +162,11 @@ pub(super) fn ask(
             let text = answer.expanded_line().trim().to_owned();
             let menu = rows(host, problem.as_deref(), &field.title, &field.notes, &keys);
             if field.hidden {
-                let shown = match text.chars().count() {
-                    0 => String::new(),
-                    1 => "(hidden, 1 character)".to_owned(),
-                    count => format!("(hidden, {count} characters)"),
-                };
-                draw(host, out, &shown, shown.len(), &menu)?;
+                let shown = hidden_count(text.chars().count());
+                draw(host, out, (&shown, shown.len()), &menu, false)?;
             } else {
-                draw(host, out, answer.line(), answer.column(), &menu)?;
+                let line = (answer.line(), answer.column());
+                draw(host, out, line, &menu, false)?;
             }
             let Some(key) = next_key(answer, host) else {
                 continue;
@@ -199,10 +197,12 @@ pub(in crate::session) enum Keys<'a> {
     Enter(&'a str, &'a str),
     /// `y`, or `n`, which does this.
     YesNo(&'a str),
+    /// `y` and then Enter do this, since it cannot be taken back, and `n` that.
+    Sure(&'a str, &'a str),
 }
 
-/// Says something under the prompt and waits for a yes. `warns` draws it as something
-/// that went wrong.
+/// Says something under the prompt and waits for a yes, by the rules of
+/// [`crate::session::answer`]. `warns` draws it as something that went wrong.
 pub(in crate::session) fn decide(
     host: &SessionHost,
     reader: &mut KeyReader,
@@ -211,42 +211,29 @@ pub(in crate::session) fn decide(
     warns: bool,
     keys: &Keys<'_>,
 ) -> Result<bool> {
-    let shown = match keys {
-        Keys::Enter(yes, no) => format!("enter {yes}   esc {no}"),
-        Keys::YesNo(no) => format!("y yes   n {no}"),
+    let way = match keys {
+        Keys::Enter(..) => Yes::Enter,
+        Keys::YesNo(_) => Yes::Letter,
+        Keys::Sure(..) => Yes::LetterAndEnter,
     };
-    let menu = |host| {
-        if warns {
-            rows(host, Some(words), "", &[], &shown)
+    let mut show = |reader: &KeyReader, armed: bool, idle: bool| {
+        let keys = match keys {
+            Keys::Enter(yes, no) => format!("enter {yes}   esc {no}"),
+            Keys::YesNo(no) => format!("y yes   n {no}"),
+            Keys::Sure(yes, no) if armed => format!("enter {yes}   n {no}"),
+            Keys::Sure(yes, no) => format!("y then enter {yes}   n {no}"),
+        };
+        let mut menu = if warns {
+            rows(host, Some(words), "", &[], &keys)
         } else {
-            rows(host, None, words, &[], &shown)
-        }
+            rows(host, None, words, &[], &keys)
+        };
+        menu.retain(|row| !row.is_empty());
+        draw(host, out, (reader.line(), reader.column()), &menu, idle)
     };
-    reader.with_temporary_line(|answer| {
-        loop {
-            let menu: Vec<String> = menu(host)
-                .into_iter()
-                .filter(|row| !row.is_empty())
-                .collect();
-            draw(host, out, "", 0, &menu)?;
-            let Some(key) = next_key(answer, host) else {
-                continue;
-            };
-            let typed = answer.line().to_ascii_lowercase();
-            answer.clear();
-            match key {
-                KeyAction::Submit if matches!(keys, Keys::Enter(..)) => return Ok(true),
-                KeyAction::Escape | KeyAction::Cancel | KeyAction::Interrupt => return Ok(false),
-                KeyAction::Suspend => suspend_session(host, out)?,
-                _ if matches!(keys, Keys::YesNo(_)) => match typed.as_str() {
-                    "y" => return Ok(true),
-                    "n" => return Ok(false),
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-    })
+    let mut suspend = || suspend_session(host, out);
+    let reply = wait_for_yes(host, reader, way, &mut show, &mut suspend)?;
+    Ok(reply == Reply::Yes)
 }
 
 /// Where a server of the user's own is.
@@ -271,7 +258,7 @@ pub(super) fn ask_address(
     loop {
         let failed = problem.is_some();
         let check = |value: &str| {
-            if key_among(value).is_some() || may_be_key(value) {
+            if holds_key(value) {
                 return Err("that looks like an API key, not an address".to_owned());
             }
             let address = provider_setup::typed_address(value);
@@ -380,7 +367,7 @@ pub(super) fn ask_key(
         (_, Some(variable)) => {
             format!("it is kept in a file on this computer; {variable} works too")
         }
-        _ => "it is kept in a file on this computer that only you can read".to_owned(),
+        _ => format!("it is kept in {}", connect_flow::KEPT_IN),
     });
     let empty = without || tried.is_some();
     let check = |value: &str| {

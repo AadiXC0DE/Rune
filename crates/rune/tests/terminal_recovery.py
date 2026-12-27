@@ -152,7 +152,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("error: ", start)
             wait_for("enter retries", start)
             wait_for("/ commands", transcript.index(b"enter retries", start))
-            time.sleep(0.2)
+            time.sleep(0.6)  # An Enter right after the prompt opened may be a held one.
             again = len(transcript)
             os.write(master, b"\r")
             wait_for("RECOVERED", again)
@@ -178,7 +178,7 @@ with tempfile.TemporaryDirectory(prefix="rune-recovery-") as directory:
             wait_for("refused the key in RUNE_RECOVERY_TEST_KEY", start)
             wait_for("enter gives another one", start)
             wait_for("/ commands", transcript.index(b"enter gives another one", start))
-            time.sleep(0.2)
+            time.sleep(0.6)  # An Enter right after the prompt opened may be a held one.
             # Enter on an empty draft asks for another key and sends nothing before it.
             count = len(requests)
             asked = len(transcript)

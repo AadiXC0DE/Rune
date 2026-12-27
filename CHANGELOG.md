@@ -131,6 +131,67 @@ Notable changes, newest first. Each entry describes what a user can observe.
   so now.
 - A command typed after `!` that fails is told once, not three times. Ctrl-X without a running
   subagent says so. An interrupted turn is called the same in the conversation and in Ctrl-O.
+- A key typed behind "no, and say what to do instead" is not sent, not saved and not drawn, and
+  one among other words is hidden there as it is in a message. The same holds for what you tell a
+  running subagent and for a key alone behind a command or a `#`.
+- An exported key goes only to its vendor. `rune connect anthropic --url ADDRESS` sent
+  `ANTHROPIC_API_KEY` to that address, and so did `rune connect claude --url ADDRESS`, which now
+  adds a server called `claude`. Rune asks first and names the key and the host; a script names
+  the variable with `--key-env`. A saved key no longer follows a server to another address either.
+- A server of your own can no longer be called `tavily`, `brave` or `default`. The key of the
+  server went to the search service of that name with the next web search, and the key of the
+  service to the server.
+- Enter pressed by habit after pasting a key no longer sends it to the provider in use or to the
+  first one of the list, and no longer deletes the key that worked. The question names the host,
+  waits a moment before it takes an answer, and wants `y` and Enter where a saved key is deleted.
+- The prices of a gateway that lists them for a million tokens, as some do, are read as that. They
+  were taken for the price of one token, so a short message was said to cost hundreds of dollars
+  and a spending limit ended the run after its first request. A price that no model can have is
+  not believed.
+- A question under the prompt takes a yes only when it is meant. While you connect, `y` inside a
+  word you were typing answered it: a copy of a model was made, or a provider was removed with its
+  key. Now a question waits for a moment without a key, a letter followed by another is text for
+  your draft, and removing a provider wants `y` and Enter. The same holds for saving a rule,
+  restoring files, sending a message again and every other question with yes and no.
+- A permission for a command higher than the screen keeps the question, the reason and the
+  dangerous part over its answers, and says how many lines stand above. Only the answers were left
+  to see. A window too small for that offers no yes. A long run of spaces is shown by its length,
+  as in `<2400 spaces>`, since it could push the rest of a line out of sight.
+- A permission for `rm a; sudo rm a` says that a part runs as the administrator and marks it. A
+  command that contained an earlier one as text was left out.
+- A dangerous part of a command that goes on in the next line is marked in both. Nothing was
+  marked, and nothing named it.
+- A permission for a tool of a server shows every argument to its end. The seventh was only
+  counted and a long one was cut, so a `DROP TABLE` could stand where nobody saw it. The task of a
+  subagent, the files of a patch and what a file would hold are whole as well.
+- "Every subagent of this session", given for one that only reads, no longer lets one start that
+  may change files. What an answer covers stands in its row, and it covers no more: a command in
+  the folder it was shown for, the files of a patch, the new name of a file. "Always allow" for a
+  subagent or a tool of a server works now; its rule matched nothing.
+- Text for a program that already runs is asked about as `Type this into a running command?` also
+  when it is dangerous. It said `Run this?`, though the program can be a shell on another machine.
+- "Give it another key" for a server of your own asks for the key alone. For the first server you
+  connected it asked for the address again, with an empty field.
+- A key typed where something else is asked for is not shown any more: behind `/connect NAME`, in
+  the field for an address, in the lists of models and sessions, while a provider is asked, and in
+  the errors of `rune connect`, which can be in a log. No list takes it for the name of a model,
+  and an address with a key in it is refused in a shell too. `rune connect KEY` says that the key
+  is in the history of your shell.
+- Enter pressed once too often, or held, while a server is added no longer moves the session to
+  it. The last question waits for a moment without an Enter, and the numbered one wants a `y`.
+- Characters that are not seen, change the direction or look like a space are shown by their
+  number on a permission, as in `<2060>`. Some of them were, but most went to the terminal as they
+  are.
+- The price a gateway lists is the one that is shown and counted, where an older one built into
+  Rune or published elsewhere won before.
+- On Windows Rune no longer says that only you can read the file with the keys. The file has the
+  rights of its folder there.
+- A server that takes the connection and stays silent is named, with the proxy before it, and
+  `0.0.0.0`, which vLLM and others print when they start, is taken for this machine. A key that
+  another window was given meanwhile is used before Rune asks for one. A key in a message is
+  hidden in the history of the arrow up as well. Removing a server of your own removes its
+  headers.
+- An Enter that is still held after a message failed does not send it again and again.
 
 ## 0.2.1
 

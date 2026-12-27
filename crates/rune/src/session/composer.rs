@@ -13,6 +13,7 @@ use rune_term::theme::Slot;
 use rune_term::transcript;
 use rune_tools::contract::ExecutionContext;
 
+use super::answer::{QUIET, Quiet};
 use super::completing::{
     CommandCandidate, CommandValues, command_values, completion_matches, completion_rows,
     matching_values, open_completion, value_key, value_query, value_rows,
@@ -27,6 +28,7 @@ use super::permissions::cycle_mode;
 use super::plan_ready::{PlanCard, PlanKey};
 use super::prompt_search::{RecordedPrompts, search_prompt_history};
 use super::screen::{LiveSink, RowKind, sync_layout};
+use super::setup::draft_rows;
 use super::text::{shorten, styled};
 use super::turn_report::{Recovery, retry_on_enter};
 use super::turns::Queued;
@@ -201,7 +203,7 @@ pub(super) fn edit_draft(reader: &mut rune_term::input::KeyReader, host: &Sessio
             .frame
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (prompt, caret) = transcript::render_draft_at(
+        let (prompt, caret) = draft_rows(
             &prompt_marker(host),
             reader.line(),
             reader.column(),
@@ -254,6 +256,8 @@ pub(super) fn await_submission(
     let mut values: Option<(String, CommandValues)> = None;
     // The card of a plan that waits for its answer.
     let mut plan: Option<PlanCard> = None;
+    // An Enter held since before the prompt opened sends nothing again.
+    let mut quiet = Quiet::begins(QUIET);
     // When it was last looked at what goes on beside the prompt.
     let mut looked: Option<std::time::Instant> = None;
     // Whether the last wait brought no key. A terminal nobody types at is written to
@@ -499,9 +503,13 @@ pub(super) fn await_submission(
                 }
             }
         }
+        let empty = reader.line().trim().is_empty();
+        if key == KeyAction::Submit && empty && !quiet.is_over() {
+            continue;
+        }
         // After a resume that found the last turn unfinished, Enter on an
         // empty draft continues it and Escape dismisses the offer.
-        if reader.line().trim().is_empty() && lock_value(&host.continue_offer).is_some() {
+        if empty && lock_value(&host.continue_offer).is_some() {
             if key == KeyAction::Submit {
                 return Ok(Some(Input::Prompt(String::new())));
             }
@@ -832,7 +840,7 @@ pub(super) fn draw_prompt_as(
     let mut sink = out
         .lock()
         .map_err(|_| RuneError::new(ErrorCode::Internal, "the output lock was poisoned"))?;
-    let (mut rows, caret) = transcript::render_draft_at(
+    let (mut rows, caret) = draft_rows(
         marker,
         reader.line(),
         reader.column(),

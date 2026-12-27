@@ -284,7 +284,7 @@ without one and shows a list of providers under the prompt:
   saves the connection without checking it. The mark in the list stays on what you tried.
 - For a server of your own you give its address. `https://` and `/v1` may be left out. A
   number of your own network, such as `192.168.1.20:8000`, is reached without encryption
-  after you said yes to that.
+  after you said yes to that. `0.0.0.0`, which servers print when they start, is this machine.
 - What you type meanwhile goes into the draft. A message you send before there is a
   provider is kept there and is sent once you are connected. Commands such as `/help`
   and `/theme` work without a provider.
@@ -296,7 +296,10 @@ without one and shows a list of providers under the prompt:
 - The same holds in a session that has a provider, also while a turn runs, for every key
   whose shape is known. Enter then uses it for the provider in use, in place of the key that
   is there, or connects the provider it belongs to. While a turn runs the question waits for
-  its end.
+  its end. Where a saved key would be deleted for it, `y` and Enter does, and nothing else.
+- An Enter is an answer only after a moment without one, so the one pressed by habit after
+  pasting sends the key nowhere. A key that many services could have issued is offered with
+  the host it would go to.
 - The name of a provider, typed and entered, marks its row.
 - Escape puts the list away and leaves the prompt. `/connect`, or sending a message,
   brings it back.
@@ -308,10 +311,14 @@ without a terminal is asked nothing: it says what is missing and exits 1.
 
 `/connect` alone shows first what is connected: which one is in use, where it is and where
 its key comes from. Enter on one of them lets the session go on with it, gives it another
-key, or removes it after a question. Removing deletes its key and its address from this
-computer; saved sessions stay, and a key in a variable stays there. A session whose provider
-is removed goes on with the one used before it, or waits for another. The numbered questions
-list what is connected as well; `rune auth logout NAME` in a shell removes a key.
+key, or removes it after a question that wants `y` and Enter. Removing deletes its key and
+its address from this computer; saved sessions stay, and a key in a variable stays there. A
+session whose provider is removed goes on with the one used before it, or waits for another.
+The numbered questions list what is connected as well; `rune auth logout NAME` in a shell
+removes a key.
+
+A question with yes and no takes no answer in the first moment, nor while you type: what you
+write then goes into the draft, and a letter with another one right after it is a word.
 
 `/connect NAME` connects a provider from inside a session, or replaces its key. A session
 that has a provider stays on it when another one is added: Enter goes on with the new one,
@@ -321,7 +328,8 @@ restart is needed.
 
 A server of your own gets a name, which is proposed from its address: `corp` for
 `llm.corp.example`. It stands in `/model` and in the settings, and each server keeps its
-address, its key and its model. The same address again replaces its key. In a shell,
+address, its key and its model. The names of providers and of search services are taken, and
+so is `default`. The same address again replaces its key. In a shell,
 `rune connect NAME --url ADDRESS` gives the name. Such a server may need no key: leave the
 question empty, and with `--json` the server is asked without one.
 
@@ -386,13 +394,15 @@ one, until it is refused and you give another in its place, in `rune connect` or
 `/connect NAME`. The stored key is then used for
 that provider while the variable is still set, in every session and run, and
 `rune auth` says so. `rune auth logout NAME` removes it and goes back to the variable. Stored
-keys are in `credentials.json` in the state folder, which only you can read.
+keys are in `credentials.json` in the state folder, which only you can read on Linux and
+macOS. On Windows the file has the rights of that folder, which is in your user profile.
 `--key-env VARIABLE` names the variable to read the key from, and keeps its name as
 `api_key_env`. Where `chat_completions` has such a variable, `OPENAI_API_KEY` is not used
 when it is missing.
 
-`OPENAI_API_KEY` is exported for many programs, so Rune asks before it sends that key to
-an address you type that is not OpenAI's:
+A key goes to the provider it was given for. `OPENAI_API_KEY` is exported for many programs,
+and any other key can be too, so Rune asks before it sends an exported key to an address you
+give that is not the vendor's:
 
 ```sh
 rune connect chat_completions --url https://gateway.example/v1
@@ -402,7 +412,10 @@ rune connect chat_completions --url https://gateway.example/v1 --key-env OPENAI_
 The first asks, and remembers a yes for that host. After a no it asks for the service's
 own key and never uses the variable there. The second is the answer for a script, which
 is refused otherwise. An address in the configuration, in `RUNE_BASE_URL`, or one you
-connected before is used with the exported key as it is, without a question.
+connected before is used with the exported key as it is, without a question. A server that
+you connect at another address needs its key again, or its variable named with `--key-env`:
+the one it had belongs to the old address. `claude` and `gpt` with `--url` are names of
+servers of your own; without it they mean `anthropic` and `openai`.
 
 ### Continue with ChatGPT
 
@@ -511,8 +524,7 @@ all of them:
 
 - The model in use comes first, then the ones used last, then each provider's list,
   with the context window and the price per million input and output tokens. What is
-  not known is called unknown. A gateway that lists its prices is believed where nothing is
-  published about a model. Type to narrow the list, by provider name too; an id
+  not known is called unknown. Where a gateway lists its prices they are the ones shown. Type to narrow the list, by provider name too; an id
   that is not listed is used as typed, on the provider in use, after you press Enter
   once more. The nearest listed name stands above it.
 - A model that calls no tools can talk, but not read or change files. It stands after the
@@ -1074,9 +1086,11 @@ Setting `RUNE_MODEL` to a different identifier discards the configured model's
 declared window. Until the new model's capacity is resolved, configuration
 reports the default 128000-token window.
 
-A model's prices are the ones you declare, else those in the cached models.dev
-catalog, else the ones built into Rune for the models it starts on, so a first run
-knows them before anything was downloaded. The catalog is fetched in the
+A model's prices are the ones you declare, else those a gateway lists beside it, else
+those in the cached models.dev catalog, else the ones built into Rune for the models it
+starts on, so a first run knows them before anything was downloaded. Some gateways list the
+price of a token and some that of a million; Rune tells by the size of the numbers, and
+believes a list that could be either not at all. The catalog is fetched in the
 background when it is missing or a day old. You declare prices for a model the
 catalog does not have, or has wrong, in millionths of a dollar per million tokens
 ($0.28 and $0.42 here):
@@ -3362,8 +3376,12 @@ look alike, and nothing else has that look.
 - Keys typed as a card appears answer nothing. They stay in your message.
 - Afterwards one line stays: the row of what was done, with `allowed by you`, or
   `not run: ...` with what you said instead.
-- A request taller than the screen leaves its text in the scrollback, whole, and keeps the
-  answers in view.
+- Everything a tool would be told, a task for a subagent and what a file would hold are shown
+  to the end. A request taller than the screen leaves its text in the scrollback, whole. The
+  question, the reason and the dangerous part stay over the answers, with the number of lines
+  above. A window too small for that takes no yes.
+- `a` and `p` cover what their row says: this command in this folder, this file, a tool of a
+  server whatever it is told, subagents that only read or those that may change files.
 
 No mode asks before an edit in the project: `/undo` takes it back. To be asked all the
 same, write a rule for each tool that edits, `edit_file`, `write_file`, `apply_patch` and

@@ -17,6 +17,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use rune_core::SortedSet;
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_core::paths::Paths;
+use rune_core::secrets::hidden_while_typed;
 use rune_session::event::SessionEvent;
 use rune_session::live::{Glance, State};
 use rune_session::store::{SessionState, load_read_only};
@@ -456,7 +457,13 @@ pub fn pick_styled(
         }
         picker.set_window(DEFAULT_WINDOW.min(usize::from(height).saturating_sub(FRAME_ROWS)));
         let mut frame = vec![
-            format!("{}{}", styled(&open, "> "), reader.line()),
+            format!(
+                "{}{}",
+                styled(&open, "> "),
+                hidden_while_typed(reader.line())
+                    .as_deref()
+                    .unwrap_or(reader.line())
+            ),
             picker.title().to_owned(),
         ];
         if listed.rows.is_empty() {

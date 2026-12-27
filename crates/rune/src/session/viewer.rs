@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rune_core::error::Result;
+use rune_core::secrets::hidden_while_typed;
 use rune_term::footer::{self, UiState};
 use rune_term::theme::Slot;
 use rune_term::transcript::{self, Display, Entry};
@@ -503,7 +504,9 @@ fn view_with(
             };
             let width = usize::from(size.0);
             let footer = match &mode {
-                ViewerMode::Search(query) => format!("/{query}"),
+                ViewerMode::Search(query) => {
+                    format!("/{}", hidden_while_typed(query).as_deref().unwrap_or(query))
+                }
                 ViewerMode::Browse => notice
                     .clone()
                     .or_else(|| follow_row(new_rows.min(below), following).map(|row| dim(&row)))

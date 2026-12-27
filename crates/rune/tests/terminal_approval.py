@@ -285,11 +285,13 @@ with tempfile.TemporaryDirectory(prefix="rune-r003-") as directory:
         assert "git status" not in config_file.read_text(), "rule saved before yes"
         # No goes back to the menu and saves nothing.
         back = len(transcript)
+        time.sleep(0.5)
         send(b"n")
         wait_for("run it once", back)
         assert "git status" not in config_file.read_text(), "rule saved after no"
         send(b"p")
         wait_for("Save this rule to your user configuration?", back)
+        time.sleep(0.5)
         send(b"y")
         settled_reply("FIXTURE_REPLY_7", start)
         saved = config_file.read_text()

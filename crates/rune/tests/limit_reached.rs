@@ -276,6 +276,7 @@ fn the_list_opens_on_the_other_provider_and_only_a_yes_sends() {
     console.press("\r");
     console.see("send the same message to small on second?");
     assert!(chats(&second).is_empty(), "sent before the answer");
+    std::thread::sleep(std::time::Duration::from_millis(1_000));
     console.press("y");
     console.see("FROM THE SECOND");
     let (refused, there) = (chats(&first), chats(&second));

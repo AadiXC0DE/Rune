@@ -4,19 +4,21 @@
 //! coloured bar at the left from the question to the last answer, and nothing else
 //! has that look. A card stands above the status row and is gone once it is
 //! answered. One that is taller than the screen leaves what it is about in the
-//! scrollback, where all of it can be read, and keeps its answers in view.
+//! scrollback, where all of it can be read, and keeps its answers in view, with the
+//! question, the reason and what is dangerous over them. A yes is only offered where
+//! those have room.
 
 use std::io::Write as _;
 
 use rune_core::error::{ErrorCode, Result, RuneError};
 use rune_term::engine::flag;
 use rune_term::theme::Slot;
-use rune_term::transcript;
 use rune_term::width::{str_width, wrap};
 
 use super::composer::prompt_marker;
 use super::screen::{LockedSink, RowKind};
-use super::text::styled;
+use super::setup::draft_rows;
+use super::text::{plural, shorten_middle, styled};
 use super::{SessionHost, lock_value};
 
 /// What stands on a card, from the question down.
@@ -40,6 +42,19 @@ pub(super) struct Card {
     pub(super) explains: bool,
     /// The keys and what each does, where the answers do not name them.
     pub(super) keys: Vec<String>,
+    /// For a permission, what stands above when it is too high for the screen: nobody can
+    /// say yes to what they do not see.
+    pub(super) guards: Option<Guard>,
+}
+
+/// What a permission may not be given without seeing.
+pub(super) struct Guard {
+    /// What the whole of it is called, as in `the whole command`.
+    pub(super) whole: &'static str,
+    /// The dangerous parts, a line each.
+    pub(super) parts: Vec<String>,
+    /// The answers that are a no, by their place.
+    pub(super) refusals: std::ops::Range<usize>,
 }
 
 /// How a card is drawn. Every style is empty where there are no colours.
@@ -54,14 +69,45 @@ pub(super) struct Look {
     ascii: bool,
 }
 
+impl Look {
+    /// A row behind the bar.
+    fn row(&self, text: &str) -> String {
+        let bar = styled(&self.ask, if self.ascii { "|" } else { "\u{258c}" });
+        if text.is_empty() {
+            bar
+        } else {
+            format!("{bar} {text}")
+        }
+    }
+}
+
+/// A dangerous part over the answers: whole up to about three rows, else its two ends with
+/// its size.
+fn brief(part: &str, room: usize) -> String {
+    let most = room.saturating_mul(3).saturating_sub(40).max(40);
+    if str_width(part) <= most {
+        return part.to_owned();
+    }
+    let count = part.chars().count();
+    format!("{} ({count} characters)", shorten_middle(part, most, true))
+}
+
+/// What leads a dangerous part where it is named.
+pub(super) const PART: &str = "This part: ";
+
 /// The widest a card is laid out for, as the rows of tools are.
 const WIDEST: usize = 100;
 
 /// The narrowest column in which the meaning of an answer stands beside its key.
 const MEANING: usize = 16;
 
+/// The columns a card has behind its bar on a screen of `width` columns.
+fn card_room(width: usize) -> usize {
+    width.min(WIDEST).saturating_sub(2).max(1)
+}
+
 /// The columns a line of what a card is about has on a screen of `width` columns.
-pub(super) fn line_room(width: usize) -> usize {
+fn line_room(width: usize) -> usize {
     width.min(WIDEST).saturating_sub(6).max(1)
 }
 
@@ -69,20 +115,32 @@ impl Card {
     /// The rows above the answers and the rows of the answers, for a screen of
     /// `width` columns.
     pub(super) fn rows(&self, look: &Look, width: usize) -> (Vec<String>, Vec<String>) {
-        let room = width.min(WIDEST).saturating_sub(2).max(1);
-        let bar = styled(&look.ask, if look.ascii { "|" } else { "\u{258c}" });
-        let row = |text: &str| {
-            if text.is_empty() {
-                bar.clone()
-            } else {
-                format!("{bar} {text}")
+        let room = card_room(width);
+        let row = |text: &str| look.row(text);
+        let mut above = vec![String::new()];
+        above.extend(self.question_rows(look, room, &self.notes));
+        if !self.about.is_empty() {
+            above.push(row(""));
+        }
+        for line in &self.about {
+            // A command that goes on is set in further than its next part.
+            for (at, part) in wrap(line, line_room(width)).iter().enumerate() {
+                let indent = if at == 0 || self.prose { "  " } else { "    " };
+                above.push(row(&format!("{indent}{part}")));
             }
-        };
+        }
+        above.push(row(""));
+        (above, self.answers_below(look, room))
+    }
+
+    /// The question and these notes.
+    fn question_rows(&self, look: &Look, room: usize, notes: &[String]) -> Vec<String> {
+        let row = |text: &str| look.row(text);
         let beside = match str_width(&self.count) {
             0 => 0,
             count => count.saturating_add(2),
         };
-        let mut above = vec![String::new()];
+        let mut above = Vec::new();
         let title = wrap(
             &styled(&look.strong, &self.title),
             room.saturating_sub(beside).max(1),
@@ -98,20 +156,92 @@ impl Card {
                 above.push(row(line));
             }
         }
-        for note in &self.notes {
+        for note in notes {
             above.extend(wrap(note, room).iter().map(|line| row(line.trim_end())));
         }
-        if !self.about.is_empty() {
-            above.push(row(""));
-        }
-        for line in &self.about {
-            // A command that goes on is set in further than its next part.
-            for (at, part) in wrap(line, line_room(width)).iter().enumerate() {
-                let indent = if at == 0 || self.prose { "  " } else { "    " };
-                above.push(row(&format!("{indent}{part}")));
+        above
+    }
+
+    /// The rows of a card whose subject is in the scrollback, `lines` rows of it, on a
+    /// screen with `height` rows for it. Says whether everything that has to be seen
+    /// before a yes is there. Without room for that only a no is offered.
+    fn cut_rows(
+        &self,
+        look: &Look,
+        width: usize,
+        lines: usize,
+        height: usize,
+    ) -> (Vec<String>, bool) {
+        let room = card_room(width);
+        let Some(guards) = &self.guards else {
+            return (self.answers_below(look, room), true);
+        };
+        let only = |answers: std::ops::Range<usize>| {
+            let answers = self.answers.get(answers).unwrap_or_default().to_vec();
+            let some = Self {
+                answers,
+                marked: self.marked,
+                ..Self::default()
+            };
+            some.answers_below(look, room)
+        };
+        // Without colours the parts are among the notes, whole.
+        let mut notes = self.notes.clone();
+        notes.retain(|note| !note.starts_with(PART));
+        let mut rows = self.question_rows(look, room, &notes);
+        let parts: Vec<Vec<String>> = guards
+            .parts
+            .iter()
+            .map(|part| {
+                let named = styled(&look.strong, &format!("{PART}{}", brief(part, room)));
+                wrap(&named, room)
+                    .iter()
+                    .map(|line| look.row(line))
+                    .collect()
+            })
+            .collect();
+        let size = |left: usize| {
+            let more = match left {
+                0 => String::new(),
+                1 => ", and 1 more such part".to_owned(),
+                left => format!(", and {left} more such parts"),
+            };
+            let said = format!("{} is above, {}{more}", guards.whole, plural(lines, "line"));
+            let dim = |line: &String| look.row(&styled(&look.dim, line));
+            wrap(&said, room).iter().map(dim).collect::<Vec<_>>()
+        };
+        // The last way to say no goes before what a yes is about does.
+        let last = usize::from(guards.refusals.len() > 1);
+        for left_out in 0..=last {
+            let answers = only(0..self.answers.len().saturating_sub(left_out));
+            let left = height.saturating_sub(rows.len().saturating_add(answers.len()));
+            // As many parts as there is room for, and never none of them.
+            let shown = (0..=parts.len()).rev().find(|shown| {
+                let own: usize = parts.iter().take(*shown).map(Vec::len).sum();
+                let rest = size(parts.len().saturating_sub(*shown)).len();
+                (*shown > 0 || parts.is_empty()) && own.saturating_add(rest) <= left
+            });
+            if let Some(shown) = shown {
+                rows.extend(parts.iter().take(shown).flatten().cloned());
+                rows.extend(size(parts.len().saturating_sub(shown)));
+                rows.extend(answers);
+                return (rows, true);
             }
         }
-        above.push(row(""));
+        let small = "This window is too small for a yes: make it larger to see what it does";
+        let small = styled(&look.strong, small);
+        let mut rows: Vec<String> = wrap(&small, room)
+            .iter()
+            .map(|line| look.row(line))
+            .collect();
+        let left = height.saturating_sub(rows.len()).max(1);
+        rows.extend(only(guards.refusals.clone()).into_iter().take(left));
+        (rows, false)
+    }
+
+    /// The answers, and the keys where they do not name them.
+    fn answers_below(&self, look: &Look, room: usize) -> Vec<String> {
+        let row = |text: &str| look.row(text);
         let mut below: Vec<String> = self
             .answer_rows(look, room)
             .iter()
@@ -136,7 +266,7 @@ impl Card {
             let lines = lines.iter().flat_map(|line| wrap(line, room));
             below.extend(lines.map(|line| row(&styled(&look.dim, &line))));
         }
-        (above, below)
+        below
     }
 
     /// The answers in two columns, or each meaning under its key where there is
@@ -200,15 +330,18 @@ impl Card {
 /// A card on the screen, until this is dropped.
 pub(super) struct Shown<'a> {
     host: &'a SessionHost,
-    /// Whether what it is about went to the scrollback, for want of room.
-    settled: bool,
+    /// How many rows of what it is about went to the scrollback, for want of room.
+    settled: Option<usize>,
+    /// Whether all is on the screen that a yes needs.
+    pub(super) takes_yes: bool,
 }
 
 impl<'a> Shown<'a> {
     pub(super) const fn new(host: &'a SessionHost) -> Self {
         Self {
             host,
-            settled: false,
+            settled: None,
+            takes_yes: false,
         }
     }
 
@@ -225,9 +358,7 @@ impl<'a> Shown<'a> {
         let host = self.host;
         host.refresh_size();
         let width = usize::from(host.width());
-        let (mut rows, answers) = card.rows(&host.look(), width);
-        let (prompt, caret) =
-            transcript::render_draft_at(&prompt_marker(host), line, column, width);
+        let (prompt, caret) = draft_rows(&prompt_marker(host), line, column, width);
         *lock_value(&host.typed) = (line.to_owned(), column);
         let arriving = host.streaming_rows();
         let height = host
@@ -248,14 +379,28 @@ impl<'a> Shown<'a> {
             RuneError::new(ErrorCode::InputRequired, "choice output is unavailable")
         })?;
         let mut above = Vec::new();
-        if self.settled {
-            rows.clear();
-        } else if rows.len().saturating_add(answers.len()) > room {
-            above = std::mem::take(&mut rows);
-            self.settled = true;
-            *lock_value(&host.screen.last_kind) = RowKind::Notice;
+        let look = host.look();
+        let mut rows = Vec::new();
+        self.takes_yes = true;
+        if self.settled.is_none() {
+            let answers;
+            (rows, answers) = card.rows(&look, width);
+            if rows.len().saturating_add(answers.len()) > room {
+                above = std::mem::take(&mut rows);
+                // Without the blank rows around it, the question and what is known of it.
+                let around = card
+                    .question_rows(&look, card_room(width), &card.notes)
+                    .len()
+                    .saturating_add(3);
+                self.settled = Some(above.len().saturating_sub(around));
+                *lock_value(&host.screen.last_kind) = RowKind::Notice;
+            } else {
+                rows.extend(answers);
+            }
         }
-        rows.extend(answers);
+        if let Some(lines) = self.settled {
+            (rows, self.takes_yes) = card.cut_rows(&look, width, lines, room);
+        }
         *lock_value(&host.screen.card) = rows;
         let painted = host.paint_in(
             None,
