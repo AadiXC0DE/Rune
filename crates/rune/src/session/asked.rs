@@ -67,6 +67,11 @@ fn told(text: &str, ascii: bool) -> Vec<String> {
         .collect()
 }
 
+const AS_ADMINISTRATOR: &str = "runs as the administrator";
+
+/// Said of a program that destroys something where it is not known what.
+const SOMETHING_FOR_GOOD: &str = "deletes data or changes this machine";
+
 /// What a program does that destroys data or changes the machine.
 fn what_a_program_does(part: &str) -> &'static str {
     let names = part.split_whitespace().map(|word| {
@@ -79,13 +84,13 @@ fn what_a_program_does(part: &str) -> &'static str {
             | "clear-item" => "deletes files",
             "truncate" | "clear-content" => "empties files",
             "mv" | "move" | "move-item" => "moves files, over others of the same name",
-            "sudo" | "doas" | "su" => "runs as the administrator",
+            "sudo" | "doas" | "su" => AS_ADMINISTRATOR,
             "kill" | "killall" | "pkill" | "stop-process" => "ends running programs",
             "chmod" | "chown" | "chgrp" | "setfacl" => "changes who may use files",
             _ => continue,
         };
     }
-    "deletes data or changes this machine"
+    SOMETHING_FOR_GOOD
 }
 
 /// What a command does whose subcommand destroys something or publishes it.
@@ -382,8 +387,16 @@ impl SessionHost {
             for (part, reason) in crate::auto_review::parts_for_a_person(target) {
                 let what = what_it_does(&part, reason);
                 for_good |= what.starts_with("publishes");
-                if !does.contains(&what) {
-                    does.push(what);
+                // Running as the administrator is one thing, and what is run another.
+                let run = (what == AS_ADMINISTRATOR)
+                    .then(|| part.split_once(' '))
+                    .flatten()
+                    .map(|(_, rest)| what_a_program_does(rest))
+                    .filter(|what| *what != SOMETHING_FOR_GOOD);
+                for what in run.into_iter().chain([what]) {
+                    if !does.contains(&what) {
+                        does.push(what);
+                    }
                 }
                 why.parts.push(part);
             }
@@ -652,6 +665,16 @@ mod tests {
         let why = host.why("shell", "echo ok | sh -c 'rm -rf build'", reason);
         assert_eq!(why.does, "It deletes files");
         assert_eq!(why.parts, ["rm -rf build"]);
+        // One that stands in another as text is still a command of its own.
+        let why = host.why("shell", "rm app.py; sudo rm app.py -rf", reason);
+        assert_eq!(why.does, "It deletes files and runs as the administrator");
+        assert_eq!(why.parts, ["rm app.py", "sudo rm app.py -rf"]);
+        let why = host.why("shell", "sudo sh -c 'git push'; git push", reason);
+        assert_eq!(
+            why.does,
+            "It publishes your commits, runs as the administrator and cannot be undone here"
+        );
+        assert_eq!(why.parts, ["git push", "sudo sh -c 'git push'"]);
         // Leaving the sandbox comes first where that is the question.
         let why = host.why(rune_tools::shell::OUTSIDE_SANDBOX, "git push", "");
         assert_eq!(why.does, "It can then change and delete any file of yours");

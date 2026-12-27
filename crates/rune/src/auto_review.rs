@@ -703,22 +703,30 @@ pub fn parts_for_a_person(line: &str) -> Vec<(String, &'static str)> {
     if commands.is_empty() {
         return vec![(line.trim().to_owned(), "it could not be read as commands")];
     }
-    let mut parts: Vec<(String, &'static str)> = Vec::new();
-    for command in &commands {
+    // With its place among the commands.
+    let mut parts: Vec<(usize, String, &'static str)> = Vec::new();
+    for (at, command) in commands.iter().enumerate() {
         let Some(why) = rune_policy::command::consequence(command) else {
             continue;
         };
-        // A command in a script handed to a shell stands for that shell,
-        // whichever of the two is listed first.
-        let raw = command.raw.as_str();
-        let outer = parts.iter_mut().find(|(part, _)| part.contains(raw));
-        if let Some(outer) = outer {
-            *outer = (command.raw.clone(), why);
-        } else if !parts.iter().any(|(part, _)| raw.contains(part.as_str())) {
-            parts.push((command.raw.clone(), why));
+        // A command in a script handed to a shell stands for that shell. Whatever else is
+        // dangerous about the outer one is said beside it, such as `sudo`.
+        let inner = at.saturating_sub(command.inside);
+        let only_a_shell = why == rune_policy::command::REASON_SHELL_SCRIPT;
+        if only_a_shell && parts.last().is_some_and(|(last, ..)| *last >= inner) {
+            continue;
+        }
+        if !parts
+            .iter()
+            .any(|(_, part, known)| *part == command.raw && *known == why)
+        {
+            parts.push((at, command.raw.clone(), why));
         }
     }
     parts
+        .into_iter()
+        .map(|(_, part, why)| (part, why))
+        .collect()
 }
 
 /// Locks review state, recovering it if a panicking holder poisoned it: a

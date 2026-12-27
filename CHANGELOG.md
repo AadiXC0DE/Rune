@@ -157,6 +157,8 @@ Notable changes, newest first. Each entry describes what a user can observe.
   dangerous part over its answers, and says how many lines stand above. Only the answers were left
   to see. A window too small for that offers no yes. A long run of spaces is shown by its length,
   as in `<2400 spaces>`, since it could push the rest of a line out of sight.
+- A permission for `rm a; sudo rm a` says that a part runs as the administrator and marks it. A
+  command that contained an earlier one as text was left out.
 
 ## 0.2.1
 
